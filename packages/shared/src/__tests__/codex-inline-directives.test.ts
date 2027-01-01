@@ -1,11 +1,20 @@
-import { describe, expect, it, vi } from "vitest";
-import { codexAssistantMarkdown, renderCodexInlineDirectives } from "../codex-inline-directives";
+import { describe, expect, it } from "vitest";
+import {
+  codexAssistantMarkdown, renderCodexInlineDirectives, type CodexFileCitationStyle,
+} from "../codex-inline-directives";
+
+/** Text with nothing cut off reads the same while it streams and once it is complete. */
+function rendered(text: string, citations?: CodexFileCitationStyle): string {
+  const complete = renderCodexInlineDirectives(text, { complete: true, citations });
+  expect(renderCodexInlineDirectives(text, { complete: false, citations })).toBe(complete);
+  return complete;
+}
 
 const cite = (path: string, rest = "") => `:codex-file-citation{path="${path}"${rest}}`;
 
 describe("renderCodexInlineDirectives", () => {
   it("links the output file Codex reported", () => {
-    expect(renderCodexInlineDirectives(
+    expect(rendered(
       `I also made a summary.\n\n${cite("/work/output/pdf/playtest.pdf", " purpose=\"output\"")}`,
     )).toBe("I also made a summary.\n\n[playtest.pdf](</work/output/pdf/playtest.pdf>)");
   });
@@ -30,11 +39,11 @@ describe("renderCodexInlineDirectives", () => {
       "[docs.example.com/d/x/edit](<https://docs.example.com/d/x/edit?tab=Q1%20Plan\\&copy;=1#gid=1>)",
     ],
   ])("handles %s", (_name, text, expected) => {
-    expect(renderCodexInlineDirectives(text)).toBe(expected);
+    expect(rendered(text)).toBe(expected);
   });
 
   it("keeps surrounding text and never turns a link into an image", () => {
-    expect(renderCodexInlineDirectives(`- Done!${cite("/w/a.md")}, then ${cite("/w/b.md")}.`))
+    expect(rendered(`- Done!${cite("/w/a.md")}, then ${cite("/w/b.md")}.`))
       .toBe("- Done\\![a.md](</w/a.md>), then [b.md](</w/b.md>).");
   });
 
@@ -47,23 +56,16 @@ describe("renderCodexInlineDirectives", () => {
     ["another directive", ":codex-file-citations{path=a} :codex-other{path=a}"],
     ["prose that ends in a colon", "Files: a:c"],
   ])("leaves %s as written", (_name, text) => {
-    expect(renderCodexInlineDirectives(text)).toBe(text);
+    expect(rendered(text)).toBe(text);
   });
 
   it("shows only the file name in chat apps", () => {
     const text = `See ${cite("/Users/someone/work/a`b_c.pdf")} and ${cite("/w/x.rs", " line_range_start=3")}.`;
-    expect(renderCodexInlineDirectives(text, "name")).toBe("See `` a`b_c.pdf `` and `x.rs:3`.");
+    expect(rendered(text, "name")).toBe("See `` a`b_c.pdf `` and `x.rs:3`.");
   });
 
   it("removes git directives in the same pass", () => {
-    expect(codexAssistantMarkdown(`${cite("/w/a.md")}\n\n::git-push{cwd="/w"}`)).toBe("[a.md](</w/a.md>)");
-  });
-
-  it("stays linear on repeated unfinished directives", () => {
-    const text = ":codex-file-citation{path=\"".repeat(4_000);
-    const started = performance.now();
-    renderCodexInlineDirectives(text);
-    expect(performance.now() - started).toBeLessThan(2_000);
+    expect(codexAssistantMarkdown(`${cite("/w/a.md")}\n\n::git-push{cwd="/w"}`, { complete: true })).toBe("[a.md](</w/a.md>)");
   });
 });
 
@@ -101,22 +103,49 @@ describe("follow-ups", () => {
     ],
     ["neighbors", `${suggest("One")}, ${suggest("Two")} ${cite("/w/a.md")}`, "One, Two [a.md](</w/a.md>)"],
   ])("shows the label of %s", (_name, text, expected) => {
-    expect(renderCodexInlineDirectives(text)).toBe(expected);
-    expect(codexAssistantMarkdown(text.replace(cite("/w/a.md"), "."), "name"))
+    expect(rendered(text)).toBe(expected);
+    expect(codexAssistantMarkdown(text.replace(cite("/w/a.md"), "."), { complete: true, citations: "name" }))
       .toBe(expected.replace("[a.md](</w/a.md>)", "."));
   });
 
   it.each([
-    ["an escaped quote", ":codex-followup[Go]{prompt=\"Type \\\"}"],
-    ["a bracket in unfinished code", ":codex-followup[Inspect `items] x"],
-  ])("waits for the rest of a directive cut off after %s", (_name, text) => {
-    expect(renderCodexInlineDirectives(`Next: ${text}`)).toBe("Next: ");
+    ["an escaped quote", ":codex-followup[Go]{prompt=\"Type \\\"}", "Go"],
+    ["a bracket in unfinished code", ":codex-followup[Inspect `items] x", undefined],
+    ["an unbalanced bracket", ":codex-followup[fix [x]{prompt=\"a\"} and then read the last paragraph", undefined],
+    ["a name", ":codex-foll", undefined],
+    ["a citation", ":codex-file-citation{path=\"/w/a", undefined],
+  ])("hides a directive cut off after %s only while it can still finish", (_name, text, label) => {
+    expect(renderCodexInlineDirectives(`Next: ${text}`, { complete: false })).toBe("Next: ");
+    expect(renderCodexInlineDirectives(`Next: ${text}`, { complete: true })).toBe(`Next: ${label ?? text}`);
+  });
+
+  it("keeps an unfinished git directive in a complete message", () => {
+    expect(codexAssistantMarkdown("Done.\n::git-push{cwd=", { complete: false })).toBe("Done.");
+    expect(codexAssistantMarkdown("Done.\n::git-push{cwd=", { complete: true })).toBe("Done.\n::git-push{cwd=");
+  });
+
+  it("keeps an unfinished citation in a finished label", () => {
+    expect(rendered(suggest("Cite :codex-file-citation{path="))).toBe("Cite :codex-file-citation{path=");
+  });
+
+  it("reads a prompt, a label and a path of any length", () => {
+    const long = "word ".repeat(10_000).trim();
+    expect(rendered(suggest("Go", `prompt="${long}"`))).toBe("Go");
+    expect(rendered(suggest(long))).toBe(long);
+    expect(rendered(cite(`/w/${long}/a.md`))).toBe(`[a.md](</w/${long}/a.md>)`);
+    expect(renderCodexInlineDirectives(`:codex-followup[Go]{prompt="${long}`, { complete: false })).toBe("");
+  });
+
+  it("reads every one of many follow-ups on a line", () => {
+    const label = "Use `a`, `b`, `c`, `d`, `e` and `f`";
+    const line = Array<string>(500).fill(suggest(label, "prompt=\"C:\\\"")).join(" ");
+    expect(rendered(`${line}\n`)).toBe(`${Array<string>(500).fill(label).join(" ")}\n`);
   });
 
   it("renders a file cited in a label, and keeps its path out of chat apps", () => {
     const text = suggest(`Open ${cite("/Users/me/a.pdf")}`);
-    expect(renderCodexInlineDirectives(text)).toBe("Open [a.pdf](</Users/me/a.pdf>)");
-    expect(renderCodexInlineDirectives(text, "name")).toBe("Open `a.pdf`");
+    expect(rendered(text)).toBe("Open [a.pdf](</Users/me/a.pdf>)");
+    expect(rendered(text, "name")).toBe("Open `a.pdf`");
   });
 
   it.each([
@@ -128,36 +157,26 @@ describe("follow-ups", () => {
     ["a doubled marker", `:${suggest("x")}`],
     ["another name", ":codex-followups[x]{prompt=a}"],
   ])("leaves %s as written", (_name, text) => {
-    expect(renderCodexInlineDirectives(text)).toBe(text);
+    expect(rendered(text)).toBe(text);
   });
 
   it.each([
-    ["labels", ":codex-followup[".repeat(1_500)],
-    ["broken lines", `${":codex-followup[` ``".repeat(400)}\n`.repeat(10)],
-    ["prompts", ":codex-followup[a]{prompt=\"".repeat(3_000) + "\n"],
-  ])("stays linear on repeated unfinished %s", (_name, text) => {
-    const started = performance.now();
-    renderCodexInlineDirectives(text);
-    expect(performance.now() - started).toBeLessThan(2_000);
-  });
-
-  it("searches only its own line for the end of a malformed follow-up", () => {
-    const text = ":codex-followup[`a] b\n\n".repeat(200) + "x".repeat(100_000);
-    const indexOf = String.prototype.indexOf;
-    let searched = 0;
-    const spy = vi.spyOn(String.prototype, "indexOf").mockImplementation(
-      function (this: string, search: string, from = 0) {
-        const found = indexOf.call(this, search, from);
-        searched += (found < 0 ? this.length : found) - from;
-        return found;
-      },
-    );
-    try {
-      expect(renderCodexInlineDirectives(text)).toBe(text);
-    } finally {
-      spy.mockRestore();
+    ["citations", ":codex-file-citation{path=\"".repeat(8_000)],
+    ["labels", ":codex-followup[".repeat(8_000)],
+    ["nested labels", ":codex-followup[a] ".repeat(8_000)],
+    ["finished follow-ups", ":codex-followup[a `b`]{prompt=\"x\"} ".repeat(40_000)],
+    ["code", `${":codex-followup[` ``".repeat(4_000)}\n`.repeat(4)],
+    ["code before a distant line", ":codex-followup[`a] b\n\n".repeat(5_000) + "x".repeat(500_000)],
+    ["prompts", ":codex-followup[a]{prompt=\"".repeat(8_000)],
+    ["escaped prompts", ":codex-followup[a]{prompt=\"\\\" ".repeat(8_000)],
+    ["keys", ":codex-followup[a]{b ".repeat(8_000)],
+    ["spaces in a label", `:codex-followup[a${" ".repeat(200_000)}b]{}`],
+    ["slashes in a path", cite(`/w${"/".repeat(200_000)}b`)],
+  ])("stays linear on repeated %s", (_name, text) => {
+    for (const complete of [false, true]) {
+      const started = performance.now();
+      renderCodexInlineDirectives(text, { complete });
+      expect(performance.now() - started).toBeLessThan(2_000);
     }
-    // Searching to the end of the message each time would cost 400 times this.
-    expect(searched).toBeLessThan(text.length * 2);
   });
 });

@@ -22,8 +22,11 @@ type ClassifiedLine = {
  * preserving ordinary Markdown, including literal examples inside code
  * fences. The raw App Server message remains untouched so callers can parse
  * the directives into structured actions in the future.
+ *
+ * A directive cut off at the end of the text is hidden while it may still be
+ * streaming, and stays as written once the text is complete.
  */
-export function stripCodexGitActionDirectives(text: string): string {
+export function stripCodexGitActionDirectives(text: string, complete: boolean): string {
   if (
     !text.includes("::")
     && !CODEX_GIT_ACTION_DIRECTIVE_PREFIXES.some(
@@ -35,7 +38,7 @@ export function stripCodexGitActionDirectives(text: string): string {
 
   const lineEnding = text.includes("\r\n") ? "\r\n" : "\n";
   const lines = text.split(/\r?\n/);
-  const classified = classifyLines(lines);
+  const classified = classifyLines(lines, false, complete);
   if (!classified.some((line) => line.kind === "directive")) {
     return text;
   }
@@ -77,7 +80,7 @@ export function assistantTextWithoutVisualizations(text: string): string {
     .join(text.includes("\r\n") ? "\r\n" : "\n");
 }
 
-function classifyLines(lines: string[], textOnly = false): ClassifiedLine[] {
+function classifyLines(lines: string[], textOnly = false, complete = false): ClassifiedLine[] {
   const classified: ClassifiedLine[] = [];
   let fenceCharacter: "`" | "~" | undefined;
   let fenceLength = 0;
@@ -111,7 +114,7 @@ function classifyLines(lines: string[], textOnly = false): ClassifiedLine[] {
     }
     if (
       !fenceCharacter
-      && isCodexGitActionDirectiveLine(line, index === lines.length - 1)
+      && isCodexGitActionDirectiveLine(line, !complete && index === lines.length - 1)
     ) {
       classified.push({ kind: "directive", text: line });
       continue;
@@ -128,12 +131,12 @@ function classifyLines(lines: string[], textOnly = false): ClassifiedLine[] {
 
 function isCodexGitActionDirectiveLine(
   line: string,
-  isLastLine: boolean,
+  mayContinue: boolean,
 ): boolean {
   if (COMPLETE_CODEX_GIT_ACTION_DIRECTIVE.test(line)) {
     return true;
   }
-  if (!isLastLine) {
+  if (!mayContinue) {
     return false;
   }
 

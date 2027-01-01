@@ -128,6 +128,19 @@ describe("relative Markdown image links", () => {
     expect(imageSourceUrls(result)).toEqual([pathToFileURL(file).toString()]);
   });
 
+  it("materializes an image linked after a follow-up that never finished", async () => {
+    const file = path.join(worktree, "graph.svg");
+    await writeFile(file, SAMPLE_SVG);
+
+    const result = await materializeTranscriptImageUrlsForRenderer(
+      readResponse(`Try :codex-followup[fix [x]{prompt="a"} or see [graph](${file})`),
+      { resolveRoot: () => cacheRoot, retainLocalImage: async () => undefined },
+      { approvedLocalImageRoots: [worktree] },
+    );
+
+    expect(imageSourceUrls(result)).toEqual([pathToFileURL(file).toString()]);
+  });
+
   it("materializes a relative link in a remote viewer's read from the owner's working directory", async () => {
     // The reported case: a remote viewer reads the thread through its owner.
     const file = path.join(worktree, "ci", "scheduler", "target", "burst.svg");

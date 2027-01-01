@@ -231,6 +231,8 @@ function TranscriptMessageContent(props: TranscriptMessageProps & { isPendingStr
       : undefined,
     [origin?.systemReason, props.message.text],
   );
+  const stream = assistantTextStream(props.message);
+  const streaming = Boolean(props.isPendingStream || stream);
   const contentParts = useMemo(
     () => {
       const parts = props.message.parts && props.message.parts.length > 0
@@ -250,12 +252,12 @@ function TranscriptMessageContent(props: TranscriptMessageProps & { isPendingStr
         });
       }
       if (props.message.role === "assistant") {
-        return codexAssistantMarkdownParts(parts);
+        return codexAssistantMarkdownParts(parts, !streaming);
       }
       // An ACP agent replays a sent file as its reference text; show the file.
       return props.message.role === "user" ? withAcpLocalFileReferenceParts(parts) : parts;
     },
-    [correspondence, props.message.parts, props.message.role, props.message.text],
+    [correspondence, props.message.parts, props.message.role, props.message.text, streaming],
   );
   const questionReplies = useMemo(
     () => props.message.role === "user"
@@ -276,8 +278,8 @@ function TranscriptMessageContent(props: TranscriptMessageProps & { isPendingStr
       ? questionReplies
           .map((reply) => `> ${reply.question}\n\n${reply.answer}`)
           .join("\n\n")
-      : buildMessageCopyText(props.message, contentParts),
-    [contentParts, props.message, questionReplies, voiceRequest]
+      : buildMessageCopyText(props.message, contentParts, !streaming),
+    [contentParts, props.message, questionReplies, streaming, voiceRequest]
   );
   const imageParts = useMemo(() => {
     const parts = contentParts.filter(
@@ -319,8 +321,6 @@ function TranscriptMessageContent(props: TranscriptMessageProps & { isPendingStr
   // are laid out as an issue.
   const linearPaste = props.message.role === "user";
   const visualizations = props.message.role === "assistant" && !props.message.origin;
-  const stream = assistantTextStream(props.message);
-  const streaming = Boolean(props.isPendingStream || stream);
   const messageSegments = useMemo(
     () => {
       let frames = 0;
@@ -2375,11 +2375,12 @@ function prAutomationResultLabel(
 
 function buildMessageCopyText(
   message: AppServerThreadMessageEntry,
-  parts: AppServerThreadMessagePart[]
+  parts: AppServerThreadMessagePart[],
+  complete: boolean,
 ): string {
   if (typeof message.text === "string" && message.text.length > 0) {
     return message.role === "assistant"
-      ? codexAssistantMarkdown(message.text)
+      ? codexAssistantMarkdown(message.text, { complete })
       : message.text;
   }
 
@@ -2393,12 +2394,13 @@ function buildMessageCopyText(
 
 function codexAssistantMarkdownParts(
   parts: AppServerThreadMessagePart[],
+  complete: boolean,
 ): AppServerThreadMessagePart[] {
   return parts.map((part) => {
     if (part.type !== "text") {
       return part;
     }
-    const text = codexAssistantMarkdown(part.text);
+    const text = codexAssistantMarkdown(part.text, { complete });
     return text === part.text ? part : { ...part, text };
   });
 }

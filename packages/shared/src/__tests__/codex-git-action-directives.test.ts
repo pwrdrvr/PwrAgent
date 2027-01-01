@@ -15,9 +15,16 @@ it("keeps paths off text-only surfaces throughout streaming, preserving fenced e
   }
 });
 
+/** Text with nothing cut off reads the same while it streams and once it is complete. */
+function stripped(text: string): string {
+  const complete = stripCodexGitActionDirectives(text, true);
+  expect(stripCodexGitActionDirectives(text, false)).toBe(complete);
+  return complete;
+}
+
 describe("stripCodexGitActionDirectives", () => {
   it("removes every Codex Desktop git action directive", () => {
-    expect(stripCodexGitActionDirectives(`Finished the work.
+    expect(stripped(`Finished the work.
 
 ::git-stage{cwd="/workspace"}
 ::git-commit{cwd="/workspace"}
@@ -28,7 +35,7 @@ describe("stripCodexGitActionDirectives", () => {
   });
 
   it("removes directives between visible paragraphs without leaving extra whitespace", () => {
-    expect(stripCodexGitActionDirectives(`Before.
+    expect(stripped(`Before.
 
 ::git-commit{cwd="/workspace"}
 
@@ -37,10 +44,12 @@ After.`)).toBe(`Before.
 After.`);
   });
 
-  it("hides an incomplete trailing directive during streaming", () => {
-    expect(stripCodexGitActionDirectives(`Finished.
+  it("hides an incomplete trailing directive only during streaming", () => {
+    const text = `Finished.
 
-::git-push{cwd="/work`)).toBe("Finished.");
+::git-push{cwd="/work`;
+    expect(stripCodexGitActionDirectives(text, false)).toBe("Finished.");
+    expect(stripCodexGitActionDirectives(text, true)).toBe(text);
   });
 
   it("preserves directive examples inside fenced and indented code", () => {
@@ -52,7 +61,7 @@ After.`);
 
     ::git-commit{cwd="/workspace"}`;
 
-    expect(stripCodexGitActionDirectives(markdown)).toBe(markdown);
+    expect(stripped(markdown)).toBe(markdown);
   });
 
   it("does not close a fenced block when the fence run has an info suffix", () => {
@@ -61,11 +70,11 @@ After.`);
 ::git-stage{cwd="/workspace"}
 \`\`\``;
 
-    expect(stripCodexGitActionDirectives(markdown)).toBe(markdown);
+    expect(stripped(markdown)).toBe(markdown);
   });
 
   it("leaves unrelated double-colon syntax untouched", () => {
     const text = "Rust uses `std::io`, and ::custom{value=1} is ordinary text.";
-    expect(stripCodexGitActionDirectives(text)).toBe(text);
+    expect(stripped(text)).toBe(text);
   });
 });

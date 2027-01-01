@@ -4718,7 +4718,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     owedOlder = undefined;
   }
   // A message on screen, with the row it shows.
-  type MessageEntry = { streaming?: boolean; row: Row; answer: boolean; node: HTMLElement;
+  // `partial` was drawn as an answer that the computer may still be writing.
+  type MessageEntry = { streaming?: boolean; partial?: boolean; row: Row; answer: boolean; node: HTMLElement;
     worked?: { of: string; node: HTMLElement } };
   let displayed = new Map<string, MessageEntry>();
   let latestAnswer: MessageEntry | undefined;
@@ -5944,7 +5945,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   signal.addEventListener("abort", () => threadSheet?.close(), { once: true });
 
   // An author can paste a link without a title. Use the listed one.
-  function article({ key, role, origin, text, images }: Row, answer: boolean) {
+  function article({ key, role, origin, text, images }: Row, answer: boolean, partial = false) {
     const node = messageArticle(role, origin, text, answer, openReview, body => {
       for (const chip of body.querySelectorAll<HTMLElement>("[data-unnamed]")) {
         chip.textContent = namedBy(chip, leadsTo(chip)?.row);
@@ -5952,7 +5953,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (role === "assistant") linkedFiles.dress(body);
       if (typeof images === "object") gallery.place(body, images);
       else if (images && role === "user") body.append(imageCount(images));
-    });
+    }, !partial);
     node.dataset.key = key;
     return node;
   }
@@ -6021,14 +6022,17 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     }
   }
   // Render a live entry exactly as a snapshot would render the same row.
-  function render(key: string, entry: MessageEntry) {
-    const node = article(entry.row, entry.answer);
+  function render(key: string, entry: MessageEntry, partial = false) {
+    const node = article(entry.row, entry.answer, partial);
     entry.node.replaceWith(node);
     entry.node = node;
     entry.streaming = false;
+    entry.partial = partial;
   }
-  function settle() {
-    for (const [key, entry] of displayed) if (entry.streaming) render(key, entry);
+  /** `cut` when the connection ended before the answer did, so its last row can still be unfinished. */
+  function settle(cut = false) {
+    const last = copy.rows.at(-1)?.key;
+    for (const [key, entry] of displayed) if (entry.streaming || entry.partial) render(key, entry, cut && entry.answer && key === last);
   }
   // Both snapshots and live appends can supersede an answer that is
   // still visible in a previously loaded page.
@@ -6076,13 +6080,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         old.node.remove();
         if (recent?.before === key) recent.before = undefined;
       }
+      // The answer above a new message is over too, as draw() sees it.
+      if (latestAnswer?.partial && !latestAnswer.streaming) render(latestAnswer.node.dataset.key!, latestAnswer);
       if (recent) recent.before ??= id;
       copy.append(row);
-      const node = article(row, answer);
+      const node = article(row, answer, answer);
       // A pushed answer arrives as its first streamed bytes.
       const streaming = role !== "user" && !!node.querySelector(":scope > .message-body");
       node.classList.toggle("streaming", streaming);
-      entry = { row, answer, node, streaming };
+      entry = { row, answer, node, streaming, partial: answer };
       displayed.set(id, entry);
       detailContent.append(node);
       if (answer) setLatestAnswer(entry);
@@ -6115,7 +6121,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function detach() {
     dismissReview();
     // A cursor that blinks in a saved message would say that it is still coming.
-    settle();
+    settle(true);
     copy.disconnect();
     // Only the computer knows what a turn does now.
     since = recent = undefined;
@@ -6173,9 +6179,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (i < from) continue;
       if (row.gap) nodes.push(gapNote());
       const answer = i === last;
+      // While the thread works, the computer may still be writing its last row.
+      const partial = working && answer && i === copy.rows.length - 1;
       let entry = displayed.get(row.key);
-      if (!entry || entry.answer !== answer || (head && entry.streaming) || !sameMessage(entry.row, row)) {
-        entry = { row, answer, node: article(row, answer), worked: entry?.worked };
+      if (!entry || entry.answer !== answer || (head && (entry.streaming || entry.partial && !partial)) || !sameMessage(entry.row, row)) {
+        entry = { row, answer, node: article(row, answer, partial), partial, worked: entry?.worked };
       } else entry.row = row;
       if (recent && recent.before === row.key) nodes.push(recent.node);
       next.set(row.key, entry);

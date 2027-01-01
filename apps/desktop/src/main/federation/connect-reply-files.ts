@@ -21,15 +21,18 @@ type Node = {
   position?: { start: { offset?: number }; end: { offset?: number } };
 };
 
+/** `streaming` is a reply that is still being written, so a directive at its end shows nothing yet. */
+export type Reply = Pick<AppServerThreadMessage, "role" | "text" | "parts"> & { streaming?: boolean };
+
 /** Whether an assistant's reply links this file. What anyone else wrote gives a phone nothing to open. */
-export function repliesLink(messages: readonly Pick<AppServerThreadMessage, "role" | "text" | "parts">[], file: string) {
-  return messages.some(({ role, text, parts }) => role === "assistant" && [
+export function repliesLink(messages: readonly Reply[], file: string) {
+  return messages.some(({ role, text, parts, streaming }) => role === "assistant" && [
     text, ...(parts ?? []).map(part => part.type === "text" ? part.text : undefined),
-  ].some(written => !!written && links(written, file)));
+  ].some(written => !!written && links(written, file, !streaming)));
 }
 
-function links(written: string, file: string) {
-  const text = codexAssistantMarkdown(written);
+function links(written: string, file: string, complete: boolean) {
+  const text = codexAssistantMarkdown(written, { complete });
   // Every inline link has this. Most replies have none to read.
   if (!text.includes("](")) return false;
   const named = (node: Node): boolean => {

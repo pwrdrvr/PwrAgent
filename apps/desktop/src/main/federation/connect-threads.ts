@@ -111,7 +111,7 @@ function repliesOf(owner: ConnectThreadOwner, signal: AbortSignal): Replies {
   return async function* (thread) {
     // The provider may not list a message of a running turn yet.
     yield (owner.live?.read(JSON.stringify([thread.backend, thread.threadId])).texts ?? [])
-      .flatMap(({ kind, text }) => kind === "message" ? [{ role: "assistant" as const, text }] : []);
+      .flatMap(({ kind, text }) => kind === "message" ? [{ role: "assistant" as const, text, streaming: true }] : []);
     let before: string | undefined;
     for (let read = 0; read <= OLDER_PAGES; read++) {
       signal.throwIfAborted();
