@@ -67,7 +67,9 @@ import { useProviderChipNeeded } from "../navigation/provider-chip-visibility";
 import { useThreadProviderLabel } from "../../lib/thread-provider-label";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { ProjectSearchInput } from "./ProjectSearchInput";
+import { ProjectPickerKey, ThreadSearchNotices } from "./ThreadSearchNotices";
 import { mergeAgentMatches, mergePrNumberMatches } from "./thread-match";
+import { hasSearchFailures, isCoverageComplete, summarizeThreadSearchCoverage } from "./thread-search-coverage";
 import {
   BranchIcon,
   FolderIcon,
@@ -91,6 +93,12 @@ type ThreadSearchPanelSnapshot = {
    * runs again.
    */
   searchRequest: object | undefined;
+  /**
+   * The last search ended before it finished: Stop, or leaving the screen.
+   * It is kept here because the panel unmounts on leaving, and a return must
+   * not present what had arrived as the whole answer.
+   */
+  stopped: boolean;
 };
 
 /**
@@ -109,6 +117,7 @@ export type ThreadSearchPanelState = {
   setQuery: (query: string) => void;
   setResponse: (response: ThreadSearchResponse | undefined) => void;
   setSort: (sort: ThreadSearchSort) => void;
+  setStopped: (stopped: boolean) => void;
   /** Puts `query` in the field and has the panel run it, now or when it mounts. */
   requestSearch: (query: string) => void;
   settleSearchRequest: () => void;
@@ -120,6 +129,7 @@ export function createThreadSearchPanelState(): ThreadSearchPanelState {
     response: undefined,
     sort: "relevance",
     searchRequest: undefined,
+    stopped: false,
   };
   const listeners = new Set<() => void>();
   const update = (patch: Partial<ThreadSearchPanelSnapshot>): void => {
@@ -129,6 +139,7 @@ export function createThreadSearchPanelState(): ThreadSearchPanelState {
       && next.response === snapshot.response
       && next.sort === snapshot.sort
       && next.searchRequest === snapshot.searchRequest
+      && next.stopped === snapshot.stopped
     ) {
       return;
     }
@@ -146,9 +157,10 @@ export function createThreadSearchPanelState(): ThreadSearchPanelState {
     setQuery: (query) => update({ query }),
     setResponse: (response) => update({ response }),
     setSort: (sort) => update({ sort }),
+    setStopped: (stopped) => update({ stopped }),
     // The last search's results go at once, so the screen never opens on
     // them under the new query.
-    requestSearch: (query) => update({ query, response: undefined, searchRequest: {} }),
+    requestSearch: (query) => update({ query, response: undefined, searchRequest: {}, stopped: false }),
     settleSearchRequest: () => update({ searchRequest: undefined }),
   };
 }
@@ -580,15 +592,20 @@ function stoppedResponse(response: ThreadSearchResponse): ThreadSearchResponse {
 
 function ThreadSearchEmptyState(props: {
   title: string;
-  hint: string;
+  hint: ReactNode;
+  /** Announces the title, for a state that arrives after the operator acts. */
+  announce?: boolean;
+  /** What the search could not check, under the hint. */
+  notices?: ReactElement | false;
 }): ReactElement {
   return (
-    <div className="thread-search-empty">
+    <div className={`thread-search-empty${props.notices ? " thread-search-empty--notices" : ""}`}>
       <span className="thread-search-empty__glyph" aria-hidden>
         <SearchIcon size={22} />
       </span>
-      <p className="thread-search-empty__title">{props.title}</p>
+      <p className="thread-search-empty__title" role={props.announce ? "status" : undefined}>{props.title}</p>
       <p className="thread-search-empty__hint">{props.hint}</p>
+      {props.notices}
     </div>
   );
 }
@@ -622,16 +639,21 @@ function ThreadSearchForm(props: {
         <span>{props.loading ? "Searching" : "Search"}</span>
       </button>
       {props.loading ? (
-        <button className="button button--secondary" type="button" onClick={props.onCancel}>
+        <button
+          className="button button--secondary thread-search__stop"
+          type="button"
+          onClick={props.onCancel}
+        >
           Stop
         </button>
       ) : null}
       <button
-        className="button"
+        className="button button--ghost thread-search__help-toggle tooltip-target"
         type="button"
         aria-label="Search help"
         aria-expanded={props.helpOpen}
-        aria-controls={props.helpId}
+        aria-controls={props.helpOpen ? props.helpId : undefined}
+        data-tooltip="Search help"
         onClick={props.onToggleHelp}
       >
         ?
@@ -791,18 +813,18 @@ function ThreadSearchFilterGrid(props: {
 export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   const localState = useThreadSearchPanelState();
   const store = props.state ?? localState;
-  const { setResponse, setSort } = store;
+  const { setResponse, setSort, setStopped } = store;
   // The panel reads the results and their order; only the form reads the
   // typed query, so a keystroke renders the form and nothing else here.
   const response = useSyncExternalStore(store.subscribe, () => store.getSnapshot().response);
   const sort = useSyncExternalStore(store.subscribe, () => store.getSnapshot().sort);
+  const stopped = useSyncExternalStore(store.subscribe, () => store.getSnapshot().stopped);
   const [helpOpen, setHelpOpen] = useState(false);
   const helpId = useId();
   // A search asked for before the panel mounted starts in its first effect;
   // the first paint already says so.
   const [loading, setLoading] = useState(() => Boolean(store.getSnapshot().searchRequest));
   const [error, setError] = useState<string>();
-  const [cancelled, setCancelled] = useState(false);
   const searchGeneration = useRef(0);
   const searching = useRef(false);
   const lastResponse = useRef(response);
@@ -811,10 +833,11 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   useEffect(() => () => {
     searchGeneration.current += 1;
     if (searching.current) {
+      setStopped(true);
       if (lastResponse.current) setResponse(stoppedResponse(lastResponse.current));
       void api?.cancelThreadSearch?.().catch(() => undefined);
     }
-  }, [api, setResponse]);
+  }, [api, setResponse, setStopped]);
 
   const searchUnavailable = !props.desktopApi?.searchThreads;
   // App passes new handler functions on every render. The cards get stable
@@ -858,9 +881,15 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     [results, sort],
   );
   const searchedQuery = response?.query;
-  const highlightQuery = useMemo(
-    () => (searchedQuery === undefined ? "" : parseThreadSearchFilterQuery(searchedQuery, props.machineOptions).query),
-    [searchedQuery, props.machineOptions],
+  const { highlightQuery, hasProject } = useMemo(() => {
+    if (searchedQuery === undefined) return { highlightQuery: "", hasProject: false };
+    const parsed = parseThreadSearchFilterQuery(searchedQuery, props.machineOptions);
+    return { highlightQuery: parsed.query, hasProject: parsed.projects.length > 0 };
+  }, [searchedQuery, props.machineOptions]);
+  const unavailableScopes = response?.unavailableScopes;
+  const coverage = useMemo(
+    () => summarizeThreadSearchCoverage(unavailableScopes ?? []),
+    [unavailableScopes],
   );
   const searchedInstances = response?.remoteInstances;
   const remoteInstances = useMemo(
@@ -868,6 +897,13 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     [searchedInstances],
   );
   const bodyRef = useRef<HTMLDivElement>(null);
+  // Stop leaves the form when a search ends. Focus on it would fall to the
+  // page, so it goes back to the field first.
+  const releaseStopFocus = (): void => {
+    const body = bodyRef.current;
+    if (!body?.querySelector(".thread-search__stop")?.contains(document.activeElement)) return;
+    body.querySelector<HTMLElement>(".thread-search__field input")?.focus();
+  };
   // ↓ from the search field enters the results; ↑ / ↓ walk them and ↑ from
   // the first returns to the field. The project suggestions take the arrows
   // first while they are open.
@@ -901,7 +937,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     const generation = ++searchGeneration.current;
     searching.current = true;
     setLoading(true);
-    setCancelled(false);
+    setStopped(false);
     setResponse(undefined);
     setError(undefined);
     const parsed = parseThreadSearchFilterQuery(trimmed, props.machineOptions);
@@ -962,6 +998,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     } finally {
       if (searchGeneration.current === generation) {
         searching.current = false;
+        releaseStopFocus();
         setLoading(false);
       }
     }
@@ -985,13 +1022,27 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     store.settleSearchRequest();
     searchGeneration.current += 1;
     searching.current = false;
+    releaseStopFocus();
     setLoading(false);
-    setCancelled(true);
+    setStopped(true);
     if (response) setResponse(stoppedResponse(response));
     void api?.cancelThreadSearch?.().catch(() => undefined);
   };
 
   const resultCount = response?.results.length ?? 0;
+  // Only a search that read everything may say that nothing matches.
+  const complete = !stopped && !error && isCoverageComplete(coverage);
+  // The lines an empty state can carry. Its hint covers older messages.
+  const hasNotices = hasSearchFailures(coverage) || coverage.messageSearchMissing;
+  const notices = (
+    <ThreadSearchNotices
+      coverage={coverage}
+      loading={loading}
+      stoppedWithResults={stopped && resultCount > 0}
+      hideOlderMessages={stopped || resultCount === 0}
+      hasProject={hasProject}
+    />
+  );
 
   return (
     <section
@@ -1078,22 +1129,14 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
 
         {error ? <p className="thread-search__error">{error}</p> : null}
 
-        {response?.unavailableScopes.length ? (
-          <div className="thread-search__scopes" aria-label="Unavailable scopes">
-            {response.unavailableScopes.map((scope, index) => (
-              <span key={`${scope.scope}:${scope.backend ?? "all"}:${index}`}>
-                {scope.backend ? `${scope.backend} ` : ""}
-                {scope.scope.replace("_", " ")}: {scope.message}
-              </span>
-            ))}
-          </div>
-        ) : null}
-
         {response ? (
           <div className="thread-search-results-meta">
             <span className="thread-search-results-meta__count" role="status">
               <strong>{resultCount}</strong> {resultCount === 1 ? "thread" : "threads"}
               {response.truncated ? " · Showing the top matches" : ""}
+              {!loading && !stopped && !complete ? (
+                <span className="thread-search-result__sr">. Some matches may be missing.</span>
+              ) : null}
             </span>
             {remoteInstances ? (
               <span
@@ -1126,18 +1169,13 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
           </div>
         ) : null}
 
-        {cancelled ? (
-          <p className="thread-search__status" role="status">
-            Search stopped. Results received so far are shown.
-          </p>
-        ) : null}
         {loading && resultCount === 0 ? (
           <ThreadSearchEmptyState
             title="Searching threads…"
             hint="Looking across titles, summaries, branches, and message content."
           />
-        ) : response ? (
-          resultCount > 0 ? (
+        ) : resultCount > 0 ? (
+          <>
             <div className="thread-search-results" role="list">
               {orderedResults.map((result) => (
                 <ThreadSearchResultItem
@@ -1153,13 +1191,29 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
                 />
               ))}
             </div>
-          ) : (
-            <ThreadSearchEmptyState
-              title={cancelled ? "Search stopped" : "No threads match that search"}
-              hint={cancelled ? "Run the search again to check all connected instances."
-                : `Nothing came back for “${response.query}”. Try a broader term or different wording.`}
-            />
-          )
+            {notices}
+          </>
+        ) : stopped ? (
+          <ThreadSearchEmptyState
+            announce
+            title="Search stopped"
+            hint="Run the search again to see all matches."
+            notices={hasNotices && notices}
+          />
+        ) : response ? (
+          <ThreadSearchEmptyState
+            title={complete ? "No threads match that search" : "No matches found"}
+            hint={
+              complete
+                ? "Try fewer words, different wording, or fewer filters."
+                : coverage.olderMessagesUnread
+                  ? hasProject
+                    ? "Some older messages weren’t checked. Try different wording, or words from a thread’s title."
+                    : <>Some older messages weren’t checked. Type <ProjectPickerKey /> to pick a project and check more of its threads, or try words from a thread’s title.</>
+                  : "Some threads weren’t fully searched, so a match may be missing."
+            }
+            notices={hasNotices && notices}
+          />
         ) : (
           <ThreadSearchEmptyState
             title={searchUnavailable ? "Search is unavailable" : "Search your threads"}
