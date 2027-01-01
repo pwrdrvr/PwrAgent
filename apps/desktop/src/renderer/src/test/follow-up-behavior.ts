@@ -3,6 +3,6 @@ import type { DesktopFollowUpBehavior } from "@pwragent/shared/contracts/setting
 import { publishFollowUpBehavior } from "../lib/follow-up-behavior";
 
 /** Publish the setting as a settings read would, to every mounted composer. */
-export function setFollowUpBehaviorForTests(behavior: DesktopFollowUpBehavior): void {
+export function setFollowUpBehaviorForTests(behavior: DesktopFollowUpBehavior | undefined): void {
   act(() => publishFollowUpBehavior(behavior));
 }

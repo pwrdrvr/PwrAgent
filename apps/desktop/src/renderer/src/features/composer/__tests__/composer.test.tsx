@@ -25,6 +25,7 @@ import { handoffLaunchpadComposer } from "../launchpad-composer-handoff";
 import { hydrateComposerDraft } from "../composer-draft-hydration";
 import * as rateLimitSchedule from "../rate-limit-schedule";
 import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
+import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { buildDirectoryReferenceMarkdown } from "../../../lib/directory-references";
 import "@testing-library/jest-dom/vitest";
 import axe from "axe-core";
@@ -140,6 +141,9 @@ import type {
   ComposerPendingSteerSnapshot,
   ComposerQueuedTurnSnapshot,
 } from "../useComposerDraftStore";
+
+// The operator chose Queue, so the accelerator steers.
+beforeEach(() => setFollowUpBehaviorForTests("queue"));
 
 vi.mock("../../../lib/image-normalization", () => ({
   normalizeImageFile: vi.fn(async (file: File) => ({
@@ -16429,6 +16433,7 @@ describe("Composer", () => {
       fireEvent.change(textarea, { target: { value: "Change direction" } });
       return {
         endTurn: () => view.rerender(element(undefined)),
+        nameTurn: (turnId: string) => view.rerender(element(turnId)),
         createReview,
         startTurn,
         steerTurn,
@@ -16481,6 +16486,43 @@ describe("Composer", () => {
           });
           expect(steerTurn).not.toHaveBeenCalled();
           expect(screen.queryByText(/Steering is not available/)).toBeNull();
+        } finally {
+          setFollowUpBehaviorForTests("queue");
+        }
+      },
+    );
+
+    it.each(["Enter", "button", "accelerator"])("queues %s until Follow-up behavior loads", async (input) => {
+      setFollowUpBehaviorForTests(undefined);
+      try {
+        const { startTurn, steerTurn, textarea } = renderSteerable("darwin");
+        if (input === "button") fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+        else fireEvent.keyDown(textarea, { key: "Enter", metaKey: input === "accelerator" });
+        await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+        expect(steerTurn).not.toHaveBeenCalled();
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
+    // The owner holds a steer that names the placeholder, as if the turn had
+    // ended.
+    it.each(["Enter", "button", "accelerator"])(
+      "Follow-up behavior Steer: queues %s until the provider names the turn",
+      async (input) => {
+        setFollowUpBehaviorForTests("steer");
+        try {
+          const { nameTurn, startTurn, steerTurn, textarea } = renderSteerable("darwin");
+          nameTurn(buildPendingTurnId("thread-1"));
+          const button = screen.getByRole("button", { name: "Queue" });
+          if (input === "button") fireEvent.click(button);
+          else fireEvent.keyDown(textarea, { key: "Enter", metaKey: input === "accelerator" });
+          await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+          expect(steerTurn).not.toHaveBeenCalled();
+
+          nameTurn("turn-2");
+          fireEvent.change(textarea, { target: { value: "and then deploy" } });
+          expect(button).toHaveTextContent("Steer");
         } finally {
           setFollowUpBehaviorForTests("queue");
         }

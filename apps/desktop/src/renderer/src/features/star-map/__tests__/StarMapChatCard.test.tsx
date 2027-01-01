@@ -15,6 +15,7 @@ import fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import type { AppServerReadThreadResponse, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendCapabilities } from "@pwragent/shared/contracts/backend";
 import type { CelestialIconId } from "@pwragent/shared/contracts/celestial";
@@ -63,6 +64,9 @@ import {
   DEFAULT_INITIAL_THREAD_HISTORY_TURN_LIMIT,
   DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT,
 } from "../../../lib/thread-history-limits";
+
+// The operator chose Queue, so the accelerator steers.
+beforeEach(() => setFollowUpBehaviorForTests("queue"));
 
 vi.mock("../../../lib/image-normalization", () => ({
   normalizeImageFile: vi.fn(async (file: File) => ({
@@ -2665,7 +2669,7 @@ describe("StarMapChatCard sending into a live turn", () => {
    */
   const BUSY = { threadStatus: "active" } as Partial<NavigationThreadSummary>;
 
-  function busyApi(overrides: Partial<DesktopApi> = {}): DesktopApi {
+  function busyApi(overrides: Partial<DesktopApi> = {}, turnId = "turn-live"): DesktopApi {
     return buildApi({
       readThread: vi.fn(async () => ({
         backend: "codex",
@@ -2683,7 +2687,7 @@ describe("StarMapChatCard sending into a live turn", () => {
               text: "working on it",
               parts: [{ type: "text", text: "working on it" }],
               createdAt: 1,
-              turn: { id: "turn-live", status: "in_progress" },
+              turn: { id: turnId, status: "in_progress" },
             },
           ],
           messages: [],
@@ -2856,9 +2860,11 @@ describe("StarMapChatCard sending into a live turn", () => {
   // The card steers optimistically and lets the provider refuse. Plain Enter
   // must not land in that refusal on every message.
   it.each([
-    ["steers when the provider can", true],
-    ["queues when the provider cannot", false],
-  ])("Follow-up behavior Steer: Enter %s", async (_name, steerTurn) => {
+    ["steers when the provider can", true, "turn-live"],
+    ["queues when the provider cannot", false, "turn-live"],
+    ["queues until the provider names the turn", true, buildPendingTurnId("t-local")],
+  ])("Follow-up behavior Steer: Enter %s", async (_name, supported, turnId) => {
+    const steerTurn = supported && turnId === "turn-live";
     setFollowUpBehaviorForTests("steer");
     try {
       const queue = admittingQueue("t-local", "queue-steer-default");
@@ -2869,14 +2875,14 @@ describe("StarMapChatCard sending into a live turn", () => {
           fetchedAt: 1,
           backends: [{
             available: true,
-            capabilities: { ...reviewCapabilities(true), steerTurn },
+            capabilities: { ...reviewCapabilities(true), steerTurn: supported },
             executionModes: [],
             kind: "codex",
             label: "Codex",
             methods: [],
           }],
         })),
-      } as unknown as Partial<DesktopApi>);
+      } as unknown as Partial<DesktopApi>, turnId);
       renderCard({ desktopApi, thread: localThread(BUSY) });
       const button = await screen.findByRole("button", { name: steerTurn ? "Steer" : "Queue" });
       const input = screen.getByRole("textbox", { name: "Message Local work" });

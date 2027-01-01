@@ -42,7 +42,7 @@ import {
   type ComposerMentionSources,
 } from "./useComposerMentions";
 import { isPlatformPrimaryAccel } from "../../lib/keyboard-accel";
-import { useFollowUpBehavior } from "../../lib/follow-up-behavior";
+import { usePreferSteer } from "../../lib/follow-up-behavior";
 import {
   describeSendDelivery,
   resolveEnterDelivery,
@@ -307,8 +307,8 @@ export function CompactComposer(props: CompactComposerProps) {
   } = props;
   const steerAvailable = Boolean(props.busy && onSteer);
   const canSteerNow = steerAvailable && props.canSteer !== false;
-  const preferSteer = useFollowUpBehavior() === "steer";
-  const steerFirst = preferSteer && canSteerNow && !props.steerBlockedReason;
+  const preferSteer = usePreferSteer();
+  const steerFirst = preferSteer === true && canSteerNow && !props.steerBlockedReason;
   const sendTooltip = useSendDeliveryTooltip(
     describeSendDelivery({
       canSteer: canSteerNow,

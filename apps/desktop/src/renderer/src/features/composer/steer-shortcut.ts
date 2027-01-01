@@ -11,6 +11,9 @@ export function formatEnterShortcut(): string {
   return getDesktopApi()?.platform === "darwin" ? "↵" : "Enter";
 }
 
+/** Why a turn the provider has not named yet cannot take a steer. */
+export const TURN_NOT_IDENTIFIED = "Still identifying the running turn";
+
 /** Modified Enter as a send-menu shortcut hint. */
 export function formatModifiedEnterShortcut(): string {
   return formatPrimaryAccel(formatEnterShortcut());
@@ -24,13 +27,15 @@ export function formatModifiedEnterShortcut(): string {
  * Follow-up behavior picks which one Enter does. On Steer, the default, the
  * accelerator always queues. It must not turn back into a steer when this turn
  * cannot take one: the operator pressed it to queue. On Queue, the accelerator
- * steers.
+ * steers. Until the setting loads (`preferSteer` undefined) both keys queue,
+ * because a steer cannot be taken back.
  */
 export function resolveEnterDelivery(options: {
   accel: boolean;
   canSteer: boolean;
-  preferSteer: boolean;
+  preferSteer: boolean | undefined;
 }): "queue" | "steer" {
+  if (options.preferSteer === undefined) return "queue";
   if (options.preferSteer) {
     return options.canSteer && !options.accel ? "steer" : "queue";
   }
@@ -44,7 +49,7 @@ export function resolveEnterDelivery(options: {
  */
 export function describeSendDelivery(options: {
   canSteer: boolean;
-  preferSteer: boolean;
+  preferSteer: boolean | undefined;
   steerFirst: boolean;
   /** Why this turn cannot take a steer, when the caller knows. */
   steerBlockedReason?: string;
@@ -57,7 +62,7 @@ export function describeSendDelivery(options: {
       ? `Queue after this turn · ${options.steerBlockedReason}`
       : undefined;
   }
-  return options.canSteer
+  return options.preferSteer === false && options.canSteer
     ? `Queue after this turn · ${formatModifiedEnterShortcut()} to steer it in`
     : undefined;
 }

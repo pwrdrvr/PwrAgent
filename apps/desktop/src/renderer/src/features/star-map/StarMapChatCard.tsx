@@ -41,6 +41,7 @@ import {
   type ProviderAccessAcpOption,
 } from "@pwragent/shared/provider-access-mode";
 import { findModelOption } from "@pwragent/shared/model-context-variant";
+import { isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import { buildDirectoryReferenceMarkdown } from "../../lib/directory-references";
@@ -82,6 +83,7 @@ import {
   setQueuedTurnPausedIn,
   withOwnerPause,
 } from "../composer/queued-turn-pause";
+import { TURN_NOT_IDENTIFIED } from "../composer/steer-shortcut";
 import { useQueuedRowReorder } from "../composer/useQueuedRowReorder";
 import { backendDrawsCommandChips } from "../composer/composer-command-chip";
 import { restoreQueuedMessage } from "../composer/queued-message-content";
@@ -1725,9 +1727,9 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     ? `${formatBackendLabel(thread.source, backendSummaries.backends)} can't take messages mid-turn`
     : selectedModelOption?.supportsSteering === false
       ? `${selectedModelOption.label ?? selectedModelOption.id} can't take messages mid-turn`
-      : activeTurnId
+      : activeTurnId && !isPendingTurnId(thread.id, activeTurnId)
         ? undefined
-        : "Still identifying the running turn";
+        : TURN_NOT_IDENTIFIED;
   // Match the full composer: only explicit negative capability signals gate
   // images. An absent summary or undefined field remains backward-compatible
   // and assumes support, including for remote owners on older versions.

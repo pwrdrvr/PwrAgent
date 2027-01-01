@@ -12,13 +12,14 @@ import type { DesktopFollowUpBehavior } from "@pwragent/shared/contracts/setting
 
 const listeners = new Set<() => void>();
 /**
- * Queue until the first settings read lands, whatever the default is: a
+ * Undefined until the first settings read lands. Neither key may steer then: a
  * message queued by mistake can still be steered from its card, but one
- * steered by mistake cannot be taken back.
+ * steered by mistake cannot be taken back. Starting at "queue" would not do,
+ * because that choice makes the accelerator steer.
  */
-let behavior: DesktopFollowUpBehavior = "queue";
+let behavior: DesktopFollowUpBehavior | undefined;
 
-export function publishFollowUpBehavior(next: DesktopFollowUpBehavior): void {
+export function publishFollowUpBehavior(next: DesktopFollowUpBehavior | undefined): void {
   if (next === behavior) return;
   behavior = next;
   for (const listener of listeners) {
@@ -26,7 +27,7 @@ export function publishFollowUpBehavior(next: DesktopFollowUpBehavior): void {
   }
 }
 
-export function followUpBehavior(): DesktopFollowUpBehavior {
+export function followUpBehavior(): DesktopFollowUpBehavior | undefined {
   return behavior;
 }
 
@@ -38,6 +39,12 @@ function subscribe(listener: () => void): () => void {
 }
 
 /** {@link followUpBehavior}, following changes saved from any window. */
-export function useFollowUpBehavior(): DesktopFollowUpBehavior {
+function useFollowUpBehavior(): DesktopFollowUpBehavior | undefined {
   return useSyncExternalStore(subscribe, followUpBehavior, followUpBehavior);
+}
+
+/** Whether Enter steers, or undefined while the setting is still loading. */
+export function usePreferSteer(): boolean | undefined {
+  const current = useFollowUpBehavior();
+  return current && current === "steer";
 }

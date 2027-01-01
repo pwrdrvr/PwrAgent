@@ -23,6 +23,15 @@ describe("Enter while a turn runs", () => {
     },
   );
 
+  // A steer cannot be taken back, so neither key may guess at the setting.
+  it.each(flags.flatMap((canSteer) => flags.map((accel) => ({ accel, canSteer }))))(
+    "queues until the setting loads: can=$canSteer accel=$accel",
+    ({ accel, canSteer }) => {
+      expect(resolveEnterDelivery({ accel, canSteer, preferSteer: undefined })).toBe("queue");
+      expect(describeSendDelivery({ canSteer, preferSteer: undefined, steerFirst: false })).toBeUndefined();
+    },
+  );
+
   it.each(states.filter((state) => state.accel))(
     "never offers a steer key that queues: prefer=$preferSteer can=$canSteer",
     ({ canSteer, preferSteer }) => {

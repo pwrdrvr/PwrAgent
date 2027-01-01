@@ -1,4 +1,4 @@
-import { useFollowUpBehavior } from "../../lib/follow-up-behavior";
+import { usePreferSteer } from "../../lib/follow-up-behavior";
 import { isPlatformPrimaryAccel } from "../../lib/keyboard-accel";
 import { parseArtifactSlashCommand } from "@pwragent/shared/artifact-review";
 import { useAccessReset } from "./CyberAccess";
@@ -92,6 +92,7 @@ import {
 } from "../../../../shared/pull-request-review";
 import { hydrateComposerDraft } from "./composer-draft-hydration";
 import { findSharedSkillNames, isSharedSkillName } from "@pwragent/shared/skill-origin";
+import { isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { resolveComposerThreadDestinations } from "./composer-thread-references";
 import { contextWindowMoonFace } from "./context-window-moon";
 import {
@@ -538,6 +539,7 @@ import {
   formatEnterShortcut,
   formatModifiedEnterShortcut,
   resolveEnterDelivery,
+  TURN_NOT_IDENTIFIED,
   useSendDeliveryTooltip,
 } from "./steer-shortcut";
 import { useComposerPopoverClamp } from "./useComposerPopoverClamp";
@@ -13300,8 +13302,13 @@ function useComposerController(props: ComposerProps) {
     const turnBackendLabel = props.thread
       ? formatBackendLabel(props.thread.source, props.backends)
       : "This agent";
+    // A steer names its turn. Until the provider has named this one, the owner
+    // would hold the message as if the turn had ended.
+    const turnNotIdentified = Boolean(
+      props.thread && activeTurnId && isPendingTurnId(props.thread.id, activeTurnId),
+    );
     const steerUnavailableReason = supportsSteering
-      ? undefined
+      ? turnNotIdentified ? TURN_NOT_IDENTIFIED : undefined
       : backend?.capabilities.steerTurn
         ? `${selectedModelOption?.label ?? selectedModelOption?.id ?? "This model"} can't take messages mid-turn`
         : `${turnBackendLabel} can't take messages mid-turn`;
@@ -13316,13 +13323,13 @@ function useComposerController(props: ComposerProps) {
     const pendingSteerReason = pendingSteer
       ? "Another message is already steering in"
       : undefined;
-    const preferSteer = useFollowUpBehavior() === "steer";
-    const canSteerNow = turnSendActionsVisible && supportsSteering && !pendingSteer;
+    const preferSteer = usePreferSteer();
+    const canSteerNow = turnSendActionsVisible && !steerUnavailableReason && !pendingSteer;
     // Plan needs a turn of its own, so a draft with Plan on queues. Steer is
     // still in the menu, where choosing it gives Plan up knowingly.
     const planNeedsOwnTurn = planModeEnabled && supportsPlanMode;
     const steerFirst =
-      preferSteer && canSteerNow && !effectiveScheduledSendAt && !planNeedsOwnTurn;
+      preferSteer === true && canSteerNow && !effectiveScheduledSendAt && !planNeedsOwnTurn;
     const submitTooltip = useSendDeliveryTooltip(
       describeSendDelivery({
         canSteer: canSteerNow,
@@ -18167,7 +18174,7 @@ function useComposerController(props: ComposerProps) {
                           : steerFirst
                             ? formatEnterShortcut()
                             // With a scheduled send armed, neither key steers.
-                            : preferSteer ? undefined : formatModifiedEnterShortcut()
+                            : preferSteer === false ? formatModifiedEnterShortcut() : undefined
                       }
                       onSelect={() => {
                         setScheduleMenuOpen(false);
