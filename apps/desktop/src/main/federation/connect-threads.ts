@@ -21,7 +21,7 @@ import { ImageRefusal, stagePhoneImage, type ConnectImageDestination, type Conne
 import { liveAuthor, stepsBefore, threadActivity, withLive } from "./connect-activity";
 import { historyPage } from "./connect-history";
 import type { ConnectLive, LiveText } from "./connect-live";
-import type { ConnectPictures, ConnectPicturesPort, PictureThread } from "./connect-pictures";
+import type { ConnectPictures, ConnectPicturesPort, PictureThread, Replies } from "./connect-pictures";
 
 export interface ConnectThreadOwner {
   placement?: {
@@ -88,15 +88,41 @@ export function imageDestination(owner: ConnectThreadOwner, signal: AbortSignal)
   };
 }
 
-/** Read one piece of a picture, with the authority that reads its message. */
+/** The calls of `connect.image` that read. The others send an image. */
+export const readsConnectFile = (params: DetCbor) => ["get", "file"].includes(record(params).get(1) as string);
+
+/** Read one piece of a picture, or of a file that a reply links, with the authority that reads the message. */
 export function readConnectPicture(owner: ConnectThreadOwner, pictures: ConnectPictures, params: DetCbor,
   caller: ConnectCaller, signal: AbortSignal) {
-  return pictures.call(params, async ({ backend, threadId }) => {
+  const authorize = async ({ backend, threadId }: PictureThread) => {
     if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
     const thread = findLocalNavigationThread(await inventory(owner, signal), backend, threadId);
     if (!thread || !caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
     return { backend: thread.source, threadId: thread.id };
-  }, async thread => (await owner.read(page(thread, 10))).replay?.messages ?? []);
+  };
+  if (record(params).get(1) === "file") return pictures.callFile(params, authorize, repliesOf(owner, signal));
+  return pictures.call(params, authorize, async thread => (await owner.read(page(thread, 10))).replay?.messages ?? []);
+}
+
+/** How far back a tap on a link may look: the newest page, then this many longer ones. */
+const OLDER_PAGES = 20;
+
+function repliesOf(owner: ConnectThreadOwner, signal: AbortSignal): Replies {
+  return async function* (thread) {
+    // The provider may not list a message of a running turn yet.
+    yield (owner.live?.read(JSON.stringify([thread.backend, thread.threadId])).texts ?? [])
+      .flatMap(({ kind, text }) => kind === "message" ? [{ role: "assistant" as const, text }] : []);
+    let before: string | undefined;
+    for (let read = 0; read <= OLDER_PAGES; read++) {
+      signal.throwIfAborted();
+      const { replay } = await owner.read(page(thread, read ? 50 : 10, before));
+      if (!replay) return;
+      yield replay.messages;
+      const { hasPreviousPage, previousCursor } = replay.pagination;
+      if (!hasPreviousPage || !previousCursor || previousCursor === before) return;
+      before = previousCursor;
+    }
+  };
 }
 
 /** A bounded read that never marks a thread seen or resumes its provider. */

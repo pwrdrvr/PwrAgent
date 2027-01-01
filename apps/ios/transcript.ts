@@ -1,6 +1,7 @@
 import { parseCodexAsyncQuestionReply } from "../../packages/shared/src/codex-async-questions";
 import { codexAssistantMarkdown } from "../../packages/shared/src/codex-inline-directives";
 import { assistantTextWithoutVisualizations } from "../../packages/shared/src/codex-git-action-directives";
+import { replyFilePath } from "../../packages/shared/src/reply-file-path";
 import { parseThreadUrl } from "../../packages/shared/src/contracts/thread-link";
 import { parseLinearPaste, type LinearPasteLayout } from "../../packages/shared/src/linear-paste";
 import { connectAuthor, connectOrigin } from "../../packages/federation/src/connect";
@@ -490,7 +491,10 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
     }
     // A file is on the computer that runs the thread. Name it, not its address.
     if (label?.trim() && FILE_ADDRESS.test(raw)) {
-      append(parent, "code", label).className = "file-ref";
+      const file = append(parent, "code", label), path = replyFilePath(/^[a-z]:\\/i.test(raw) ? raw : unescapeLabel(raw));
+      file.className = "file-ref";
+      // The thread view opens it from a reply.
+      if (path) file.dataset.file = path;
       return;
     }
     literal(parent, source);

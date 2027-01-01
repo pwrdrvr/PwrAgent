@@ -44,6 +44,7 @@ import { normalizeFederationImage } from "./federation-image-normalization";
 import { materializeTranscriptImagesForPeer } from "./federation-owner-thread-reads";
 import { readImage } from "./pwf3-desktop-resource-adapter";
 import type { PictureThread } from "./connect-pictures";
+import { readReplyFile } from "./connect-reply-files";
 import type { ConnectOwner } from "./owner-access";
 
 /** How long an open New Thread sheet waits for its projects' environments. */
@@ -143,6 +144,13 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       },
       read: async (thread, url, preview) =>
         readImage(url, await registry.getThreadTranscriptImageRoots(pictureThread(thread)), preview),
+      file: async (thread, path) => {
+        const key = pictureThread(thread);
+        const [base, roots] = await Promise.all([
+          registry.getThreadTranscriptRelativeLinkBase(key), registry.getThreadTranscriptImageRoots(key),
+        ]);
+        return readReplyFile(path, base, roots);
+      },
     },
     backends: async () => {
       const { backends } = await registry.listBackends();

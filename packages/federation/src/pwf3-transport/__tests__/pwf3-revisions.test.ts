@@ -51,6 +51,7 @@ const live = new Map(picturePage).set(6, tuple(123, tuple(1)));
 const steps = tuple([]).set(4, tuple(1, 2)).set(7, tuple([tuple("read", "file")]));
 const download = tuple("get", thread, "m", new Uint8Array(16), "full", 0);
 const piece = tuple(new Uint8Array(32), "image/png", 1, Uint8Array.of(11));
+const linkedFile = tuple("file", tuple("x", "x"), "x", 0);
 
 interface Witness {
   change: string;
@@ -262,6 +263,7 @@ const witnesses: Witness[] = [
   ...links(false), ...links(true),
   { ...phone, change: "pictures", floor: 13, request: pictures, reply: picturePage },
   { ...phone, change: "pictureDownload", floor: 13, method: "connect.image", request: download, reply: piece },
+  { ...phone, change: "replyFiles", floor: 28, method: "connect.image", request: linkedFile, reply: tuple(new Uint8Array(32), 1, Uint8Array.of(11)) },
   { ...phone, change: "activity", floor: 14, request: activity, reply: live },
   { ...phone, change: "steps", floor: 14, request: tuple(thread, 1, "earlier").set(11, true), reply: steps },
   { ...phone, grant: 15n, change: "voiceLaunch", floor: 27, method: "connect.voice", request: tuple("startLaunch", "xxxxxxxx", "x"), reply: tuple() },

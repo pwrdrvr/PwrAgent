@@ -212,6 +212,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   private var ready = false
   private var linkPage: LinkPage?
   private let photos = PhotoPicker()
+  private let replyFile = ReplyFile()
   private let saved = Saved(folder: URL.applicationSupportDirectory.appendingPathComponent("Saved", isDirectory: true))
   private let voice = VoiceAudio()
   private let connect = ConnectBridge()
@@ -479,6 +480,13 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
           replyHandler("", nil)
         } catch { replyHandler(nil, "This iPhone could not open the page.") }
       }
+      return
+    }
+    if let action = input["file"], let window = view?.window {
+      do {
+        try replyFile.handle(action, input, over: window)
+        replyHandler("", nil)
+      } catch { replyHandler(nil, "This iPhone could not open the file.") }
       return
     }
     if input["saved"] != nil {

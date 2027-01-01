@@ -323,5 +323,6 @@
   "command.dispatch/thread.create": "7Sk52ywhQ0nexF2sKhedCaMLVwevC6S9HmHDT9ngapw=",
   "command.receipt/thread.create": "9ZDy4kh+pggoF/HCm74VucONAzKQmg4ACncoyNqQi6w=",
   "domain.read/queue.lookup": "Ttt3MAPN4bVx7eGu9IugxaBrMxr0D1jY9xiOOl9cfDM=",
-  "command.dispatch/schedule.cancel": "kbc0jR+3/uyASgklYZWKsadH47tCPf9TCEzxnowVPUI="
+  "command.dispatch/schedule.cancel": "kbc0jR+3/uyASgklYZWKsadH47tCPf9TCEzxnowVPUI=",
+  "connect.image/file": "EMiBiV34oSpOWYesOBwtxMqgpuRbv7EppNOCx/hNIl8="
 }

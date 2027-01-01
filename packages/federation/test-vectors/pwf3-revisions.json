@@ -74,7 +74,8 @@
     "13@24": {"profile":"CONNECT","legs":["desktop"],"requires":["placement"]},
     "13@25": {"profile":"CONNECT","legs":["gateway","services"],"requires":["computerCatalog"]},
     "13@26": {"profile":"CONNECT","legs":["desktop","gateway","services"],"requires":["factoryBoard"]},
-    "13@27": {"profile":"CONNECT","legs":["gateway","services"],"requires":["voiceLaunch"]}
+    "13@27": {"profile":"CONNECT","legs":["gateway","services"],"requires":["voiceLaunch"]},
+    "13@28": {"profile":"CONNECT","legs":["desktop","gateway","services"],"requires":["replyFiles"]}
   },
   "witnesses": {
     "13@25 computerCatalog connect.computers/scan 7B": {"operation":"connect.computers/scan","below":771,"grant":"3","request":"oQFkc2Nhbg==","reply":"owFQAQEBAQEBAQEBAQEBAQEBAQKAA1ADAwMDAwMDAwMDAwMDAwMD"},
@@ -148,6 +149,7 @@
     "11@4 linkRefusal events.subscribe/command 53B": {"operation":"events.subscribe/command","below":771,"grant":"128","request":"pAEAAmdjb21tYW5kA6QBb3RjcC5kZWNsYXJlTGluawJheANheASjAWF4AmF4A/UEogEAAgA=","reply":"ogEAAqIBAQIC","stream":"pQEAAgEDAgSBrAFheAJheANYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABGljb21wbGV0ZWQFAQYCBwoJoQ1wcG9ydF91bm1lbnRpb25lZApmZmFpbGVkC290Y3AuZGVjbGFyZUxpbmsMowFheAJheAP1DaIBAQICBgE="},
     "13@13 pictures thread.history 24B": {"operation":"thread.history","below":771,"grant":"3","request":"pAGiAWZ0aHJlYWQCZWNvZGV4AgoH9Qn1","reply":"owGBogFkdHVybgKBpgFhbQJpYXNzaXN0YW50A2VoZWxsbwRlb3duZXIFAAaBoQFQAAAAAAAAAAAAAAAAAAAAAASiAQECAgX1"},
     "13@13 pictureDownload connect.image/get 52B": {"operation":"connect.image/get","below":771,"grant":"3","request":"pgFjZ2V0AqIBZnRocmVhZAJlY29kZXgDYW0EUAAAAAAAAAAAAAAAAAAAAAAFZGZ1bGwGAA==","reply":"pAFYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAmlpbWFnZS9wbmcDAQRBCw=="},
+    "13@28 replyFiles connect.image/file 20B": {"operation":"connect.image/file","below":771,"grant":"3","request":"pAFkZmlsZQKiAWF4AmF4A2F4BAA=","reply":"owFYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgEDQQs="},
     "13@14 activity thread.history 26B": {"operation":"thread.history","below":771,"grant":"3","request":"pQGiAWZ0aHJlYWQCZWNvZGV4AgoH9Qn1CvU=","reply":"pAGBogFkdHVybgKBpgFhbQJpYXNzaXN0YW50A2VoZWxsbwRlb3duZXIFAAaBoQFQAAAAAAAAAAAAAAAAAAAAAASiAQECAgX1BqIBGHsCoQEB"},
     "13@14 steps thread.history 31B": {"operation":"thread.history","below":771,"grant":"3","request":"pAGiAWZ0aHJlYWQCZWNvZGV4AgEDZ2VhcmxpZXIL9Q==","reply":"owGABKIBAQICB6EBgaIBZHJlYWQCZGZpbGU="},
     "13@27 voiceLaunch connect.voice/startLaunch 27B": {"operation":"connect.voice/startLaunch","below":771,"grant":"15","request":"owFrc3RhcnRMYXVuY2gCaHh4eHh4eHh4A2F4","reply":"oA=="},
@@ -1362,6 +1364,8 @@
     "connect.image/put 59B k2IIxD4CQslqaDY4I7ZVZwnZO91fF08s7kZDfAiuT8M=": "13@9 roles=1->2,4 features=256 grants=7 verified response=k8vpan2P2XPEHYLjtJE5xw2unFy1b/a+NIkPSxTM7A4= phone=9",
     "connect.image/get": "13@13 roles=1->2,4 features=256 grants=3 verified",
     "connect.image/get 46B Yvo4mSwCAWBjZJBC5IjVFF8A7apuk3PuRpN+3GXzEmI=": "13@13 roles=1->2,4 features=256 grants=3 verified response=S+NlL8UBRkvM0YLSoCCSBX8BNUGZNgPlgQprFBxhiQg= phone=13",
+    "connect.image/file": "13@28 roles=1->2,4 features=256 grants=3 verified",
+    "connect.image/file 20B 4tpQKGQEizjTb9wkmajzqxs/3UJBdRmL7Dot8nJv9/U=": "13@28 roles=1->2,4 features=256 grants=3 verified response=dVvjBeI6k1+u9yJ10mjhUjCXrlASRDS+lYZ8xJHsFus= phone=28",
     "connect.admitStart": "13@22 roles=2,4->3,4 features=256 grants=7",
     "connect.admitStart 19B AC2c0VUZNr+11Zom73NBKKc68zfIW0o9a7NrGtBiNt0=": "13@22 roles=2,4->3,4 features=256 grants=7 response=v6uS7tohtRtfgbY4LrAEfVHNJNAJkZG8D2k7hPUgbAE=",
     "connect.checkStart": "13@22 roles=1->2,4 features=256 grants=15 verified",
@@ -2057,6 +2061,7 @@
     "connect.computers/scan": "S0GGWRBXpUioSf9/ZUKODU5ifbcxS/6noi90fyUrv6s=",
     "connect.computers/threads": "h0nFlDI9ClfAlXovvIothPY5H5Zr7WpokH3onsIOKoo=",
     "connect.image/check": "TN/RRbZbSTwcaXSpia4x7FuS6QcX16XQoUUQVU7oJ/4=",
+    "connect.image/file": "EMiBiV34oSpOWYesOBwtxMqgpuRbv7EppNOCx/hNIl8=",
     "connect.image/get": "yAq7y91Tyob2JyW7D9q6WdpmxgXyPCRhO2CkxvKvB1A= yelwcCKiZAgd9VIJTKcMlFs+WhBV/utnqzMgYlP91SA=",
     "connect.image/put": "yCe+8okmqJg61VjKz0tfUKdCazx/6wMfG+ZWvT+4zHQ=",
     "connect.inbox/decide": "S4PQQXSBiEyjTX2NSqm5xW3h2Zo2LNkbjDpCvNwNGdE=",
@@ -2241,6 +2246,7 @@
     "connect.image/check": {"cases":[{"version":9}]},
     "connect.image/put": {"cases":[{"version":9}]},
     "connect.image/get": {"cases":[{"version":13}]},
+    "connect.image/file": {"cases":[{"version":28}]},
     "connect.checkStart": {"cases":[{"version":22}]},
     "connect.inbox/list": {"cases":[{"version":11}]},
     "connect.inbox/item": {"cases":[{"has":3,"version":22},{"version":11}]},
