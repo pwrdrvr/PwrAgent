@@ -597,11 +597,12 @@ describe("CompactComposer", () => {
     async function pressEnter(
       modifiers: { ctrlKey?: boolean; metaKey?: boolean },
       props: Partial<Parameters<typeof CompactComposer>[0]> = { busy: true },
+      text = "also check the logs",
     ) {
       const onSteer = vi.fn();
       const { onSend } = renderComposer({ onSteer, ...props });
       const input = screen.getByRole("textbox", { name: "Message Thread t1" });
-      fireEvent.change(input, { target: { value: "also check the logs" } });
+      fireEvent.change(input, { target: { value: text } });
       await act(async () => {
         fireEvent.keyDown(input, { key: "Enter", ...modifiers });
       });
@@ -634,6 +635,23 @@ describe("CompactComposer", () => {
           expect(screen.getByRole("button", { name: "Queue" })).toBeTruthy();
           cleanup();
         }
+      } finally {
+        localStorage.removeItem("pwragent.composer.steerByDefault");
+      }
+    });
+
+    it("steer by default steers a highlighted slash command, as its button says", async () => {
+      (window as PwrWindow).pwragent = { platform: "darwin" };
+      localStorage.setItem("pwragent.composer.steerByDefault", "1");
+      try {
+        const { onSend, onSteer } = await pressEnter({}, {
+          busy: true,
+          mentionSources: {
+            commands: [{ name: "simplify", description: "Simplify the change", sourceLabel: "Claude" }],
+          },
+        }, "/sim");
+        expect(onSteer).toHaveBeenCalledWith("/simplify");
+        expect(onSend).not.toHaveBeenCalled();
       } finally {
         localStorage.removeItem("pwragent.composer.steerByDefault");
       }

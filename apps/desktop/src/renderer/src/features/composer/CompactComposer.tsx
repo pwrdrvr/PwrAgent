@@ -725,7 +725,7 @@ export function CompactComposer(props: CompactComposerProps) {
         // composer. Tab and pointer selection still flow through the mention
         // hook below and insert the command for further editing.
         event.preventDefault();
-        void send(mentions.activeCommandText);
+        void send(mentions.activeCommandText, steerFirst ? "steer" : "send");
         return;
       }
       // An open mention popover claims the arrows, Enter, Tab, and Escape

@@ -16519,6 +16519,43 @@ describe("Composer", () => {
       expect(startTurn).not.toHaveBeenCalled();
     });
 
+    it("queues on Enter after a second steer that could not go in", async () => {
+      let finishReading!: () => void;
+      const { startTurn, steerTurn, textarea } = renderSteerable("darwin", {
+        inspectPdfReferencePaths: async (request: { paths: string[] }) => {
+          await new Promise<void>((resolve) => { finishReading = resolve; });
+          return { filePaths: request.paths, pdfPaths: [] };
+        },
+      });
+      steerTurn.mockReturnValueOnce(new Promise(() => undefined));
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter", metaKey: true }); });
+      fireEvent.change(textarea, { target: { value: "read [@notes](/repo/second-steer.txt)" } });
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter", metaKey: true }); });
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter" }); });
+      await act(async () => { finishReading(); });
+
+      await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+      expect(steerTurn).toHaveBeenCalledTimes(1);
+    });
+
+    it("sends the draft when its turn ends while a steer reads its files", async () => {
+      let finishReading!: () => void;
+      const { endTurn, startTurn, steerTurn, textarea } = renderSteerable("darwin", {
+        inspectPdfReferencePaths: async (request: { paths: string[] }) => {
+          await new Promise<void>((resolve) => { finishReading = resolve; });
+          return { filePaths: request.paths, pdfPaths: [] };
+        },
+      });
+      fireEvent.change(textarea, { target: { value: "read [@notes](/repo/turn-ended.txt)" } });
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter", metaKey: true }); });
+      endTurn();
+      await act(async () => { finishReading(); });
+
+      await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+      expect(steerTurn).not.toHaveBeenCalled();
+      expect((textarea as HTMLTextAreaElement).value).toBe("");
+    });
+
     it("steers on Ctrl+Enter on Windows", async () => {
       const { startTurn, steerTurn, textarea } = renderSteerable("win32");
       fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });

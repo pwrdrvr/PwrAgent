@@ -4209,7 +4209,8 @@ function useComposerController(props: ComposerProps) {
     );
     const queuedAutoReleaseAttemptIdRef = useRef<string | undefined>(undefined);
     const queueCurrentDraftInFlightRef = useRef(false);
-    const pendingSteerCreationInFlightRef = useRef(false);
+    // The thread whose steer is being prepared. Switching threads keeps it.
+    const pendingSteerCreationInFlightRef = useRef<string>(undefined);
     const turnPayloadPreparationInFlightRef = useRef(false);
     const [pendingSteer, setPendingSteerState] = useState<
       PendingSteerDraft | undefined
@@ -10457,7 +10458,9 @@ function useComposerController(props: ComposerProps) {
     | Promise<PendingSteerDraft | undefined>
     | undefined => {
     const turnId = expectedTurnId;
-    if (pendingSteerCreationInFlightRef.current) {
+    // One steer at a time. Refuse before reading any files: Enter waits for
+    // that read, and this one could not go in.
+    if (pendingSteerCreationInFlightRef.current || pendingSteer) {
       return undefined;
     }
     if (
@@ -10476,7 +10479,7 @@ function useComposerController(props: ComposerProps) {
       return undefined;
     }
 
-    pendingSteerCreationInFlightRef.current = true;
+    pendingSteerCreationInFlightRef.current = expectedScopeKey;
     const inputOrPayload = buildQueuedTurnPayload(pending);
     const complete = (
       input: AppServerTurnInputItem[],
@@ -10504,14 +10507,14 @@ function useComposerController(props: ComposerProps) {
         setPendingSteer(accepted);
         return accepted;
       } finally {
-        pendingSteerCreationInFlightRef.current = false;
+        pendingSteerCreationInFlightRef.current = undefined;
       }
     };
     if (isPromiseLike(inputOrPayload)) {
       return inputOrPayload.then(
         (payload) => complete(payload.input),
         () => {
-          pendingSteerCreationInFlightRef.current = false;
+          pendingSteerCreationInFlightRef.current = undefined;
           return undefined;
         },
       );
@@ -10564,6 +10567,14 @@ function useComposerController(props: ComposerProps) {
           expectedTurnId,
           expectedScopeKey,
         );
+      } else if (
+        activeTurnIdRef.current !== expectedTurnId
+        && activeComposerScopeKeyRef.current === expectedScopeKey
+      ) {
+        // The turn ended while this read its files. The draft is still here,
+        // so it goes as an ordinary send: it starts a turn, or queues behind
+        // the next one.
+        void submitTurnRef.current("default");
       }
     };
     if (isPromiseLike(created)) {
@@ -10834,7 +10845,7 @@ function useComposerController(props: ComposerProps) {
     if (
       turnPayloadPreparationInFlightRef.current
       || sendPreparationRef.current
-      || pendingSteerCreationInFlightRef.current
+      || pendingSteerCreationInFlightRef.current === composerScopeKey
     ) {
       return;
     }
