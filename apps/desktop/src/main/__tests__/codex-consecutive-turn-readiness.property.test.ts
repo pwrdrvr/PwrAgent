@@ -1086,7 +1086,12 @@ describe("Codex consecutive turn readiness", () => {
     },
   );
 
-  it("still emits replay turn/completed when the same turn remains active without a live terminal", async () => {
+  it.each([
+    { latestTurnIncludesAcceptedTurn: true },
+    { latestTurnIncludesAcceptedTurn: false },
+  ])("recovers the accepted Codex turn without eagerly reading older history ($latestTurnIncludesAcceptedTurn)", async ({
+    latestTurnIncludesAcceptedTurn,
+  }) => {
     const threadId = "thread-1";
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["turn/start", "thread/read"] },
@@ -1111,16 +1116,35 @@ describe("Codex consecutive turn readiness", () => {
         threadStatus: "idle",
       },
     });
+    const readThread = codexClient.readThread.bind(codexClient);
+    const readReplay = vi.spyOn(codexClient, "readThread").mockImplementation(async (request) => {
+      const replay = await readThread(request);
+      if (request?.limit !== 1) return replay;
+      return {
+        ...replay,
+        pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor: "older" },
+        ...(latestTurnIncludesAcceptedTurn ? {} : {
+          entries: [{
+            type: "message",
+            id: "later",
+            role: "assistant",
+            text: "A different turn",
+            turn: { id: "other-turn", status: "completed" },
+          }],
+          messages: [],
+        }),
+      };
+    });
     vi.spyOn(codexClient, "startTurn").mockResolvedValue({ threadId, turnId: "turn-1" });
     const registry = createDesktopBackendRegistry({
       codexClient,
       overlayStore: createOverlayStoreMock({ executionMode: "default" }),
       threadTitleGenerationService: null,
     });
-    const completedTurns: string[] = [];
+    const completedTurns: unknown[] = [];
     registry.onEvent(({ backend, notification }) => {
       if (backend === "codex" && notification.method === "turn/completed" && notification.params.threadId === threadId) {
-        completedTurns.push(notification.params.turnId ?? "");
+        completedTurns.push(notification.params);
       }
     });
 
@@ -1131,8 +1155,14 @@ describe("Codex consecutive turn readiness", () => {
         input: [{ type: "text", text: "first turn" }],
       });
       await vi.waitFor(() => {
-        expect(completedTurns).toEqual(["turn-1"]);
+        expect(completedTurns).toMatchObject([{
+          turnId: "turn-1",
+          turn: { output: [{ type: "text", text: "Turn 1 completed output" }] },
+        }]);
       });
+      expect(readReplay.mock.calls.map(([request]) => request?.limit)).toEqual(
+        latestTurnIncludesAcceptedTurn ? [1] : [1, undefined],
+      );
       expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(false);
     } finally {
       await registry.close();

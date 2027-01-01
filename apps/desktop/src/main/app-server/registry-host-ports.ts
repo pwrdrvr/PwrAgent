@@ -73,6 +73,8 @@ export type RegistryThreadSearchOrigin = {
 export type RegistryReadThreadRequest = AppServerReadThreadRequest & {
   /** Connect reads message text, never command output or desktop display rows. */
   connectMessages?: true;
+  /** Background Codex completion recovery first reads the latest provider turn. */
+  recoverCompletedTurnId?: string;
   /** Host-side attribution for a transcript search read. */
   searchOrigin?: RegistryThreadSearchOrigin;
   /**

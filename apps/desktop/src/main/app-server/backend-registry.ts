@@ -11131,15 +11131,25 @@ export class DesktopBackendRegistry {
 
     const replay = await this.withCodexThreadClient(
       request.threadId,
-      async (client) =>
-        await client.readThread({
+      async (client) => {
+        const { recoverCompletedTurnId } = request;
+        const read = (limit: number | undefined) => client.readThread({
           threadId: request.threadId,
           includeTurns: request.includeTurns,
           before: providerReplayCursor(request.before),
-          limit: request.limit,
+          limit,
           ...(request.connectMessages || request.display?.resource === "transcript" && request.display.deferCommandOutput
             ? { deferCommandOutput: true } : {}),
-        }),
+        });
+        if (recoverCompletedTurnId === undefined) return await read(request.limit);
+        const latest = await read(1);
+        // Prove coverage using provider entries before adding owner overlays.
+        if (latest.pagination.hasPreviousPage
+          && !latest.entries.some((entry) => entry.turn?.id === recoverCompletedTurnId)) {
+          return await read(undefined);
+        }
+        return latest;
+      },
       // Reads are execution-mode-agnostic; skip the routing diagnostic so
       // content search (one readThread per thread) doesn't spew it.
       undefined,
@@ -17904,14 +17914,15 @@ export class DesktopBackendRegistry {
   }): Promise<void> {
     let output: Array<{ type: "text"; text: string }> = [];
     try {
-      const replay = await this.readThread({
+      const { replay } = await this.readThread({
         backend: params.backend,
         threadId: params.threadId,
+        recoverCompletedTurnId: params.turnId,
       });
       // A partial answer is not proof of success after a terminal failure.
       if (this.getTurnError(params.backend, params.threadId, params.turnId)
-        || replay.replay.entries.some((entry) => entry.turn?.id === params.turnId && entry.turn.status === "failed")) return;
-      output = assistantOutputForTurn(replay.replay, params.turnId);
+        || replay.entries.some((entry) => entry.turn?.id === params.turnId && entry.turn.status === "failed")) return;
+      output = assistantOutputForTurn(replay, params.turnId);
     } catch (error) {
       backendRegistryLog.warn("failed to read completed turn replay for local event", {
         backend: params.backend,
