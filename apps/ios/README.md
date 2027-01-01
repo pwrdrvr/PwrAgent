@@ -784,7 +784,7 @@ against the saved identities and its expiration time.
   images on an authorized local thread. The owner checks the command hash and binds
   delivery to the approved device key. For a thread on another computer that
   owner binds delivery to the device key and the gateway together. Lookup keeps the same durable namespace
-  across upgrades. CONNECT 29 adds existing-thread model/reasoning and access
+  across upgrades. CONNECT 30 adds existing-thread model/reasoning and access
   settings through the native owner commands. It requires the separate, opt-in
   `settings` paired-device permission as well as sending; Full Access needs an
   explicit confirmation for the selected thread. Running changes follow the

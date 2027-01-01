@@ -44,7 +44,7 @@ async function phone(options = {}) {
     },
   };
   const viewer = {
-    connect: options.connect ?? 29, scopes: 15, operations: () => client,
+    connect: options.connect ?? 30, scopes: 15, operations: () => client,
     async read(method, params) {
       expect(method).toBe("connect.settings");
       reads.push(decodeValue(threadSettingsRequest, params));
@@ -57,7 +57,7 @@ async function phone(options = {}) {
   controls.update();
   const trigger = document.getElementById("thread-settings");
   trigger.click();
-  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain(options.connect < 29 ? "Update PwrAgent" : "Fixture A"));
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain(options.connect < 30 ? "Update PwrAgent" : "Fixture A"));
   const click = (text, scope = document.querySelector(".thread-settings-sheet")) => {
     const item = [...scope.querySelectorAll("button")].find(item => item.textContent === text);
     expect(item, text).toBeTruthy(); item.click(); return item;
@@ -143,12 +143,12 @@ it("requires a decision on a concurrent desktop edit, keeping the phone's pick u
   expect(p.writes[0].typedInput.phoneSettings.expectedRevision).toBe("desktop-change");
 });
 
-it.each([{ writable: false }, { connect: 28 }])("shows a read-only or update explanation without settings commands: %j", async options => {
+it.each([{ writable: false }, { connect: 28 }, { connect: 29 }])("shows a read-only or update explanation without settings commands: %j", async options => {
   const p = await phone(options);
   expect(document.querySelector(".thread-settings-sheet .model-pill")).toBeNull();
   expect(document.querySelector(".settings-access-options")).toBeNull();
   expect(p.writes).toEqual([]);
-  if (options.connect === 28) expect(p.reads).toEqual([]);
+  if (options.connect < 30) expect(p.reads).toEqual([]);
 });
 
 it("keeps the unconfirmed group and its lookup visible while offline", async () => {

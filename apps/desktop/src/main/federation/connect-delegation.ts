@@ -184,7 +184,7 @@ export class ConnectDelegation {
         };
       }
       const caller: ConnectCaller = {
-        // CONNECT 29's single authenticated gateway attests its explicit
+        // CONNECT 30's single authenticated gateway attests its explicit
         // device policy. The owner independently checks its live link rights.
         settingsAllowed: () => !relayed && connectVersion(session) >= Pwf3ConnectVersion.threadSettings && principal.grants() === 15n,
         settingsWritable: () => !relayed && !session.signal.aborted && connectVersion(session) >= Pwf3ConnectVersion.threadSettings

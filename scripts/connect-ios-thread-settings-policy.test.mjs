@@ -28,10 +28,10 @@ it.each(["thread.model", "execution.set"])("oracle: %s has a versioned phone pat
   };
   const operation = getPwf3Operation("command.dispatch", tag);
   const params = encodeValue(operation.requestSchema, command);
-  expect(connectCallVersion("command.dispatch", params)).toBe(29);
+  expect(connectCallVersion("command.dispatch", params)).toBe(30);
   expect(phoneService("command.dispatch", params)).toBe(15n);
   const resolved = operation.resolve(params);
-  expect(resolved.additionalProfiles).toContainEqual([13, 29]);
+  expect(resolved.additionalProfiles).toContainEqual([13, 30]);
   expect(resolved.profileVersion).toBeLessThanOrEqual(2);
   expect(commands[tag].mask).toBe(8n);
 });

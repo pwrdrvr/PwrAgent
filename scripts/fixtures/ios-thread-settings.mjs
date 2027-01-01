@@ -1,5 +1,5 @@
 // Synthetic settings, never read from an operator conversation.
-export function settingsFixture({ writable = true, connect = 29, running = false } = {}) {
+export function settingsFixture({ writable = true, connect = 30, running = false } = {}) {
   return {
     owner: "owner", thread: { backend: "codex", threadId: "fixture" }, backendLabel: "Codex", writable,
     reason: writable ? undefined : "Allow thread settings for this iPhone on the paired computer.",

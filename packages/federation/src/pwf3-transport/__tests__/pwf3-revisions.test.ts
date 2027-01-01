@@ -245,7 +245,7 @@ function settingsCommands(tag: "thread.model" | "execution.set"): Witness[] {
   const dispatch = new Map(base).set(7, new Map(base.get(7) as Map<number, DetCbor>)
     .set(tag === "thread.model" ? 5 : 4, tuple("x")));
   const reply = receipt(tag, tuple("x", "x")).set(1, "x").set(2, "x");
-  const gate = { change: "threadSettings", profile: 13, floor: 29, grant: 15n,
+  const gate = { change: "threadSettings", profile: 13, floor: 30, grant: 15n,
     features: Pwf3CoreFeature.CORE_PHONE_OPERATIONS };
   return [
     { ...gate, features: undefined, method: "command.dispatch", request: base, reply, plain: true },
@@ -257,7 +257,7 @@ function settingsCommands(tag: "thread.model" | "execution.set"): Witness[] {
 
 const witnesses: Witness[] = [
   ...settingsCommands("thread.model"), ...settingsCommands("execution.set"),
-  { change: "threadSettings", profile: 13, floor: 29, grant: 3n, method: "connect.settings",
+  { change: "threadSettings", profile: 13, floor: 30, grant: 3n, method: "connect.settings",
     request: tuple("x", tuple("x", "x")),
     reply: tuple("x", tuple("x", "x"), "Codex", true, undefined, "turn", false,
       tuple("revision", tuple("model-a", "low"), tuple("model-a", "low"), tuple("model-b", "high"), false, "standard",

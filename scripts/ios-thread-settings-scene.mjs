@@ -3,7 +3,7 @@ import { settingsFixture } from "./fixtures/ios-thread-settings.mjs";
 
 function settings(kit, kind) {
   const [machine] = scene(kit);
-  machine.version = kind === "older" ? 28 : 29;
+  machine.version = kind === "older" ? 29 : 30;
   machine.items = []; machine.todos = [];
   machine.threads = [machine.threads[0]];
   const thread = machine.threads[0];
@@ -49,5 +49,5 @@ function remote(kit, version) {
   owner.name = "Mini"; owner.version = version; owner.settings.owner = owner.id;
   return [gateway, owner];
 }
-export const oldOwner = kit => remote(kit, 28);
+export const oldOwner = kit => remote(kit, 29);
 export const secondGateway = kit => remote(kit, 20);

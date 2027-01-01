@@ -23,7 +23,7 @@ const target = { backend: "codex" as const, threadId: "same" };
 const models = ["fixture-a", "fixture-b"].map((id, index) => ({ id, current: !index,
   supportsReasoning: true, defaultReasoningEffort: "low", reasoningEfforts: ["low", "high"] }));
 
-async function graph({ scopes = 15n, consent = true, version = 29 } = {}) {
+async function graph({ scopes = 15n, consent = true, version = 30 } = {}) {
   const registries = new Map<string, ReturnType<typeof createTestDesktopBackendRegistry>>();
   const policy = { consent };
   const t = await topology(gatewayId, [ownerIds[0]], id => ({
@@ -146,9 +146,9 @@ it.each([false, true])("rejects Full Access without informed confirmation before
 });
 
 it("keeps read-only phones read-only and still connects to an older computer", async () => {
-  const g = await graph({ scopes: 3n, version: 28 });
+  const g = await graph({ scopes: 3n, version: 29 });
   try {
-    expect(g.phone.viewer.connect).toBe(29);
+    expect(g.phone.viewer.connect).toBe(30);
     const current = await g.read();
     expect(current.writable).toBe(false);
     const command = await prepareCommand({ tag: "thread.model", owner: gatewayId, target,

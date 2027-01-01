@@ -1,5 +1,6 @@
 import { fields, ReadError, type openViewer } from "../../packages/federation/relay/viewer";
 import { WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
+import { Pwf3ConnectVersion } from "../../packages/shared/src/contracts/pwf3-profiles";
 import { endedUncertain, type Dispatch, type Lookup, type Receipt } from "../../packages/shared/src/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "../../packages/shared/src/contracts/pwf3-schema";
 import { threadSettingsRequest, threadSettingsSnapshot } from "../../packages/shared/src/contracts/pwf3-thread-settings";
@@ -14,7 +15,7 @@ import { toast } from "./toast";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Pending = { input: Dispatch; group: SettingsGroup; owner: string; checking: boolean; ended?: boolean; missing?: boolean; stale?: boolean; reconcile?: boolean };
-const VERSION = 29;
+const VERSION = Pwf3ConnectVersion.threadSettings;
 const node = <K extends keyof HTMLElementTagNameMap>(tag: K, text = "", style = "") => {
   const item = document.createElement(tag); item.textContent = text; item.className = style; return item;
 };

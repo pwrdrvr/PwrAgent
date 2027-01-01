@@ -238,7 +238,7 @@ it.each([[17, 2], [19, 3], [20, 3], [21, 2], [21, 3], [25, 3]])(
     const { git, target, reply, phone, hop, writes, advertised } = await fixture(true, false, {
       version, ownerGitVersion: gitVersion, scopes: phoneMerge,
     });
-    expect([phone.viewer.connect, phone.viewer.gitVersion]).toEqual([29, 4]);
+    expect([phone.viewer.connect, phone.viewer.gitVersion]).toEqual([30, 4]);
     expect(hop.client.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(version);
     expect(hop.client.profiles?.get(Pwf3ProfileId.WORKSPACE_GIT)).toBe(gitVersion);
     await expect(git.review({ target, section: "checks" })).rejects.toThrow();

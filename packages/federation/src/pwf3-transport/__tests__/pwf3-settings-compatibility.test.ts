@@ -11,16 +11,16 @@ it.each(["thread.model", "execution.set"] as const)("keeps published %s receipt 
   expect(validatePwf3Request("command.receipt", plain)).not.toHaveProperty("phoneSettings");
   const marked = new Map(plain).set(6, true);
   expect(validatePwf3Request("command.receipt", marked)).toHaveProperty("phoneSettings", true);
-  expect(connectCallVersion("command.receipt", marked)).toBe(29);
+  expect(connectCallVersion("command.receipt", marked)).toBe(30);
   const gate = (version: number, verified = true, scopes = 15n) => authorizePwf3Operation(PeerRole.client, {
     profiles: new Map([[2, 2], [13, version]]),
     coreFeatureBits: CORE_NATIVE | Pwf3CoreFeature.CORE_PHONE_OPERATIONS,
     authenticatedConnectIngress: verified,
   }, scopes, "command.receipt", marked);
-  expect(gate(28)).toBe(E.ERR_PROFILE_UNSUPPORTED);
-  expect(gate(29)).toBeUndefined();
-  expect(gate(29, false)).toBe(E.ERR_SCOPE_DENIED);
-  expect(gate(29, true, 3n)).toBe(E.ERR_SCOPE_DENIED);
+  expect(gate(29)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(gate(30)).toBeUndefined();
+  expect(gate(30, false)).toBe(E.ERR_SCOPE_DENIED);
+  expect(gate(30, true, 3n)).toBe(E.ERR_SCOPE_DENIED);
 });
 
 it.each(["thread.model", "execution.set"] as const)("retains the phone marker in %s recovery identity without changing desktop identities", tag => {

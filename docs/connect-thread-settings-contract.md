@@ -5,7 +5,7 @@ defaults and existing-thread mutations are separate operations.
 
 ## Protocol and authority
 
-CONNECT 29 adds `connect.settings` and phone routing for the existing
+CONNECT 30 adds `connect.settings` and phone routing for the existing
 `thread.model` and `execution.set` commands when their input contains
 `phoneSettings`. The command profiles remain the native owner profiles; the
 additional Connect revision gates the phone path. Native desktop callers do
@@ -55,7 +55,7 @@ closing or refreshing the sheet never creates a turn or saves defaults.
 
 ## Compatibility and verification limits
 
-Both gateway and owner must support CONNECT 29. Older peers retain their
+Both gateway and owner must support CONNECT 30. Older peers retain their
 existing functionality and the sheet explains that settings require an
 update. A second gateway hop is outside this capability. Backend migration
 is outside the settings command.
