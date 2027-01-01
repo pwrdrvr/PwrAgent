@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  historyPieceSize, historySummaryBytes, pickWindowMessageOrigin, type WindowAddress,
+  historyPieceSize, historySummaryBytes, sanitizeWindowMessageOrigin, type WindowAddress,
 } from "@pwragent/shared/contracts/pwf3-history-window";
 import type {
   AppServerBackendKind, AppServerThreadEntry, AppServerThreadMessageOrigin,
@@ -162,9 +162,10 @@ export function tailCandidate(row: AppServerThreadEntry): TailCandidate {
   }
   const attachments = row.parts && row.parts.length > tailMaxItems ? "unknown"
     : row.parts?.some(part => part.type !== "text") ? "deferred" : undefined;
-  const sanitizedOrigin = row.origin ? pickWindowMessageOrigin(row.origin) : undefined;
+  const sanitizedOrigin = row.origin ? sanitizeWindowMessageOrigin(row.origin) : undefined;
   return { ...id, type: "message", role: row.role, text: row.text, ...(row.phase && { phase: row.phase }),
-    ...(attachments && { attachments }), ...(sanitizedOrigin && { origin: sanitizedOrigin.kind, messageOrigin: sanitizedOrigin }) };
+    ...(attachments && { attachments }), ...(row.origin && { origin: row.origin.kind }),
+    ...(sanitizedOrigin && { messageOrigin: sanitizedOrigin }) };
 }
 
 // Never encode or retain the parent of a small substring. Starting one

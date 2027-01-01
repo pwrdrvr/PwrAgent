@@ -2,6 +2,7 @@ import fs, { rmSync } from "node:fs";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { replayTail, type TailRequest } from "@pwragent/owner-core/history-tail";
+import type { AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import { claudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
@@ -401,6 +402,7 @@ it("hydrates persisted overlay message origins in readHistoryTail for ACP and Co
   const codexTail = vi.fn(async (request: TailRequest) => replayTail(request, [
     { type: "message", id: "codex-u-direct", role: "user", text: "Direct message id", turn: { id: "codex-turn-1", status: "completed" } },
     { type: "message", id: "codex-u-turn", role: "user", text: "Continue after dep", turn: { id: "codex-turn-2", status: "completed" } },
+    { type: "message", id: "codex-u-turn-steer", role: "user", text: "Second user message same turn", turn: { id: "codex-turn-2", status: "completed" } },
   ]));
   const codexClient = Object.assign(new MockBackendClient({ threads: [] }), { readHistoryTail: codexTail });
   const codexRegistry = createTestDesktopBackendRegistry({ codexClient, overlayStore });
@@ -429,7 +431,10 @@ it("hydrates persisted overlay message origins in readHistoryTail for ACP and Co
         expect(codexPage.entries).toMatchObject([
           { id: "codex-u-direct", origin: "pwragent", messageOrigin: watchOrigin },
           { id: "codex-u-turn", origin: "pwragent", messageOrigin: depOrigin },
+          { id: "codex-u-turn-steer" },
         ]);
+        const steered = codexPage.entries[2];
+        expect(steered?.type === "message" ? steered.messageOrigin : "wrong").toBeUndefined();
       }
     });
     expect(writes.commits).toBe(0);
@@ -437,5 +442,104 @@ it("hydrates persisted overlay message origins in readHistoryTail for ACP and Co
   } finally {
     await acpRegistry.close();
     await codexRegistry.close();
+  }
+});
+
+it("synthesizes overlay handoffOrigin on the first tail page, deduplicates origin lookup IDs, and degrades corrupt persisted origins", async () => {
+  const { overlayStore } = profile();
+  const handoffThreadId = "handoff-tail-thread";
+  const corruptThreadId = "corrupt-origin-thread";
+  await overlayStore.setThreadHandoffOrigin({
+    backend: "codex",
+    threadId: handoffThreadId,
+    handoffOrigin: {
+      sourceBackend: "acp:kimi",
+      sourceThreadId: "parent-thread-1",
+      sourceTitle: "Parent planning thread",
+      seedMode: "clean",
+      groupingMode: "subthread",
+      createdAt: 1,
+      workspace: {
+        mode: "none",
+        git: { kind: "none", worktreeCreationAvailable: false, unavailableReason: "no-git" },
+      },
+    },
+  });
+  await overlayStore.upsertThreadMessageOrigin({
+    backend: "codex",
+    threadId: corruptThreadId,
+    messageId: "user:turn-bad",
+    origin: {
+      kind: "pwragent",
+      systemReason: "not-a-valid-wire-reason",
+    } as unknown as AppServerThreadMessageOrigin,
+  });
+
+  const readOriginsSpy = vi.spyOn(overlayStore, "readThreadMessageOrigins");
+  const codexClient = Object.assign(new MockBackendClient({ threads: [] }), {
+    readHistoryTail: vi.fn(async (request: TailRequest) => {
+      if (request.threadId === handoffThreadId) {
+        return replayTail(request, [
+          { type: "message", id: "user:turn-h1", role: "user", text: "Handoff start", turn: { id: "turn-h1", status: "completed" } },
+          { type: "message", id: "assistant:turn-h1", role: "assistant", text: "On it", turn: { id: "turn-h1", status: "completed" } },
+          { type: "message", id: "user:turn-h2", role: "user", text: "Later follow-up", turn: { id: "turn-h2", status: "completed" } },
+        ]);
+      }
+      return replayTail(request, [
+        { type: "message", id: "user:turn-bad", role: "user", text: "Corrupt origin", turn: { id: "turn-bad", status: "completed" } },
+      ]);
+    }),
+  });
+  const registry = createTestDesktopBackendRegistry({ codexClient, overlayStore });
+  try {
+    const { writes } = await measureSqliteWrites(async () => {
+      const handoffPage = await registry.readHistoryTail({
+        backend: "codex", threadId: handoffThreadId, items: 8, bytes: 4096, signal: params.signal,
+      });
+      expect(handoffPage.kind).toBe("page");
+      if (handoffPage.kind === "page") {
+        expect(handoffPage.entries[0]).toMatchObject({
+          id: "user:turn-h1",
+          origin: "agent",
+          messageOrigin: {
+            kind: "agent",
+            sourceThread: {
+              backend: "acp:kimi",
+              threadId: "parent-thread-1",
+              title: "Parent planning thread",
+            },
+          },
+        });
+      }
+      // `user:turn-h1` equals `buildTurnUserMessageOriginId("turn-h1")`; lookup IDs must be deduplicated.
+      expect(readOriginsSpy.mock.calls[0]?.[0].messageIds).toEqual(["user:turn-h1", "user:turn-h2"]);
+
+      // A partial tail page (with `before` set) must NOT apply `handoffOrigin` to a later turn.
+      const partialHandoffPage = await registry.readHistoryTail({
+        backend: "codex", threadId: handoffThreadId, items: 1, bytes: 4096, signal: params.signal,
+      });
+      expect(partialHandoffPage.kind).toBe("page");
+      if (partialHandoffPage.kind === "page") {
+        expect(partialHandoffPage.before).toBeDefined();
+        expect(partialHandoffPage.entries[0]).toMatchObject({ id: "user:turn-h2" });
+        expect(partialHandoffPage.entries[0]?.type === "message" ? partialHandoffPage.entries[0].messageOrigin : "wrong").toBeUndefined();
+      }
+
+      const corruptPage = await registry.readHistoryTail({
+        backend: "codex", threadId: corruptThreadId, items: 8, bytes: 4096, signal: params.signal,
+      });
+      expect(corruptPage.kind).toBe("page");
+      if (corruptPage.kind === "page") {
+        expect(corruptPage.entries[0]).toMatchObject({
+          id: "user:turn-bad",
+          origin: "pwragent",
+        });
+        expect(corruptPage.entries[0]?.type === "message" ? corruptPage.entries[0].messageOrigin : "wrong").toBeUndefined();
+      }
+    });
+    expect(writes.commits).toBe(0);
+  } finally {
+    readOriginsSpy.mockRestore();
+    await registry.close();
   }
 });

@@ -1,7 +1,7 @@
 import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadAttachments, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { checkTailBounds, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
-import { pickWindowMessageOrigin } from "@pwragent/shared/contracts/pwf3-history-window";
+import { sanitizeWindowMessageOrigin } from "@pwragent/shared/contracts/pwf3-history-window";
 import {
   latestRecordedFailure, latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
 } from "@pwragent/shared/turn-error";
@@ -10721,19 +10721,47 @@ export class DesktopBackendRegistry {
     ) {
       return result;
     }
-    const messageIds: string[] = [];
+    const messageIdSet = new Set<string>();
+    let firstUserEntry: Extract<TailResult, { kind: "page" }>["entries"][number] | undefined;
     for (const entry of result.entries) {
       if (entry.type !== "message" || entry.role !== "user") continue;
-      messageIds.push(entry.id);
-      if (entry.turnId) messageIds.push(buildTurnUserMessageOriginId(entry.turnId));
+      if (!firstUserEntry) firstUserEntry = entry;
+      messageIdSet.add(entry.id);
+      if (entry.turnId) messageIdSet.add(buildTurnUserMessageOriginId(entry.turnId));
     }
-    if (messageIds.length === 0) return result;
-    const origins = await this.overlayStore.readThreadMessageOrigins({
+    if (messageIdSet.size === 0) return result;
+    const persistedOrigins = await this.overlayStore.readThreadMessageOrigins({
       backend,
       threadId,
-      messageIds,
+      messageIds: [...messageIdSet],
     });
     signal.throwIfAborted();
+    let origins = persistedOrigins;
+    if (
+      !result.before
+      && firstUserEntry?.type === "message"
+      && !origins[firstUserEntry.id]
+      && !(firstUserEntry.turnId && origins[buildTurnUserMessageOriginId(firstUserEntry.turnId)])
+      && typeof this.overlayStore.getThreadOverlayState === "function"
+    ) {
+      const overlay = await this.overlayStore.getThreadOverlayState({ backend, threadId });
+      signal.throwIfAborted();
+      if (overlay?.handoffOrigin) {
+        origins = {
+          ...origins,
+          [firstUserEntry.id]: {
+            kind: "agent",
+            sourceThread: {
+              backend: overlay.handoffOrigin.sourceBackend,
+              threadId: overlay.handoffOrigin.sourceThreadId,
+              ...(overlay.handoffOrigin.sourceTitle
+                ? { title: overlay.handoffOrigin.sourceTitle }
+                : {}),
+            },
+          },
+        };
+      }
+    }
     if (Object.keys(origins).length === 0) return result;
     const firstUserMessageByTurn = new Map<string, string>();
     let changed = false;
@@ -10746,11 +10774,11 @@ export class DesktopBackendRegistry {
         origins[entry.id]
         ?? (isFirstForTurn ? origins[buildTurnUserMessageOriginId(entry.turnId)] : undefined);
       if (!resolved) return entry;
-      const sanitized = pickWindowMessageOrigin(resolved);
+      const sanitized = sanitizeWindowMessageOrigin(resolved);
       changed = true;
       return Object.freeze({
         ...entry,
-        origin: sanitized.kind,
+        origin: sanitized?.kind ?? resolved.kind,
         messageOrigin: sanitized,
       });
     });

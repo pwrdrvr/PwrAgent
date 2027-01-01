@@ -1,7 +1,7 @@
 import type { AppServerThreadMessageOrigin } from "./normalized-app-server";
 import { messageOrigin } from "./pwf3-history-entry";
 import {
-  array, bool, enumeration as one, integer, literal, optional as opt, refine, struct as row, tagged, text,
+  array, bool, enumeration as one, integer, literal, optional as opt, projectValue, refine, struct as row, tagged, text,
   u32, u53, u64, type Infer,
 } from "./pwf3-schema";
 
@@ -75,6 +75,24 @@ export function pickWindowMessageOrigin(
     picked[key] = value;
   }
   return picked as ForwardedWindowMessageOrigin;
+}
+
+/**
+ * Projects an `AppServerThreadMessageOrigin` through both the compile-time
+ * exhaustive wire policy and the closed CBOR `messageOrigin` schema. Strips
+ * local-only fields and unknown nested properties, returning `undefined` when
+ * a persisted origin cannot be wire-encoded so bounded windows degrade cleanly
+ * to bare `origin: kind` instead of failing the RPC.
+ */
+export function sanitizeWindowMessageOrigin(
+  origin: AppServerThreadMessageOrigin,
+): ForwardedWindowMessageOrigin | undefined {
+  const picked = pickWindowMessageOrigin(origin);
+  try {
+    return projectValue(messageOrigin, picked).value as ForwardedWindowMessageOrigin;
+  } catch {
+    return undefined;
+  }
 }
 
 export function windowMessageOriginBytes(origin: AppServerThreadMessageOrigin): number {
