@@ -13,7 +13,7 @@ import type {
   PrPollTarget,
   PrPollingSchedulerDeps,
 } from "../pr-status/pr-polling-scheduler";
-import type { PrRef } from "../pr-status/github-graphql-client";
+import type { GithubHostCooldown, PrRef } from "../pr-status/github-graphql-client";
 
 function pr(overrides: Partial<PrSummary> = {}): PrSummary {
   const number = overrides.number ?? 1;
@@ -741,4 +741,59 @@ it("refreshes changed chips without enumerating all polling targets or dropping 
   expect(polledNumbers(h.fetched)).toEqual([1, 2]);
   await h.scheduler.tick();
   expect(polledNumbers(h.fetched)).toEqual([1, 2]);
+});
+
+it("keeps a PR due, and spends no token, while its host is cooling down", async () => {
+  let cooldown: GithubHostCooldown | undefined = { until: 1_060_000, unanswered: true };
+  const tryTakeToken = vi.fn(() => true);
+  const h = harness({
+    listTargets: () => [target(1)],
+    tryTakeToken,
+    getCooldown: () => cooldown,
+  });
+  await h.scheduler.tick();
+  expect(h.fetched).toEqual([]);
+  expect(tryTakeToken).not.toHaveBeenCalled();
+
+  cooldown = undefined;
+  h.advance(15_000);
+  await h.scheduler.tick();
+  expect(polledNumbers(h.fetched)).toEqual([1]);
+});
+
+it.each([
+  { unanswered: true, again: 2, rule: "right after the cooldown when nothing answered" },
+  // A PR GitHub always answers with an error must not be polled nonstop.
+  { unanswered: false, again: 1, rule: "only at its next cadence when GitHub answered with an error" },
+])("reads a failed PR again $rule", async ({ unanswered, again }) => {
+  let cooldown: GithubHostCooldown | undefined;
+  const handled = vi.fn();
+  const fetch = vi.fn(async (): Promise<PrSummary[]> => {
+    cooldown = { until: 1_015_000, unanswered };
+    return [];
+  });
+  const h = harness({
+    listTargets: () => [target(1)],
+    fetchPullRequests: fetch,
+    getCooldown: () => cooldown,
+    onTargetsHandled: (keys) => { if (keys.length) handled(keys); },
+  });
+  await h.scheduler.tick();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(handled).toHaveBeenCalledTimes(unanswered ? 0 : 1);
+  cooldown = undefined;
+  h.advance(15_000);
+  await h.scheduler.tick();
+  expect(fetch).toHaveBeenCalledTimes(again);
+});
+
+it("lets the reconnect probe through a cooling-down host", async () => {
+  const probe = vi.fn(async (): Promise<PrSummary[]> => []);
+  const h = harness({
+    listTargets: () => [target(1)],
+    fetchPullRequestsAfterReconnect: probe,
+    getCooldown: () => ({ until: 2_000_000, unanswered: true }),
+  });
+  await h.scheduler.probeAfterNetworkReconnect();
+  expect(probe).toHaveBeenCalledTimes(1);
 });
