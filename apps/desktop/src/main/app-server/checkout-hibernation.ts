@@ -98,6 +98,54 @@ export function coOwnerBlocksSharedHibernation(
   return false;
 }
 
+type SharedGroupBlockCacheEntry = {
+  now: number;
+  isBusy: (candidate: ThreadArchiveCandidate) => boolean;
+  /** Number of non-archived owners of the path that block shared hibernation. */
+  blockerCount: number;
+  /** Set when `blockerCount === 1`, so only that owner could see 0 *other* blockers. */
+  soleBlockerKey?: string;
+};
+
+const sharedGroupBlockCache = new WeakMap<
+  CheckoutPathOwners<ThreadArchiveCandidate>,
+  Map<string, SharedGroupBlockCacheEntry>
+>();
+
+function readSharedGroupBlockers(
+  owners: CheckoutPathOwners<ThreadArchiveCandidate>,
+  canonicalPath: string,
+  allOwners: ReadonlyMap<string, ThreadArchiveCandidate>,
+  now: number,
+  isBusy: (coOwner: ThreadArchiveCandidate) => boolean,
+): SharedGroupBlockCacheEntry {
+  let byPath = sharedGroupBlockCache.get(owners);
+  const cached = byPath?.get(canonicalPath);
+  if (cached && cached.now === now && cached.isBusy === isBusy) return cached;
+  let blockerCount = 0;
+  let soleBlockerKey: string | undefined;
+  const byKey = (key: string) => owners.get(key);
+  for (const [ownerKey, owner] of allOwners) {
+    if (coOwnerBlocksSharedHibernation(owner, canonicalPath, now, isBusy(owner), byKey)) {
+      blockerCount += 1;
+      if (blockerCount === 1) soleBlockerKey = ownerKey;
+      else {
+        soleBlockerKey = undefined;
+        // Once two distinct owners block, every member of the group has at
+        // least one other blocker; scanning the rest changes nothing.
+        break;
+      }
+    }
+  }
+  const entry: SharedGroupBlockCacheEntry = { now, isBusy, blockerCount, ...(soleBlockerKey ? { soleBlockerKey } : {}) };
+  if (!byPath) {
+    byPath = new Map();
+    sharedGroupBlockCache.set(owners, byPath);
+  }
+  byPath.set(canonicalPath, entry);
+  return entry;
+}
+
 /**
  * Decides whether `worktreePath` is blocked by sharing with another thread,
  * and returns the settled co-owners that will hibernate together with
@@ -108,6 +156,9 @@ export function coOwnerBlocksSharedHibernation(
  * When the whole shared group is settled (such as a parent and its
  * same-worktree sub-threads after Settle), they hibernate together and
  * record the recovery snapshot on every member.
+ *
+ * Memoized per `(owners, worktreePath)` when `now` and `isBusy` are shared
+ * across a pass, keeping `k` co-owners on one checkout `O(k)` instead of `O(k²)`.
  */
 export function resolveSharedHibernationCoOwners(
   candidate: ThreadArchiveCandidate,
@@ -115,17 +166,25 @@ export function resolveSharedHibernationCoOwners(
   owners: CheckoutPathOwners<ThreadArchiveCandidate>,
   now: number,
   isBusy: (coOwner: ThreadArchiveCandidate) => boolean,
+  options: { includeCoOwners?: boolean } = {},
 ): { shared: boolean; coOwners: ThreadArchiveCandidate[] } {
-  const others = owners.coOwners(candidate, worktreePath);
-  if (others.length === 0) return { shared: false, coOwners: [] };
+  const canonicalPath = path.resolve(worktreePath);
+  const allOwners = owners.ownersAt(canonicalPath);
+  if (!allOwners || allOwners.size === 0) return { shared: false, coOwners: [] };
+  const candidateKey = buildThreadIdentityKey(candidate.thread.source, candidate.thread.id);
+  const hasOthers = allOwners.size > 1 || !allOwners.has(candidateKey);
+  if (!hasOthers) return { shared: false, coOwners: [] };
   if (isPinnedCandidate(candidate) || !settledLongEnough(candidate, now)) {
     return { shared: true, coOwners: [] };
   }
-  const byKey = (key: string) => owners.get(key);
-  for (const other of others) {
-    if (coOwnerBlocksSharedHibernation(other, worktreePath, now, isBusy(other), byKey)) {
-      return { shared: true, coOwners: [] };
-    }
+  const summary = readSharedGroupBlockers(owners, canonicalPath, allOwners, now, isBusy);
+  const blockedByOther = summary.blockerCount >= 2
+    || (summary.blockerCount === 1 && summary.soleBlockerKey !== candidateKey);
+  if (blockedByOther) return { shared: true, coOwners: [] };
+  if (options.includeCoOwners === false) return { shared: false, coOwners: [] };
+  const others: ThreadArchiveCandidate[] = [];
+  for (const [ownerKey, owner] of allOwners) {
+    if (ownerKey !== candidateKey) others.push(owner);
   }
   return { shared: false, coOwners: others };
 }

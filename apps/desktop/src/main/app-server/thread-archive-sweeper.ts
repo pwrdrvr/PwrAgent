@@ -78,7 +78,7 @@ export type CheckoutHibernationSweepDeps = {
    * and is not counted. */
   keepReason: (candidate: ThreadArchiveCandidate, candidates: readonly ThreadArchiveCandidate[],
     policy: DesktopCheckoutHibernationPolicy, now: number, owners: CheckoutPathOwners<ThreadArchiveCandidate>) => {
-      target?: string; keep?: string; coOwners?: ThreadArchiveCandidate[];
+      target?: string; keep?: string;
     };
   /** Why the checkout itself must stay, from Git, or undefined. */
   inspectWorkspace: (worktreePath: string, policy: DesktopCheckoutHibernationPolicy, signal: AbortSignal) => Promise<string | undefined>;
@@ -452,6 +452,9 @@ export class ThreadArchiveSweeper {
     const hibernatedPaths = new Set<string>();
     // Most candidates are kept on thread state alone, with nothing awaited.
     const pace = eventLoopPacer();
+    // Keep one pass timestamp across synchronous evaluations so shared-group
+    // eligibility stays O(k) per checkout; refresh after async work.
+    let passNow = Date.now();
     for (const candidate of candidates) {
       if (this.abort.signal.aborted) return;
       await pace();
@@ -460,7 +463,7 @@ export class ThreadArchiveSweeper {
       // protect inherited checkouts, regardless of where the parent lives.
       let inspected = false;
       try {
-        const listed = deps.keepReason(candidate, candidates, policy, Date.now(), owners);
+        const listed = deps.keepReason(candidate, candidates, policy, passNow, owners);
         if (!listed.target) continue;
         const canonicalTarget = path.resolve(listed.target);
         if (hibernatedPaths.has(canonicalTarget)) continue;
@@ -471,13 +474,16 @@ export class ThreadArchiveSweeper {
         }
         inspected = true;
         const workspace = await deps.inspectWorkspace(listed.target, policy, this.abort.signal);
+        passNow = Date.now();
         if (this.abort.signal.aborted) return;
         if (workspace) {
           keep(workspace);
           continue;
         }
         if (JSON.stringify(deps.getPolicy()) !== JSON.stringify(policy)) return;
-        const result = await deps.hibernate(candidate, policy, listed.coOwners);
+        const coOwners = owners.coOwners(candidate, listed.target);
+        const result = await deps.hibernate(candidate, policy, coOwners.length ? coOwners : undefined);
+        passNow = Date.now();
         if (result === true) {
           hibernatedPaths.add(canonicalTarget);
           hibernation.hibernated += 1;

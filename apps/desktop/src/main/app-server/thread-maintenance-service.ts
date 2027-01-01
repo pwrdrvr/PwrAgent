@@ -170,7 +170,7 @@ export type CheckoutHibernationReviewDeps = {
    * No target: the thread has no checkout hibernation could remove. */
   keepReason: (candidate: ThreadArchiveCandidate, candidates: readonly ThreadArchiveCandidate[],
     policy: DesktopCheckoutHibernationPolicy, now: number, owners: CheckoutPathOwners<ThreadArchiveCandidate>) => {
-      target?: string; keep?: string; coOwners?: ThreadArchiveCandidate[];
+      target?: string; keep?: string;
     };
   inspect: (worktreePath: string, policy: DesktopCheckoutHibernationPolicy, signal: AbortSignal) => Promise<HibernationWorkspaceInspection>;
   /** Re-checks everything, then hibernates. True when hibernated, false when
@@ -641,14 +641,14 @@ export class ThreadMaintenanceService {
     // out here is still offered there.
     progress.list("hibernate");
     let found = 0;
-    type OnDisk = { candidate: ThreadArchiveCandidate; target: string; reason?: string; coOwners?: ThreadArchiveCandidate[] };
+    type OnDisk = { candidate: ThreadArchiveCandidate; target: string; reason?: string };
     const resolveProject = this.deps.resolveProject ?? createMaintenanceProjectResolver(this.abort.signal);
     const listedRoots = await mapLimit(roots, INSPECT_CONCURRENCY, async (candidate): Promise<OnDisk | undefined> => {
       if (this.abort.signal.aborted) return undefined;
       await pace();
       if (this.abort.signal.aborted) return undefined;
       try {
-        const { target, keep: reason, coOwners } = deps.keepReason(candidate, candidates, policy, now, owners);
+        const { target, keep: reason } = deps.keepReason(candidate, candidates, policy, now, owners);
         if (!target) return undefined;
         if (hibernatedSnapshotFor(candidate) || reason === HIBERNATION_KEEP_REASONS.alreadyHibernated) return undefined;
         if (this.deps.isCheckoutOnDisk && !await this.deps.isCheckoutOnDisk(target)) return undefined;
@@ -659,7 +659,7 @@ export class ThreadMaintenanceService {
           if (!project || path.resolve(project) !== path.resolve(projectFilter)) return undefined;
         }
         progress.discovery({ detail: "Finding idle checkouts on disk", found: ++found });
-        return { candidate, target, reason, ...(coOwners?.length ? { coOwners } : {}) };
+        return { candidate, target, reason };
       } catch (error) {
         fail("hibernate", error, { threadId: candidate.thread.id });
         return undefined;
@@ -687,7 +687,7 @@ export class ThreadMaintenanceService {
       item !== undefined && (item.reason !== undefined || bestEligibleByPath.get(path.resolve(item.target)) === item));
     const checkoutSpaces = new Map<string, Promise<ThreadMaintenanceSpace | undefined>>();
     progress.check("hibernate", onDisk.length);
-    const evaluated = await mapLimit(onDisk, INSPECT_CONCURRENCY, progress.track(({ candidate }) => candidate.thread.title, async ({ candidate, target, reason, coOwners }, lane) => {
+    const evaluated = await mapLimit(onDisk, INSPECT_CONCURRENCY, progress.track(({ candidate }) => candidate.thread.title, async ({ candidate, target, reason }, lane) => {
       if (this.abort.signal.aborted) return undefined;
       try {
         let pending = checkoutSpaces.get(target);
@@ -716,7 +716,8 @@ export class ThreadMaintenanceService {
         };
         const archiveKey = archivedWith.get(buildThreadIdentityKey(candidate.thread.source, candidate.thread.id));
         if (archiveKey) row.archiveKey = archiveKey;
-        return { row, candidate, ...(coOwners?.length ? { coOwners } : {}) };
+        const coOwners = owners.coOwners(candidate, target);
+        return { row, candidate, ...(coOwners.length ? { coOwners } : {}) };
       } catch (error) {
         fail("hibernate", error, { threadId: candidate.thread.id });
         return undefined;

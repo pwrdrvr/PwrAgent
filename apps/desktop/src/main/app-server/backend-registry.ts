@@ -26708,7 +26708,7 @@ export class DesktopBackendRegistry {
     policy: DesktopCheckoutHibernationPolicy,
     now: number,
     owners: CheckoutPathOwners<ThreadArchiveCandidate> = new CheckoutPathOwners<ThreadArchiveCandidate>(candidates),
-  ): { target?: string; keep?: string; coOwners?: ThreadArchiveCandidate[] } {
+  ): { target?: string; keep?: string } {
     return this.threadArchiveCoordinator.checkoutHibernationKeepReason(candidate, candidates, policy, now, owners);
   }
 

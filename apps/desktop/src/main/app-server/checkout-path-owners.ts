@@ -47,9 +47,14 @@ export class CheckoutPathOwners<T extends CheckoutOwnerCandidate = CheckoutOwner
     return byKey.size > 1 || (byKey.size === 1 && !byKey.has(key));
   }
 
+  /** Every non-archived thread listing `worktreePath`, keyed by identity key. */
+  ownersAt(worktreePath: string): ReadonlyMap<string, T> | undefined {
+    return this.index().get(path.resolve(worktreePath));
+  }
+
   /** Every non-archived thread other than `candidate` that lists `worktreePath`. */
   coOwners(candidate: Pick<CheckoutOwnerCandidate, "thread">, worktreePath: string): T[] {
-    const byKey = this.index().get(path.resolve(worktreePath));
+    const byKey = this.ownersAt(worktreePath);
     if (!byKey) return [];
     const key = buildThreadIdentityKey(candidate.thread.source, candidate.thread.id);
     const others: T[] = [];

@@ -1151,6 +1151,9 @@ export class ThreadArchiveCoordinator {
     }
   }
 
+  private readonly boundCheckoutHibernationIsBusy = (candidate: ThreadArchiveCandidate): boolean =>
+    this.checkoutHibernationIsBusy(candidate);
+
   private checkoutHibernationIsBusy(candidate: ThreadArchiveCandidate): boolean {
     const runtime = candidate.overlay?.codexEnvironmentRuntime ?? candidate.thread.codexEnvironmentRuntime;
     return this.autoArchiveCandidateIsBusy(candidate)
@@ -1176,7 +1179,8 @@ export class ThreadArchiveCoordinator {
             target.worktreePath,
             owners,
             now,
-            (other) => this.checkoutHibernationIsBusy(other),
+            this.boundCheckoutHibernationIsBusy,
+            { includeCoOwners: false },
           ).shared;
     };
     return {
@@ -3808,23 +3812,24 @@ export class ThreadArchiveCoordinator {
     policy: DesktopCheckoutHibernationPolicy,
     now: number,
     owners: CheckoutPathOwners<ThreadArchiveCandidate> = new CheckoutPathOwners<ThreadArchiveCandidate>(candidates),
-  ): { target?: string; keep?: string; coOwners?: ThreadArchiveCandidate[] } {
+  ): { target?: string; keep?: string } {
     const target = hibernationTarget(candidate);
     if ("keep" in target) return { target: primaryThreadWorktree(candidate.thread)?.worktreePath, keep: target.keep };
-    let sharedResult: { shared: boolean; coOwners: ThreadArchiveCandidate[] } | undefined;
-    const isBusy = (item: ThreadArchiveCandidate) => this.checkoutHibernationIsBusy(item);
+    const isBusy = this.boundCheckoutHibernationIsBusy;
     const keep = hibernationKeepReason(candidate, now, policy, {
       get busy() { return isBusy(candidate); },
       get sharedPath() {
-        sharedResult ??= resolveSharedHibernationCoOwners(candidate, target.worktreePath, owners, now, isBusy);
-        return sharedResult.shared;
+        return resolveSharedHibernationCoOwners(
+          candidate,
+          target.worktreePath,
+          owners,
+          now,
+          isBusy,
+          { includeCoOwners: false },
+        ).shared;
       },
     });
-    return {
-      target: target.worktreePath,
-      keep,
-      ...(keep === undefined && sharedResult?.coOwners.length ? { coOwners: sharedResult.coOwners } : {}),
-    };
+    return { target: target.worktreePath, keep };
   }
 
   /** Hibernate one reviewed checkout, with every check run again first. */
