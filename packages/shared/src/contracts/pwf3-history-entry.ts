@@ -158,7 +158,7 @@ const messageOriginPrAutomation = row({
   headSha: body, eventKinds: opt(array(one("ci-failure", "merge-conflict"), 65536)),
   outcome: opt(one("success", "failure", "merged", "closed", "dequeued")),
 });
-const messageOrigin = recursive<AppServerThreadMessageOrigin>("origin", self => row({
+export const messageOrigin = recursive<AppServerThreadMessageOrigin>("origin", self => row({
   kind: one("agent", "automation", "messaging", "pwragent", "sub-agent"),
   causalMessagingSource: opt(messagingCausalSourceRef), causalMessagingAmbiguous: opt(bool), dependencyId: opt(body),
   stackNotice: opt(stackNotice),

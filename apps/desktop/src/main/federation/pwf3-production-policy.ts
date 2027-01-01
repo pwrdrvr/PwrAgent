@@ -162,9 +162,12 @@ export class ProductionPolicy {
 
   build(settings: Settings, id: string, directory: string, hosts: string[],
     restrict: (pin: Pin) => Pin, trustedPeers?: () => Map<string, Pin | undefined>,
-    options?: { compressionEnabled?: boolean }) {
+    options?: { compressionEnabled?: boolean; allowUnpackagedE2eMemorySecretStorage?: boolean }) {
     const state = settings.readSecretStorageState?.();
-    if (!state?.available || !state.encrypted || (state.backend !== "safeStorage" && state.backend !== "file-key")) return;
+    const allowedMemoryE2e = options?.allowUnpackagedE2eMemorySecretStorage === true
+      && state?.available === true
+      && state.backend === "memory";
+    if (!allowedMemoryE2e && (!state?.available || !state.encrypted || (state.backend !== "safeStorage" && state.backend !== "file-key"))) return;
     const root = join(directory, createHash("sha256").update(id).digest("hex"));
     const path = (peer: string) => join(root, createHash("sha256").update(peer).digest("hex") + ".pin");
     const readPins = (): Pin[] => {

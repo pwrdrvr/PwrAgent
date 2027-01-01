@@ -154,6 +154,7 @@ import {
   type OutpostModelProxyRuntimeSnapshot,
 } from "@pwragent/shared/outpost-model-proxy";
 import { applicationHost as app, getOptionalOwnerHostServices, getOwnerHostServices, type RendererEventSink } from "../owner-host";
+import { isE2eMemorySecretStorageEnabled } from "../settings/desktop-secret-store";
 import type { TerminalOutputSource } from "../terminal/terminal-output-reader";
 import { installOwnerEgressPolicy } from "./owner-egress-policy";
 import {
@@ -7297,7 +7298,10 @@ export class DesktopFederationRuntime {
             }
             return pins;
           },
-          { compressionEnabled: config.compressionEnabled },
+          {
+            compressionEnabled: config.compressionEnabled,
+            allowUnpackagedE2eMemorySecretStorage: isE2eMemorySecretStorageEnabled(process.env, app.isPackaged),
+          },
         );
         const carrier = this.productionCarrier;
         if (carrier) {

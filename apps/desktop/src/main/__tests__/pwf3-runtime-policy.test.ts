@@ -93,7 +93,7 @@ it.each([
         await Promise.resolve();
       } while (queue.length);
       const common = new Map(Array.from({ length: 13 }, (_, i) => [
-        i + 1, i === 1 ? (current ? 25 : 2) : i === 0 && current ? 2
+        i + 1, i === 1 ? (current ? 26 : 2) : i === 0 && current ? 2
           : i === 10 && current ? 4 : i === 4 && current ? 4 : i === 6 && current ? 3 : i === 12 ? (current ? 28 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
       ] as const));
       for (const session of [client, server]) {
@@ -292,6 +292,34 @@ it("advertises CORE_ZSTD by default and omits it when compressionEnabled is fals
     expect(defaultConfig?.features).toBe(0x1adn);
     expect(enabledConfig?.features).toBe(0x1adn);
     expect(disabledConfig?.features).toBe(0x1acn);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it("refuses memory secret storage by default and only allows it when explicitly opted in for unpackaged E2E", () => {
+  const directory = mkdtempSync(join(tmpdir(), "pwf3-policy-memory-"));
+  const policy = new ProductionPolicy();
+  const keys = pair();
+  const memorySettings = {
+    readSecretStorageState: () => ({ available: true, encrypted: false, backend: "memory" as const }),
+    getOrCreateFederationIdentityKeyPair: async () => keys,
+  };
+  const unavailableSettings = {
+    readSecretStorageState: () => ({ available: false, encrypted: false, backend: "unavailable" as const }),
+    getOrCreateFederationIdentityKeyPair: async () => keys,
+  };
+  try {
+    expect(policy.build(memorySettings, "host", directory, [], pin => pin)).toBeUndefined();
+    expect(policy.build(memorySettings, "host", directory, [], pin => pin, undefined, {
+      allowUnpackagedE2eMemorySecretStorage: false,
+    })).toBeUndefined();
+    expect(policy.build(unavailableSettings, "host", directory, [], pin => pin, undefined, {
+      allowUnpackagedE2eMemorySecretStorage: true,
+    })).toBeUndefined();
+    expect(policy.build(memorySettings, "host", directory, [], pin => pin, undefined, {
+      allowUnpackagedE2eMemorySecretStorage: true,
+    })).toBeDefined();
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

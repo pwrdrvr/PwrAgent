@@ -554,7 +554,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x7ded` | `{1:2,2:25,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:28}` | 8191 |
+| Current desktop | `0x7ded` | `{1:2,2:26,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:28}` | 8191 |
 | Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:28}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
@@ -1074,6 +1074,8 @@ Purpose is explicit. Never classify by `thread-file:`, synthetic MIME, extension
 | `resource.abort` | `{ref, release?: true}` → final status. An ordinary abort discards uncommitted staging and releases bindings. Explicit release also surrenders the caller’s unclaimed upload stage, even after commit. Neither removes a published inbox file or revokes a claimed upload. |
 
 **Review continuation (THREADS_CORE v25).** Review options key 11 and scheduled review key 14 carry the instruction to send after success (up to 32,768 UTF-8 bytes). For a longer local instruction saved before this limit, the read projection sets scheduled review key 15 (`continuationTooLong`) and omits key 14. The owner retains the instruction. A viewer opts in with `nextSteps: true` on schedule selections, Auto-fix reads and the disarm command target. The latter binds the selected reply to the receipt and its subscription. Disarm value key 4 (`displayedStep`) requires this opt-in. Only an exact match with the armed instruction acknowledges it. A missing or stale value causes the owner to save a recovery card before it disarms. Only those reads include scheduled continuations or the Auto-fix status dictionary at key 3. On schedule cancellation, input key 3 acknowledges that the viewer could see the step. Without it the owner recovers an unseen instruction on a To-do card. The minimum revision applies across the entire route.
+
+**Bounded window message origins (THREADS_CORE v26).** `thread.window` request key 9 (`messageOrigins: true`, wide screens only, never with `cursorOnly`) opts into rich desktop `AppServerThreadMessageOrigin` metadata at message key 20 (`messageOrigin`), reusing the `THREADS_CORE` v4 `messageOrigin` schema without local-only admission flags. Every `messageOrigin` must match the message's key 17 `origin` kind and aggregate UTF-8 JSON origin metadata across one reply is capped at 16 KiB so the 128 KiB wide record budget holds alongside a full 96 KiB text window. Older v20 and compact peers omit key 9 and continue receiving their existing replies unchanged.
 
 **Inline visualizations (THREADS_CORE v21).** A `resource.prepare` download with purpose `preview` and a thread target may select an HTML chart with `visualizationPath` at selector key 8. Require scope mask 259, as for other previews. The owner checks file-pull permission, thread ownership, the resolved HTML extension and the 1 MiB limit before transfer. If the peer lacks v21, do not retry with the ordinary path selector. Ordinary previews retain their v2 encoding and admission rules.
 

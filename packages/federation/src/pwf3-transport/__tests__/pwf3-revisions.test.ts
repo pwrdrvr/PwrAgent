@@ -111,11 +111,23 @@ const reviewReply = tuple(selectedReview, "diff", 123, [tuple("Changes", "+new")
 const minimalReview = tuple("x", tuple("x", "x"), "x", "x".repeat(40), "x", "x");
 const windowPlain = tuple(thread, "wide");
 const windowWithSummary = new Map(windowPlain).set(8, true);
+const windowWithOrigins = new Map(windowPlain).set(9, true);
+const windowWithSummaryAndOrigins = new Map(windowPlain).set(8, true).set(9, true);
 const windowDigest = "A".repeat(43);
 const windowDeferredPlain = tuple("deferred", "call-1", "turn-1", undefined, undefined, undefined, "activity", 1);
 const windowDeferredSummary = tuple("deferred", "call-1", "turn-1", undefined, undefined, undefined, "activity", 1, "Ran cargo test");
+const windowMessageOriginWire = tuple("pwragent").set(15,
+  tuple("watch", "owner/repo#42", "42", "Fix CI", undefined, "abc1234", undefined, "success"));
+const windowMessageWithOrigin = tuple(
+  "message", "msg-1", "turn-1", undefined, undefined, undefined, "user",
+  undefined, undefined, windowDigest, windowDigest, 5, 0, undefined, undefined, "hello", "pwragent",
+).set(20, windowMessageOriginWire);
 const windowReplyPlain = tuple("replace", windowDigest, undefined, tuple(1, 2), [windowDeferredPlain]);
 const windowReplySummary = tuple("replace", windowDigest, undefined, tuple(1, 2), [windowDeferredSummary]);
+const windowReplyOrigins = tuple("replace", windowDigest, undefined, tuple(1, 2), [windowMessageWithOrigin]);
+const windowReplySummaryAndOrigins = tuple("replace", windowDigest, undefined, tuple(1, 2), [
+  windowDeferredSummary, windowMessageWithOrigin,
+]);
 const preview = { change: "visualizationPreview", profile: 2, floor: 21, grant: 259n, method: "resource.prepare" };
 const snapshot = { ...preview, change: "visualizationSnapshot", floor: 22 };
 const mcpEventDiscovery = { change: "mcpEventDiscovery", profile: 2, floor: 24, grant: 3n, method: "domain.read" };
@@ -327,6 +339,14 @@ const witnesses: Witness[] = [
     change: "windowSummary", profile: 2, floor: 20, grant: 3n, features: Pwf3CoreFeature.CORE_HISTORY_WINDOW,
     method: "thread.window", request: windowWithSummary, reply: windowReplySummary,
   },
+  {
+    change: "windowMessageOrigin", profile: 2, floor: 26, grant: 3n, features: Pwf3CoreFeature.CORE_HISTORY_WINDOW,
+    method: "thread.window", request: windowWithOrigins, reply: windowReplyOrigins,
+  },
+  {
+    change: "windowMessageOrigin", profile: 2, floor: 26, grant: 3n, features: Pwf3CoreFeature.CORE_HISTORY_WINDOW,
+    method: "thread.window", request: windowWithSummaryAndOrigins, reply: windowReplySummaryAndOrigins,
+  },
 ];
 
 function probe(w: Witness) {
@@ -518,6 +538,12 @@ it("binds retained slots, activity and refusal events to the exact offer", () =>
   }
   expect(() => validatePwf3Response("thread.history", pictures, live)).toThrow(SchemaError);
   expect(() => validatePwf3Response("thread.window", windowPlain, windowReplySummary,
+    CORE_NATIVE | Pwf3CoreFeature.CORE_HISTORY_WINDOW)).toThrow(SchemaError);
+  expect(() => validatePwf3Response("thread.window", windowPlain, windowReplyOrigins,
+    CORE_NATIVE | Pwf3CoreFeature.CORE_HISTORY_WINDOW)).toThrow(SchemaError);
+  expect(() => validatePwf3Response("thread.window", windowWithSummary, windowReplyOrigins,
+    CORE_NATIVE | Pwf3CoreFeature.CORE_HISTORY_WINDOW)).toThrow(SchemaError);
+  expect(() => validatePwf3Response("thread.window", windowWithOrigins, windowReplySummaryAndOrigins,
     CORE_NATIVE | Pwf3CoreFeature.CORE_HISTORY_WINDOW)).toThrow(SchemaError);
   expect(() => validatePwf3Response("command.receipt", create, starting)).toThrow(SchemaError);
   expect(() => validatePwf3StreamItem("events.subscribe", tuple(0, "command", create, tuple(0, 0)),

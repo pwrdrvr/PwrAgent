@@ -267,9 +267,10 @@ export class ViewerHistory {
     thread: WindowRequest["thread"],
     screen: WindowRequest["screen"],
     summaries = false,
+    messageOrigins = false,
   ) {
     return JSON.stringify([1, identity.profile, identity.viewer, identity.owner, identity.grants,
-      screen, summaries ? 1 : 0, thread.backend, thread.threadId]);
+      screen, summaries ? 1 : 0, messageOrigins ? 1 : 0, thread.backend, thread.threadId]);
   }
 
   focus(
@@ -277,9 +278,11 @@ export class ViewerHistory {
     thread: WindowRequest["thread"],
     screen: WindowRequest["screen"],
     key: string,
-    summaries = false,
+    options?: boolean | { summaries?: boolean; messageOrigins?: boolean },
   ) {
-    const address = this.inventories.get(this.scope(identity, thread, screen, summaries))?.pieces.get(key)?.address;
+    const summaries = typeof options === "boolean" ? options : Boolean(options?.summaries && screen === "wide");
+    const messageOrigins = typeof options === "boolean" ? false : Boolean(options?.messageOrigins && screen === "wide");
+    const address = this.inventories.get(this.scope(identity, thread, screen, summaries, messageOrigins))?.pieces.get(key)?.address;
     return address && { ...address, key };
   }
 
@@ -290,12 +293,13 @@ export class ViewerHistory {
     before: string | undefined,
     authorized: () => boolean,
     focus?: HistoryFocus,
-    options?: { summaries?: boolean },
+    options?: { summaries?: boolean; messageOrigins?: boolean },
   ) {
     if (before && focus) throw new Error("Conflicting history locations");
     if (!authorized()) throw new Error("Retired history route");
     const summaries = Boolean(options?.summaries && screen === "wide");
-    const key = this.scope(identity, thread, screen, summaries);
+    const messageOrigins = Boolean(options?.messageOrigins && screen === "wide");
+    const key = this.scope(identity, thread, screen, summaries, messageOrigins);
     const inventory: Inventory = this.inventories.get(key) ?? {
       scope: { ...identity }, generation: 0, pieces: new Map(), head: new Set(),
       pages: new Map(), positions: new Map(), bytes: 0, recent: [],
@@ -315,6 +319,7 @@ export class ViewerHistory {
       thread, screen, ...(at && { at }), ...(before && { before }), ...(previous && { known: previous.membership }),
       ...(claims.size && { coverage: Array.from(claims.values(), ({ key, digest, bytes }) => ({ key, digest, bytes })) }),
       ...(summaries && { summaries: true as const }),
+      ...(messageOrigins && { messageOrigins: true as const }),
     };
     return {
       request, current,

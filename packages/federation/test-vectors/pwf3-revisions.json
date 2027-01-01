@@ -30,6 +30,7 @@
     "2@23": {"profile":"THREADS_CORE","legs":["desktop"],"requires":["usageTimeline"]},
     "2@24": {"profile":"THREADS_CORE","legs":["desktop"],"requires":["mcpEventDiscovery"]},
     "2@25": {"profile":"THREADS_CORE","legs":["desktop"],"requires":["reviewContinuation"]},
+    "2@26": {"profile":"THREADS_CORE","legs":["desktop"],"requires":["windowMessageOrigin"]},
     "3@1": {"profile":"THREAD_TODOS","legs":["desktop","local","gateway","services"],"requires":["threadTodos"]},
     "4@1": {"profile":"THREAD_DEPENDENCIES","legs":["desktop"],"requires":["dependencies"]},
     "5@1": {"profile":"WORKSPACE_GIT","legs":["desktop","services"],"requires":["git"]},
@@ -170,6 +171,8 @@
     "5@2 mergeProposal domain.read/git.preflight 78B": {"operation":"domain.read/git.preflight","below":771,"grant":"55","request":"ogFtZ2l0LnByZWZsaWdodAKjAaIBZnRocmVhZAJlY29kZXgCeCZodHRwczovL2dpdGh1Yi5jb20vZXhhbXBsZS9yZXBvL3B1bGwvNwX1","reply":"ogGhAWZzcXVhc2gCogGlAWFhAmFiA2dmZWF0dXJlBGRtYWluBfQCgWZzcXVhc2g="},
     "2@20 windowSummary thread.window 24B": {"operation":"thread.window","below":0,"grant":"3","request":"ogGiAWZ0aHJlYWQCZWNvZGV4AmR3aWRl","reply":"pAFncmVwbGFjZQJ4K0FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEEogEBAgIFgaUBaGRlZmVycmVkAmZjYWxsLTEDZnR1cm4tMQdoYWN0aXZpdHkIAQ=="},
     "2@20 windowSummary thread.window 26B": {"operation":"thread.window","below":771,"grant":"3","request":"owGiAWZ0aHJlYWQCZWNvZGV4AmR3aWRlCPU=","reply":"pAFncmVwbGFjZQJ4K0FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEEogEBAgIFgaYBaGRlZmVycmVkAmZjYWxsLTEDZnR1cm4tMQdoYWN0aXZpdHkIAQluUmFuIGNhcmdvIHRlc3Q="},
+    "2@26 windowMessageOrigin thread.window 26B": {"operation":"thread.window","below":771,"grant":"3","request":"owGiAWZ0aHJlYWQCZWNvZGV4AmR3aWRlCfU=","reply":"pAFncmVwbGFjZQJ4K0FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEEogEBAgIFgasBZ21lc3NhZ2UCZW1zZy0xA2Z0dXJuLTEHZHVzZXIKeCtBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBC3grQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQwFDQAQZWhlbGxvEWhwd3JhZ2VudBSiAWhwd3JhZ2VudA+mAWV3YXRjaAJtb3duZXIvcmVwbyM0MgNiNDIEZkZpeCBDSQZnYWJjMTIzNAhnc3VjY2Vzcw=="},
+    "2@26 windowMessageOrigin thread.window 28B": {"operation":"thread.window","below":771,"grant":"3","request":"pAGiAWZ0aHJlYWQCZWNvZGV4AmR3aWRlCPUJ9Q==","reply":"pAFncmVwbGFjZQJ4K0FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEEogEBAgIFgqYBaGRlZmVycmVkAmZjYWxsLTEDZnR1cm4tMQdoYWN0aXZpdHkIAQluUmFuIGNhcmdvIHRlc3SrAWdtZXNzYWdlAmVtc2ctMQNmdHVybi0xB2R1c2VyCngrQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQt4K0FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEMBQ0AEGVoZWxsbxFocHdyYWdlbnQUogFocHdyYWdlbnQPpgFld2F0Y2gCbW93bmVyL3JlcG8jNDIDYjQyBGZGaXggQ0kGZ2FiYzEyMzQIZ3N1Y2Nlc3M="},
     "2@19 scheduledReturn collection.read/1": {"operation":"collection.read/1","below":0,"grant":"1","request":"ogEBAqMBZGxlbnMCZGZ1bGwDoQFheA==","previousReply":"pgEDAlggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADogEBAgIEWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVQAAAAAAAAAAAAAAAAAAAAAAaBrgFhdANhdARldGl0bGUFAAYBBwAIAQoACwAMAA4AEFAAAAAAAAAAAAAAAAAAAAAAEWVjb2RleBKiAagBaGV4cGxpY2l0AqEB9AOAGDdhchg5ABg99BhDABhEZXJlYWR5AmFh","reply":"pgEDAlggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADogEBAgIEWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVQAAAAAAAAAAAAAAAAAAAAAAaBrgFhdANhdARldGl0bGUFAAYBBwAIAQoACwAMAA4AEFAAAAAAAAAAAAAAAAAAAAAAEWVjb2RleBKiAakBaGV4cGxpY2l0AqEB9AOAGDdhchg5ABg99BhDABhEZXJlYWR5GEWjARoADqYAAvQD9QJhYQ=="}
   },
   "gates": {
@@ -1704,7 +1707,9 @@
     "events.subscribe/git 42B zQYi86NWMeReRu2K1mY+GhfZ53Vleq5e1dJb40u0uRo=": "5@2 roles=1,2,4->2,4 features=256 grants=19 response=pwa8hK9c3S1T+vaQbxUJzrV/iZhOba0xbuIp7sB7eCM= stream=xrs+E2v0wmDviCOhmduVPt/FJTnvAwVfFClKoPCJklw= phone=17",
     "domain.read/git.diff 50B wGK2ginHUCqe3fk4rqZ+WXuXbQcJOVbNUG59mv3+9j8=": "5@2 roles=1,2,4->2,4 features=256 grants=19 response=EJAL2yT3I5A95MnWxcV247ewgq8N70/FkHaUfmI78ks= phone=17",
     "thread.window 24B 4ee/uvl+cUjXydsfTjfPZ8VYd+iJvAYWaXHc5hLj2Uw=": "2@1 roles=1,2,4->2,4 features=4352 grants=3 response=1jN6VBh9fmz7vJ3br8bpM6oAtXRv0bHM/t9T2Bo8jC0= phone=5",
-    "thread.window 26B sIiGxL157UGdpCBd4A4YGq5y8kkjtW3xLg5+xsJeJ94=": "2@20 roles=1,2,4->2,4 features=4352 grants=3 response=Y6nokmH/j8lP+FZzHQXGQNT6xmur2i20DMmbuLtXRyc= phone=5"
+    "thread.window 26B sIiGxL157UGdpCBd4A4YGq5y8kkjtW3xLg5+xsJeJ94=": "2@20 roles=1,2,4->2,4 features=4352 grants=3 response=Y6nokmH/j8lP+FZzHQXGQNT6xmur2i20DMmbuLtXRyc= phone=5",
+    "thread.window 26B tBjwtOfeC5JyVv02roSGyxxdwinewimKUGmCH5N8db8=": "2@26 roles=1,2,4->2,4 features=4352 grants=3 response=BwcDLliV8Dvvy5WKsaldEixaVFUaveDy505qbA3I4Zo= phone=5",
+    "thread.window 28B a9Rmpqkn0ZIY/RSN3nYoIQyA0zrmsLiKGYGm5UTsioA=": "2@26 roles=1,2,4->2,4 features=4352 grants=3 response=9UlM5B5wQfnv/oZBAd1s+SuulYBAd4F0RHX7ZRXoB6M= phone=5"
   },
   "shapes": {
     "collection.read/1": "PWEQ0SoYwCKC/Nu4vqXLsTJekayfRzXH5Tuda1a83mY= 8faIEmpaEu7qNQvEfA1TgiTHqTZ65+3uQY2aTag+dLI=",
@@ -2198,7 +2203,7 @@
     "thread.describe": "LpRdPJpArjiiIh0Bnnn8vgQFodQ5g8Qiex64J6q5qmM= gwIiwlP2ahoY/HhuUtSgROiIxX9YJvmPrVNzzqcezVg=",
     "thread.history": "J8t7uWeuzRB4u5VYztzF6UcMFdj3lvlBVxKCZ5F7AGw= M+pjmOtysDUkT9/CD4Sf+AQJqLgAWDlN6O+EKZcokmA=",
     "thread.subscribe/thread": "AK2NgEiz3RVYuXqk7tHbm/51f2C4lNK9CBsGLSNZCKY=",
-    "thread.window": "0qOZK5pcQvwzT1mohIM+Q4k5wOpEYHl5eddTdQMvou0="
+    "thread.window": "1dZP+jEuIwJsl9w3M0c4186tacy6sDBTRogUZWMdR10="
   },
   "routes": {
     "collection.read/1": {"within":2,"cases":[{"equals":[[1,"exact"],[2,"summary"]],"has":4,"version":7}]},
