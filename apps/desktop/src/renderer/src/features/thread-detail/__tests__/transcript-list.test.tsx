@@ -2224,6 +2224,38 @@ Implementation notes remain in a readable bubble.`;
     });
   });
 
+  it("opens the file a Codex citation names and copies it as a link", async () => {
+    const copyText = vi.fn(async () => undefined);
+    const path = "/Users/example/Projects/game/output/pdf/playtest 100%.pdf";
+    render(
+      <TranscriptList
+        desktopApi={{ copyText }}
+        entries={[
+          {
+            type: "message",
+            id: "message-file-citation",
+            role: "assistant",
+            text: `I also made a summary.\n\n:codex-file-citation{path="${path}" purpose="output"}`,
+          },
+        ]}
+        loading={false}
+        loadingMore={false}
+        onLoadOlder={async () => undefined}
+      />
+    );
+
+    const link = screen.getByRole("link", { name: "playtest 100%.pdf" });
+    expect(decodeURIComponent(link.getAttribute("href") ?? "")).toBe(`file://${path}`);
+    expect(screen.queryByText(/codex-file-citation/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledWith(
+        "I also made a summary.\n\n[playtest 100%.pdf](</Users/example/Projects/game/output/pdf/playtest 100%25.pdf>)",
+      );
+    });
+  });
+
   it("hides Codex Desktop git directives from assistant messages and copied text", async () => {
     const copyText = vi.fn(async () => undefined);
     const visibleText =

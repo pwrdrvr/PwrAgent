@@ -24,7 +24,7 @@ import {
   summarizeThreadDependencyPrompt,
 } from "@pwragent/shared/contracts/thread-system-messages";
 import { splitCombinedDelivery } from "@pwragent/shared/combined-delivery";
-import { stripCodexGitActionDirectives } from "@pwragent/shared/codex-git-action-directives";
+import { codexAssistantMarkdown } from "@pwragent/shared/codex-file-citations";
 import { threadTodoMessageOriginFromUnknown } from "@pwragent/shared/contracts/thread-todos";
 import type {
   AppServerBackendKind,
@@ -250,7 +250,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps & { isPendingStr
         });
       }
       if (props.message.role === "assistant") {
-        return stripCodexGitActionDirectivesFromParts(parts);
+        return codexAssistantMarkdownParts(parts);
       }
       // An ACP agent replays a sent file as its reference text; show the file.
       return props.message.role === "user" ? withAcpLocalFileReferenceParts(parts) : parts;
@@ -2379,7 +2379,7 @@ function buildMessageCopyText(
 ): string {
   if (typeof message.text === "string" && message.text.length > 0) {
     return message.role === "assistant"
-      ? stripCodexGitActionDirectives(message.text)
+      ? codexAssistantMarkdown(message.text)
       : message.text;
   }
 
@@ -2391,14 +2391,14 @@ function buildMessageCopyText(
     .join("\n\n");
 }
 
-function stripCodexGitActionDirectivesFromParts(
+function codexAssistantMarkdownParts(
   parts: AppServerThreadMessagePart[],
 ): AppServerThreadMessagePart[] {
   return parts.map((part) => {
     if (part.type !== "text") {
       return part;
     }
-    const text = stripCodexGitActionDirectives(part.text);
+    const text = codexAssistantMarkdown(part.text);
     return text === part.text ? part : { ...part, text };
   });
 }
