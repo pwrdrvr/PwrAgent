@@ -21,7 +21,7 @@ import { viewerService, type ConnectOperations } from "./connect-operations";
 import { ConnectRelay } from "./connect-relay";
 import { ConnectVoice, type ConnectVoicePort } from "./connect-voice";
 import { phoneReach } from "./connect-voice-reach";
-import { imageDestination, readConnectHistory, readConnectPicture, refusalCode, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { imageDestination, readConnectHistory, readConnectPicture, readsConnectFile, refusalCode, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { connectCallVersion, isResourceMethod } from "@pwragent/shared/contracts/pwf3-registry";
 import { connectInboxVersion } from "@pwragent/federation/pwf3-transport/connect-route";
@@ -338,7 +338,7 @@ export class ConnectReads {
         }, page, true);
       })) return;
       if (method === "connect.image") {
-        const params = envelope.get(3)!, reads = record(params).get(1) === "get";
+        const params = envelope.get(3)!, reads = readsConnectFile(params);
         if (reads ? !this.pictures : !this.images) return refuse(E.ERR_SCOPE_DENIED);
         const reply = reads ? await readConnectPicture(this.owner, this.pictures!, params, caller, signal)
           : await this.images!.call(params, caller, imageDestination(this.owner, signal));

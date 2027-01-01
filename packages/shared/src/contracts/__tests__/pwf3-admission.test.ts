@@ -30,7 +30,7 @@ it("pins every registered variant's declared and minimum-request admission at ap
     "connect.admitStart": "uaBStxcv6bN9q3mjyqx5F0Qw/rNoqziw+ErarGr44Yg=",
     "connect.checkStart": "7mCxypW9tusq7AlGcAx9+92TiAbbtWqVHSuc+eqwCVk=",
     "connect.computers": "5fn7mm+H/PC7OR9TBQZPeh4y7oeOBrUiaoVcqh5Za04=",
-    "connect.image": "RxtZexCOJ4kjpqRpbtAVBdbOEJlSor7FUTEzeOkIb6w=",
+    "connect.image": "wLLXlQIcnqWG7MAC8B2oNNHLg5Y41PmIedBgwWF4AYU=",
     "connect.inbox": "iVUakM+NLhh+FEMpUto4PemsMGGG4bpvOaxkgSfiyVc=",
     "connect.link": "VcPlIIwV7tzEmcjKH1s4CzOChRlAU5nUS3XZ7qUTH10=",
     "connect.phoneGrant": "VAMhRiss/5krlujNFWtZMaX8tyShKTfO8fNU03k3K4Q=",

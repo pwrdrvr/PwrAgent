@@ -1,6 +1,14 @@
 // For tests in a Simulator that is older than the app supports. What WebKit got in iOS 18.
 {
   Promise.withResolvers ??= () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+  AbortSignal.any ??= signals => {
+    const all = new AbortController();
+    for (const signal of signals) {
+      if (signal.aborted) all.abort(signal.reason);
+      else signal.addEventListener("abort", () => all.abort(signal.reason), { once: true, signal: all.signal });
+    }
+    return all.signal;
+  };
   // WebKit before iOS 18 has no X25519, which the handshake needs. This is not constant time, and only for a test.
   const curve = { name: "X25519" }, own = new WeakMap(), P = 2n ** 255n - 19n, mod = n => ((n % P) + P) % P;
   const number = bytes => [...bytes].reduceRight((sum, byte) => sum << 8n | BigInt(byte), 0n);

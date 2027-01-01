@@ -11,7 +11,7 @@ import {
   sanitizeUserVisibleErrorText,
 } from "../../packages/shared/src/connect-display-labels";
 import {
-  ReadError, answerInbox, startViewerThread, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
+  ReadError, answerInbox, startViewerThread, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readReplyFile, readSteps, selectedReview, selectedRow,
   lookupTurn, prepareTurn, sendImage, threadTodos, transcriptItems, tuple, type LiveChange, type PhoneIdentity, type StartProgress,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
@@ -66,6 +66,7 @@ import { boardPage, factoryPage } from "./factory-reads";
 import { InboxReads, type InboxRoute } from "./inbox-reads";
 import { ThreadStrip } from "./thread-strip";
 import { hideToast, toast } from "./toast";
+import { ReplyFiles } from "./files";
 import { mergeState, renderTodoCard, reviewFor } from "./todo-card";
 import { forgetOffers, type UndoPort } from "./todo-undo";
 import { LaunchControls, launchState, launchValues, modelLabel, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
@@ -5948,6 +5949,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       for (const chip of body.querySelectorAll<HTMLElement>("[data-unnamed]")) {
         chip.textContent = namedBy(chip, leadsTo(chip)?.row);
       }
+      if (role === "assistant") linkedFiles.dress(body);
       if (typeof images === "object") gallery.place(body, images);
       else if (images && role === "user") body.append(imageCount(images));
     });
@@ -5957,6 +5959,23 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const gallery = new Pictures(async (picture, size, stop, progress) => {
     if (!viewer || !selected) throw new Error("Disconnected");
     return readPicture(viewer, selected, picture, size, stop, progress);
+  }, detailContent, chosen ? AbortSignal.any([signal, chosen.signal]) : signal);
+  const linkedFiles = new ReplyFiles({
+    blocked: () => !viewer ? displayName(host) + " is not connected. Try again when it reconnects."
+      : viewer.connect < Pwf3ConnectVersion.files ? "Update PwrAgent on " + displayName(host) + " to open files on this iPhone."
+      // The gateway keeps a computer beyond the dashboard to the older calls.
+      : chosen ? "Files open only from the computers on your dashboard. " + named() + " is not one of them."
+      : remote && (behind()?.version ?? 0) < Pwf3ConnectVersion.files ? "Update PwrAgent on " + named() + " to open its files on this iPhone."
+      : undefined,
+    read: async (path, stop, progress) => {
+      if (!viewer || !selected) throw new Error("Disconnected");
+      return readReplyFile(viewer, selected, path, stop, progress);
+    },
+    reason: error => error instanceof ReadError && error.detail
+      ? sanitizeUserVisibleErrorText(error.detail, id => activeDashboard?.machineName(host, id)) : undefined,
+    announce: text => toast(text, { warn: true }),
+    swift: (file, id, extra = {}) => window.webkit.messageHandlers.phone.postMessage({ file, id, ...extra }),
+    base64: to64,
   }, detailContent, chosen ? AbortSignal.any([signal, chosen.signal]) : signal);
 
   // Times and steps belong to a message but depend on its neighbors, so one

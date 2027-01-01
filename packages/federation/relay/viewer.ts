@@ -258,18 +258,34 @@ async function imagePiece(viewer: Awaited<ReturnType<typeof openViewer>>, params
 /** One picture of a message, by the name its history page gave it (CONNECT v13). */
 export async function readPicture(viewer: Awaited<ReturnType<typeof openViewer>>, thread: { id: string; backend: string; remote?: string },
   picture: { message: string; ref: Uint8Array }, size: "preview" | "full", signal: AbortSignal, progress?: (share: number) => void) {
-  const piece = async (offset: number) => {
+  const { bytes, first: { type, reduced } } = await readPieces(async offset => {
     const reply = await imagePiece(viewer, tuple("get", tuple(thread.id, thread.backend), picture.message, picture.ref, size, offset),
       thread.remote, signal);
     return { digest: reply.get(1) as Uint8Array, type: reply.get(2) as string, length: Number(reply.get(3)),
       data: reply.get(4) as Uint8Array, reduced: reply.get(5) === true };
-  };
+  }, signal, progress);
+  return { bytes, type, reduced };
+}
+
+/** A file that a reply in this thread links, by that link (CONNECT v28). */
+export async function readReplyFile(viewer: Awaited<ReturnType<typeof openViewer>>, thread: { id: string; backend: string; remote?: string },
+  path: string, signal: AbortSignal, progress?: (share: number) => void) {
+  const { bytes } = await readPieces(async offset => {
+    const reply = await imagePiece(viewer, tuple("file", tuple(thread.id, thread.backend), path, offset), thread.remote, signal);
+    return { digest: reply.get(1) as Uint8Array, length: Number(reply.get(2)), data: reply.get(3) as Uint8Array };
+  }, signal, progress);
+  return bytes;
+}
+
+/** All of one file, two pieces at a time. */
+async function readPieces<T extends { digest: Uint8Array; length: number; data: Uint8Array }>(piece: (offset: number) => Promise<T>,
+  signal: AbortSignal, progress?: (share: number) => void) {
   signal.throwIfAborted();
   const first = await piece(0);
-  const { length, type, reduced } = first;
+  const { length } = first;
   const bytes = new Uint8Array(length);
   let next = connectImagePiece, got = 0;
-  const place = (offset: number, { data, ...from }: typeof first) => {
+  const place = (offset: number, { data, ...from }: T) => {
     // The owner may have read a changed file in between.
     check(from.length === length && data.length === Math.min(connectImagePiece, length - offset)
       && from.digest.every((byte, i) => byte === first.digest[i]));
@@ -289,7 +305,7 @@ export async function readPicture(viewer: Awaited<ReturnType<typeof openViewer>>
   };
   place(0, first);
   await Promise.all([lane(), lane()]);
-  return { bytes, type, reduced };
+  return { bytes, first };
 }
 
 /**

@@ -42,6 +42,7 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated" | "dele
   ["connect.image/check", "direct and delegated"],
   ["connect.image/put", "direct and delegated"],
   ["connect.image/get", "direct and delegated"],
+  ["connect.image/file", "direct and delegated"],
   ["connect.inbox/list", "direct and delegated"],
   ["connect.inbox/item", "direct and delegated"],
   ["connect.inbox/decide", "direct and delegated"],

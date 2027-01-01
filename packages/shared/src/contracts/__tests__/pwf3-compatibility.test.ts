@@ -16,12 +16,12 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     "domain.read/queue.lookup": "Ttt3MAPN4bVx7eGu9IugxaBrMxr0D1jY9xiOOl9cfDM=",
     "search.threads": "PgS8VmcYme+204KZcjSRxvmd2VNIYaXy/bHJua9f3Kg=",
   };
-  // CONNECT v8, v9, v11, v15 and v25 each add a family, and v13 a read. No published operation may join it.
+  // CONNECT v8, v9, v11, v15 and v25 each add a family, and v13 and v28 a read. No published operation may join it.
   const added = pwf3Operations.filter(({ method }) => method === "connect.link" || method === "connect.image" || method === "connect.inbox"
     || method === "connect.voice" || method === "connect.computers");
   expect(added.map(({ method, variant }) => method + "/" + variant)).toEqual([
     "connect.link/open", "connect.link/pull", "connect.link/push", "connect.link/close",
-    "connect.image/check", "connect.image/put", "connect.image/get", "connect.inbox/list", "connect.inbox/item", "connect.inbox/decide",
+    "connect.image/check", "connect.image/put", "connect.image/get", "connect.image/file", "connect.inbox/list", "connect.inbox/item", "connect.inbox/decide",
     "connect.computers/scan", "connect.computers/threads",
     "connect.voice/status", "connect.voice/start", "connect.voice/pull", "connect.voice/push", "connect.voice/end", "connect.voice/startLaunch", "connect.voice/listenLaunch", "connect.voice/decideLaunch", "connect.voice/startPlayback", "connect.voice/resume", "connect.voice/listen",
   ]);

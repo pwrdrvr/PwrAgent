@@ -2384,6 +2384,16 @@ const pictureCall = [
 ] as const;
 export type PictureCall = Infer<(typeof pictureCall)[0]>;
 export type PicturePiece = Infer<(typeof pictureCall)[1]>;
+// CONNECT v28: a phone opens a file that a reply in this thread links. It
+// sends the link, and the owner looks for it in its own copy of the replies.
+export const maxReplyFileBytes = 32 * 1024 * 1024;
+const fileCall = [
+  refine(row({ tag: lit("file"), thread: threadKey, path: text(4096, 1), offset: u32 }),
+    "one aligned piece", v => v.offset % connectImagePiece === 0),
+  refine(row({ digest, length: integer(1, maxReplyFileBytes), data: bytes(connectImagePiece, 1) }),
+    "one piece of the file", v => v.data.length <= v.length),
+] as const;
+export type FileCall = Infer<(typeof fileCall)[0]>;
 export type ImageCall = Infer<(typeof imageCalls)["check"][0]> | Infer<(typeof imageCalls)["put"][0]>;
 
 // CONNECT v15: one live voice call between a phone and the computer it is
@@ -3436,6 +3446,10 @@ function buildRegistry() {
   // Reading a picture takes what reading its message takes.
   register<unknown>("connect.image", ProfileId.CONNECT, 3n, ...pictureCall, {
     variant: "get", profileVersion: Connect.pictures, phoneRoute: { cases: [{ version: Connect.pictures }] },
+    requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+  });
+  register<unknown>("connect.image", ProfileId.CONNECT, 3n, ...fileCall, {
+    variant: "file", profileVersion: Connect.files, phoneRoute: { cases: [{ version: Connect.files }] },
     requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
   });
   // Desktop legs only. The return call is direct and has no phone route.
