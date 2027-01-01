@@ -90,7 +90,7 @@ import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import {
   ThreadInfoStore,
 } from "./thread-info-store";
-import { isFactoryWorktreeSnapshot, MissingArchiveGitEntryError, MissingArchiveRepositoryError, MissingArchiveWorktreeError, SnapshotLimitExceededError, SnapshotTreeMismatchError, WorktreeArchiveService } from "./worktree-archive-service";
+import { isFactoryWorktreeSnapshot, MissingArchiveGitEntryError, MissingArchiveRepositoryError, MissingArchiveWorktreeError, PrimaryCheckoutArchiveError, SnapshotLimitExceededError, SnapshotTreeMismatchError, WorktreeArchiveService } from "./worktree-archive-service";
 import { WorktreeRecoveryService } from "./worktree-recovery-service";
 import { WorktreeLockedError } from "./worktree-volume-lock";
 import { isInManagedWorktreeRoot } from "./managed-worktree-ownership";
@@ -4171,9 +4171,24 @@ export class ThreadArchiveCoordinator {
 
     if (params.deferredWorktrees) {
       const canonical = canonicalWorktreePaths();
-      const requested = new Set(await Promise.all(params.deferredWorktrees.map((row) => canonical(row.worktreePath))));
-      const selected = await Promise.all(uniqueCandidates.map(async (candidate) => requested.has(await canonical(candidate.worktreePath))));
-      for (let index = uniqueCandidates.length - 1; index >= 0; index -= 1) if (!selected[index]) uniqueCandidates.splice(index, 1);
+      const requestedRows = await Promise.all(params.deferredWorktrees.map(async (row) => ({
+        row,
+        canonicalPath: await canonical(row.worktreePath),
+      })));
+      const requested = new Set(requestedRows.map((entry) => entry.canonicalPath));
+      const candidateCanonicalPaths = await Promise.all(uniqueCandidates.map((candidate) => canonical(candidate.worktreePath)));
+      const matchedCanonicalPaths = new Set<string>();
+      for (let index = uniqueCandidates.length - 1; index >= 0; index -= 1) {
+        const canonicalPath = candidateCanonicalPaths[index]!;
+        if (requested.has(canonicalPath)) matchedCanonicalPaths.add(canonicalPath);
+        else uniqueCandidates.splice(index, 1);
+      }
+      const ownerKey = buildThreadIdentityKey(params.backend, params.thread.id);
+      for (const { row, canonicalPath } of requestedRows) {
+        if (!row.snapshot && !matchedCanonicalPaths.has(canonicalPath)) {
+          await this.archiveWorktreeReferences.forget(ownerKey, row.worktreePath);
+        }
+      }
     }
 
     if (uniqueCandidates.length === 0) {
@@ -4575,6 +4590,27 @@ export class ThreadArchiveCoordinator {
             removedWorktree: false,
             deletedBranch: false,
             skippedReason: `${error.message.replace(/\.$/, "")} and will not be retried.`,
+          };
+        }
+        if (error instanceof PrimaryCheckoutArchiveError && !removedSnapshot) {
+          // A primary checkout never becomes a linked worktree on its own, so
+          // retrying it at each launch fails the same way and reports it again.
+          // Leave it in place and stop retrying it.
+          await this.archiveWorktreeReferences.forget(buildThreadIdentityKey(params.backend, params.thread.id), candidate.worktreePath);
+          backendRegistryLog.warn("archive thread worktree cleanup refused primary checkout", {
+            backend: params.backend,
+            threadId: params.thread.id,
+            repositoryPath: candidate.repositoryPath,
+            worktreePath: candidate.worktreePath,
+            error: error.message,
+          });
+          return {
+            worktreePath: candidate.worktreePath,
+            branch: params.thread.observedGitBranch ?? params.thread.gitBranch,
+            removedWorktree: false,
+            deletedBranch: false,
+            worktreeState: "present",
+            error: error.message,
           };
         }
         const changed = removalAdmission?.scope.changedThreadKeys() ?? [];

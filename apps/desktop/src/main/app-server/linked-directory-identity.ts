@@ -3,7 +3,7 @@ import { NOT_A_GIT_REPOSITORY, probeCurrentGitBranch } from "./git-head-branch";
 import { realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
+import { isToolManagedWorktreePath, isToolManagedWorktreeRootPath } from "@pwragent/shared/worktree-paths";
 import {
   type AppServerThreadSummary,
   type LinkedDirectorySummary,
@@ -267,6 +267,21 @@ export function isLikelyToolManagedWorktreePath(projectKey: string | undefined):
   return isToolManagedWorktreePath(normalized) || /[\\/]\.worktrees[\\/]/.test(normalized);
 }
 
+export function isLikelyToolManagedWorktreeRootPath(projectKey: string | undefined): boolean {
+  const normalized = projectKey?.trim();
+  if (!normalized) {
+    return false;
+  }
+
+  if (isToolManagedWorktreeRootPath(normalized)) {
+    return true;
+  }
+
+  const slashed = normalized.replace(/\\/g, "/").replace(/\/+$/, "");
+  const inRepo = /\/\.worktrees\/[^/]+(?:\/[^/]+)?/.exec(slashed);
+  return Boolean(inRepo && inRepo.index + inRepo[0].length === slashed.length);
+}
+
 export function hasCachedWorktreeDirectory(
   overlay: ThreadOverlayState | undefined,
   projectPath: string,
@@ -437,7 +452,7 @@ export function normalizeLinkedDirectoryKind(
 ): LinkedDirectorySummary {
   if (
     directory.kind === "local" &&
-    (directory.worktreePath?.trim() || isToolManagedWorktreePath(directory.path))
+    (directory.worktreePath?.trim() || isToolManagedWorktreeRootPath(directory.path))
   ) {
     const worktreePath = directory.worktreePath?.trim() || directory.path;
     return {
@@ -793,7 +808,7 @@ export function linkedDirectoryWorktreePath(
     return directory.path;
   }
 
-  if (directory.kind === "local" && isLikelyToolManagedWorktreePath(directory.path)) {
+  if (directory.kind === "local" && isLikelyToolManagedWorktreeRootPath(directory.path)) {
     return directory.path;
   }
 
