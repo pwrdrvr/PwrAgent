@@ -146,17 +146,14 @@ Latest with the authoritative `pwrdrvr/homebrew-tap` cask and
 source URLs, open submissions and exact blockers in the release handoff.
 Investigate ahead/stale channels and reuse pending PRs; do not create duplicate
 registrations. An API failure or incomplete search is not an absent package.
-Public source audits/searches and verified manifest generation use the
-organization-provided public-read-only `DISTRIBUTION_READ_TOKEN`, falling back
-to `github.token` for fork checks. Keep unrelated operations on the default token
-and submission writes on the separate `DISTRIBUTION_TOKEN`. Confirm selected
-repository access through secret metadata only, check expiration with the
-organization owner, and arrange rotation before expiry without copying the value
-or broadening permissions. Require a successful authenticated audit after rotation.
-Retain bounded rate-limit retries; a PAT can still receive HTTP 429 or incomplete
-code-search results. Report these as blockers and retry later or narrow the query.
-Check automation credential readiness. Prereleases still require this comparison
-but do not update either stable package channel.
+Public source audits, Homebrew sync, and Winget planning in CI use the built-in
+`github.token` directly (no expiring PAT required). In `release.yml`, the
+channel comparison warns and records its JSON summary without blocking desktop
+publication; keep submission writes on the separate `DISTRIBUTION_TOKEN` in
+`package-manager-distribution.yml`. Retain bounded rate-limit retries; an
+incomplete audit or code-search result is a distribution blocker, not evidence
+of absence. Prereleases still record this comparison but do not update either
+stable package channel.
 
 1. Determine the next version from the previous tag and user intent:
 

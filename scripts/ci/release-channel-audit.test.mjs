@@ -7,19 +7,31 @@ import { describe, expect, it } from "vitest";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const workflow = readFileSync(join(root, ".github/workflows/release.yml"), "utf8");
+const homebrewWorkflow = readFileSync(join(root, ".github/workflows/homebrew.yml"), "utf8");
+const distributionWorkflow = readFileSync(join(root, ".github/workflows/package-manager-distribution.yml"), "utf8");
 const step = workflow.split("      - name: Compare authoritative Homebrew and Winget channels\n")[1].split("\n      - name:")[0];
 const command = step.split("        run: |\n")[1].split("\n").map((line) => line.slice(10)).join("\n");
 
+describe("release and distribution public-read token policy", () => {
+  it("uses github.token directly without depending on an expiring DISTRIBUTION_READ_TOKEN PAT", () => {
+    expect(step).toContain("GH_TOKEN: ${{ github.token }}");
+    expect(workflow).not.toContain("DISTRIBUTION_READ_TOKEN");
+    expect(homebrewWorkflow).toContain("GH_TOKEN: ${{ github.token }}");
+    expect(homebrewWorkflow).not.toContain("DISTRIBUTION_READ_TOKEN");
+    expect(distributionWorkflow).not.toContain("secrets.DISTRIBUTION_READ_TOKEN");
+  });
+});
+
 describe.skipIf(process.platform === "win32")("release channel preflight diagnostics", () => {
   it.each([
-    [0, { status: "complete", stable: { version: "1.3.2" } }],
-    [1, { status: "blocked", findings: [{ message: "Published package checksum differs" }] }],
-    [23, { status: "incomplete", error: "GitHub CLI: gh executable not found on PATH" }],
-    [1, { status: "incomplete", error: "GitHub API: HTTP 401" }],
-    [0, { status: "blocked", findings: [{ message: "Contradictory audit exit" }] }],
+    [0, { status: "complete", stable: { version: "1.3.2" } }, false],
+    [1, { status: "blocked", findings: [{ message: "Published package checksum differs" }] }, false],
+    [23, { status: "incomplete", error: "GitHub CLI: gh executable not found on PATH" }, false],
+    [1, { status: "incomplete", error: "GitHub API: HTTP 401" }, false],
+    [0, { status: "blocked", findings: [{ message: "Contradictory audit exit" }] }, false],
     [23, { status: "incomplete", error: "GitHub API: HTTP 403" }, true],
     [0, { status: "complete" }, true],
-  ])("logs audit exit %s and preserves failure even if summary writing fails", (exitCode, audit, summaryFails = false) => {
+  ])("logs audit exit %s and warns without blocking desktop publishing", (exitCode, audit, summaryFails = false) => {
     const temp = mkdtempSync(join(tmpdir(), "release-channel-audit-"));
     try {
       const bin = join(temp, "bin");
@@ -28,9 +40,14 @@ describe.skipIf(process.platform === "win32")("release channel preflight diagnos
       const summary = summaryFails ? temp : join(temp, "summary.md");
       const result = spawnSync("bash", ["-e", "-c", command], { cwd: root, encoding: "utf8",
         env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, RUNNER_TEMP: temp, GITHUB_STEP_SUMMARY: summary } });
-      expect(result.status, result.stderr).toBe(exitCode || (summaryFails || audit.status !== "complete" ? 1 : 0));
-      expect(JSON.parse(result.stdout)).toEqual({ auditExitCode: exitCode, audit });
-      if (!summaryFails) expect(readFileSync(summary, "utf8")).toContain(result.stdout.trim());
+      expect(result.status, result.stderr).toBe(0);
+      const lines = result.stdout.trimEnd().split("\n");
+      const warning = lines.at(-1)?.startsWith("::warning::") ? lines.pop() : null;
+      const clean = exitCode === 0 && audit.status === "complete" && !summaryFails;
+      expect(Boolean(warning)).toBe(!clean);
+      const jsonOut = lines.join("\n");
+      expect(JSON.parse(jsonOut)).toEqual({ auditExitCode: exitCode, audit });
+      if (!summaryFails) expect(readFileSync(summary, "utf8")).toContain(jsonOut.trim());
       expect(JSON.parse(readFileSync(join(temp, "package-manager-preflight.json"), "utf8"))).toEqual(audit);
     } finally {
       rmSync(temp, { recursive: true, force: true });

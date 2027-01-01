@@ -225,13 +225,13 @@ Every release, including alpha/beta candidates, records authoritative Homebrew
 and Winget versions, pending submissions and blockers. Stable package entries
 change only after a suffix-free release is promoted.
 
-The channel preflight and public manifest generation use the organization's
-public-read-only `DISTRIBUTION_READ_TOKEN`, with `github.token` fallback for
-fork checks. Confirm repository access from secret metadata, expiration and
-rotation readiness with the organization owner, and successful remote reads.
-Follow the linked runbook for bounded throttling retries and incomplete searches;
-neither condition proves absence. This secret is separate from submission write
-credentials and must never be printed or copied.
+The release and distribution workflows use the built-in `github.token` for
+public channel reads rather than an expiring PAT. In `release.yml`, the
+Homebrew/Winget channel comparison logs its report to the job summary and emits
+a warning on audit failure without blocking desktop app signing or publication;
+strict channel validation remains in `package-manager-distribution.yml` and
+local `pnpm release:channels --audit`. Follow the linked runbook for bounded
+throttling retries and incomplete searches; neither condition proves absence.
 
 ```bash
 # 1. Prepare desktop and Outpost together, then add a matching CHANGELOG.md entry.

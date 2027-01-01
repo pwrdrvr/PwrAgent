@@ -80,11 +80,15 @@ credentials report a named blocker after validation; they do not block Homebrew.
 No automatic fork creation, CLA acceptance or upstream merge is performed.
 Submission recognizes already published/pending versions and avoids duplicates.
 
-`DISTRIBUTION_READ_TOKEN || github.token` supplies public reads only. Never
-print, retrieve or copy secret values. Inspect secret metadata to check selected
-repositories, and have the owner verify expiration/rotation. Authentication,
-throttling and incomplete search results are blockers, not evidence of package
-absence. Existing read-token retry budgets remain unchanged.
+Workflow public reads in `release.yml`, `homebrew.yml`, and
+`package-manager-distribution.yml` use the built-in `github.token` directly so
+desktop releases and channel reconciliation do not depend on an expiring PAT.
+In `release.yml`, the Homebrew/Winget channel comparison is advisory (logging
+diagnostics and a warning without blocking desktop publication); strict checks
+remain in `package-manager-distribution.yml` and local CLI runs. Authentication,
+throttling and incomplete search results are blockers for package-manager
+submission, not evidence of package absence. Existing read-token retry budgets
+remain unchanged.
 
 ## Read-only source audit
 

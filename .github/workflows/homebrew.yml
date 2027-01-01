@@ -47,6 +47,6 @@ jobs:
           package-manager-cache: false
       - name: Dispatch or await tap publication without release downloads
         env:
-          GH_TOKEN: ${{ secrets.DISTRIBUTION_READ_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           HOMEBREW_TAP_DISPATCH_TOKEN: ${{ secrets.HOMEBREW_TAP_DISPATCH_TOKEN }}
         run: node scripts/sync-homebrew.mjs
