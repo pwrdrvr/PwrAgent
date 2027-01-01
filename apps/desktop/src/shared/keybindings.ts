@@ -1082,8 +1082,16 @@ export function keybindingTomlPath(actionId: KeybindingActionId): [string, strin
   return [actionId.slice(0, dot), actionId.slice(dot + 1)];
 }
 
+/** `[composer] steer_by_default`: what Enter does, beside the chords it joins. */
+export const STEER_BY_DEFAULT_TOML_PATH: readonly [string, string] = ["composer", "steer_by_default"];
+
 export type KeybindingsSnapshot = {
   overrides: KeybindingOverrides;
+  /**
+   * While a turn runs, Enter steers it and the accelerator + Enter queues.
+   * Absent when off, which is the default: Enter queues.
+   */
+  steerByDefault?: true;
   /** Where the file lives, for Settings to show. */
   filePath: string;
   /** Set when the file exists but could not be read; defaults then apply. */
@@ -1098,4 +1106,6 @@ export type KeybindingWriteRequest =
    */
   | { kind: "set_many"; changes: readonly { actionId: KeybindingActionId; chords: readonly string[] }[] }
   | { kind: "reset"; actionId: KeybindingActionId }
+  | { kind: "set_steer_by_default"; enabled: boolean }
+  /** Every shortcut, as Settings lists them. Keeps `steerByDefault`. */
   | { kind: "reset_all" };

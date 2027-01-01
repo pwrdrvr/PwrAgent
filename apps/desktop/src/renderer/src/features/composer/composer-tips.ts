@@ -1,4 +1,4 @@
-import { steerByDefault } from "../../lib/steer-by-default";
+import { steerByDefault } from "../../lib/keybindings-store";
 import { formatActionChord, formatPrimaryAccel } from "../../lib/keyboard-accel";
 
 /**

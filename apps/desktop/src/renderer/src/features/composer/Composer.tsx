@@ -1,4 +1,4 @@
-import { useSteerByDefault } from "../../lib/steer-by-default";
+import { useSteerByDefault } from "../../lib/keybindings-store";
 import { isPlatformPrimaryAccel } from "../../lib/keyboard-accel";
 import { parseArtifactSlashCommand } from "@pwragent/shared/artifact-review";
 import { useAccessReset } from "./CyberAccess";

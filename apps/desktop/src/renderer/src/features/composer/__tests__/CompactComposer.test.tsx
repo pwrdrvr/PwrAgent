@@ -17,6 +17,7 @@ import {
   modelSettingsPill,
   openModelSettings,
 } from "../../../test/model-settings";
+import { setSteerByDefaultForTests } from "../../../test/steer-by-default";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ProviderAccessModeOption } from "@pwragent/shared/provider-access-mode";
 import {
@@ -611,13 +612,13 @@ describe("CompactComposer", () => {
 
     it.each([false, true])("steer by default respects Ctrl on Windows (ctrlKey=%s)", async (ctrlKey) => {
       (window as PwrWindow).pwragent = { platform: "win32" };
-      localStorage.setItem("pwragent.composer.steerByDefault", "1");
+      setSteerByDefaultForTests(true);
       try {
         const { onSend, onSteer } = await pressEnter({ ctrlKey });
         expect(onSend).toHaveBeenCalledTimes(ctrlKey ? 1 : 0);
         expect(onSteer).toHaveBeenCalledTimes(ctrlKey ? 0 : 1);
       } finally {
-        localStorage.removeItem("pwragent.composer.steerByDefault");
+        setSteerByDefaultForTests(false);
       }
     });
 
@@ -626,7 +627,7 @@ describe("CompactComposer", () => {
       ["knows a steer would fail", { busy: true, steerBlockedReason: "Kimi can't take messages mid-turn" }],
     ])("steer by default queues on either key when the host %s", async (_state, props) => {
       (window as PwrWindow).pwragent = { platform: "darwin" };
-      localStorage.setItem("pwragent.composer.steerByDefault", "1");
+      setSteerByDefaultForTests(true);
       try {
         for (const metaKey of [false, true]) {
           const { onSend, onSteer } = await pressEnter({ metaKey }, props);
@@ -636,13 +637,13 @@ describe("CompactComposer", () => {
           cleanup();
         }
       } finally {
-        localStorage.removeItem("pwragent.composer.steerByDefault");
+        setSteerByDefaultForTests(false);
       }
     });
 
     it("steer by default steers a highlighted slash command, as its button says", async () => {
       (window as PwrWindow).pwragent = { platform: "darwin" };
-      localStorage.setItem("pwragent.composer.steerByDefault", "1");
+      setSteerByDefaultForTests(true);
       try {
         const { onSend, onSteer } = await pressEnter({}, {
           busy: true,
@@ -653,7 +654,7 @@ describe("CompactComposer", () => {
         expect(onSteer).toHaveBeenCalledWith("/simplify");
         expect(onSend).not.toHaveBeenCalled();
       } finally {
-        localStorage.removeItem("pwragent.composer.steerByDefault");
+        setSteerByDefaultForTests(false);
       }
     });
 
@@ -662,10 +663,9 @@ describe("CompactComposer", () => {
       const onSteer = vi.fn();
       const { onSend } = renderComposer({ busy: true, onSteer });
       typeDraft();
-      const key = "pwragent.composer.steerByDefault";
-      localStorage.setItem(key, "1");
+      // Main pushes the file's new contents to every window.
+      setSteerByDefaultForTests(true);
       try {
-        fireEvent(window, new StorageEvent("storage", { key }));
         const button = screen.getByRole("button", { name: "Steer" });
         fireEvent.mouseEnter(button);
         expect((await screen.findByRole("tooltip")).textContent).toBe(
@@ -675,7 +675,7 @@ describe("CompactComposer", () => {
         expect(onSteer).toHaveBeenCalledWith("after this, deploy");
         expect(onSend).not.toHaveBeenCalled();
       } finally {
-        localStorage.removeItem(key);
+        setSteerByDefaultForTests(false);
       }
     });
 

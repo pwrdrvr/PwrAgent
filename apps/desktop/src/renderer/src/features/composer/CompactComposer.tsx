@@ -42,7 +42,7 @@ import {
   type ComposerMentionSources,
 } from "./useComposerMentions";
 import { isPlatformPrimaryAccel } from "../../lib/keyboard-accel";
-import { useSteerByDefault } from "../../lib/steer-by-default";
+import { useSteerByDefault } from "../../lib/keybindings-store";
 import {
   describeSendDelivery,
   resolveEnterDelivery,

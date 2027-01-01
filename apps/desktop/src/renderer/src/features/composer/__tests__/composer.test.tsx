@@ -24,6 +24,7 @@ import { LaunchpadFirstTurnError } from "../../../lib/launchpad-creation-client"
 import { handoffLaunchpadComposer } from "../launchpad-composer-handoff";
 import { hydrateComposerDraft } from "../composer-draft-hydration";
 import * as rateLimitSchedule from "../rate-limit-schedule";
+import { setSteerByDefaultForTests } from "../../../test/steer-by-default";
 import { buildDirectoryReferenceMarkdown } from "../../../lib/directory-references";
 import "@testing-library/jest-dom/vitest";
 import axe from "axe-core";
@@ -16436,7 +16437,7 @@ describe("Composer", () => {
     }
 
     it.each(["Enter", "button", "accelerator"])("steer by default routes %s to the displayed action", async (input) => {
-      localStorage.setItem("pwragent.composer.steerByDefault", "1");
+      setSteerByDefaultForTests(true);
       try {
         const { startTurn, steerTurn, textarea } = renderSteerable("darwin");
         const button = screen.getByRole("button", { name: "Steer" });
@@ -16446,7 +16447,7 @@ describe("Composer", () => {
         await waitFor(() => expect(queue ? startTurn : steerTurn).toHaveBeenCalledTimes(1));
         expect(queue ? steerTurn : startTurn).not.toHaveBeenCalled();
       } finally {
-        localStorage.removeItem("pwragent.composer.steerByDefault");
+        setSteerByDefaultForTests(false);
       }
     });
 
@@ -16455,7 +16456,7 @@ describe("Composer", () => {
     it.each(["a model that cannot steer", "a steer still going in", "a /review draft"])(
       "steer by default keeps Command+Enter a queue with %s",
       async (state) => {
-        localStorage.setItem("pwragent.composer.steerByDefault", "1");
+        setSteerByDefaultForTests(true);
         try {
           const { createReview, startTurn, steerTurn, textarea } = renderSteerable("darwin", {
             supportsSteering: state !== "a model that cannot steer",
@@ -16481,13 +16482,13 @@ describe("Composer", () => {
           expect(steerTurn).not.toHaveBeenCalled();
           expect(screen.queryByText(/Steering is not available/)).toBeNull();
         } finally {
-          localStorage.removeItem("pwragent.composer.steerByDefault");
+          setSteerByDefaultForTests(false);
         }
       },
     );
 
     it("steer by default names why Enter queues", async () => {
-      localStorage.setItem("pwragent.composer.steerByDefault", "1");
+      setSteerByDefaultForTests(true);
       try {
         renderSteerable("darwin", { supportsSteering: false });
         fireEvent.mouseEnter(screen.getByRole("button", { name: "Queue" }));
@@ -16495,7 +16496,7 @@ describe("Composer", () => {
           "Queue after this turn · GPT-5.5 can't take messages mid-turn",
         );
       } finally {
-        localStorage.removeItem("pwragent.composer.steerByDefault");
+        setSteerByDefaultForTests(false);
       }
     });
 

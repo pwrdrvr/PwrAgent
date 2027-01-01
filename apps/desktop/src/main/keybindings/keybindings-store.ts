@@ -16,6 +16,12 @@
  *   [navigation]
  *   search_threads = []
  *
+ * The file also holds the one choice about a fixed key, whether Enter steers
+ * a running turn. It is absent while off:
+ *
+ *   [composer]
+ *   steer_by_default = true
+ *
  * Writes go through the diff-style TOML editor, so an operator's comments and
  * anything this build does not know survive a save from Settings.
  */
@@ -24,6 +30,7 @@ import path from "node:path";
 import {
   KEYBINDINGS_FILE_NAME,
   KEYBINDING_ACTIONS,
+  STEER_BY_DEFAULT_TOML_PATH,
   keybindingTomlPath,
   normalizeAccelerator,
   type KeybindingActionId,
@@ -68,14 +75,27 @@ export function readKeybindingsFile(filePath: string): KeybindingsSnapshot {
     return { overrides: {}, filePath, error: errorMessage(error) };
   }
   try {
-    return { overrides: overridesFromSource(source, filePath), filePath };
+    const tables = parseTomlTables(source, filePath);
+    return {
+      overrides: overridesFromTables(tables),
+      ...(steerByDefaultFromTables(tables) ? { steerByDefault: true as const } : {}),
+      filePath,
+    };
   } catch (error) {
     return { overrides: {}, filePath, error: errorMessage(error) };
   }
 }
 
-function overridesFromSource(source: string, filePath: string): KeybindingOverrides {
-  const tables = parseTomlTables(source, filePath);
+function steerByDefaultFromTables(tables: ReturnType<typeof parseTomlTables>): boolean {
+  const [table, key] = STEER_BY_DEFAULT_TOML_PATH;
+  const value = tables[table]?.[key];
+  if (value !== undefined && typeof value !== "boolean") {
+    mainLog.warn("keybindings: ignoring steer_by_default, which is not true or false");
+  }
+  return value === true;
+}
+
+function overridesFromTables(tables: ReturnType<typeof parseTomlTables>): KeybindingOverrides {
   const overrides: Record<string, readonly string[]> = {};
   for (const action of KEYBINDING_ACTIONS) {
     const [table, key] = keybindingTomlPath(action.id);
@@ -111,6 +131,12 @@ function editsFor(request: KeybindingWriteRequest): TomlEdit[] {
       path: keybindingTomlPath(action.id),
     }));
   }
+  if (request.kind === "set_steer_by_default") {
+    const tomlPath = [...STEER_BY_DEFAULT_TOML_PATH];
+    return [request.enabled
+      ? { op: "set", path: tomlPath, value: true }
+      : { op: "delete", path: tomlPath }];
+  }
   if (request.kind === "set_many") {
     return request.changes.map((change) => setEdit(change.actionId, change.chords));
   }
@@ -133,7 +159,7 @@ function setEdit(actionId: KeybindingActionId, requested: readonly string[]): To
 }
 
 function requestActionIds(request: KeybindingWriteRequest): readonly string[] {
-  if (request.kind === "reset_all") return [];
+  if (request.kind === "reset_all" || request.kind === "set_steer_by_default") return [];
   if (request.kind === "set_many") return request.changes.map((change) => change.actionId);
   return [request.actionId];
 }
@@ -159,7 +185,10 @@ export function writeKeybindingsFile(
   if (source !== undefined) {
     parseTomlTables(source, filePath);
   }
-  if (source === undefined && request.kind !== "set" && request.kind !== "set_many") {
+  const removesOnly = request.kind === "reset"
+    || request.kind === "reset_all"
+    || (request.kind === "set_steer_by_default" && !request.enabled);
+  if (source === undefined && removesOnly) {
     return readKeybindingsFile(filePath);
   }
   const next = applyTomlEdits(source ?? FILE_HEADER, editsFor(request));

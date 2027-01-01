@@ -22,8 +22,7 @@ import {
 import { SearchIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { formatPrimaryAccel } from "../../lib/keyboard-accel";
-import { setSteerByDefault, useSteerByDefault } from "../../lib/steer-by-default";
-import { useKeybindings, writeKeybindings } from "../../lib/keybindings-store";
+import { useKeybindings, useSteerByDefault, writeKeybindings } from "../../lib/keybindings-store";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { SettingsCopyValue } from "./SettingsCopyValue";
@@ -68,7 +67,8 @@ type Recording = {
  * every profile reads, so the page says so instead of naming a profile.
  */
 export function KeyboardSettings(props: { desktopApi?: DesktopApi }) {
-  const steerFirst = useSteerByDefault();
+  const steerByDefault = useSteerByDefault();
+  const [steerError, setSteerError] = useState<string>();
   const { bindings, platform, snapshot } = useKeybindings();
   const mac = platform === "darwin";
   const [filter, setFilter] = useState("");
@@ -305,8 +305,18 @@ export function KeyboardSettings(props: { desktopApi?: DesktopApi }) {
       <SettingsSection title="Composer" sectionId="keyboard-composer">
         <ToggleField
           label="Steer by default"
-          checked={steerFirst}
-          onChange={setSteerByDefault}
+          checked={steerByDefault}
+          onChange={async (enabled) => {
+            setSteerError(undefined);
+            try {
+              await writeKeybindings({ kind: "set_steer_by_default", enabled });
+            } catch (error) {
+              setSteerError(error instanceof Error ? error.message : String(error));
+            }
+          }}
+          actions={steerError
+            ? <p className="settings-row__error" role="alert">{steerError}</p>
+            : undefined}
           sub={`While a turn runs, Enter steers your message into it and ${formatPrimaryAccel("Enter")} queues it for the next turn. When this is off, the two keys swap.`}
           searchKeywords={["enter key", "queue", "send", "follow-up"]}
         />

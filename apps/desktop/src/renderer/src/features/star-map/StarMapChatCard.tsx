@@ -1721,7 +1721,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     ?? modelOptions[0];
   // `canSteer` is optimistic so the chord always answers. Under "Steer by
   // default" Enter itself steers, and it must not fail on every send here.
-  const steerBlockedReason = backendSummary?.capabilities.steerTurn === false
+  const steerBlockedReason = backendSummary?.capabilities?.steerTurn === false
     ? `${formatBackendLabel(thread.source, backendSummaries.backends)} can't take messages mid-turn`
     : selectedModelOption?.supportsSteering === false
       ? `${selectedModelOption.label ?? selectedModelOption.id} can't take messages mid-turn`
