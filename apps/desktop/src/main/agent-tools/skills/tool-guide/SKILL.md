@@ -53,7 +53,7 @@ Look up the exact instance, project, provider and model before creating a thread
 If a launch is unconfirmed, check the destination for the thread before proposing another start.
 Pass environment to either tool to pick the child's environment by id or name, or none.
 Those tools create threads immediately. For an operator-dispatched follow-up, use add_todo with action.type=start_thread.
-For a specific machine, pass instanceId and project together. Use the exact project key returned by list_instance_projects on that machine. For a fresh folder use its Scratch workspace key and action.workMode=local. For an editable machine choice omit instanceId.
+For another machine, pass instanceId and project together. Omit instanceId for work on this machine. Use the exact project key returned by list_instance_projects on that machine. For a fresh folder use its Scratch workspace key and action.workMode=local. Also omit it to let the operator pick the machine.
 If the task needs more access than this thread has, propose action.executionMode=full-access on the card. Only the operator can launch it.
 Set action.workMode=worktree for Git work unless the instructions require a shared checkout. Use local to share the source checkout.
 Give the child its task in the assigned checkout. Do not ask the child to create a worktree.

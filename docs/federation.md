@@ -452,6 +452,14 @@ the prompt. Model and effort edits use the destination’s provider catalog. To 
 a new card key. Director’s private worker still uses its own project-owned
 approval flow.
 
+A fixed destination changes only where the thread starts. The card still
+inherits the requesting thread’s provider, model, effort and access unless it
+names its own, as a card without `instanceId` does. The project’s own default
+provider never replaces them. A provider the destination lacks falls back to
+one it offers, and inherited access it lacks is lowered to Default Access.
+Only Director’s project-owned proposals have no thread to inherit from, and
+start at the access they name.
+
 Omit `instanceId` for a card whose operator chooses the machine. The
 destination matches the selected project by repository identity, with a
 path or name fallback when identity is missing. To run a helper without a

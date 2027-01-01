@@ -63,7 +63,7 @@ it.each(["accept", "revoke", "missing"])("runs the pinned card through the card 
     mountCreatedThreadOnTurnViewers: async () => [],
   };
   const runners = createThreadTodoRunners({
-    registry: { buildThreadTodoMessageOrigin: async ({ todo }: { todo: unknown }) => ({
+    registry: { readThreadHandoffSettings: async () => ({ executionMode: "full-access" }), buildThreadTodoMessageOrigin: async ({ todo }: { todo: unknown }) => ({
       kind: "agent", operatorApproved: true, threadTodo: todo, sourceThread: { backend: "codex", threadId: "same" },
     }) } as never,
     federation: async () => ({ ok: true, data: { ...destination, complete: true, projects: change === "missing" ? [] : [directory] } }) as never,

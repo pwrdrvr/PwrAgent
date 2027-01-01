@@ -1,7 +1,7 @@
 import { correctionOffer, dreamingOffer } from "./dreaming-offer";
 import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { DIRECTOR_TODO_OWNER_PREFIX, type DirectorTodoDestination } from "@pwragent/shared/contracts/thread-todos";
+import { DIRECTOR_TODO_OWNER_PREFIX, isDirectorTodoOwner, type DirectorTodoDestination } from "@pwragent/shared/contracts/thread-todos";
 import { pinnedRepositoryChanged, threadTodoProjectIdentity, type ThreadTodoProjectCandidate } from "./thread-todo-projects";
 import { randomUUID } from "node:crypto";
 import type {
@@ -166,6 +166,11 @@ export type ThreadTodoActionRunners = {
     todo: ThreadTodoDispatchCard;
     /** Checked against the peer's catalog; absent uses the peer's defaults. */
     modelSettings?: ThreadTodoModelSettings;
+    /**
+     * A pinned card's remembered dispatch, which it shows when it names no
+     * provider. Used without `modelSettings`, as far as the peer offers it.
+     */
+    rememberedSettings?: ThreadTodoModelSettings;
     /** Raised on the peer when it answers `threadTodos.raisePlan`. */
     plan?: ThreadTodoPlan;
   } & ThreadTodoStartChoices) => Promise<ThreadTodoInstanceStartedThread>;
@@ -378,7 +383,7 @@ export class ThreadTodoService {
   async withDispatchDefaults(todos: ThreadTodo[]): Promise<ThreadTodo[]> {
     const defaults = new Map<string, Promise<NonNullable<ThreadTodo["dispatchDefaults"]>>>();
     return Promise.all(todos.map(async (todo) => {
-      if (todo.action?.type === "start_thread" && todo.action.directorDestination) {
+      if (todo.action?.type === "start_thread" && isDirectorTodoOwner(todo.threadId)) {
         return { ...todo, dispatchDefaults: { thread: { backend: todo.backend }, threadExecutionMode: "default" as const } };
       }
       if (!threadTodoStartActionForRun(todo.action, { startNewThread: true }) || !this.readDispatchSettings) return todo;
@@ -1938,6 +1943,9 @@ export class ThreadTodoService {
         ...(options.speed ? { speed: options.speed } : {}),
       };
       const plan = startPlan(todo, action);
+      const rememberedSettings = action.backend
+        ? undefined
+        : this.store.getThreadModelSettings(todo.backend, todo.threadId);
       const started: Awaited<ReturnType<ThreadTodoActionRunners["startThread"]>> & Pick<ThreadTodoInstanceStartedThread, "notice"> = startOnInstance && dispatchInstanceId
         ? await startOnInstance({
             ...(options.phoneStart && { phoneStart: options.phoneStart }),
@@ -1951,6 +1959,7 @@ export class ThreadTodoService {
             // The thread's remembered dispatch was checked against this
             // machine's catalog, so only an explicit pick goes to a peer.
             ...(options.modelSettings ? { modelSettings: options.modelSettings } : {}),
+            ...(directorDestination && rememberedSettings ? { rememberedSettings } : {}),
             ...(plan ? { plan } : {}),
             ...choices,
           })
@@ -1965,12 +1974,11 @@ export class ThreadTodoService {
             placement: placement?.placement ?? "sub_thread",
             action,
             todo: dispatchCard,
-            modelSettings: options.modelSettings
-              ?? (action.backend ? undefined : this.store.getThreadModelSettings(todo.backend, todo.threadId)),
+            modelSettings: options.modelSettings ?? rememberedSettings,
             ...(plan ? { plan } : {}),
             ...choices,
           });
-      if (started.dispatchSettings && !directorDestination) {
+      if (started.dispatchSettings && !isDirectorTodoOwner(todo.threadId)) {
         this.store.rememberDispatch(todo.backend, todo.threadId,
           started.dispatchSettings.settings, started.dispatchSettings.source);
       }

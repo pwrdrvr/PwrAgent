@@ -110,7 +110,7 @@ it("configures the reported Opus handoff for Auto in the source worktree within 
       backend: "claude", model: "opus", reasoningEffort: "high", executionMode: "auto", cwd: "/repo/source-worktree", workMode: "local",
     }));
     expectSqliteWriteBudget({ scenario: "thread-todo-cross-provider", writes,
-      note: "One add, one provider update and one operator start: existing card and dispatch-preference writes only, no idle writes. ~0.05 MB/lifecycle, ~5 MB/day at 100 handoffs/day." });
+      note: "One add, one provider update and one operator start: existing card writes only, no idle writes. An unchanged proposal stores no dispatch preference. ~0.04 MB/lifecycle, ~4 MB/day at 100 handoffs/day." });
   } finally { f.db.close(); }
   const reopened = StateDb.open(temp.dbPath);
   try {
