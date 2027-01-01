@@ -1,6 +1,15 @@
 import type { AgentReviewRefusal } from "@pwragent/owner-core/agent-review-admission";
 import { BUILTIN_PR_LATE_WORKFLOW_ID, type FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 
+// Verify appends a private evidence reference before saving the failure.
+// Share only the fixed messages with the checks that produce them.
+export const factoryVerificationFailures = {
+  branchConfiguration: "This branch changes verification configuration.",
+  staleConfiguration: "The checkout lacks the trusted base's verification configuration.",
+  workingConfiguration: "Restore the trusted manifest and move ignored verification configuration outside the checkout.",
+  signature: "Every local commit ahead of the base must have a trusted, valid signature.",
+} as const;
+
 // Only these owner decisions are definitive refusals. Never infer whether a
 // provider started from the text of a thrown error or a missing turn receipt.
 const reviewRefusals = {
@@ -13,6 +22,10 @@ const reviewRefusals = {
 } satisfies Record<AgentReviewRefusal, string>;
 
 export class FactoryReviewRefused extends Error {
+  static isCode(value: unknown): value is AgentReviewRefusal {
+    return typeof value === "string" && Object.hasOwn(reviewRefusals, value);
+  }
+
   constructor(readonly refusal: AgentReviewRefusal) {
     super(reviewRefusals[refusal]);
   }
@@ -23,7 +36,26 @@ export class FactoryReviewRefused extends Error {
 function recovery(kind: "review" | "verify", reason: string, label: string, head: string) {
   const retry = `In Factory, choose “Retry ${label} at ${head.slice(0, 10)}”.`;
   if (kind === "verify") {
-    if (reason.startsWith("This branch changes verification configuration.")
+    const { branchConfiguration, staleConfiguration, workingConfiguration, signature } = factoryVerificationFailures;
+    if (reason.startsWith(staleConfiguration)) {
+      return {
+        explanation: staleConfiguration,
+        operatorAction: "Refresh the branch with a signed rebase, then let Factory reassess the new range.",
+      };
+    }
+    if (reason.startsWith(signature)) {
+      return {
+        explanation: signature,
+        operatorAction: "Sign the local commits with a trusted key, then let Factory reassess the new range.",
+      };
+    }
+    if (reason.startsWith(workingConfiguration)) {
+      return {
+        explanation: "The checkout has untrusted verification configuration.",
+        operatorAction: `${workingConfiguration} ${retry}`,
+      };
+    }
+    if (reason.startsWith(branchConfiguration)
       || reason.startsWith("Verification configuration differs from the trusted base.")) {
       return {
         explanation: "Verification configuration differs from the trusted base.",

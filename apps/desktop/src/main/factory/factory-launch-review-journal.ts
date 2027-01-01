@@ -88,8 +88,10 @@ export function launchJournal(evidenceDir: string) {
       if (claim === undefined) return undefined;
       const receipt = read<LaunchAttempt & { models?: FactoryLaunchInput["automation"]["models"] }>(id + ".start");
       if (!receipt && round === 0 && input.step.kind === "review" && claim === binding(input)) {
-        const denied = read<{ headOid: string; refusal: FactoryReviewRefused["refusal"] }>(id + ".refused");
-        if (denied?.headOid === input.headOid) throw new FactoryReviewRefused(denied.refusal);
+        const denied = read<{ headOid: string; refusal: unknown }>(id + ".refused");
+        if (denied?.headOid === input.headOid && FactoryReviewRefused.isCode(denied.refusal)) {
+          throw new FactoryReviewRefused(denied.refusal);
+        }
       }
       const models = input.reconcileOnly ? receipt?.models : input.automation.models;
       if (claim !== binding(input, input.step.id, models) || receipt?.id !== id || receipt.claimId !== input.claimId

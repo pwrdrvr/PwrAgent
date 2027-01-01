@@ -10,7 +10,7 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { equivalentLaunchChange, launchFork, uxPath } from "../factory/factory-launch-change";
 import { factoryLaunchUx } from "../factory/factory-launch-ux";
 import { runIsolatedGitSync } from "./helpers/isolated-git";
-import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -23,6 +23,7 @@ import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import { createSimulatedClock } from "./helpers/dst-kit";
 import { createFactoryAutomaticScheduler, FactoryLaunchHeld, type FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { createFactoryLaunchReview } from "../factory/factory-launch-review";
+import { FactoryReviewRefused } from "../factory/factory-launch-failure";
 import type { LaunchReviewPorts } from "../factory/factory-launch-review-ports";
 
 const directories: string[] = [];
@@ -338,6 +339,57 @@ it.each(["prompt", "review"] as const)("reconciles stale %s claims read-only and
   expect(ports.inspect).not.toHaveBeenCalled();
   expect(ports.readReview).not.toHaveBeenCalled();
   expect(ports.reserveSpend).toHaveBeenCalledOnce();
+});
+
+it.each(["refused", "unconfirmed", "malformed"])("reconciles a %s review after a restart and base move", async outcome => {
+  const { ports, owner } = fixture();
+  const board = automaticFixture();
+  board.setup.automation.models.review = "gpt-6";
+  const refusal = new FactoryReviewRefused("after_repair");
+  vi.mocked(ports.startReview).mockRejectedValue(outcome === "unconfirmed"
+    ? new Error("Lost reply") : new FactoryDispatchRefused(refusal));
+  const complete = board.ports.owner.advance;
+  const notice = vi.fn();
+  board.ports.notifyFailure = notice;
+  const first = createFactoryAutomaticScheduler(board.ports);
+  board.ports.owner.advance = async input => {
+    if (input.step.kind !== "review") return complete(input);
+    const result = await owner().advance(input);
+    first.dispose(); // Stop after the owner writes its receipt but before settlement.
+    return result;
+  };
+  first.request();
+  await first.drain();
+  expect(board.item().run?.running?.stepId).toBe("review");
+  if (outcome === "malformed") {
+    const directory = join(ports.evidenceDir, "reviews");
+    const file = readdirSync(directory).map(name => join(directory, name))
+      .find(path => JSON.parse(readFileSync(path, "utf8")).refusal === "after_repair")!;
+    writeFileSync(file, JSON.stringify({ headOid: board.checkout.headOid, refusal: "unknown" }));
+  }
+  board.git.baseTipCommit = fixed;
+  const next = vi.fn();
+  board.ports.owner.advance = async input => {
+    if (input.reconcileOnly) return owner().advance(input);
+    next(input.step.id, input.baseOid);
+    return { status: "running", turnId: "new" };
+  };
+  const restart = createFactoryAutomaticScheduler(board.ports);
+  restart.request();
+  await restart.drain();
+  restart.dispose();
+  expect(board.errors).toEqual([]);
+  expect(ports.startReview).toHaveBeenCalledOnce();
+  expect(ports.reserveSpend).toHaveBeenCalledOnce();
+  expect(ports.startTurn).not.toHaveBeenCalled();
+  expect(notice).not.toHaveBeenCalled();
+  if (outcome === "refused") {
+    expect(board.item().run?.failed).toBeUndefined();
+    expect(next.mock.calls).toEqual([["investigate", fixed]]);
+  } else {
+    expect(board.item().run?.failed?.reason).toContain("can't confirm");
+    expect(next).not.toHaveBeenCalled();
+  }
 });
 
 it("holds a superseded review while a later repair is uncertain even after the child terminal", async () => {

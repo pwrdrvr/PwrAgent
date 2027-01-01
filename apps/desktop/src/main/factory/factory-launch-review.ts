@@ -327,7 +327,10 @@ async function reconcileOnly(ports: LaunchReviewPorts, journal: Journal, input: 
       if (!repair) break;
       last = repair;
     }
-  } catch {
+  } catch (error) {
+    // A bound refusal proves the old review never started, even if the owner
+    // stopped before the scheduler could settle it.
+    if (error instanceof FactoryReviewRefused) return blocked(error.message);
     // The dispatch was claimed, but its turn was never recorded.
     return unconfirmed;
   }

@@ -7,6 +7,9 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { collectFactoryLocalItems, type FactoryLocalItemsPorts } from "../factory/factory-local-threads";
 import { factoryLaunchChecks } from "../factory/factory-launch-checks";
+import { factoryLaunchFailure } from "../factory/factory-launch-failure";
+import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import { localDeliveryGit } from "../factory/factory-local-delivery";
 import { verificationInventory } from "../factory/factory-launch-inputs";
 import { createFactoryLaunchVerify, runFactoryChecks } from "../factory/factory-launch-verify";
@@ -170,8 +173,59 @@ async function refreshFixture(file: string, reverted: boolean) {
     }
     return git(...args);
   }, reserve);
-  return { cwd, refresh, writes, git };
+  return { cwd, refresh, writes, git, target };
 }
+
+it.each(["upstream configuration", "ignored configuration", "unsigned commit"])(
+  "offers a same-head Verify retry only for a repairable checkout (%s)", async cause => {
+    const { cwd, target, git } = cause === "upstream configuration"
+      ? await refreshFixture(".npmrc", false) : await signedFixture();
+    if (cause === "ignored configuration") {
+      await writeFile(path.join(cwd, ".git", "info", "exclude"), ".npmrc\n");
+      await writeFile(path.join(cwd, ".npmrc"), "local");
+    } else if (cause === "unsigned commit") {
+      await git("commit", "--allow-empty", "--no-gpg-sign", "-m", "Unsigned");
+      target.headOid = await git("rev-parse", "HEAD");
+    }
+    const board = automaticFixture();
+    board.checkout.worktreePath = cwd;
+    board.checkout.branch = target.branch;
+    board.checkout.headOid = target.headOid;
+    board.git.baseTipCommit = target.baseOid;
+    const run = vi.fn();
+    const verify = createFactoryLaunchVerify({ evidenceDir: path.dirname(cwd), checks: { ...factoryLaunchChecks, run } });
+    const complete = board.ports.owner.advance;
+    board.ports.owner.advance = input => input.step.kind === "verify" ? verify.advance(input) : complete(input);
+    const notice = vi.fn();
+    board.ports.notifyFailure = notice;
+    const scheduler = createFactoryAutomaticScheduler(board.ports);
+    scheduler.request();
+    await scheduler.drain();
+    scheduler.dispose();
+    expect(board.errors).toEqual([]);
+    expect(run).not.toHaveBeenCalled();
+    expect(notice).toHaveBeenCalledOnce();
+    const failure = factoryLaunchFailure(board.item())!;
+    const detail = notice.mock.calls[0]![0].detail;
+    expect(failure.reason).toContain("See verification");
+    expect(detail).not.toContain("See verification");
+    expect(detail).toContain(failure.operatorAction);
+    if (cause === "ignored configuration") {
+      expect(failure.operatorAction).toContain("Restore the trusted manifest and move ignored verification configuration outside the checkout.");
+      expect(failure.operatorAction).toContain(`Retry Verify at ${target.headOid.slice(0, 10)}`);
+    } else {
+      expect(detail).not.toContain("Retry Verify");
+      expect(failure.operatorAction).toContain("reassess the new range");
+      if (cause === "upstream configuration") {
+        expect(detail).toContain("lacks the trusted base's verification configuration");
+        expect(failure.operatorAction).toContain("signed rebase");
+      } else {
+        expect(failure.operatorAction).toContain("Sign");
+        expect(detail).toContain("trusted, valid signature");
+      }
+    }
+  },
+);
 
 it("preserves an ignored file added upstream even when created during reservation", async () => {
   const { cwd, refresh, writes } = await refreshFixture(".npmrc", false);

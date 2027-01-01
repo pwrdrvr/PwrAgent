@@ -2,6 +2,7 @@ import { realpath } from "node:fs/promises";
 import path from "node:path";
 import type { ThreadGitRunner } from "../app-server/thread-git-actions";
 import { launchDelta, launchFork } from "./factory-launch-change";
+import { factoryVerificationFailures } from "./factory-launch-failure";
 import { localDeliveryGit } from "./factory-local-delivery";
 
 /** These messages are metadata suitable for the workflow log. */
@@ -38,7 +39,7 @@ export function isVerificationInput(file: string): boolean {
 export function assertLaunchPaths(changed: string[]) {
   if (!changed.length) throw new FactoryCheckError("No changed paths to verify.");
   if (changed.some(isVerificationInput)) {
-    throw new FactoryCheckError("This branch changes verification configuration. Review those changes with the owner before running scripts.");
+    throw new FactoryCheckError(factoryVerificationFailures.branchConfiguration + " Review those changes with the owner before running scripts.");
   }
 }
 
