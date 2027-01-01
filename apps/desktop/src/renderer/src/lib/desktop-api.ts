@@ -632,6 +632,7 @@ import type {
   RefreshThreadGitWorkingStateResponse,
   SetPullRequestPollingFocusRequest,
   SetTranscriptPullRequestsRequest,
+  PullRequestPollingHealthSnapshot,
   TranscriptPullRequestStatuses,
   RefreshThreadPullRequestsResponse,
   RefreshDirectoryGitStatusesRequest,
@@ -2489,6 +2490,10 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => () => void;
   onTranscriptPullRequestStatuses?: (
     callback: (statuses: TranscriptPullRequestStatuses) => void,
+  ) => () => void;
+  getPullRequestPollingHealth?: () => Promise<PullRequestPollingHealthSnapshot>;
+  onPullRequestPollingHealth?: (
+    callback: (snapshot: PullRequestPollingHealthSnapshot) => void,
   ) => () => void;
   /** Allow one token-bounded GitHub probe after Chromium reports reconnection. */
   probePullRequestPollingAfterReconnect?: () => Promise<void>;

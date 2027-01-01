@@ -16,7 +16,14 @@ import {
   MetricReader,
   type ResourceMetrics,
 } from "@opentelemetry/sdk-metrics";
-import type { Operation, Outcome, QueueMode, Refresh } from "@pwragent/shared/app-observability";
+import type {
+  GithubHostKind,
+  GithubPollingTelemetryEvent,
+  Operation,
+  Outcome,
+  QueueMode,
+  Refresh,
+} from "@pwragent/shared/app-observability";
 import type { RendererBatch } from "@pwragent/shared/renderer-metrics";
 import {
   OtlpSdkJsonSignalExporter,
@@ -39,6 +46,14 @@ export const RPC_DURATION_BOUNDS_MS = [
 // frequently finish in microseconds, well below the first RPC boundary.
 export const OPERATION_DURATION_BOUNDS_MS = [
   0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, ...RPC_DURATION_BOUNDS_MS,
+] as const;
+
+export const GITHUB_SLOW_MODE_WAIT_BOUNDS_MS = [
+  1_000, 5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 900_000,
+] as const;
+
+export const GITHUB_SLOW_MODE_DURATION_BOUNDS_MS = [
+  1_000, 5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 900_000, 1_800_000, 3_600_000,
 ] as const;
 
 // Count gauges with unit "1" translate to *_ratio in Prometheus. Describe
@@ -218,6 +233,7 @@ export type MetricsSnapshot = {
   legacyConnections: number;
   live: WindowGauges;
   lag: number;
+  githubSlowModeHosts?: Partial<Record<GithubHostKind, number>>;
 };
 
 export class OtlpSdkMetricsPipeline {
@@ -249,12 +265,17 @@ export class OtlpSdkMetricsPipeline {
   private readonly refusals: BoundedRecorder;
   private readonly rpcDuration: BoundedRecorder;
   private readonly operationDuration: BoundedRecorder;
+  private readonly githubPolls: BoundedRecorder;
+  private readonly githubSlowModeTransitions: BoundedRecorder;
+  private readonly githubSlowModeWait: BoundedRecorder;
+  private readonly githubSlowModeDuration: BoundedRecorder;
 
   // Unbounded scalar counters & gauges
   private readonly rendererCounters: Record<RendererCounterKey, Counter>;
   private readonly rendererLiveGauges: Record<typeof rendererGauges[number], Gauge>;
   private readonly eventLoopStallsCounter: Counter;
   private readonly activeConnectionsGauge: Gauge;
+  private readonly githubSlowModeActiveGauge: Gauge;
   private readonly processMemoryUsageGauge: Gauge;
   private readonly v8HeapUsedGauge: Gauge;
   private readonly eventLoopLagGauge: Gauge;
@@ -323,6 +344,19 @@ export class OtlpSdkMetricsPipeline {
       "pwragent.operation.duration",
       OPERATION_DURATION_BOUNDS_MS,
     );
+    this.githubPolls = boundedCounter("pwragent.github.polls", "{poll}");
+    this.githubSlowModeTransitions = boundedCounter(
+      "pwragent.github.slow_mode.transitions",
+      "{transition}",
+    );
+    this.githubSlowModeWait = boundedHistogram(
+      "pwragent.github.slow_mode.wait",
+      GITHUB_SLOW_MODE_WAIT_BOUNDS_MS,
+    );
+    this.githubSlowModeDuration = boundedHistogram(
+      "pwragent.github.slow_mode.duration",
+      GITHUB_SLOW_MODE_DURATION_BOUNDS_MS,
+    );
 
     this.rendererCounters = Object.fromEntries(
       rendererCounterKeys.map((key) => [
@@ -342,6 +376,7 @@ export class OtlpSdkMetricsPipeline {
 
     this.eventLoopStallsCounter = intCounter("pwragent.event_loop.stalls", "{stall}");
     this.activeConnectionsGauge = intGauge("pwragent.federation.connections.active", "{connection}");
+    this.githubSlowModeActiveGauge = intGauge("pwragent.github.slow_mode.active", "{host}");
     this.processMemoryUsageGauge = intGauge("process.memory.usage", "By");
     this.v8HeapUsedGauge = intGauge("v8js.memory.heap.used", "By");
     this.eventLoopLagGauge = intGauge("pwragent.event_loop.lag", "ms");
@@ -480,10 +515,64 @@ export class OtlpSdkMetricsPipeline {
     this.refusals(1, `${reason}\0${surface}`, { reason, surface });
   }
 
+  recordGithubPolling(event: GithubPollingTelemetryEvent): void {
+    const hostKind = event.hostKind;
+    if (event.kind === "poll") {
+      const attrs: Record<string, string | boolean> = event.failureKind
+        ? {
+            "host.kind": hostKind,
+            operation: event.operation,
+            outcome: event.outcome,
+            "failure.kind": event.failureKind,
+          }
+        : {
+            "host.kind": hostKind,
+            operation: event.operation,
+            outcome: event.outcome,
+          };
+      const key = event.failureKind
+        ? `${hostKind}\0${event.operation}\0${event.outcome}\0${event.failureKind}`
+        : `${hostKind}\0${event.operation}\0${event.outcome}`;
+      this.githubPolls(1, key, attrs);
+      return;
+    }
+
+    const transitionKey = `${hostKind}\0${event.transition}\0${event.failureKind}`;
+    this.githubSlowModeTransitions(1, transitionKey, {
+      "host.kind": hostKind,
+      transition: event.transition,
+      "failure.kind": event.failureKind,
+    });
+    if (
+      (event.transition === "entered" || event.transition === "extended")
+      && event.waitMs !== undefined
+    ) {
+      this.githubSlowModeWait(
+        safeNonNegFloat(event.waitMs),
+        `${hostKind}\0${event.failureKind}`,
+        { "host.kind": hostKind, "failure.kind": event.failureKind },
+      );
+    }
+    if (event.transition === "exited" && event.durationMs !== undefined) {
+      this.githubSlowModeDuration(
+        safeNonNegFloat(event.durationMs),
+        `${hostKind}\0${event.failureKind}`,
+        { "host.kind": hostKind, "failure.kind": event.failureKind },
+      );
+    }
+  }
+
   collectResourceMetrics(snapshot: MetricsSnapshot): Promise<ResourceMetrics> {
     const run = async (): Promise<ResourceMetrics> => {
       this.activeConnectionsGauge.record(snapshot.pwf3Connections, { protocol: "pwf3" });
       this.activeConnectionsGauge.record(snapshot.legacyConnections, { protocol: "legacy" });
+      if (snapshot.githubSlowModeHosts) {
+        for (const [hostKind, count] of Object.entries(snapshot.githubSlowModeHosts)) {
+          if (count !== undefined) {
+            this.githubSlowModeActiveGauge.record(safeNonNegInt(count), { "host.kind": hostKind });
+          }
+        }
+      }
       if (snapshot.started) {
         const memory = process.memoryUsage();
         for (const key of rendererGauges) {

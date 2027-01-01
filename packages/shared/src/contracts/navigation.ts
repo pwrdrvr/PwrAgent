@@ -4356,6 +4356,31 @@ export type TranscriptPullRequestStatuses = {
   notPullRequests?: string[];
 };
 
+export type PullRequestHostOutageReason =
+  | "unreachable"
+  | "rate_limited"
+  | "server_error";
+
+export type PullRequestHostOutage = {
+  /** Canonical forge hostname (e.g. "github.com" or a GitHub Enterprise host). */
+  host: string;
+  reason: PullRequestHostOutageReason;
+  /** Epoch milliseconds when this host entered its current outage. */
+  startedAt: number;
+};
+
+/**
+ * Ephemeral, owner-local polling health for PR hover cards.
+ * `checkedAtByPrKey` carries only in-memory timestamps of successful live
+ * provider reads (never persisted `pr_status_cache.fetched_at`), populated
+ * while any host is in an outage so cards can state "Last checked …"
+ * accurately without per-poll SQLite writes or navigation churn.
+ */
+export type PullRequestPollingHealthSnapshot = {
+  outagesByHost: Record<string, PullRequestHostOutage>;
+  checkedAtByPrKey: Record<string, number>;
+};
+
 export type RefreshThreadPullRequestsRequest = {
   backend?: AppServerBackendKind;
   /** Route the lookup to the instance that owns the thread and its checkout. */

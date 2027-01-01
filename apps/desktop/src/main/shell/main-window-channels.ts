@@ -27,6 +27,7 @@ import {
   FEDERATION_PAIRING_DEEP_LINK_CHANNEL,
   FEDERATION_PAIRING_EVENT_CHANNEL,
   GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL,
+  GITHUB_PR_POLLING_HEALTH_EVENT_CHANNEL,
   GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL,
   HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL,
   HOT_CPU_POST_CAP_EVENT_CHANNEL,
@@ -129,9 +130,10 @@ export const MAIN_WINDOW_EVENT_CHANNEL_SCOPES = {
   // Whether this machine runs scheduled automations; a viewer's owner decides
   // that for itself.
   [AUTOMATIONS_SCHEDULING_STATUS_EVENT_CHANNEL]: "local_only",
-  // This machine's bundled Git LFS advisory and GitHub CLI notices.
+  // This machine's bundled Git LFS advisory and GitHub CLI / polling health notices.
   [BUNDLED_GIT_LFS_ADVISORY_EVENT_CHANNEL]: "local_only",
   [GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL]: "local_only",
+  [GITHUB_PR_POLLING_HEALTH_EVENT_CHANNEL]: "local_only",
   [GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL]: "local_only",
   // This machine's Codex process, updater, and quiet-restart gate.
   [CODEX_RESTART_STATUS_CHANGED_EVENT_CHANNEL]: "local_only",
@@ -310,6 +312,7 @@ export function mainWindowEventChannels(
 export const FACTORY_WINDOW_EVENT_CHANNELS = [
   AGENT_EVENT_CHANNEL,
   APPEARANCE_CHANGED_EVENT_CHANNEL,
+  GITHUB_PR_POLLING_HEALTH_EVENT_CHANNEL,
   THREAD_TODOS_CHANGED_EVENT_CHANNEL,
   SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL,
 ] as const;

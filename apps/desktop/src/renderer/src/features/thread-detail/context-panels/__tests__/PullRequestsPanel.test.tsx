@@ -121,6 +121,28 @@ describe("PullRequestsPanel", () => {
     expect(onPrCardOpenChange).toHaveBeenLastCalledWith(false);
   });
 
+  it("shows Status unknown pill and unknown chip for a newly attached PR whose details have not loaded", () => {
+    const stubPr: PrSummary = {
+      provider: "github.com",
+      number: 497,
+      org: "acme",
+      repo: "storefront",
+      state: "pending",
+      checkState: "pending",
+      lifecycleState: "open",
+      reviewState: "ready_for_review",
+      mergeState: "unknown",
+      url: "https://github.com/acme/storefront/pull/497",
+    };
+    const { container } = render(<PullRequestsPanel thread={threadWithPrs([stubPr])} />);
+    const chip = container.querySelector(".pr-chip") as HTMLElement;
+    expect(chip).toHaveClass("pr-chip--unknown");
+    expect(chip).not.toHaveClass("pr-chip--pending");
+    expect(chip).toHaveAttribute("aria-label", expect.stringContaining("status unknown"));
+    expect(screen.getByText("Status unknown")).toBeInTheDocument();
+    expect(screen.queryByText("Checks pending")).toBeNull();
+  });
+
   it("renders a card with a clickable PrChip, status pills, title, and repo", () => {
     const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
     render(

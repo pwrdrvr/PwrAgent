@@ -840,6 +840,7 @@ import type {
   RefreshThreadPullRequestsRequest,
   RefreshThreadGitWorkingStateRequest,
   RefreshThreadGitWorkingStateResponse,
+  PullRequestPollingHealthSnapshot,
   SetPullRequestPollingFocusRequest,
   SetTranscriptPullRequestsRequest,
   TranscriptPullRequestStatuses,
@@ -1536,6 +1537,8 @@ import {
   NAVIGATION_RECORD_RECENT_FILE_REFERENCES_CHANNEL,
   NAVIGATION_REFRESH_THREAD_PRS_CHANNEL,
   NAVIGATION_REFRESH_THREAD_GIT_WORKING_STATE_CHANNEL,
+  GITHUB_PR_POLLING_HEALTH_READ_CHANNEL,
+  GITHUB_PR_POLLING_HEALTH_EVENT_CHANNEL,
   NAVIGATION_PROBE_PR_POLLING_AFTER_RECONNECT_CHANNEL,
   NAVIGATION_SET_PR_POLLING_FOCUS_CHANNEL,
   TRANSCRIPT_SET_PULL_REQUESTS_CHANNEL,
@@ -4254,6 +4257,18 @@ const desktopApi = Object.freeze({
     ) => callback(statuses);
     ipcRenderer.on(TRANSCRIPT_FORGE_REFERENCE_STATUSES_CHANNEL, listener);
     return () => ipcRenderer.off(TRANSCRIPT_FORGE_REFERENCE_STATUSES_CHANNEL, listener);
+  },
+  getPullRequestPollingHealth: async (): Promise<PullRequestPollingHealthSnapshot> =>
+    await ipcRenderer.invoke(GITHUB_PR_POLLING_HEALTH_READ_CHANNEL),
+  onPullRequestPollingHealth: (
+    callback: (snapshot: PullRequestPollingHealthSnapshot) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      snapshot: PullRequestPollingHealthSnapshot,
+    ) => callback(snapshot);
+    ipcRenderer.on(GITHUB_PR_POLLING_HEALTH_EVENT_CHANNEL, listener);
+    return () => ipcRenderer.off(GITHUB_PR_POLLING_HEALTH_EVENT_CHANNEL, listener);
   },
   probePullRequestPollingAfterReconnect: async (): Promise<void> =>
     await ipcRenderer.invoke(

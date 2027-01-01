@@ -1157,6 +1157,7 @@ type CloneThread = { row: StackThreadRow; paths: string[] };
 function stackPullRequest(pr: PrSummary): StackLayerPullRequest {
   return {
     number: pr.number, lifecycleState: pr.lifecycleState, url: pr.url, title: pr.title?.slice(0, 1024),
+    headRefName: pr.headRefName, createdAt: pr.createdAt,
     state: pr.state, checkState: resolveCheckState(pr), reviewState: pr.reviewState, mergeState: pr.mergeState,
     checksStillRunning: pr.checksStillRunning, mergeQueue: pr.mergeQueue, mergedAt: pr.mergedAt,
   };

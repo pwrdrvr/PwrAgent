@@ -221,7 +221,7 @@ type ThreadPullRequestLookupPorts = {
     prs: PrSummary[],
     fetchedAt: number,
     source: string,
-    options?: { deferTerminalTodoDismissal?: boolean },
+    options?: { deferTerminalTodoDismissal?: boolean; liveRead?: boolean },
   ): PrStatusObservations;
   reconcileTerminalPullRequestTodos?(): void;
   canonicalizePrs(prs: PrSummary[]): PrSummary[];
@@ -756,6 +756,7 @@ export class ThreadPullRequestLookup {
       statusPrs,
       fetchedAt,
       `thread-lookup:${trigger}`,
+      { liveRead: true },
     );
     await this.ports.writePrStatusesToCache(accepted, fetchedAt);
     await this.ports.publishPullRequestStatusUpdates({

@@ -25,6 +25,7 @@ import { PrCardActions, type PrCardMerge } from "./PrCardActions";
 import { PrChipContextMenu } from "./PrChipContextMenu";
 import type { PrBranchDrift } from "./pr-branch-drift";
 import {
+  isPrDetailsUnloaded,
   prChipModifierClasses,
   prStatusLabel,
   resolvePrChipPresentation,
@@ -32,6 +33,7 @@ import {
 } from "./pr-chip-state";
 import { PrChipFace, prChipRepoPrefix } from "./PrChipFace";
 import { PrStatusCard } from "./PrStatusCard";
+import { usePullRequestPollingHealth } from "./pull-request-polling-health";
 import { prNumberLabel } from "./pr-rollup";
 import { showsStackTag, stackMembershipForPr } from "../stacks/stack-pr-data";
 import { StackTag } from "../stacks/StackTag";
@@ -152,13 +154,19 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
   bridgeCardRef.current.hide = hideTooltip;
   bridgeCardRef.current.getRect = () => elementRect(tooltipController.getElement());
   const updateTooltip = tooltipController.update;
+  const pollingHealth = usePullRequestPollingHealth(pr, { stackThread });
+  const unloadedOptions = {
+    checkedAt: pollingHealth.checkedAt,
+    remote: pollingHealth.remote,
+  };
+  const unloaded = isPrDetailsUnloaded(pr, unloadedOptions);
   const label = prNumberLabel(pr, props.showRepoPrefix);
   const repoPrefix = prChipRepoPrefix(label, props.showRepoPrefix);
   const presentation = props.statusOverride
     ? { chipState: "unknown" as const, hasFailingChecksStillRunning: false, isConflicting: false, isDraft: false }
-    : resolvePrChipPresentation(pr, { withStatusPills: props.withStatusPills });
+    : resolvePrChipPresentation(pr, { withStatusPills: props.withStatusPills, ...unloadedOptions });
   const chipState = presentation.chipState;
-  const status = props.statusOverride ?? prStatusLabel(pr);
+  const status = props.statusOverride ?? prStatusLabel(pr, unloadedOptions);
   // Creating this element is not rendering it: it stays an inert object until
   // `show` hands it to the portal on hover/focus, so a sidebar full of chips
   // mounts exactly zero cards.
@@ -288,6 +296,11 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     pr.mergeProtectionBlocked,
     pr.viewerCanMergeAsAdmin,
     pr.labels?.join(","),
+    pollingHealth.outage?.reason,
+    pollingHealth.outage?.startedAt,
+    pollingHealth.checkedAt,
+    pollingHealth.remote,
+    unloaded,
   ].join("|");
   // A fresh build observation or a canceled watch changes the resolved wait
   // object. The card renders that snapshot, including the time it was checked.

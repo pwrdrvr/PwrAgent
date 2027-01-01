@@ -11421,6 +11421,43 @@ button.stack-display__thread,
   background: var(--status-suspended);
 }
 
+.pr-status-card__notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 5px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* No icon: line the text up with the status words. */
+.pr-status-card__notice:not(.pr-status-card__notice--outage) {
+  padding-left: 13px;
+}
+
+/* An 11px icon centered on the 7px dot column. */
+.pr-status-card__notice-icon {
+  flex: 0 0 auto;
+  margin: 2.5px -2px 0;
+  color: var(--status-warning-text);
+}
+
+.pr-status-card__notice-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pr-status-card__notice-lead,
+.pr-status-card__notice-detail {
+  display: block;
+}
+
+.pr-status-card__notice-lead {
+  color: var(--status-warning-text);
+  font-weight: var(--font-weight-medium);
+}
+
 .pr-status-card__diff {
   display: flex;
   align-items: baseline;

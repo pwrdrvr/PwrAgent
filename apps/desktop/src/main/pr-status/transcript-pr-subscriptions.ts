@@ -161,6 +161,17 @@ export class TranscriptPrSubscriptions {
     return cached && cached.fetchedAt > 0 ? { pr: cached.pr, fetchedAt: cached.fetchedAt } : undefined;
   }
 
+  /** In-memory live check timestamps for subscribed/cached transcript PRs on the given hosts. */
+  getCheckedAtByPrKey(hosts?: ReadonlySet<string>): Record<string, number> {
+    const checkedAtByPrKey: Record<string, number> = {};
+    for (const [key, cached] of this.cache.entries()) {
+      if (cached.fetchedAt <= 0 || cached.notPullRequest) continue;
+      if (hosts && !hosts.has(cached.pr.provider.toLowerCase())) continue;
+      checkedAtByPrKey[key] = cached.fetchedAt;
+    }
+    return checkedAtByPrKey;
+  }
+
   /** The scheduler's normal linear pass over distinct active PRs, never DOM nodes. */
   targets(): PrPollTarget[] {
     const targets: PrPollTarget[] = [];

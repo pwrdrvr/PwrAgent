@@ -1,10 +1,12 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { PrSummary, PullRequestPollingHealthSnapshot } from "@pwragent/shared/contracts/navigation";
+import type { DesktopApi } from "../../../lib/desktop-api";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { PrChip } from "../PrChip";
 import { pullRequestCopyTargets } from "../PrChipContextMenu";
+import { PullRequestPollingHealthProvider, PullRequestPollingHealthStore } from "../pull-request-polling-health";
 
 const copyText = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("../../../lib/copy-text", () => ({ copyText }));
@@ -520,5 +522,112 @@ describe("PrChip", () => {
     }));
     fireEvent.contextMenu(gitlabChip);
     expect(screen.queryByRole("menuitem", { name: "Open Artifacts Tab" })).toBeNull();
+  });
+
+  it("renders an attach-stub PR with the unknown gray dot and status unknown label", () => {
+    const stub = basePr({
+      state: "pending",
+      checkState: "pending",
+      lifecycleState: "open",
+      reviewState: "ready_for_review",
+      mergeState: "unknown",
+    });
+    const chip = renderChip(stub);
+    expect(chip).toHaveClass("pr-chip--unknown");
+    expect(chip).not.toHaveClass("pr-chip--pending");
+    expect(chip).toHaveAttribute(
+      "aria-label",
+      "Open pwrdrvr/PwrAgent#743 (status unknown) in browser",
+    );
+  });
+
+  it("updates an open hover card in place when polling health changes and exposes the notice via aria-describedby", () => {
+    const pr = basePr({
+      title: "feat: improve polling",
+      headRefName: "feat/polling",
+      additions: 14,
+      deletions: 2,
+    });
+    const now = Date.parse("2026-12-31T20:00:00Z");
+    vi.useFakeTimers({ now });
+    const healthy: PullRequestPollingHealthSnapshot = {
+      outagesByHost: {},
+      checkedAtByPrKey: {},
+    };
+    const outageSnapshot: PullRequestPollingHealthSnapshot = {
+      outagesByHost: {
+        "github.com": { host: "github.com", reason: "unreachable", startedAt: now - 60_000 },
+      },
+      checkedAtByPrKey: {
+        "github.com/pwrdrvr/pwragent#743": now - (12 * 60_000),
+      },
+    };
+    const { container, rerender } = render(
+      <PullRequestPollingHealthProvider snapshot={healthy}>
+        <PrChip pr={pr} showRepoPrefix={false} onOpen={vi.fn()} />
+      </PullRequestPollingHealthProvider>,
+    );
+    const chip = container.querySelector(".pr-chip") as HTMLElement;
+    fireEvent.focus(chip);
+
+    const cardId = chip.getAttribute("aria-describedby")!;
+    expect(cardId).toBeTruthy();
+    expect(document.getElementById(cardId)?.querySelector(".pr-status-card__notice")).toBeNull();
+
+    // Outage arrives while the card is open.
+    rerender(
+      <PullRequestPollingHealthProvider snapshot={outageSnapshot}>
+        <PrChip pr={pr} showRepoPrefix={false} onOpen={vi.fn()} />
+      </PullRequestPollingHealthProvider>,
+    );
+    const notice = document.getElementById(cardId)?.querySelector(".pr-status-card__notice");
+    expect(notice?.textContent).toBe("Can't reach GitHub. Last checked 12 minutes ago.");
+
+    // Outage clears while the card is still open.
+    rerender(
+      <PullRequestPollingHealthProvider snapshot={healthy}>
+        <PrChip pr={pr} showRepoPrefix={false} onOpen={vi.fn()} />
+      </PullRequestPollingHealthProvider>,
+    );
+    expect(document.getElementById(cardId)?.querySelector(".pr-status-card__notice")).toBeNull();
+  });
+
+  it("does not let a slow initial polling-health read overwrite a newer live push", async () => {
+    let resolveInitial!: (snapshot: PullRequestPollingHealthSnapshot) => void;
+    let pushListener: ((snapshot: PullRequestPollingHealthSnapshot) => void) | undefined;
+    const mockApi = {
+      getPullRequestPollingHealth: () =>
+        new Promise<PullRequestPollingHealthSnapshot>((resolve) => {
+          resolveInitial = resolve;
+        }),
+      onPullRequestPollingHealth: (listener: (snapshot: PullRequestPollingHealthSnapshot) => void) => {
+        pushListener = listener;
+        return () => {
+          pushListener = undefined;
+        };
+      },
+    } as unknown as DesktopApi;
+
+    const store = new PullRequestPollingHealthStore(mockApi);
+    const onChange = vi.fn();
+    const unsubscribe = store.subscribe(onChange);
+
+    // Live outage push arrives before the initial IPC fetch resolves.
+    const liveOutage: PullRequestPollingHealthSnapshot = {
+      outagesByHost: {
+        "github.com": { host: "github.com", reason: "rate_limited", startedAt: 1000 },
+      },
+      checkedAtByPrKey: {},
+    };
+    pushListener?.(liveOutage);
+    expect(store.getSnapshot()).toEqual(liveOutage);
+
+    // Stale initial fetch resolves with empty health — must NOT clobber liveOutage.
+    resolveInitial({ outagesByHost: {}, checkedAtByPrKey: {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.getSnapshot()).toEqual(liveOutage);
+
+    unsubscribe();
   });
 });

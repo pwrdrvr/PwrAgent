@@ -206,6 +206,10 @@ export const GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL =
   "app-server:github-pr-authentication-failure";
 export const GITHUB_PR_AUTHENTICATION_FAILURE_ACK_CHANNEL =
   "app-server:github-pr-authentication-failure-ack";
+export const GITHUB_PR_POLLING_HEALTH_READ_CHANNEL =
+  "app-server:github-pr-polling-health-read";
+export const GITHUB_PR_POLLING_HEALTH_EVENT_CHANNEL =
+  "app-server:github-pr-polling-health";
 export const BUNDLED_GIT_LFS_ADVISORY_EVENT_CHANNEL =
   "app-server:bundled-git-lfs-advisory";
 export const BUNDLED_GIT_LFS_ADVISORY_ACK_CHANNEL =
