@@ -65,8 +65,14 @@ type Budget = { remaining: number };
 /** Second readings have their own budget, so they never use up a later first one. */
 type Budgets = { first: Budget; second: Budget };
 
-/** The offsets a label scan looks ahead for, so it never searches a line twice. */
-type Line = { end: number; backticks: ReadonlyMap<number, number[]>; braces: number[] };
+/** What the follow-ups on one line look for in it, so that none of them searches it again. */
+type Line = {
+  start: number;
+  end: number;
+  backticks: ReadonlyMap<number, number[]>;
+  braces: number[];
+  pipe?: number;
+};
 
 /** Codex assistant text as the Markdown a reader should see. */
 export function codexAssistantMarkdown(
@@ -131,7 +137,7 @@ function renderDirectives(
     }
     if (parsed.kind !== "complete") continue;
     const markdown = "label" in parsed
-      ? followupMarkdown(text, start, parsed, style)
+      ? followupMarkdown(text, start, parsed, line!, style)
       : citationMarkdown(parsed.attributes, style);
     if (!markdown) continue;
 
@@ -235,23 +241,25 @@ function parseFollowup(
   return { kind: incomplete ? "incomplete" : "malformed" };
 }
 
-/** Reads from `start` to the end of its line, which the same line can share. */
-function readLine(text: string, start: number): Line {
+function readLine(text: string, offset: number): Line {
+  let start = offset;
+  while (start > 0 && text[start - 1] !== "\n" && text[start - 1] !== "\r") start -= 1;
   const line = /^[^\r\n]*/.exec(text.slice(start))?.[0] ?? "";
   const backticks = new Map<number, number[]>();
   const braces: number[] = [];
   for (const match of line.matchAll(/`+|\]\{/g)) {
-    const offset = start + match.index;
+    const found = start + match.index;
     if (match[0] === "]{") {
-      braces.push(offset);
+      braces.push(found);
       continue;
     }
     const run = match[0].length;
     const offsets = backticks.get(run);
-    if (offsets) offsets.push(offset);
-    else backticks.set(run, [offset]);
+    if (offsets) offsets.push(found);
+    else backticks.set(run, [found]);
   }
-  return { end: start + line.length, backticks, braces };
+  const pipe = line.indexOf("|");
+  return { start, end: start + line.length, backticks, braces, pipe: pipe < 0 ? undefined : start + pipe };
 }
 
 /** The first of these ascending offsets at or after `from`. */
@@ -316,6 +324,7 @@ function followupMarkdown(
   text: string,
   start: number,
   followup: { label: string; end: number },
+  line: Line,
   style: CodexFileCitationStyle,
 ): string | undefined {
   // A backslash before a trailing space must not end up escaping what follows.
@@ -328,10 +337,9 @@ function followupMarkdown(
   if (!label.trim()) return undefined;
   // A heading drops a closing run of "#".
   label = label.replace(/(^|[ \t])(#+)$/, "$1\\$2");
-  const before = text.slice(text.lastIndexOf("\n", start - 1) + 1, start);
   // In a table row, a bare pipe ends the cell, even in code.
-  if (before.includes("|")) label = label.replace(/\\.|\|/g, (match) => match === "|" ? "\\|" : match);
-  if (BLOCK_START.test(before)) {
+  if (line.pipe !== undefined && line.pipe < start) label = label.replace(/\\.|\|/g, (match) => match === "|" ? "\\|" : match);
+  if (BLOCK_START.test(text.slice(line.start, start))) {
     label = BLOCK_OPENER.test(label)
       ? `\\${label}`
       : label.replace(/^(\d{1,9})(?=[.)](?:\s|$))/, "$1\\");

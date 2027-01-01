@@ -4778,18 +4778,15 @@ it("shows a suggestion cut off at the end of an answer only once the turn is ove
   expect(shown()).toBe("Next: :codex-followup[Add");
 });
 
-it.each([
-  [":codex-followup[Add", ":codex-followup[Add"],
-  [String.raw`:codex-followup[List drive]{prompt="List C:\"}`, "List drive"],
-])("finishes an answer that was read while it was written (%s)", async (text, finished) => {
+it.each([":codex-followup[Add", String.raw`:codex-followup[List drive]{prompt="List C:\"}`].flatMap(text =>
+  ["push", "read"].map(end => [text, end])))("finishes an answer that was read while it was written (%s, %s)", async (text, end) => {
   let running = true;
-  const { thread, tick, disconnect, invalidateThread } = await remotePhone({ versions: [12, 5], durableVault: true,
-    answer(method) {
-      if (method === "thread.history") {
-        return tuple([tuple("m", [tuple("m", "assistant", "Next: " + text, "message", 0)])], undefined, undefined, tuple(1, 0)).set(5, running);
-      }
-    } });
-  thread("Task A").click();
+  const { main, tick, push, disconnect, invalidate } = await phone({ configureViewer(viewer) {
+    const { read } = viewer;
+    viewer.read = async (method, args) => method !== "thread.history" ? read(method, args)
+      : tuple([tuple("m", [tuple("m", "assistant", "Next: " + text, "message", 0)])], undefined, undefined, tuple(1, 0)).set(5, running);
+  } });
+  main.querySelector(".thread").click();
   await tick();
   const shown = () => document.querySelector('[data-key="m"] .message-body').textContent;
   expect(shown()).toBe("Next: ");
@@ -4797,11 +4794,13 @@ it.each([
   disconnect(ownerId);
   await tick(0);
   expect(shown()).toBe("Next: ");
-  await tick(2000);
+  await tick(4000);
+  expect(shown()).toBe("Next: ");
   running = false;
-  invalidateThread();
+  if (end === "push") expect(push({ kind: "turn", turnId: "live", fresh: false })).toBe(true);
+  else invalidate();
   await tick(1000);
-  expect(shown()).toBe("Next: " + finished);
+  expect(shown()).toBe("Next: " + (text.endsWith("}") ? "List drive" : text));
 });
 
 it("recovers a mismatched push with exactly one coalesced snapshot read", async () => {

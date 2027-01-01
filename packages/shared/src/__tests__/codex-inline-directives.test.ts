@@ -164,6 +164,7 @@ describe("follow-ups", () => {
     ["citations", ":codex-file-citation{path=\"".repeat(8_000)],
     ["labels", ":codex-followup[".repeat(8_000)],
     ["nested labels", ":codex-followup[a] ".repeat(8_000)],
+    ["finished follow-ups", ":codex-followup[a `b`]{prompt=\"x\"} ".repeat(40_000)],
     ["code", `${":codex-followup[` ``".repeat(4_000)}\n`.repeat(4)],
     ["code before a distant line", ":codex-followup[`a] b\n\n".repeat(5_000) + "x".repeat(500_000)],
     ["prompts", ":codex-followup[a]{prompt=\"".repeat(8_000)],
