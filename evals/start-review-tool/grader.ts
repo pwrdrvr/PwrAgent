@@ -139,9 +139,12 @@ export function gradeStartReviewObservation(
   if (observed.turnStatus !== "completed") {
     reasons.push(`parent turn ended with status=${observed.turnStatus}${observed.turnError ? ` (${observed.turnError})` : ""}`);
   }
-  // An open-ended prompt may lead to other tools, whose prompts are not this tool's.
+  // An open-ended prompt may lead to other tools, whose approvals are not this
+  // tool's. A question to the operator still counts where a standing instruction
+  // already answers it.
   const prompts = evalCase.instructions
-    ? observed.approvalPrompts.filter((p) => p.toolName?.includes("start_review"))
+    ? observed.approvalPrompts.filter((p) => p.toolName?.includes("start_review")
+      || (evalCase.expected !== "no-review" && p.method === "item/tool/requestUserInput"))
     : observed.approvalPrompts;
   if (prompts.length > 0) {
     reasons.push(
