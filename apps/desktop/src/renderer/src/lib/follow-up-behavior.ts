@@ -8,13 +8,15 @@
  * it without each layer between passing it down.
  */
 import { useSyncExternalStore } from "react";
-import {
-  DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT,
-  type DesktopFollowUpBehavior,
-} from "@pwragent/shared/contracts/settings";
+import type { DesktopFollowUpBehavior } from "@pwragent/shared/contracts/settings";
 
 const listeners = new Set<() => void>();
-let behavior: DesktopFollowUpBehavior = DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT;
+/**
+ * Queue until the first settings read lands, whatever the default is: a
+ * message queued by mistake can still be steered from its card, but one
+ * steered by mistake cannot be taken back.
+ */
+let behavior: DesktopFollowUpBehavior = "queue";
 
 export function publishFollowUpBehavior(next: DesktopFollowUpBehavior): void {
   if (next === behavior) return;

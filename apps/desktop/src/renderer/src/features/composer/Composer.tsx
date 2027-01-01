@@ -13318,14 +13318,20 @@ function useComposerController(props: ComposerProps) {
       : undefined;
     const preferSteer = useFollowUpBehavior() === "steer";
     const canSteerNow = turnSendActionsVisible && supportsSteering && !pendingSteer;
-    const steerFirst = preferSteer && canSteerNow && !effectiveScheduledSendAt;
+    // Plan needs a turn of its own, so a draft with Plan on queues. Steer is
+    // still in the menu, where choosing it gives Plan up knowingly.
+    const planNeedsOwnTurn = planModeEnabled && supportsPlanMode;
+    const steerFirst =
+      preferSteer && canSteerNow && !effectiveScheduledSendAt && !planNeedsOwnTurn;
     const submitTooltip = useSendDeliveryTooltip(
       describeSendDelivery({
         canSteer: canSteerNow,
         preferSteer,
         steerFirst,
         steerBlockedReason: turnSendActionsVisible
-          ? steerUnavailableReason ?? pendingSteerReason
+          ? steerUnavailableReason
+            ?? pendingSteerReason
+            ?? (planNeedsOwnTurn ? "Plan mode starts its own turn" : undefined)
           : undefined,
       }),
       submitButtonLabel,

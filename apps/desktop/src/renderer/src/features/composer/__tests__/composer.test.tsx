@@ -16487,6 +16487,27 @@ describe("Composer", () => {
       },
     );
 
+    // Plan needs a turn of its own, so joining the running one would drop it.
+    it("Follow-up behavior Steer: a draft in Plan mode queues and keeps Plan", async () => {
+      setFollowUpBehaviorForTests("steer");
+      try {
+        const { startTurn, steerTurn, textarea } = renderSteerable("darwin");
+        fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+        const button = screen.getByRole("button", { name: "Queue" });
+        fireEvent.mouseEnter(button);
+        expect(await screen.findByRole("tooltip")).toHaveTextContent(/Plan mode starts its own turn/);
+        await act(async () => { fireEvent.keyDown(textarea, { key: "Enter" }); });
+
+        await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+        expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
+          collaborationMode: expect.objectContaining({ mode: "plan" }),
+        }));
+        expect(steerTurn).not.toHaveBeenCalled();
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
     it("Follow-up behavior Steer: names why Enter queues", async () => {
       setFollowUpBehaviorForTests("steer");
       try {

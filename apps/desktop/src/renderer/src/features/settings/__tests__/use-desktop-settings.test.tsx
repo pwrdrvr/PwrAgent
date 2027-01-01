@@ -54,16 +54,18 @@ describe("useDesktopSettings", () => {
       },
       readSettings: vi
         .fn<NonNullable<DesktopApi["readSettings"]>>()
-        .mockResolvedValueOnce({ snapshot: snapshotWith("steer") })
+        .mockResolvedValueOnce({ snapshot: snapshotWith("queue") })
         .mockResolvedValueOnce({ snapshot: snapshotWith() }),
     };
     try {
-      renderHook(() => useDesktopSettings(desktopApi));
-      await waitFor(() => expect(followUpBehavior()).toBe("steer"));
+      act(() => publishFollowUpBehavior("steer"));
+      const { result } = renderHook(() => useDesktopSettings(desktopApi));
+      await waitFor(() => expect(result.current.snapshot).toBeDefined());
+      expect(followUpBehavior()).toBe("queue");
 
       // Saved from another window, and absent means the default.
       act(() => runtimeChanged?.({ version: 2, configRevision: "b", changedDomains: ["general"] }));
-      await waitFor(() => expect(followUpBehavior()).toBe("queue"));
+      await waitFor(() => expect(followUpBehavior()).toBe("steer"));
     } finally {
       publishFollowUpBehavior("queue");
     }

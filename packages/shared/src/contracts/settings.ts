@@ -703,7 +703,7 @@ export const DESKTOP_CONTEXT_MOON_STYLE_DEFAULT: DesktopContextMoonStyle =
 /** What a message sent while a turn runs does. ⌘/Ctrl+Enter does the other. */
 export const DESKTOP_FOLLOW_UP_BEHAVIORS = ["queue", "steer"] as const;
 export type DesktopFollowUpBehavior = (typeof DESKTOP_FOLLOW_UP_BEHAVIORS)[number];
-export const DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT: DesktopFollowUpBehavior = "queue";
+export const DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT: DesktopFollowUpBehavior = "steer";
 
 /**
  * Where the thread terminal docks in the thread column. "bottom" stacks it

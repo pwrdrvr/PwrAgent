@@ -21,9 +21,10 @@ export function formatModifiedEnterShortcut(): string {
  * cannot drift apart. `accel` is the platform's primary accelerator: ⌘ on
  * macOS, Ctrl on Windows and Linux.
  *
- * By default Enter queues and the accelerator steers. Follow-up behavior set to
- * Steer swaps them, and then the accelerator always queues. It must not turn back into a
- * steer when this turn cannot take one: the operator pressed it to queue.
+ * Follow-up behavior picks which one Enter does. On Steer, the default, the
+ * accelerator always queues. It must not turn back into a steer when this turn
+ * cannot take one: the operator pressed it to queue. On Queue, the accelerator
+ * steers.
  */
 export function resolveEnterDelivery(options: {
   accel: boolean;

@@ -3741,7 +3741,7 @@ describe("DesktopSettingsService", () => {
     });
   });
 
-  it("queues follow-ups by default and writes only a choice to steer", async () => {
+  it("steers follow-ups by default and writes only a choice to queue", async () => {
     const configPath = path.join(createTempRoot(), "config.toml");
     const service = new DesktopSettingsService({
       configPath,
@@ -3749,15 +3749,15 @@ describe("DesktopSettingsService", () => {
       secretStore: new MemoryDesktopSecretStore(),
     });
     const read = async () => (await service.readSettingsProjection()).general.followUpBehavior;
-    expect(await read()).toEqual({ value: "queue", source: "default" });
-
-    await service.writeConfigPatchTargeted({ general: { followUpBehavior: "steer" } });
-    expect(fs.readFileSync(configPath, "utf8")).toContain('follow_up_behavior = "steer"');
-    expect(await read()).toEqual({ value: "steer", source: "config" });
+    expect(await read()).toEqual({ value: "steer", source: "default" });
 
     await service.writeConfigPatchTargeted({ general: { followUpBehavior: "queue" } });
+    expect(fs.readFileSync(configPath, "utf8")).toContain('follow_up_behavior = "queue"');
+    expect(await read()).toEqual({ value: "queue", source: "config" });
+
+    await service.writeConfigPatchTargeted({ general: { followUpBehavior: "steer" } });
     expect(fs.readFileSync(configPath, "utf8")).not.toContain("follow_up_behavior");
-    expect(await read()).toEqual({ value: "queue", source: "default" });
+    expect(await read()).toEqual({ value: "steer", source: "default" });
   });
 
   it("reads a follow-up behavior it does not know as the default", async () => {
@@ -3769,7 +3769,7 @@ describe("DesktopSettingsService", () => {
       secretStore: new MemoryDesktopSecretStore(),
     });
     expect((await service.readSettingsProjection()).general.followUpBehavior)
-      .toEqual({ value: "queue", source: "default" });
+      .toEqual({ value: "steer", source: "default" });
   });
 
   it("passes setup variables to agents by default and persists the opt-out", async () => {

@@ -1870,13 +1870,13 @@ describe("SettingsScreen", () => {
       });
     });
     const followUps = screen.getByRole("radiogroup", { name: "Follow-up behavior" });
-    expect(within(followUps).getByRole("radio", { name: /^Queue/ }))
+    expect(within(followUps).getByRole("radio", { name: /^Steer/ }))
       .toHaveAttribute("aria-checked", "true");
-    fireEvent.click(within(followUps).getByRole("radio", { name: /^Steer/ }));
+    fireEvent.click(within(followUps).getByRole("radio", { name: /^Queue/ }));
     await waitFor(() => {
       expect(settings.writeConfig).toHaveBeenCalledWith({
         general: {
-          followUpBehavior: "steer",
+          followUpBehavior: "queue",
         },
       });
     });
