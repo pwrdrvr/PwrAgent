@@ -16426,6 +16426,26 @@ button.stack-display__thread,
   white-space: nowrap;
 }
 
+.thread-search__stop {
+  flex: none;
+}
+
+/* A square the height of the field beside it. Open stays neutral: an accent
+   tint would match the Search button next to it. */
+.thread-search__help-toggle {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.thread-search__help-toggle[aria-expanded="true"] {
+  border-color: var(--border-strong);
+  background: var(--bg-panel-hover);
+}
+
 .thread-search__help {
   flex-shrink: 0;
   padding: 12px;
@@ -16450,24 +16470,67 @@ button.stack-display__thread,
   font-size: 13px;
 }
 
-.thread-search__status {
-  margin: 0;
+/* What the search could not check, after the results. Long reasons scroll
+   here rather than squeeze the results out. The padding and margin leave room
+   for the disclosure's focus ring, as the results do for a card's. */
+.thread-search__notices {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 40%;
+  margin: -4px;
+  padding: 4px;
+  overflow: auto;
   color: var(--text-secondary);
   font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
 }
 
-.thread-search__scopes {
+.thread-search__notices p {
+  margin: 0;
+}
+
+.thread-search__notices strong {
+  color: var(--status-warning-text);
+  font-weight: 600;
+}
+
+.thread-search__key {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 1em;
+}
+
+.thread-search__failure summary {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  min-height: 24px;
+  border-radius: 4px;
+  list-style: none;
+  cursor: pointer;
 }
 
-.thread-search__scopes span {
-  border: 1px solid var(--border-subtle);
-  border-radius: 999px;
-  padding: 4px 10px;
-  color: var(--text-muted);
-  font-size: 12px;
+.thread-search__failure summary::-webkit-details-marker {
+  display: none;
+}
+
+.thread-search__failure summary svg {
+  flex: none;
+}
+
+.thread-search__failure[open] summary svg {
+  transform: rotate(90deg);
+}
+
+.thread-search__failure ul {
+  margin: 0;
+  padding: 0 0 4px 16px;
+  list-style: none;
+  text-align: left;
 }
 
 /* The count keeps its width; the remote summary takes the room between it
@@ -16549,9 +16612,11 @@ button.stack-display__thread,
   font-weight: 600;
 }
 
+/* Sized to its cards, so the notices follow the last one. A long list still
+   scrolls, and the notices stay below it. */
 .thread-search-results {
   display: flex;
-  flex: 1;
+  flex: 0 1 auto;
   flex-direction: column;
   min-height: 0;
   gap: 8px;
@@ -16786,6 +16851,32 @@ button.stack-display__thread,
   justify-content: center;
   gap: 12px;
   padding: 24px 24px 56px;
+  text-align: center;
+}
+
+/* Held to the top, so opening a failure's reasons does not move its own
+   summary away from the pointer. */
+.thread-search-empty--notices {
+  justify-content: flex-start;
+  padding-top: 32px;
+  overflow-y: auto;
+}
+
+/* Full width, so a long reason does not widen the disclosure and move its
+   summary sideways. */
+.thread-search-empty .thread-search__notices {
+  width: 100%;
+  max-width: 520px;
+  max-height: none;
+  overflow: visible;
+}
+
+.thread-search-empty .thread-search__failure summary {
+  margin-inline: auto;
+}
+
+.thread-search-empty .thread-search__failure ul {
+  padding-left: 0;
   text-align: center;
 }
 
