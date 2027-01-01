@@ -1,3 +1,4 @@
+import { antigravityWorkerConversationId } from "./acp-subagents.js";
 import { AcpAssistantTextError } from "./acp-assistant-text-error.js";
 
 export class AntigravityExecutorError extends AcpAssistantTextError {
@@ -21,11 +22,32 @@ export class AntigravityExecutorWatch {
   private step?: string;
   private candidate?: string;
   private clear?: () => void;
-  private readonly expiry = Promise.withResolvers<"expired">();
-  readonly expired = this.expiry.promise;
+  private readonly expiry = Promise.withResolvers<AntigravityExecutorError>();
+  readonly expired = this.expiry.promise.then(() => "expired" as const);
   error?: AntigravityExecutorError;
 
   constructor(private readonly schedule: (expire: () => void) => () => void = scheduleExpiry) {}
+
+  observe(kind: unknown, update: Record<string, unknown>, text?: string): boolean {
+    if (kind === "agent_message_chunk" && text) {
+      return this.append(update.messageId ?? update.message_id, text);
+    }
+    if (kind === "agent_thought_chunk") {
+      this.progress();
+    } else if (kind === "tool_call" || kind === "tool_call_update") {
+      // A worker's activity cannot establish recovery of its parent.
+      if (antigravityWorkerConversationId(update)) return false;
+      if (kind === "tool_call" || update.status === "in_progress") this.progress();
+      else this.extend();
+    }
+    return true;
+  }
+
+  // Helper and control calls have no tracked turn to finalize. Preserve
+  // their ordinary stop reasons and reject only a silent, still-open RPC.
+  guard<T>(prompt: Promise<T>): Promise<T> {
+    return Promise.race([prompt, this.expiry.promise.then(error => { throw error; })]);
+  }
 
   // Return false while the chunk might be the diagnostic itself. It cannot
   // confirm delivery of a pending steer without other evidence.
@@ -60,7 +82,7 @@ export class AntigravityExecutorWatch {
   }
 
   // Activity that does not prove recovery only restarts a running deadline.
-  extend(): void {
+  private extend(): void {
     if (!this.clear) return;
     this.pause();
     this.arm();
@@ -83,7 +105,7 @@ export class AntigravityExecutorWatch {
       if (this.clear !== clear) return;
       this.pause();
       error.promptStillOpen = true;
-      this.expiry.resolve("expired");
+      this.expiry.resolve(error);
     });
     this.clear = clear;
   }

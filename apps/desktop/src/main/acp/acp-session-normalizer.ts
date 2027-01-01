@@ -66,6 +66,7 @@ import {
 import { sanitizeAcpToolOutput } from "./acp-tool-output.js";
 import { extractAcpContentImageParts, extractAcpToolImageParts } from "./acp-tool-images.js";
 import {
+  ACP_CHILD_CONVERSATION_ID,
   formatAcpInvokeSubAgentLabel,
   readAcpInvokeSubAgentDetails,
   type AcpInvokeSubAgentDetails,
@@ -736,6 +737,11 @@ export class AcpSessionReplayNormalizer {
    */
   private readonly fileReads = new Map<string, AcpFileRead>();
   private readonly invokeSubAgents = new Map<string, AcpInvokeSubAgentDetails>();
+  /**
+   * Each launch's role, for as long as its row is in the transcript. A worker
+   * can be opened many turns after the call details above are cleared.
+   */
+  private readonly invokeSubAgentRoles = new Map<string, string>();
   /** The retry run whose row is still in progress, if any. */
   private openRetry?: { id: string; attempts: number };
   /** The automatic compaction whose row is still in progress, if any. */
@@ -1194,6 +1200,9 @@ export class AcpSessionReplayNormalizer {
     this.reasoningSequence = 0;
     this.knownToolCallIds.clear();
     this.invokeSubAgents.clear();
+    for (const launch of this.invokeSubAgentRoles.keys()) {
+      if (!this.typedEntryIndexes.has(`activity:${launch}`)) this.invokeSubAgentRoles.delete(launch);
+    }
     this.openRetry = undefined;
     this.openCompactionId = undefined;
     this.streamedCompactionIds.clear();
@@ -1517,6 +1526,37 @@ export class AcpSessionReplayNormalizer {
   /** Same last error as the ordered replay, without scanning it on every inspection. */
   readLastTurnError() {
     return this.lastErrorIndex === undefined ? undefined : this.entries[this.lastErrorIndex]?.turn?.error;
+  }
+
+  // A relayed worker tool can still be running after the parent settles.
+  // Inspect existing activities on demand, without tracking a second set.
+  hasActiveAntigravityWorker(id: string): boolean {
+    const prefix = id + ":";
+    return this.entries.some(entry => entry.type === "activity" && entry.status === "in_progress"
+      && entry.id.slice(0, prefix.length).toLowerCase() === prefix);
+  }
+
+  // Only the owner has both the launch's structured role and the ordered
+  // assistant messages. A suggested link still requires local confirmation.
+  antigravityLaunchLink(launch: string, role: string): string | undefined {
+    if (this.invokeSubAgentRoles.get(launch) !== role) return undefined;
+    for (const [id, launchedRole] of this.invokeSubAgentRoles) {
+      if (id !== launch && launchedRole === role) return undefined;
+    }
+    const start = this.typedEntryIndexes.get(`activity:${launch}`);
+    if (start === undefined) return undefined;
+    let candidate: string | undefined;
+    for (let index = start + 1; index < this.entries.length; index++) {
+      const entry = this.entries[index]!;
+      if (entry.type !== "message" || entry.role !== "assistant") continue;
+      for (const match of entry.text.matchAll(/\[([^[\]\n]{1,360})\]\(conversation:\/\/([a-fA-F0-9-]{36})\)/gu)) {
+        const id = match[2]!.toLowerCase();
+        if (match[1] !== role || !ACP_CHILD_CONVERSATION_ID.test(id)) continue;
+        if (candidate && candidate !== id) return undefined;
+        candidate = id;
+      }
+    }
+    return candidate;
   }
 
   replay(): AppServerThreadReplay {
@@ -2909,6 +2949,7 @@ export class AcpSessionReplayNormalizer {
       : previousInvokeSubAgent;
     if (toolCallId && invokeSubAgent) {
       this.invokeSubAgents.set(toolCallId, invokeSubAgent);
+      if (invokeSubAgent.role) this.invokeSubAgentRoles.set(toolCallId, invokeSubAgent.role);
     }
     this.upsertActivity(
       toolActivity(
