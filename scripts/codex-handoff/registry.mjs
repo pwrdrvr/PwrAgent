@@ -21,6 +21,8 @@ it("replays one Codex Code Mode handoff through the same registered MCP client",
   const store = new ClaudeSessionStore(path.join(home, "sessions"));
   const queries = [];
   const prompts = [];
+  const allowPromptRead = Promise.withResolvers();
+  const promptReceived = Promise.withResolvers();
   const registry = createDesktopBackendRegistry({
     codexClient, overlayStore: createOverlayStoreMock(), createScratchProjectDirectory: async () => nonRepositoryCwd,
     threadTitleGenerationService: null, pdfToolMcpServer: null,
@@ -33,9 +35,11 @@ it("replays one Codex Code Mode handoff through the same registered MCP client",
         queries.push({ id: options.sessionId, cwd: options.cwd, model: options.model, effort: options.effort });
         async function* messages() {
           yield { type: "system", subtype: "init", session_id: options.sessionId };
-          // The backend releases the prompt only after SDK startup succeeds.
+          // The handoff can be acknowledged and replayed while the SDK is still processing init.
+          await allowPromptRead.promise;
           for await (const input of prompt) {
             prompts.push(input);
+            promptReceived.resolve();
             yield { type: "result", subtype: "success", is_error: false, user_message_uuid: input.uuid, result: "Done" };
           }
         }
@@ -96,6 +100,8 @@ it("replays one Codex Code Mode handoff through the same registered MCP client",
         expect(await native(args, key)).toEqual(first);
         expect(await native(keyed, "another-key")).toMatchObject({ code: "invalid_arguments" });
         expect(queries).toEqual([{ id: expect.any(String), cwd: nonRepositoryCwd, model: "claude-opus-5-6", effort: "high" }]);
+        allowPromptRead.resolve();
+        await promptReceived.promise;
         expect(prompts).toMatchObject([{
           type: "user", uuid: first.turnId,
           message: { role: "user", content: expect.arrayContaining([{ type: "text", text: expect.stringContaining(args.task) }]) },
@@ -105,6 +111,9 @@ it("replays one Codex Code Mode handoff through the same registered MCP client",
     });
     expect(codexClient.startTurnCalls).toHaveLength(0);
   } finally {
+    allowPromptRead.resolve();
     await registry.close();
   }
+  // The first receipt wakes verify. Count any further deliveries through shutdown.
+  expect(prompts).toHaveLength(1);
 }, 60000);
