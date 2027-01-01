@@ -166,6 +166,11 @@ export type ThreadTodoActionRunners = {
     todo: ThreadTodoDispatchCard;
     /** Checked against the peer's catalog; absent uses the peer's defaults. */
     modelSettings?: ThreadTodoModelSettings;
+    /**
+     * A pinned card's remembered dispatch, which it shows when it names no
+     * provider. Used without `modelSettings`, as far as the peer offers it.
+     */
+    rememberedSettings?: ThreadTodoModelSettings;
     /** Raised on the peer when it answers `threadTodos.raisePlan`. */
     plan?: ThreadTodoPlan;
   } & ThreadTodoStartChoices) => Promise<ThreadTodoInstanceStartedThread>;
@@ -1938,6 +1943,9 @@ export class ThreadTodoService {
         ...(options.speed ? { speed: options.speed } : {}),
       };
       const plan = startPlan(todo, action);
+      const rememberedSettings = action.backend
+        ? undefined
+        : this.store.getThreadModelSettings(todo.backend, todo.threadId);
       const started: Awaited<ReturnType<ThreadTodoActionRunners["startThread"]>> & Pick<ThreadTodoInstanceStartedThread, "notice"> = startOnInstance && dispatchInstanceId
         ? await startOnInstance({
             ...(options.phoneStart && { phoneStart: options.phoneStart }),
@@ -1951,6 +1959,7 @@ export class ThreadTodoService {
             // The thread's remembered dispatch was checked against this
             // machine's catalog, so only an explicit pick goes to a peer.
             ...(options.modelSettings ? { modelSettings: options.modelSettings } : {}),
+            ...(directorDestination && rememberedSettings ? { rememberedSettings } : {}),
             ...(plan ? { plan } : {}),
             ...choices,
           })
@@ -1965,8 +1974,7 @@ export class ThreadTodoService {
             placement: placement?.placement ?? "sub_thread",
             action,
             todo: dispatchCard,
-            modelSettings: options.modelSettings
-              ?? (action.backend ? undefined : this.store.getThreadModelSettings(todo.backend, todo.threadId)),
+            modelSettings: options.modelSettings ?? rememberedSettings,
             ...(plan ? { plan } : {}),
             ...choices,
           });

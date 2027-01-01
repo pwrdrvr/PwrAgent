@@ -9,6 +9,7 @@ import {
   resolveThreadTodoModelSettings,
   threadTodoSeenExecutionMode,
   type ThreadTodo,
+  type ThreadTodoModelSettings,
 } from "@pwragent/shared/contracts/thread-todos";
 import type { PwrAgentThreadTodoHandler } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -40,8 +41,19 @@ const options = (backend: AppServerBackendKind) => MODELS[backend]!.map((id, ind
   id, label: id, current: index === 0, reasoningEfforts: ["medium", "high"],
 }));
 
+/** Model ids pick from this provider's usual rows; whole rows replace them. */
+function peerCatalog(backend: AppServerBackendKind, models: string[] | PeerModel[]) {
+  const modelOptions = models.map((model) => typeof model === "string"
+    ? options(backend).find((option) => option.id === model)! : model);
+  return {
+    models: modelOptions.map((option) => option.id), modelOptions,
+    defaultModel: modelOptions.find((option) => option.current)?.id,
+  };
+}
+
 type Source = { backend: AppServerBackendKind; model: number; reasoningEffort: string; executionMode: ThreadExecutionMode };
-type Named = { backend?: AppServerBackendKind; model?: number; executionMode?: ThreadExecutionMode };
+type Named = { backend?: AppServerBackendKind; model?: number; reasoningEffort?: string; executionMode?: ThreadExecutionMode };
+type PeerModel = { id: string; current?: boolean; defaultContextVariant?: boolean; reasoningEfforts: string[] };
 type Scenario = { source: Source; named: Named; projectBackend: AppServerBackendKind };
 
 let cwd: string;
@@ -53,7 +65,8 @@ async function raiseAndStart(
   pin?: "local" | "peer",
   // The desktop sends a peer start the settings its card shows; a phone sends none.
   sendsSettings = true,
-  peerModels: Partial<Record<AppServerBackendKind, string[]>> = MODELS,
+  peerModels: Partial<Record<AppServerBackendKind, string[] | PeerModel[]>> = MODELS,
+  extra: { remembered?: ThreadTodoModelSettings; updateEffort?: string } = {},
 ) {
   const db = openInMemoryStateDb();
   try {
@@ -98,8 +111,7 @@ async function raiseAndStart(
       return { ok: true as const, data: {
         instanceId: "machine", instanceLabel: "Machine", isLocal: pin === "local", complete: true,
         backends: BACKENDS.filter((backend) => peerModels[backend]).map((backend) => ({
-          backend, label: backend, models: peerModels[backend],
-          modelOptions: options(backend).filter((option) => peerModels[backend]!.includes(option.id)),
+          backend, label: backend, ...peerCatalog(backend, peerModels[backend]!),
           executionModes: MODES.map((mode) => ({ mode, available: true })),
         })),
         // The provider the project last used, which need not be the thread's.
@@ -113,16 +125,22 @@ async function raiseAndStart(
       feed: { loadOwners: async () => [], managedThreadKeys: () => new Set(), onDelta: () => {} },
     });
     const thread = { backend: source.backend, threadId: "source" };
-    const { todo } = await handler!.add(thread, {
+    const { todo: added } = await handler!.add(thread, {
       title: "Follow up", project: key,
       ...(pin ? { instanceId: "machine" } : {}),
       action: {
         type: "start_thread", prompt: "Go",
         ...(named.backend ? { backend: named.backend } : {}),
         ...(named.model !== undefined ? { model: MODELS[named.backend ?? source.backend]![named.model] } : {}),
+        ...(named.reasoningEffort ? { reasoningEffort: named.reasoningEffort } : {}),
         ...(named.executionMode ? { executionMode: named.executionMode } : {}),
       },
     });
+    const todo = extra.updateEffort
+      ? await handler!.update(thread, { id: added.id }, { action: { reasoningEffort: extra.updateEffort } })
+      : added;
+    const store = new ThreadTodoStore(db);
+    if (extra.remembered) store.setThreadModelSettings(source.backend, "source", extra.remembered);
     const service = getThreadTodoService();
     service.setRunners(createThreadTodoRunners({
       registry: registry as unknown as ThreadTodoRunnerRegistry,
@@ -147,7 +165,7 @@ async function raiseAndStart(
     const started = {
       backend: call.backend, model: call.model, reasoningEffort: call.reasoningEffort, executionMode: call.executionMode,
     };
-    return { shown, started };
+    return { shown, started, remembered: store.getThreadModelSettings(source.backend, "source") };
   } finally {
     resetThreadTodoServiceForTests();
     vi.restoreAllMocks();
@@ -182,6 +200,50 @@ it("keeps the provider a peer offers when it lacks the model, and the peer's def
 it("carries a model named without its provider to a pinned peer", async () => {
   const { started } = await raiseAndStart({ ...reported, named: { model: 0 } }, "peer", false);
   expect(started).toMatchObject({ backend: "acp:antigravity", model: "gemini-default" });
+});
+
+it("starts a phone's pinned peer card on the remembered settings it showed", async () => {
+  const remembered = { backend: "claude" as const, model: "claude-other", reasoningEffort: "medium" };
+  const { shown, started } = await raiseAndStart(reported, "peer", false, MODELS, { remembered });
+  expect(shown.settings).toEqual(remembered);
+  expect(started).toMatchObject(remembered);
+});
+
+it("keeps a bare Claude model id that the peer offers as its default context window", async () => {
+  const rows = ["claude-other[200k]", "claude-other[1m]"].map((id, index) => ({
+    id, defaultContextVariant: index === 0, reasoningEfforts: ["medium", "high"],
+  }));
+  const source = { ...reported.source, backend: "claude" as const };
+  const { started } = await raiseAndStart({ ...reported, source }, "peer", false, {
+    claude: [{ id: "claude-default", current: true, reasoningEfforts: ["medium"] }, ...rows],
+  });
+  expect(started).toMatchObject({ backend: "claude", model: "claude-other", reasoningEffort: "high" });
+});
+
+it.each(["add", "update"] as const)("checks an effort named alone on %s against the model the pinned card inherits", async (tool) => {
+  const start = (inherited: string[], fallback: string[]) => raiseAndStart(
+    { ...reported, named: tool === "add" ? { reasoningEffort: "xhigh" } : {} }, "peer", false,
+    { "acp:antigravity": [
+      { id: "gemini-default", current: true, reasoningEfforts: fallback },
+      { id: "gemini-other", reasoningEfforts: inherited },
+    ] },
+    tool === "update" ? { updateEffort: "xhigh" } : {},
+  );
+  expect((await start(["xhigh"], ["medium"])).started)
+    .toMatchObject({ backend: "acp:antigravity", model: "gemini-other", reasoningEffort: "xhigh" });
+  await expect(start(["medium"], ["xhigh"])).rejects.toThrow(/does not offer reasoning effort/);
+});
+
+it("refuses a pinned peer card whose model the destination provider lacks", async () => {
+  await expect(raiseAndStart({ ...reported, named: { model: 1 } }, "peer", false,
+    { ...MODELS, "acp:antigravity": ["gemini-default"] })).rejects.toThrow(/No model named/);
+});
+
+it.each([undefined, "local"] as const)("does not remember an agent's proposal as the operator's pick (pin: %s)", async (pin) => {
+  const named = { backend: "codex" as const, model: 1, reasoningEffort: "high" };
+  expect((await raiseAndStart({ ...reported, named }, pin)).remembered).toBeUndefined();
+  const remembered = { backend: "claude" as const, model: "claude-other", reasoningEffort: "medium" };
+  expect((await raiseAndStart({ ...reported, named }, pin, true, MODELS, { remembered })).remembered).toEqual(remembered);
 });
 
 it("shows and starts a pinned card exactly as the same card without a machine", async () => {
