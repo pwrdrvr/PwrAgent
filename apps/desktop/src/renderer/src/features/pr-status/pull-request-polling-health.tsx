@@ -11,6 +11,7 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useRef,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
@@ -22,6 +23,17 @@ export const EMPTY_PULL_REQUEST_POLLING_HEALTH: PullRequestPollingHealthSnapshot
   checkedAtByPrKey: Object.freeze({}),
 });
 
+function sameOutage(
+  left: PullRequestHostOutage | undefined,
+  right: PullRequestHostOutage | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.host === right.host
+    && left.reason === right.reason
+    && left.startedAt === right.startedAt;
+}
+
 function samePollingHealthSnapshot(
   left: PullRequestPollingHealthSnapshot,
   right: PullRequestPollingHealthSnapshot,
@@ -31,9 +43,7 @@ function samePollingHealthSnapshot(
   const rightHosts = Object.keys(right.outagesByHost);
   if (leftHosts.length !== rightHosts.length) return false;
   for (const host of leftHosts) {
-    const a = left.outagesByHost[host];
-    const b = right.outagesByHost[host];
-    if (!a || !b || a.host !== b.host || a.reason !== b.reason || a.startedAt !== b.startedAt) {
+    if (!sameOutage(left.outagesByHost[host], right.outagesByHost[host])) {
       return false;
     }
   }
@@ -165,27 +175,45 @@ export function usePullRequestPollingHealth(
     return existing;
   }, [api, override, remote]);
 
+  const host = normalizePullRequestProvider(pr.provider);
+  const prKey = buildPullRequestStatusKey(pr);
+
   const subscribe = useCallback(
     (listener: () => void) => store?.subscribe(listener) ?? (() => {}),
     [store],
   );
-  const getSnapshot = useCallback(
-    () => store?.getSnapshot() ?? EMPTY_PULL_REQUEST_POLLING_HEALTH,
-    [store],
-  );
-  const storeSnapshot = useSyncExternalStore(
+  const selectedRef = useRef<{
+    outage?: PullRequestHostOutage;
+    checkedAt?: number;
+  }>({});
+  const getSelected = useCallback(() => {
+    const snapshot = store?.getSnapshot() ?? EMPTY_PULL_REQUEST_POLLING_HEALTH;
+    const nextOutage = remote ? undefined : snapshot.outagesByHost[host];
+    const nextCheckedAt = remote ? undefined : snapshot.checkedAtByPrKey[prKey];
+    const prev = selectedRef.current;
+    if (prev.checkedAt === nextCheckedAt && sameOutage(prev.outage, nextOutage)) {
+      return prev;
+    }
+    const next = { outage: nextOutage, checkedAt: nextCheckedAt };
+    selectedRef.current = next;
+    return next;
+  }, [store, remote, host, prKey]);
+  const selected = useSyncExternalStore(
     subscribe,
-    getSnapshot,
-    () => EMPTY_PULL_REQUEST_POLLING_HEALTH,
+    getSelected,
+    () => EMPTY_SELECTED,
   );
-  const snapshot = override ?? storeSnapshot;
-  const host = normalizePullRequestProvider(pr.provider);
-  const prKey = buildPullRequestStatusKey(pr);
-  const outage = remote ? undefined : snapshot.outagesByHost[host];
-  const checkedAt = remote ? undefined : snapshot.checkedAtByPrKey[prKey];
+  const outage = override !== undefined
+    ? (remote ? undefined : override.outagesByHost[host])
+    : selected.outage;
+  const checkedAt = override !== undefined
+    ? (remote ? undefined : override.checkedAtByPrKey[prKey])
+    : selected.checkedAt;
 
   return useMemo(
     () => ({ outage, checkedAt, remote }),
     [outage, checkedAt, remote],
   );
 }
+
+const EMPTY_SELECTED: { outage?: PullRequestHostOutage; checkedAt?: number } = Object.freeze({});

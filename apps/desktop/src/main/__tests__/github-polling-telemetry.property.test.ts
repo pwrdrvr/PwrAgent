@@ -526,4 +526,163 @@ describe("GitHub polling OTLP telemetry", () => {
       { numRuns: 20 },
     );
   });
+
+  it("DST/MBT: keeps outage state, slow-mode telemetry transitions, activeHosts gauge, and exporter series bounded across multi-host async interleavings and clock jumps", async () => {
+    type Step =
+      | { kind: "poll"; host: string; outcome: "ok" | "partial" | "timeout" | "rate_limit" | "server_error" | "non_retryable" | "no_token" }
+      | { kind: "reconnect" }
+      | { kind: "advance"; deltaMs: number }
+      | { kind: "jumpBack"; deltaMs: number };
+
+    const hosts = ["github.com", "ghe-a.corp.example", "ghe-b.corp.example"] as const;
+    const stepArb: fc.Arbitrary<Step> = fc.oneof(
+      fc.record({
+        kind: fc.constant("poll" as const),
+        host: fc.constantFrom(...hosts),
+        outcome: fc.constantFrom("ok", "partial", "timeout", "rate_limit", "server_error", "non_retryable", "no_token"),
+      }),
+      fc.constant({ kind: "reconnect" as const }),
+      fc.record({ kind: fc.constant("advance" as const), deltaMs: fc.integer({ min: 1_000, max: 180_000 }) }),
+      fc.record({ kind: fc.constant("jumpBack" as const), deltaMs: fc.integer({ min: 1_000, max: 60_000 }) }),
+    );
+
+    const numRuns = Number(process.env.MBT_RUNS ?? 15);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(stepArb, { minLength: 5, maxLength: 35, size: "max" }),
+        async (steps) => {
+          let now = 5_000_000;
+          const exporter = new Pwf3OtlpExporter({
+            endpoint: "http://127.0.0.1:4318",
+            now: () => now,
+          });
+          const activeByHost = new Map<string, string>(); // host -> expected reason
+          let prevOutageSnapshotKey = "[]";
+          const slowModeEvents: Array<Extract<GithubPollingTelemetryEvent, { kind: "slow_mode" }>> = [];
+          let currentOutcome: Extract<Step, { kind: "poll" }>["outcome"] = "ok";
+
+          const client = new GithubGraphqlPrClient({
+            now: () => now,
+            sleep: async () => {},
+            getToken: async () => (currentOutcome === "no_token" ? null : "token"),
+            onOutageStateChange: (outages) => {
+              const key = JSON.stringify(outages);
+              // Never emit duplicate identical snapshots.
+              expect(key).not.toBe(prevOutageSnapshotKey);
+              prevOutageSnapshotKey = key;
+              expect(outages).toEqual(client.getActiveOutages());
+            },
+            onTelemetry: (event) => {
+              exporter.recordGithubPolling(event);
+              if (event.kind === "slow_mode") {
+                slowModeEvents.push(event);
+                if (event.waitMs !== undefined) expect(event.waitMs).toBeGreaterThanOrEqual(0);
+                if (event.durationMs !== undefined) expect(event.durationMs).toBeGreaterThanOrEqual(0);
+              }
+            },
+            request: async (_query, _variables, host) => {
+              if (currentOutcome === "timeout") throw connectTimeoutError();
+              if (currentOutcome === "rate_limit") throw rateLimitError({ "retry-after": "30" });
+              if (currentOutcome === "server_error") throw serverError(502);
+              if (currentOutcome === "non_retryable") {
+                throw Object.assign(new Error("Unauthorized"), {
+                  status: 401,
+                  response: { status: 401, headers: {} },
+                });
+              }
+              if (currentOutcome === "partial") {
+                throw Object.assign(new Error("Partial"), {
+                  data: {
+                    r0: {
+                      pullRequest: {
+                        number: 1,
+                        url: `https://${host}/acme/dormer/pull/1`,
+                        state: "OPEN",
+                      },
+                    },
+                  },
+                });
+              }
+              return {
+                r0: {
+                  pullRequest: {
+                    number: 1,
+                    url: `https://${host}/acme/dormer/pull/1`,
+                    state: "OPEN",
+                  },
+                },
+              };
+            },
+          });
+
+          for (const step of steps) {
+            if (step.kind === "advance") {
+              now += step.deltaMs;
+              // Advancing past cooldown never clears an active outage.
+              for (const [host, reason] of activeByHost) {
+                expect(client.getHostOutage(host)?.reason).toBe(reason);
+              }
+              continue;
+            }
+            if (step.kind === "jumpBack") {
+              now = Math.max(1_000, now - step.deltaMs);
+              continue;
+            }
+            if (step.kind === "reconnect") {
+              client.noteNetworkReconnect();
+              // Reconnect probe clears cooldown but never clears steady outage.
+              for (const [host, reason] of activeByHost) {
+                expect(client.getHostOutage(host)?.reason).toBe(reason);
+              }
+              continue;
+            }
+            const wasDeferred = client.getCooldown(step.host) !== undefined;
+            currentOutcome = step.outcome;
+            await client.fetchPullRequests([
+              { host: step.host, owner: "acme", repo: "dormer", number: 1 },
+            ]);
+            if (wasDeferred || step.outcome === "no_token") {
+              // Deferred or no-token calls must not alter outage state.
+              expect(client.getHostOutage(step.host)?.reason).toBe(activeByHost.get(step.host));
+            } else if (step.outcome === "ok" || step.outcome === "partial" || step.outcome === "non_retryable") {
+              activeByHost.delete(step.host);
+              expect(client.getHostOutage(step.host)).toBeUndefined();
+            } else {
+              const expectedReason =
+                step.outcome === "timeout"
+                  ? "unreachable"
+                  : step.outcome === "rate_limit"
+                    ? "rate_limited"
+                    : "server_error";
+              activeByHost.set(step.host, expectedReason);
+              expect(client.getHostOutage(step.host)?.reason).toBe(expectedReason);
+            }
+          }
+
+          // Check balanced slow-mode transitions per hostKind: activeHosts never goes negative
+          // and final active count matches activeByHost.
+          const finalDotCom = activeByHost.has("github.com") ? 1 : 0;
+          const finalGhe = [...activeByHost.keys()].filter((h) => h !== "github.com").length;
+          const lastDotCom = slowModeEvents.filter((e) => e.hostKind === "github.com").at(-1);
+          const lastGhe = slowModeEvents.filter((e) => e.hostKind === "github_enterprise").at(-1);
+          if (lastDotCom) expect(lastDotCom.activeHosts).toBe(finalDotCom);
+          if (lastGhe) expect(lastGhe.activeHosts).toBe(finalGhe);
+
+          // Scaling invariant: OTLP series cardinality stays tightly bounded regardless of step count.
+          const payload = await exporter.collectMetricsPayload();
+          const metrics = payload.resourceMetrics[0]!.scopeMetrics[0]!.metrics;
+          for (const metric of metrics) {
+            const count =
+              "sum" in metric
+                ? metric.sum.dataPoints.length
+                : "gauge" in metric
+                  ? metric.gauge.dataPoints.length
+                  : metric.histogram.dataPoints.length;
+            expect(count).toBeLessThanOrEqual(40);
+          }
+        },
+      ),
+      { numRuns },
+    );
+  });
 });

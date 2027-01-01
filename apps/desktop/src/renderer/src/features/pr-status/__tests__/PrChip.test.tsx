@@ -6,7 +6,11 @@ import type { DesktopApi } from "../../../lib/desktop-api";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { PrChip } from "../PrChip";
 import { pullRequestCopyTargets } from "../PrChipContextMenu";
-import { PullRequestPollingHealthProvider, PullRequestPollingHealthStore } from "../pull-request-polling-health";
+import {
+  PullRequestPollingHealthProvider,
+  PullRequestPollingHealthStore,
+  usePullRequestPollingHealth,
+} from "../pull-request-polling-health";
 
 const copyText = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("../../../lib/copy-text", () => ({ copyText }));
@@ -629,5 +633,83 @@ describe("PrChip", () => {
     expect(store.getSnapshot()).toEqual(liveOutage);
 
     unsubscribe();
+  });
+
+  it("re-renders only chips affected by a polling-health update and shares one IPC subscription", () => {
+    let pushListener: ((snapshot: PullRequestPollingHealthSnapshot) => void) | undefined;
+    const getPullRequestPollingHealth = vi.fn(async () => ({
+      outagesByHost: {},
+      checkedAtByPrKey: {},
+    }));
+    const onPullRequestPollingHealth = vi.fn(
+      (listener: (snapshot: PullRequestPollingHealthSnapshot) => void) => {
+        pushListener = listener;
+        return () => {
+          pushListener = undefined;
+        };
+      },
+    );
+    const originalApi = (window as Window & { pwragent?: DesktopApi }).pwragent;
+    (window as Window & { pwragent?: DesktopApi }).pwragent = {
+      getPullRequestPollingHealth,
+      onPullRequestPollingHealth,
+    } as unknown as DesktopApi;
+
+    try {
+      let rendersTarget = 0;
+      let rendersSibling = 0;
+      let rendersOtherHost = 0;
+      const targetPr = basePr({ number: 1, url: "https://github.com/pwrdrvr/PwrAgent/pull/1" });
+      const siblingPr = basePr({ number: 2, url: "https://github.com/pwrdrvr/PwrAgent/pull/2" });
+      const otherHostPr = basePr({
+        provider: "github.corp.example",
+        number: 3,
+        url: "https://github.corp.example/pwrdrvr/PwrAgent/pull/3",
+      });
+      function TrackedChip(props: { pr: PrSummary; onRender: () => void }) {
+        usePullRequestPollingHealth(props.pr);
+        props.onRender();
+        return <PrChip pr={props.pr} showRepoPrefix={false} onOpen={vi.fn()} />;
+      }
+      render(
+        <>
+          <TrackedChip pr={targetPr} onRender={() => { rendersTarget += 1; }} />
+          <TrackedChip pr={siblingPr} onRender={() => { rendersSibling += 1; }} />
+          <TrackedChip pr={otherHostPr} onRender={() => { rendersOtherHost += 1; }} />
+        </>,
+      );
+
+      // All 3 chips share ONE initial read and ONE IPC subscription.
+      expect(getPullRequestPollingHealth).toHaveBeenCalledTimes(1);
+      expect(onPullRequestPollingHealth).toHaveBeenCalledTimes(1);
+
+      // Outage starts on github.com -> github.com chips update; unaffected host chip stays idle.
+      const beforeOutage = { rendersTarget, rendersSibling, rendersOtherHost };
+      act(() => {
+        pushListener?.({
+          outagesByHost: {
+            "github.com": { host: "github.com", reason: "unreachable", startedAt: 1000 },
+          },
+          checkedAtByPrKey: {},
+        });
+      });
+      expect(rendersOtherHost).toBe(beforeOutage.rendersOtherHost);
+
+      // Checked-at advances for PR #1 only -> PR #2 and other-host PR #3 do NOT re-render.
+      const beforeCheckedAt = { rendersTarget, rendersSibling, rendersOtherHost };
+      act(() => {
+        pushListener?.({
+          outagesByHost: {
+            "github.com": { host: "github.com", reason: "unreachable", startedAt: 1000 },
+          },
+          checkedAtByPrKey: { "github.com/pwrdrvr/pwragent#1": 5000 },
+        });
+      });
+      expect(rendersTarget).toBeGreaterThan(beforeCheckedAt.rendersTarget);
+      expect(rendersSibling).toBe(beforeCheckedAt.rendersSibling);
+      expect(rendersOtherHost).toBe(beforeCheckedAt.rendersOtherHost);
+    } finally {
+      (window as Window & { pwragent?: DesktopApi }).pwragent = originalApi;
+    }
   });
 });
