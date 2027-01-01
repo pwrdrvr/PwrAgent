@@ -6358,41 +6358,52 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     }, 0);
   }
 
+  const savedApplied = Promise.withResolvers<void>();
+
   /** Show what this iPhone saved, before and without any connection. */
   async function restore() {
-    const found = await store?.read();
-    if (!found || signal.aborted || denied || copy.rows.length || confirmed !== undefined) return;
-    const { meta } = found;
-    hadEarlier = meta.historyControls === true;
-    copy.restore(found.items as Row[], meta.earlier === true);
-    confirmed = meta.at;
-    replyScope = meta.replies === true;
-    // A link can name the message to open at, and Back returns to one.
-    const at = copy.rows.some(({ key }) => key === opens.at?.key) ? opens.at : undefined;
-    place = at ?? (opens.at ? undefined : meta.place as typeof place);
-    if (at) opens.at = undefined;
-    stick = !place;
-    // Its composer waits for this iPhone's own drafts, not for the owner.
-    // What the person looks at comes first, however long the thread is.
-    const seen = place && copy.rows.findIndex(({ key }) => key === place!.key);
-    drawFrom(Math.min(seen === undefined || seen < 0 ? Infinity : seen - 10, copy.rows.length - firstRows));
-    if (place) {
-      putAt(place);
-      updatePill();
+    try {
+      const found = await store?.read();
+      if (found && !signal.aborted && !denied && !copy.rows.length && confirmed === undefined) {
+        const { meta } = found;
+        hadEarlier = meta.historyControls === true;
+        copy.restore(found.items as Row[], meta.earlier === true);
+        confirmed = meta.at;
+        if (!viewer) replyScope = meta.replies === true;
+        // A link can name the message to open at, and Back returns to one.
+        const at = copy.rows.some(({ key }) => key === opens.at?.key) ? opens.at : undefined;
+        place = at ?? (opens.at ? undefined : meta.place as typeof place);
+        if (at) opens.at = undefined;
+        stick = !place;
+        // Its composer waits for this iPhone's own drafts, not for the owner.
+        // What the person looks at comes first, however long the thread is.
+        const seen = place && copy.rows.findIndex(({ key }) => key === place!.key);
+        drawFrom(Math.min(seen === undefined || seen < 0 ? Infinity : seen - 10, copy.rows.length - firstRows));
+        if (place) {
+          putAt(place);
+          updatePill();
+        }
+        paintLink();
+      }
+    } finally {
+      savedApplied.resolve();
     }
-    paintLink();
-    await openDraft();
+    if (selected && !signal.aborted && !denied) await openDraft();
   }
   /** Open what this iPhone saved for the person. Each connection attempt tries again. */
   async function openDraft() {
-    await loadLocal(host).catch(() => {});
+    await Promise.all([loadLocal(host).catch(() => {}), savedApplied.promise]);
     // An empty composer over drafts that could not be read would save over them.
     if (signal.aborted || denied || !localReady.has(host)) return;
     openWatch?.();
-    // Without a saved copy, the composer comes with the connection.
-    if (connected || confirmed === undefined) return;
+    const text = selected ? drafts.get(draftKey(selected)) ?? "" : "";
+    const hasDraft = Boolean(text || shots?.used);
+    // Without a saved copy, the composer comes with the connection unless this
+    // iPhone already holds an unsent draft for this thread.
+    if (connected || (confirmed === undefined && !hasDraft)) return;
+    if (confirmed === undefined && !viewer) replyScope = !remote || !refused && (access ?? 7) === 7;
     connected = true;
-    editor.value = drafts.get(draftKey(selected!)) ?? "";
+    editor.value = text;
     updateSend();
     fit();
     void shots?.load();
