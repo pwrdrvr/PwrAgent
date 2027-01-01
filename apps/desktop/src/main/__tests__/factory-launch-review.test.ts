@@ -635,7 +635,10 @@ it("requires a design child by backend, policy and changed paths", async () => {
         const plan = [{ step, auto: true }] as unknown as FactoryLocalItem["plan"];
         const target = { ...input, backend, item: { ...input.item, backend, plan } };
         const expected = uxReview === "required" || (uxReview !== "off" && ui && backend !== "claude");
-        const held = await ports.ux!(target).then(() => false, error => /Missing upfront UX design/.test(String(error)));
+        const held = await ports.ux!(target).then(() => false, error => {
+          if (!/Missing upfront UX design/.test(String(error))) throw error;
+          return true;
+        });
         if (held !== expected) failures.push([backend, uxReview ?? "default", path, held ? "held" : "passed"].join(" "));
       }
     }
