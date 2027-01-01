@@ -35,6 +35,7 @@ async function phone(options = {}) {
       return receipt(input);
     },
     async receipt(key) {
+      expect(key.phoneSettings).toBe(true);
       if (lookupError) throw lookupError;
       const input = writes.find(item => item.requestId === key.requestId) ?? last;
       if (dispatching) return { ...receipt(input), state: "dispatching" };

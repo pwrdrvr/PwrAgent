@@ -346,7 +346,7 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
     try {
       const receipt = sending ? await client.command(request.input, signal)
         : await client.receipt({ tag: request.input.tag, owner: request.owner,
-          requestId: request.input.requestId, target: request.input.target } as Lookup, signal);
+          requestId: request.input.requestId, target: request.input.target, phoneSettings: true } as Lookup, signal);
       request.missing = false; settle(group, receipt);
     } catch (error) {
       const uncertain = !!error && typeof error === "object" && "uncertain" in error && error.uncertain;

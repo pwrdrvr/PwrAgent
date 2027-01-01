@@ -7,7 +7,7 @@ import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
-import { prepareCommand } from "@pwragent/federation/pwf3-client/commands";
+import { commandIdentity, prepareCommand } from "@pwragent/federation/pwf3-client/commands";
 import { fields } from "../../../../../packages/federation/relay/viewer";
 import { describeThreadSettings } from "../federation/connect-thread-settings";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
@@ -76,6 +76,8 @@ it.each([false, true])("changes the exact owner's model with native receipts, pr
     const [first, duplicate] = await Promise.all([client.command(command), client.command(command)]);
     expect(first).toMatchObject({ state: "completed", outcome: "completed", owner: command.owner, target });
     expect(duplicate.result).toEqual(first.result);
+    expect(commandIdentity(command)).toHaveProperty("phoneSettings", true);
+    expect(await client.receipt(commandIdentity(command))).toEqual(first);
     expect(await g.stores.get(client.peer)!.getThreadOverlayState(target)).toMatchObject({ model: "fixture-b", reasoningEffort: "high" });
     expect(await g.stores.get(routed ? gatewayId : g.owner.id)!.getThreadOverlayState(target)).toMatchObject({ model: "fixture-a", reasoningEffort: "low" });
     await expect(client.command(await prepareCommand({ ...command, typedInput: { ...command.typedInput, model: "fixture-a" } })))

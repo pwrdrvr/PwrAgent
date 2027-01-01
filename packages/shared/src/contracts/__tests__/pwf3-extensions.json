@@ -152,9 +152,9 @@
   "command.dispatch/approval.guardian": "NGIKmDmHuuGt2y63c2L4qRByiUxmnsNm2t+0eXAxzrk=",
   "command.dispatch/execution.cancel": "sjpEGS/VeOujk/Y98b+fsMyPGN+yfW5QooXtimoeh+M=",
   "command.dispatch/execution.queue": "bQQaB5gMRGA9ZQiDyXg6C46F0H3fiENM97ttw7QZudk=",
-  "command.dispatch/execution.set": "niERli1UK0odxgqCDJzZxD8HG7gE04BUdgnbaqlEE7w=",
+  "command.dispatch/execution.set": "s+kOatOa4MIkx47yGtwSt/m+lY52ZqvLavvdN7gaXdE=",
   "command.dispatch/runtime.option": "snXx1BWYbHqBVFvxQ81K+XCWAa0V581PkxgNU41jZ6Q=",
-  "command.dispatch/thread.model": "loWnX5hUEAwA6ZM6BPn800BP4sDhWhoJaRcxzh8PlUQ=",
+  "command.dispatch/thread.model": "e514ZhtiZHG+BZdU7qxBLS1FFtTEWqkm0hWlVgyheKw=",
   "command.dispatch/turn.control": "3GADHIat/7hZrVoEaUBFdo6lUjNKcgKCpdl2nFw+r/0=",
   "command.receipt/agent.dismissFailed": "pTEwm51rSTkxLeaZnxl/H9OW/E41AtsjtXJg3518zqE=",
   "command.receipt/agent.stop": "AQTkH2n6HcsjdYHiXyKuVyigX7WG95Xd65jtjCwSnZ8=",
@@ -162,9 +162,9 @@
   "command.receipt/approval.guardian": "1n0GV0THXBi3BEDqvbI4PwgMV8eSPlT733Y5QSQEmdE=",
   "command.receipt/execution.cancel": "0g0jd8qV5yM3OWDY0DBV7Ihswn5YgF5fntQgBIrXVac=",
   "command.receipt/execution.queue": "KVMtfi3TEsov+pjmRikjfqTh+nqKwWlOsND+gLunS4w=",
-  "command.receipt/execution.set": "FEfoDhD7XZZm8zEPXiWuur8GcIIlRPKKtD5b9toFdkg=",
+  "command.receipt/execution.set": "3Nr15s8UHPDTdygM60ybX2aEjvafZP0BDsX4Quyzi04=",
   "command.receipt/runtime.option": "9/uKeQwxGZWBke58WobLGzTaauZQJ+LfFf7jVwKncO8=",
-  "command.receipt/thread.model": "1Lc7Onkcv3SeHUrhcE6gO1yfD89mwBhh9RrlSSWyoNk=",
+  "command.receipt/thread.model": "kVbwaJPvSfz1XlMa+J3omXOKW/aAoFFFFgpyHybUB2w=",
   "command.receipt/turn.control": "OMEpVl3hW5QSxnDmH1mOyoBHht8OTxLYih7YvFjb+w4=",
   "command.dispatch/environment.acknowledge": "p4oQrlxuK6Nm9LdxRZPQep9viZI1RZytt1ZuQIk7tbU=",
   "command.dispatch/environment.continue": "Nwd8EBYi68nP+Xy+JmA0pYrtxgXP+T4kRyVM2XXLNf8=",
@@ -327,5 +327,6 @@
   "command.receipt/thread.create": "9ZDy4kh+pggoF/HCm74VucONAzKQmg4ACncoyNqQi6w=",
   "domain.read/queue.lookup": "Ttt3MAPN4bVx7eGu9IugxaBrMxr0D1jY9xiOOl9cfDM=",
   "command.dispatch/schedule.cancel": "kbc0jR+3/uyASgklYZWKsadH47tCPf9TCEzxnowVPUI=",
-  "connect.image/file": "EMiBiV34oSpOWYesOBwtxMqgpuRbv7EppNOCx/hNIl8="
+  "connect.image/file": "EMiBiV34oSpOWYesOBwtxMqgpuRbv7EppNOCx/hNIl8=",
+  "connect.settings": "TQ9FjEWA4PU/JrMCbx7Tb9NBwlztb3++pDFSQwibiPw="
 }

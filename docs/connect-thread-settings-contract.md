@@ -11,6 +11,12 @@ CONNECT 29 adds `connect.settings` and phone routing for the existing
 additional Connect revision gates the phone path. Native desktop callers do
 not acquire phone authority by adding that field.
 
+One-shot receipt lookups carry `phoneSettings: true` at key 6. The native
+client preserves it when deriving recovery identity. Unmarked desktop receipt
+requests keep their published admission and never gain a phone route. Command
+subscriptions retain their prior lookup schema; phone settings use one-shot
+recovery instead.
+
 The read carries the exact owner, backend and thread identity. Writes carry
 the native command identity, request ID, payload hash and target. The owning
 desktop validates its catalog, thread visibility, allowed access choices,

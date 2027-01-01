@@ -2211,11 +2211,13 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
   const start = tag === "thread.create";
   const asked = opt(lit(true)), steps = opt(startupStages);
   const ask = (start ? { stages: asked } : {}) as { stages: typeof asked };
+  const phoneAsk = (tag === "thread.model" || tag === "execution.set" ? { phoneSettings: asked } : {}) as { phoneSettings: typeof asked };
   const answer = (start ? { stages: steps } : {}) as { stages: typeof steps };
   const dispatch = row({
     ...identity, createdAtMs: u64, payloadHash: digest, target, typedInput: input, callerScope,
   });
-  const lookup = row({ ...identity, target, callerScope, ...ask });
+  const subscriptionLookup = row({ ...identity, target, callerScope, ...ask });
+  const lookup = row({ ...identity, target, callerScope, ...ask, ...phoneAsk });
   const receipt = refine(row({
     requestId: id, owner: peer, payloadHash: digest,
     state: one("accepted", "dispatching", "dispatched", "completed", "uncertain"),
@@ -2240,7 +2242,7 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
         || (v.outcome === (tag === "turn.start" ? "cancelled" : "failed") && typeof r.target === "object" && r.target !== null
           && "refusalReason" in r.target && (r.target as { refusalReason?: unknown }).refusalReason === true));
   });
-  return { dispatch, lookup, receipt };
+  return { dispatch, lookup, receipt, subscriptionLookup };
 }
 
 const streamId = integer(0x40000000, 0x7fffffff);
@@ -3133,7 +3135,6 @@ function buildRegistry() {
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
     function commandRoute(within: number): PhoneRoute | undefined {
-      if (tag === "thread.model" || tag === "execution.set") return { cases: [{ version: Connect.threadSettings }] };
       return tag === "operator.respond"
         ? { within, cases: [{ equals: [[decisionKey, "decide"]], version: Connect.viewer }] }
         : shared.phoneRoute;
@@ -3376,11 +3377,16 @@ function buildRegistry() {
           | (origin.causalMessagingSource ? Pwf3GrantScope.SCOPE_MESSAGING_MANAGE : 0n),
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, { ...shared, phoneRoute: tag === "thread.create" ? {
+    register("command.receipt", profileId, mask, lookup, receipt, { ...shared, phoneRoute: tag === "thread.model" || tag === "execution.set" ? {
+      cases: [{ has: recordKeys(lookup, "phoneSettings").phoneSettings, version: Connect.threadSettings }],
+    } : tag === "thread.create" ? {
       cases: [{ has: lookupStagesField, version: Connect.starts }, { version: phoneVersion! }],
     } : commandRoute(lookupKeys.target) }, v =>
       // An older owner refuses the field, so only ask one that can answer it.
-      "stages" in v ? { additionalProfiles: [[ProfileId.CONNECT, Connect.starts]] as const,
+      "phoneSettings" in v ? { profileVersion: 2, additionalProfiles: [[ProfileId.CONNECT, Connect.threadSettings]] as const,
+        requiredGrantScopes: 15n, coreFeatureBits: CORE_NATIVE | Feature.CORE_PHONE_OPERATIONS,
+        requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] }
+      : "stages" in v ? { additionalProfiles: [[ProfileId.CONNECT, Connect.starts]] as const,
         requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] }
       : "creationKey" in v.target ? { profileVersion: 5 }
         : "gitThread" in v.target ? { additionalProfiles: [[2, 5]] as const }
@@ -3588,7 +3594,10 @@ function buildRegistry() {
   // Subscriptions inherit the exact same access and projection as their read.
   function subscribeFamily(topic: "collection" | "command", method: string, name: string) {
     const sources = [...variants.get(method)!.values()].filter(op => op.variant !== Id.PEER_DIRECTORY);
-    const cases = sources.map(op => [op.variant!, op.requestSchema] as const);
+    // Settings recovery is one-shot. Keep the published subscription schema
+    // and its desktop receipt identities unchanged.
+    const cases = sources.map(op => [op.variant!, topic === "command" && (op.variant === "thread.model" || op.variant === "execution.set")
+      ? commandSchemas(op.variant).subscriptionLookup : op.requestSchema] as const);
     const scope = tagged(name, 1, cases);
     register("events.subscribe", 1, 1n, subscription(topic, scope), ack, {
       variant: topic, lane: 3, streaming: "server_stream",

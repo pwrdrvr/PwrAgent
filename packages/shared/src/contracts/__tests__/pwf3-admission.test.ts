@@ -25,8 +25,8 @@ it("pins every registered variant's declared and minimum-request admission at ap
     // The read-only Factory board adds a CONNECT 26 variant to THREAD_TODOS.
     "collection.read": "Fl6fvqbIQCiTQ7/ry/eN4OYSxTta9lEMSc8tZi7XbNE=",
     // git.merge now selects WORKSPACE_GIT 3 only for a voice card.
-    "command.dispatch": "HhMMjE0LAz2QDIaltNcvFZK84q1jXeVeao4IPsarvg8=",
-    "command.receipt": "BpLV7jy6H27Yyz90IVwFhOrB6WNJeNnQ9BSmSQBnSA8=",
+    "command.dispatch": "Nc90RA27rQfjFydta1KxBCW71d4emidBXG0a3ejKhCo=",
+    "command.receipt": "OluERFT0GnH36+HYCmCxTrruSyiz3hI3MxVSbk/rjOU=",
     "connect.admitStart": "uaBStxcv6bN9q3mjyqx5F0Qw/rNoqziw+ErarGr44Yg=",
     "connect.checkStart": "7mCxypW9tusq7AlGcAx9+92TiAbbtWqVHSuc+eqwCVk=",
     "connect.computers": "5fn7mm+H/PC7OR9TBQZPeh4y7oeOBrUiaoVcqh5Za04=",
@@ -35,6 +35,7 @@ it("pins every registered variant's declared and minimum-request admission at ap
     "connect.link": "VcPlIIwV7tzEmcjKH1s4CzOChRlAU5nUS3XZ7qUTH10=",
     "connect.phoneGrant": "VAMhRiss/5krlujNFWtZMaX8tyShKTfO8fNU03k3K4Q=",
     "connect.placement": "zmr/DX0MCPBphYBXQC4TCj5EYUW9NFODdnyvt1MbRew=",
+    "connect.settings": "DAeOPCLsBttuvX1JHVqWYFKZ8HxuXFu0RQECrplXej4=",
     "connect.voice": "OMH+JyqfFLs9DPSno7su4K3da2Vk5glxD7f4CyzRMNc=",
     "directory": "ICikzB7Vr9DpGCs/Gu5ST3o4PEqeCrU3J1g3xig6tcs=",
     // todo.cards selects its Auto-fix reply by the nextSteps offer.

@@ -238,7 +238,32 @@ function reviewDiscovery(): Witness[] {
   ];
 }
 
+function settingsCommands(tag: "thread.model" | "execution.set"): Witness[] {
+  const base = decode(conditional["command.dispatch/" + tag][1]!);
+  if (!(base instanceof Map) || !(base.get(7) instanceof Map)) throw Error("Invalid settings control");
+  const lookup = tuple(tag, "x", "x", tuple("x", "x"));
+  const dispatch = new Map(base).set(7, new Map(base.get(7) as Map<number, DetCbor>)
+    .set(tag === "thread.model" ? 5 : 4, tuple("x")));
+  const reply = receipt(tag, tuple("x", "x")).set(1, "x").set(2, "x");
+  const gate = { change: "threadSettings", profile: 13, floor: 29, grant: 15n,
+    features: Pwf3CoreFeature.CORE_PHONE_OPERATIONS };
+  return [
+    { ...gate, features: undefined, method: "command.dispatch", request: base, reply, plain: true },
+    { ...gate, method: "command.dispatch", request: dispatch, reply },
+    { ...gate, features: undefined, method: "command.receipt", request: lookup, reply, plain: true },
+    { ...gate, method: "command.receipt", request: new Map(lookup).set(6, true), reply },
+  ];
+}
+
 const witnesses: Witness[] = [
+  ...settingsCommands("thread.model"), ...settingsCommands("execution.set"),
+  { change: "threadSettings", profile: 13, floor: 29, grant: 3n, method: "connect.settings",
+    request: tuple("x", tuple("x", "x")),
+    reply: tuple("x", tuple("x", "x"), "Codex", true, undefined, "turn", false,
+      tuple("revision", tuple("model-a", "low"), tuple("model-a", "low"), tuple("model-b", "high"), false, "standard",
+        [tuple("model-b", "Model B", undefined, "low", ["low", "high"], ["standard"])], 0, true),
+      tuple("access-revision", "default", "full-access", true,
+        [tuple("full-access", "Full Access", true, "boundary", true, "full-access")])) },
   { ...catalog, request: tuple("scan"), reply: tuple(scan, [], next) },
   { ...catalog, request: tuple("scan", scan, next), reply: tuple(scan, [tuple("owner", "Office", 7, 16, "ABCDEF12", false)]) },
   { ...catalog, request: tuple("threads", new Uint8Array(16), "x"), reply: tuple(selected, [], next) },
@@ -360,7 +385,8 @@ function probe(w: Witness) {
   const review = w.change === "attachedReview" || w.change === "phoneReview";
   const reverse = method === "connect.admitStart";
   const relay = method === "connect.phoneGrant" || method === "connect.placement";
-  const ingress = !relay && !review && profile === 13 && method !== "events.subscribe" && !reverse && !(w.change === "voiceStart" && method === "command.dispatch");
+  const ingress = !relay && !review && profile === 13 && method !== "events.subscribe" && !reverse
+    && !(w.change === "voiceStart" && method === "command.dispatch") && !(w.change === "threadSettings" && w.plain);
   const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n,
     navigation = w.change === "factoryFeed" || w.change === "factoryBoard" ? 5 : 2) => {
     const profiles = new Map([[1, navigation], [2, threads], [3, 1], [6, 1], [7, 1], [profile, v]]);

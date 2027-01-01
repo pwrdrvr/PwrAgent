@@ -38,8 +38,8 @@ function fingerprint(key: string, requests: string[]) {
 }
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
-  expect(Object.keys(baseline)).toHaveLength(201);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(693);
+  expect(Object.keys(baseline)).toHaveLength(203);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(699);
   // The usage timeline appends one decision. A plain usage window keeps its admission and reply.
   expect(fingerprint("domain.read/usage.activity", baseline["domain.read/usage.activity"].slice(1, -1)))
     .toBe("A8VXdkT9Aolpy1e5ugqQbB5/J+Gk5w8oTKNanbOmjbs=");
@@ -73,6 +73,8 @@ it("pins conditional admission and selected reply and stream schemas at applicat
   expect(hash(publishedTodos(4))).toBe("JdZjhRJ876yrTcJNdHpy6v7a4Q+U86IBuMwQePC5rRo=");
   // Only the route descriptor is new for these published selectors.
   const legacyRoutes = new Map<string, [number, string]>([
+    ["command.dispatch/execution.set", [2, "5XJlX5J7H2Xn9A3kARBv3K3Fz/Q7ASKPK8d49hSOMP8="]],
+    ["command.dispatch/thread.model", [2, "BM8vlMMuvFZbb451ssrRpldl4jFzqxz5TVqrhCcYX6Q="]],
     ["domain.read/git.preflight", [3, "ghKpGXWiCqL+L1eOvZSUDbxO6rCrkKahWsVbTXUbNdU="]],
     ["domain.read/git.diff", [2, "MR3Bu2FEFxk/9PYevNxR2s2AEF48IRwhxvF+MpqHRe0="]],
     ["domain.read/git.workingState", [2, "6vBlWyAsRXho17qVaX7W1kK/LZBAk5ArTKm8ANoqk7w="]],
@@ -211,7 +213,8 @@ it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional w
   // CONNECT 26 adds a read-only Factory board request. CONNECT 27 adds the launch offer and decision selectors.
   // Review steps add 15 more cases.
   // CONNECT 29 adds text, receipt and pending-open selectors.
-  expect(nonMinimal).toBe(4408);
+  // CONNECT 30 adds six marked dispatch candidates and two receipt candidates.
+  expect(nonMinimal).toBe(4416);
   expect(result).toEqual(baseline);
 });
 
