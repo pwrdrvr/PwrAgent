@@ -8,7 +8,10 @@ import {
   loadAntigravitySnapshot,
   readAntigravityWorker,
 } from "../acp/antigravity-subagent-transcript";
-import { readAntigravitySubAgentTranscript } from "../acp/antigravity-subagent-brain-transcript";
+import {
+  AntigravitySeparateThreadError,
+  readAntigravitySubAgentTranscript,
+} from "../acp/antigravity-subagent-brain-transcript";
 import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
 import { applicationHost as app } from "../owner-host";
 import { ACP_LIVE_HANDOFF_UNSUPPORTED_ERROR, acpSessionHasConversationHistory, projectAcpSessionThread } from "@pwragent/owner-core/acp-thread-projection";
@@ -4900,6 +4903,7 @@ export class AcpBackendAdapter {
   }
 
   private snapshotReaders = 0;
+  private brainTranscriptReaders = 0;
 
   async readAntigravitySubAgent(
     parentThreadId: string,
@@ -4924,6 +4928,7 @@ export class AcpBackendAdapter {
     const registered = (id: string) => !!this.getSession(backend, id)
       || !!this.acpSessionStore?.listSessions?.(backend).some(session =>
         session.agentSessionId?.toLowerCase() === id || session.sessionId.toLowerCase() === id);
+    let latestCard = card;
     const assertIdle = (workerId?: string) => {
       const current = this.getSession(backend, parentThreadId);
       if (this.closed || !current || current.hidden || (current.agentSessionId ?? parentThreadId) !== parentId
@@ -4932,7 +4937,7 @@ export class AcpBackendAdapter {
       }
       const entry = owner();
       if ((current.status !== "idle" && current.status !== "failed")
-        || !isTerminalStatus(card.status)
+        || !isTerminalStatus(latestCard.status)
         || tracker()?.activeCount() || entry?.leases?.has(parentThreadId)
         || entry?.client.hasActiveSessionWork?.(parentThreadId)
         || (workerId && entry?.client.hasActiveAntigravityWorker?.(parentThreadId, workerId))) {
@@ -4986,6 +4991,7 @@ export class AcpBackendAdapter {
               // The operator prompt and process initialization can both outlive
               // the original card. Recheck its binding and current activity.
               const latest = await readCard();
+              latestCard = latest;
               if (!isTerminalStatus(latest.status)) {
                 throw new AntigravityTranscriptFallbackError("The sub-agent is active. Try again when it is idle.");
               }
@@ -5005,16 +5011,37 @@ export class AcpBackendAdapter {
       if (!(error instanceof AntigravityTranscriptFallbackError)) {
         throw error;
       }
+      const currentParent = this.getSession(backend, parentThreadId);
+      if (this.closed || !currentParent || currentParent.hidden || this.brainTranscriptReaders >= 4) {
+        throw error;
+      }
+      this.brainTranscriptReaders++;
       try {
+        const baseEnv = await this.resolveBaseEnv?.();
+        const homeDir = baseEnv?.HOME?.trim() || baseEnv?.USERPROFILE?.trim() || undefined;
+        const resolvedCandidate = latestCard.monitorThreadId
+          ?? tracker()?.transcriptIdForLaunch(launch)
+          ?? view?.confirmedId;
+        const running = !isTerminalStatus(latestCard.status)
+          || Boolean(
+            resolvedCandidate
+            && owner()?.client.hasActiveAntigravityWorker?.(parentThreadId, resolvedCandidate),
+          );
         return await readAntigravitySubAgentTranscript({
-          parentIds: [parentThreadId, ...(parent.agentSessionId ? [parent.agentSessionId] : [])],
-          subAgentId: card.monitorThreadId ?? tracker()?.transcriptIdForLaunch(launch) ?? launch,
-          card,
-          running: !isTerminalStatus(card.status),
+          parentIds: [...(currentParent.agentSessionId ? [currentParent.agentSessionId] : []), parentThreadId],
+          subAgentId: resolvedCandidate ?? launch,
+          card: latestCard,
+          running,
+          ...(homeDir ? { homeDir } : {}),
           isRegisteredConversation: registered,
         });
-      } catch {
+      } catch (fallbackError) {
+        if (fallbackError instanceof AntigravitySeparateThreadError) {
+          throw fallbackError;
+        }
         throw error;
+      } finally {
+        this.brainTranscriptReaders--;
       }
     }
   }

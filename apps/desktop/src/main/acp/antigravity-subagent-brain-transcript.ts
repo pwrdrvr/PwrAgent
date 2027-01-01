@@ -1,4 +1,4 @@
-import { open, realpath } from "node:fs/promises";
+import { realpath, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
@@ -12,18 +12,30 @@ import type {
   AppServerThreadReplay,
   AppServerThreadStatus,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { SAFE_READ_OPEN_FLAGS } from "../host-path-safety";
+import { openSafeRegularFile } from "../host-path-safety";
 
 const SUB_AGENT_TURN = { id: "antigravity-subagent" };
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_BRAIN_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+const MAX_HEAD_SENDER_BYTES = 64 * 1024;
+const MAX_TOOL_OUTPUT_CHARS = 64 * 1024;
+const LAUNCH_TIME_DISAMBIGUATION_WINDOW_MS = 60_000;
 const TRANSCRIPT_FILENAMES = ["transcript_full.jsonl", "transcript.jsonl"] as const;
-const CREATED_SUBAGENT_PATTERN = /Created the following subagent:\s*(\{[\s\S]*?\})/u;
-const SYSTEM_MESSAGE_ENVELOPE_PATTERN = /<SYSTEM_MESSAGE>([\s\S]*?)<\/SYSTEM_MESSAGE>/u;
-const SYSTEM_MESSAGE_CONTENT_PATTERN = /\bcontent=([\s\S]*)$/u;
-const SYSTEM_MESSAGE_SENDER_PATTERN = /\bsender=([A-Za-z0-9_-]+)/u;
+const CREATED_SUBAGENT_PREFIX_PATTERN = /^Created the following subagent:\s*/u;
+const SYSTEM_MESSAGE_OPEN_TAG = "<SYSTEM_MESSAGE>";
+const SYSTEM_MESSAGE_CLOSE_TAG = "</SYSTEM_MESSAGE>";
+const SYSTEM_MESSAGE_HEADER_CONTENT_PATTERN = /^\[Message\][^\r\n]*?\bcontent=([\s\S]*)$/u;
+const SYSTEM_MESSAGE_CONTENT_FALLBACK_PATTERN = /\bcontent=([\s\S]*)$/u;
+const SYSTEM_MESSAGE_SENDER_PATTERN = /\bsender=([^\s\]]+)/u;
 const GENERIC_SUBAGENT_TYPES = new Set(["general-purpose", "general", "default", "self"]);
+
+/**
+ * Raised when the resolved child conversation is the parent itself or is
+ * already registered as a separate PwrAgent thread. Callers must propagate
+ * this instead of masking it with a transient unavailability error.
+ */
+export class AntigravitySeparateThreadError extends Error {}
 
 export type AntigravityTranscriptToolCall = {
   name: string;
@@ -77,42 +89,98 @@ function isInsideCanonicalRoot(candidatePath: string, canonicalRoot: string): bo
   return relative.length > 0 && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
+function parseStepLine(trimmed: string): AntigravityTranscriptStep | undefined {
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    const record = asRecord(parsed);
+    if (!record) return undefined;
+    const rawToolCalls = Array.isArray(record.tool_calls) ? record.tool_calls : undefined;
+    const toolCalls = rawToolCalls?.flatMap((raw): AntigravityTranscriptToolCall[] => {
+      const call = asRecord(raw);
+      const name = readTrimmedString(call?.name);
+      if (!name) return [];
+      const args = asRecord(call?.args);
+      return [{ name, ...(args ? { args } : {}) }];
+    });
+    return {
+      ...(typeof record.step_index === "number" ? { step_index: record.step_index } : {}),
+      ...(typeof record.source === "string" ? { source: record.source } : {}),
+      ...(typeof record.type === "string" ? { type: record.type } : {}),
+      ...(typeof record.status === "string" ? { status: record.status } : {}),
+      ...(typeof record.created_at === "string" ? { created_at: record.created_at } : {}),
+      ...(typeof record.content === "string" ? { content: record.content } : {}),
+      ...(typeof record.thinking === "string" ? { thinking: record.thinking } : {}),
+      ...(toolCalls && toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      ...(typeof record.exit_code === "number" ? { exit_code: record.exit_code } : {}),
+      ...(typeof record.error === "string" ? { error: record.error } : {}),
+      ...(typeof record.model === "string" ? { model: record.model } : {}),
+    };
+  } catch {
+    // Live sub-agent logs may have a partial trailing line while being flushed.
+    return undefined;
+  }
+}
+
 /** Parses one Antigravity JSONL transcript, skipping blank or mid-write malformed lines. */
 export function parseAntigravityTranscriptJsonl(text: string): AntigravityTranscriptStep[] {
   const steps: AntigravityTranscriptStep[] = [];
   for (const line of text.split(/\r?\n/u)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      const record = asRecord(parsed);
-      if (!record) continue;
-      const rawToolCalls = Array.isArray(record.tool_calls) ? record.tool_calls : undefined;
-      const toolCalls = rawToolCalls?.flatMap((raw): AntigravityTranscriptToolCall[] => {
-        const call = asRecord(raw);
-        const name = readTrimmedString(call?.name);
-        if (!name) return [];
-        const args = asRecord(call?.args);
-        return [{ name, ...(args ? { args } : {}) }];
-      });
-      steps.push({
-        ...(typeof record.step_index === "number" ? { step_index: record.step_index } : {}),
-        ...(typeof record.source === "string" ? { source: record.source } : {}),
-        ...(typeof record.type === "string" ? { type: record.type } : {}),
-        ...(typeof record.status === "string" ? { status: record.status } : {}),
-        ...(typeof record.created_at === "string" ? { created_at: record.created_at } : {}),
-        ...(typeof record.content === "string" ? { content: record.content } : {}),
-        ...(typeof record.thinking === "string" ? { thinking: record.thinking } : {}),
-        ...(toolCalls && toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
-        ...(typeof record.exit_code === "number" ? { exit_code: record.exit_code } : {}),
-        ...(typeof record.error === "string" ? { error: record.error } : {}),
-        ...(typeof record.model === "string" ? { model: record.model } : {}),
-      });
-    } catch {
-      // Live sub-agent logs may have a partial trailing line while being flushed.
-    }
+    const step = parseStepLine(trimmed);
+    if (step) steps.push(step);
   }
   return steps;
+}
+
+type PendingLaunchToolCall = {
+  call: AntigravityTranscriptToolCall;
+  stepIndex: number;
+  createdAt?: number;
+};
+
+function applyLaunchStep(
+  step: AntigravityTranscriptStep,
+  fallbackIndex: number,
+  pendingToolCalls: PendingLaunchToolCall[],
+  launches: AntigravitySubAgentLaunch[],
+): void {
+  const stepIndex = step.step_index ?? fallbackIndex;
+  const createdAt = parseTimestamp(step.created_at);
+  if (step.type === "PLANNER_RESPONSE") {
+    pendingToolCalls.length = 0;
+    for (const call of step.tool_calls ?? []) {
+      pendingToolCalls.push({ call, stepIndex, createdAt });
+    }
+    return;
+  }
+  if (step.type === "GENERIC" && pendingToolCalls.length > 0) {
+    const pending = pendingToolCalls.shift()!;
+    if (pending.call.name !== "invoke_subagent") return;
+    if (step.status && step.status !== "DONE") return;
+    if (!step.content) return;
+    const conversationId = parseCreatedSubAgentConversationId(step.content);
+    if (!conversationId) return;
+    const args = pending.call.args;
+    const role = readTrimmedString(args?.Role ?? args?.role ?? args?.name ?? args?.description);
+    const typeName = readTrimmedString(args?.TypeName ?? args?.typeName ?? args?.subagent_type ?? args?.type);
+    const prompt = readTrimmedString(args?.Prompt ?? args?.prompt);
+    const rawModel = readTrimmedString(args?.Model ?? args?.model);
+    const model = rawModel && rawModel.toLowerCase() !== "inherit" ? rawModel : undefined;
+    launches.push({
+      conversationId,
+      ...(role ? { role } : {}),
+      ...(typeName ? { typeName } : {}),
+      ...(prompt ? { prompt } : {}),
+      ...(model ? { model } : {}),
+      stepIndex: pending.stepIndex,
+      ...(pending.createdAt !== undefined ? { createdAt: pending.createdAt } : {}),
+    });
+    return;
+  }
+  if (step.type === "USER_INPUT") {
+    pendingToolCalls.length = 0;
+  }
 }
 
 /**
@@ -123,58 +191,108 @@ export function extractAntigravitySubAgentLaunches(
   steps: readonly AntigravityTranscriptStep[],
 ): AntigravitySubAgentLaunch[] {
   const launches: AntigravitySubAgentLaunch[] = [];
-  let pendingToolCalls: Array<{
-    call: AntigravityTranscriptToolCall;
-    stepIndex: number;
-    createdAt?: number;
-  }> = [];
-
+  const pendingToolCalls: PendingLaunchToolCall[] = [];
   for (const [index, step] of steps.entries()) {
-    const stepIndex = step.step_index ?? index;
-    const createdAt = parseTimestamp(step.created_at);
-    if (step.type === "PLANNER_RESPONSE") {
-      pendingToolCalls = (step.tool_calls ?? []).map((call) => ({
-        call,
-        stepIndex,
-        createdAt,
-      }));
-      continue;
-    }
-    if (step.type === "GENERIC" && pendingToolCalls.length > 0) {
-      const pending = pendingToolCalls.shift()!;
-      if (pending.call.name !== "invoke_subagent") continue;
-      if (step.status === "ERROR" || !step.content) continue;
-      const conversationId = parseCreatedSubAgentConversationId(step.content);
-      if (!conversationId) continue;
-      const args = pending.call.args;
-      const role = readTrimmedString(args?.Role ?? args?.role ?? args?.name ?? args?.description);
-      const typeName = readTrimmedString(args?.TypeName ?? args?.typeName ?? args?.subagent_type ?? args?.type);
-      const prompt = readTrimmedString(args?.Prompt ?? args?.prompt);
-      const rawModel = readTrimmedString(args?.Model ?? args?.model);
-      const model = rawModel && rawModel.toLowerCase() !== "inherit" ? rawModel : undefined;
-      launches.push({
-        conversationId,
-        ...(role ? { role } : {}),
-        ...(typeName ? { typeName } : {}),
-        ...(prompt ? { prompt } : {}),
-        ...(model ? { model } : {}),
-        stepIndex: pending.stepIndex,
-        ...(pending.createdAt !== undefined ? { createdAt: pending.createdAt } : {}),
-      });
-      continue;
-    }
-    if (step.type === "USER_INPUT") {
-      pendingToolCalls = [];
-    }
+    applyLaunchStep(step, index, pendingToolCalls, launches);
   }
   return launches;
 }
 
+/**
+ * Fast JSONL scanner for parent `invoke_subagent` launches. Skips `JSON.parse`
+ * on ordinary non-subagent lines when no `invoke_subagent` batch is pending,
+ * keeping large parent transcript scans cheap on the main thread while staying
+ * behaviorally identical to `extractAntigravitySubAgentLaunches(parseAntigravityTranscriptJsonl(text))`.
+ */
+export function extractAntigravitySubAgentLaunchesFromJsonl(
+  text: string,
+  stats?: { linesParsed: number },
+): AntigravitySubAgentLaunch[] {
+  const launches: AntigravitySubAgentLaunch[] = [];
+  const pendingToolCalls: PendingLaunchToolCall[] = [];
+  let hasPendingInvoke = false;
+  let validLineIndex = 0;
+  let start = 0;
+  while (start <= text.length) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = text.length;
+    const rawLine = end > start && text.charCodeAt(end - 1) === 13
+      ? text.slice(start, end - 1)
+      : text.slice(start, end);
+    start = end + 1;
+
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    // When no invoke_subagent result is awaited, only lines mentioning
+    // `invoke_subagent` (or Unicode-escaped tool names) can open a launch batch.
+    if (!hasPendingInvoke && !trimmed.includes("invoke_subagent") && !trimmed.includes("\\u")) {
+      validLineIndex += 1;
+      continue;
+    }
+
+    const step = parseStepLine(trimmed);
+    if (stats) stats.linesParsed += 1;
+    if (!step) continue;
+
+    if (step.type === "PLANNER_RESPONSE") {
+      const hasInvoke = (step.tool_calls ?? []).some((call) => call.name === "invoke_subagent");
+      if (!hasInvoke) {
+        pendingToolCalls.length = 0;
+        hasPendingInvoke = false;
+        validLineIndex += 1;
+        continue;
+      }
+    }
+
+    applyLaunchStep(step, validLineIndex, pendingToolCalls, launches);
+    hasPendingInvoke = pendingToolCalls.some((item) => item.call.name === "invoke_subagent");
+    validLineIndex += 1;
+  }
+  return launches;
+}
+
+function extractLeadingJsonObject(text: string): string | undefined {
+  if (!text.startsWith("{")) return undefined;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "\"") {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(0, index + 1);
+      }
+    }
+  }
+  return undefined;
+}
+
 function parseCreatedSubAgentConversationId(content: string): string | undefined {
-  const match = CREATED_SUBAGENT_PATTERN.exec(content);
-  if (!match?.[1]) return undefined;
+  const stripped = stripGenericTimestamps(content);
+  const prefixMatch = CREATED_SUBAGENT_PREFIX_PATTERN.exec(stripped);
+  if (!prefixMatch) return undefined;
+  const jsonText = extractLeadingJsonObject(stripped.slice(prefixMatch[0].length));
+  if (!jsonText) return undefined;
   try {
-    const parsed: unknown = JSON.parse(match[1]);
+    const parsed: unknown = JSON.parse(jsonText);
     const id = readTrimmedString(asRecord(parsed)?.conversationId);
     return id && UUID_PATTERN.test(id) ? id : undefined;
   } catch {
@@ -192,7 +310,12 @@ function promptMatchesCardTask(prompt: string | undefined, cardTask: string | un
   const normalizedTask = normalizePromptComparison(cardTask);
   if (!normalizedTask) return false;
   if (normalizedPrompt === normalizedTask) return true;
-  // AcpSubAgentTracker truncates `task` to 360 chars with a trailing ellipsis.
+  // `truncateSubAgentText` truncates `task` to 360 chars with trailing `"..."`
+  // (also accept Unicode `"…"` for compatibility with callers/tests).
+  if (normalizedTask.endsWith("...")) {
+    const prefix = normalizedTask.slice(0, -3).trim();
+    return prefix.length > 0 && normalizedPrompt.startsWith(prefix);
+  }
   if (normalizedTask.endsWith("…")) {
     const prefix = normalizedTask.slice(0, -1).trim();
     return prefix.length > 0 && normalizedPrompt.startsWith(prefix);
@@ -206,8 +329,16 @@ function isDistinctType(value: string | undefined): boolean {
 
 /**
  * Matches an Antigravity sub-agent card against launches extracted from the
- * parent transcript. Prefers exact UUID matches, then metadata (role, type,
- * prompt prefix), breaking ties by launch timestamp proximity.
+ * parent transcript.
+ *
+ * Rules:
+ * - A known UUID `subAgentId` matches only that exact launch UUID (never falls
+ *   through to a different sibling via heuristics).
+ * - Launches whose role, type, or prompt contradict the card are disqualified.
+ * - Matches require identifying metadata (role or prompt), never generic
+ *   `agentRole` alone or bare timestamp proximity.
+ * - Tied candidates are disambiguated by timestamp only when one candidate is
+ *   strictly closest within 60 s; ambiguous ties return `undefined`.
  */
 export function matchAntigravitySubAgentLaunch(params: {
   launches: readonly AntigravitySubAgentLaunch[];
@@ -221,64 +352,106 @@ export function matchAntigravitySubAgentLaunch(params: {
   if (launches.length === 0) return undefined;
   if (UUID_PATTERN.test(subAgentId)) {
     const target = subAgentId.toLowerCase();
-    const direct = launches.find((launch) => launch.conversationId.toLowerCase() === target);
-    if (direct) return direct;
+    return launches.find((launch) => launch.conversationId.toLowerCase() === target);
   }
   if (!card) {
     return launches.length === 1 ? launches[0] : undefined;
   }
 
-  const cardRole = card.agentName ?? card.displayTitle;
-  const scored = launches.map((launch) => {
-    let score = 0;
+  const cardRole = readTrimmedString(card.agentName ?? card.displayTitle);
+  const cardType = readTrimmedString(card.agentRole);
+  const cardTask = readTrimmedString(card.task);
+
+  const scored: Array<{
+    launch: AntigravitySubAgentLaunch;
+    score: number;
+    timeDistance: number;
+  }> = [];
+
+  for (const launch of launches) {
     const roleMatch = Boolean(cardRole && (
       launch.role === cardRole
-      || (isDistinctType(launch.typeName) && launch.typeName === cardRole)
+      || (!launch.role && isDistinctType(launch.typeName) && launch.typeName === cardRole)
     ));
+    // Reject explicit contradictions so a missing/failed sibling never binds
+    // onto another worker's launch.
+    if (cardRole && launch.role && launch.role !== cardRole) {
+      continue;
+    }
+    if (cardType && launch.typeName && launch.typeName !== cardType) {
+      continue;
+    }
+    const promptMatch = promptMatchesCardTask(launch.prompt, cardTask);
+    if (cardTask && launch.prompt && !promptMatch) {
+      continue;
+    }
+    if (!roleMatch && !promptMatch) {
+      continue;
+    }
+
+    let score = 0;
     if (roleMatch) score += 4;
-    if (card.agentRole && launch.typeName === card.agentRole) score += 2;
-    if (promptMatchesCardTask(launch.prompt, card.task)) score += 6;
+    if (cardType && launch.typeName === cardType) score += 2;
+    if (promptMatch) score += 6;
+
     const timeDistance = launch.createdAt !== undefined && card.createdAt !== undefined
       ? Math.abs(launch.createdAt - card.createdAt)
       : Number.POSITIVE_INFINITY;
-    return { launch, score, timeDistance };
-  });
-
-  const bestScore = Math.max(...scored.map((item) => item.score));
-  if (bestScore > 0) {
-    const best = scored
-      .filter((item) => item.score === bestScore)
-      .sort((left, right) => left.timeDistance - right.timeDistance
-        || left.launch.stepIndex - right.launch.stepIndex);
-    return best[0]?.launch;
+    scored.push({ launch, score, timeDistance });
   }
 
-  // Only fall back to timestamp proximity when a launch started near the card.
-  const nearby = scored
-    .filter((item) => item.timeDistance <= 60_000)
-    .sort((left, right) => left.timeDistance - right.timeDistance
-      || left.launch.stepIndex - right.launch.stepIndex);
-  return nearby[0]?.launch;
+  if (scored.length === 0) return undefined;
+
+  const bestScore = Math.max(...scored.map((item) => item.score));
+  const best = scored.filter((item) => item.score === bestScore);
+  if (best.length === 1) {
+    return best[0]!.launch;
+  }
+
+  // Multiple launches share the same best metadata score: only pick one when
+  // timestamp proximity uniquely identifies a nearby launch.
+  const ranked = [...best].sort((left, right) => left.timeDistance - right.timeDistance);
+  const closest = ranked[0]!;
+  const second = ranked[1]!;
+  if (
+    Number.isFinite(closest.timeDistance)
+    && closest.timeDistance <= LAUNCH_TIME_DISAMBIGUATION_WINDOW_MS
+    && closest.timeDistance < second.timeDistance
+  ) {
+    return closest.launch;
+  }
+  return undefined;
 }
 
 function parseSystemMessage(content: string): { sender?: string; body?: string } {
-  const envelope = SYSTEM_MESSAGE_ENVELOPE_PATTERN.exec(content)?.[1] ?? content;
+  const openIndex = content.indexOf(SYSTEM_MESSAGE_OPEN_TAG);
+  const closeIndex = openIndex >= 0 ? content.lastIndexOf(SYSTEM_MESSAGE_CLOSE_TAG) : -1;
+  const envelope = openIndex >= 0 && closeIndex > openIndex
+    ? content.slice(openIndex + SYSTEM_MESSAGE_OPEN_TAG.length, closeIndex).trim()
+    : content.trim();
   const sender = SYSTEM_MESSAGE_SENDER_PATTERN.exec(envelope)?.[1];
-  const body = readTrimmedString(SYSTEM_MESSAGE_CONTENT_PATTERN.exec(envelope)?.[1]);
+  const body = readTrimmedString(
+    SYSTEM_MESSAGE_HEADER_CONTENT_PATTERN.exec(envelope)?.[1]
+    ?? SYSTEM_MESSAGE_CONTENT_FALLBACK_PATTERN.exec(envelope)?.[1],
+  );
   return {
     ...(sender ? { sender } : {}),
     ...(body ? { body } : {}),
   };
 }
 
+function isBackgroundTaskSystemMessage(sender: string | undefined): boolean {
+  return Boolean(sender && sender.includes("/task-"));
+}
+
 function hasParentSender(
   steps: readonly AntigravityTranscriptStep[],
-  parentIds: ReadonlySet<string>,
+  normalizedParentIds: ReadonlySet<string>,
 ): boolean {
   for (const step of steps) {
     if (step.type !== "SYSTEM_MESSAGE" || !step.content) continue;
     const { sender } = parseSystemMessage(step.content);
-    if (sender && parentIds.has(sender)) return true;
+    if (sender && normalizedParentIds.has(sender.toLowerCase())) return true;
     break;
   }
   return false;
@@ -288,6 +461,13 @@ function stripGenericTimestamps(content: string): string {
   return content
     .replace(/^Created At:.*\r?\n(?:Completed At:.*\r?\n)?/u, "")
     .trim();
+}
+
+function truncateToolOutput(output: string): string {
+  if (output.length <= MAX_TOOL_OUTPUT_CHARS) {
+    return output;
+  }
+  return `${output.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n\n[Output truncated at ${MAX_TOOL_OUTPUT_CHARS.toLocaleString("en-US")} characters]`;
 }
 
 function toolLabel(call: AntigravityTranscriptToolCall): {
@@ -399,18 +579,40 @@ function buildToolActivity(params: {
   };
 }
 
+function resolveToolActivityStatus(result: AntigravityTranscriptStep): AppServerThreadActivityStatus {
+  const normalized = result.status?.trim().toUpperCase();
+  if (
+    normalized === "RUNNING"
+    || normalized === "PENDING"
+    || normalized === "IN_PROGRESS"
+    || normalized === "WAITING"
+  ) {
+    return "in_progress";
+  }
+  if (normalized === "CANCELLED" || normalized === "CANCELED") {
+    return "cancelled";
+  }
+  if (
+    normalized === "ERROR"
+    || normalized === "FAILED"
+    || (typeof result.exit_code === "number" && result.exit_code !== 0)
+  ) {
+    return "failed";
+  }
+  return "completed";
+}
+
 function completeToolActivity(
   entry: AppServerThreadActivityEntry,
   result: AntigravityTranscriptStep,
 ): AppServerThreadActivityEntry {
-  const isError = result.status === "ERROR"
-    || (typeof result.exit_code === "number" && result.exit_code !== 0);
-  const status: AppServerThreadActivityStatus = isError ? "failed" : "completed";
+  const status = resolveToolActivityStatus(result);
   const outputParts = [
     result.error ? `Error: ${result.error}` : undefined,
     result.content ? stripGenericTimestamps(result.content) : undefined,
   ].filter((part): part is string => Boolean(part));
-  const output = outputParts.join("\n\n");
+  const rawOutput = outputParts.join("\n\n");
+  const output = rawOutput ? truncateToolOutput(rawOutput) : "";
   const first = entry.details[0];
   if (!first) {
     return { ...entry, status };
@@ -455,6 +657,18 @@ export function antigravitySubAgentTranscriptEntries(
   options: { running: boolean },
 ): AppServerThreadEntry[] {
   const entries: AppServerThreadEntry[] = [];
+  const usedIds = new Set<string>();
+  const uniqueId = (base: string): string => {
+    if (!usedIds.has(base)) {
+      usedIds.add(base);
+      return base;
+    }
+    let suffix = 2;
+    while (usedIds.has(`${base}:${suffix}`)) suffix += 1;
+    const candidate = `${base}:${suffix}`;
+    usedIds.add(candidate);
+    return candidate;
+  };
   let pendingTools: Array<{ index: number; call: AntigravityTranscriptToolCall }> = [];
 
   for (const [fallbackIndex, step] of steps.entries()) {
@@ -467,7 +681,7 @@ export function antigravitySubAgentTranscriptEntries(
       if (text) {
         const message: AppServerThreadMessageEntry = {
           type: "message",
-          id: `agy-sa-user:${stepIndex}`,
+          id: uniqueId(`agy-sa-user:${stepIndex}`),
           role: "user",
           text,
           turn: SUB_AGENT_TURN,
@@ -479,18 +693,39 @@ export function antigravitySubAgentTranscriptEntries(
     }
 
     if (step.type === "SYSTEM_MESSAGE") {
-      pendingTools = [];
-      const { body } = step.content ? parseSystemMessage(step.content) : {};
+      // Do not clear `pendingTools`: task completions or peer notifications can
+      // interleave between a `PLANNER_RESPONSE` and sibling `GENERIC` steps.
+      const { sender, body } = step.content ? parseSystemMessage(step.content) : {};
       if (body) {
-        const message: AppServerThreadMessageEntry = {
-          type: "message",
-          id: `agy-sa-system:${stepIndex}`,
-          role: "user",
-          text: body,
-          turn: SUB_AGENT_TURN,
-          ...(createdAt !== undefined ? { createdAt } : {}),
-        };
-        entries.push(message);
+        if (isBackgroundTaskSystemMessage(sender)) {
+          const activityId = uniqueId(`agy-sa-task:${stepIndex}`);
+          const activity: AppServerThreadActivityEntry = {
+            type: "activity",
+            id: activityId,
+            summary: "Background task result",
+            status: "completed",
+            details: [{
+              id: `${activityId}:detail`,
+              kind: "command",
+              label: "Background task result",
+              markdown: truncateToolOutput(body),
+              status: "completed",
+            }],
+            ...(createdAt !== undefined ? { createdAt } : {}),
+            turn: SUB_AGENT_TURN,
+          };
+          entries.push(activity);
+        } else {
+          const message: AppServerThreadMessageEntry = {
+            type: "message",
+            id: uniqueId(`agy-sa-system:${stepIndex}`),
+            role: "user",
+            text: body,
+            turn: SUB_AGENT_TURN,
+            ...(createdAt !== undefined ? { createdAt } : {}),
+          };
+          entries.push(message);
+        }
       }
       continue;
     }
@@ -501,7 +736,7 @@ export function antigravitySubAgentTranscriptEntries(
       if (thinking) {
         const reasoning: AppServerThreadReasoningEntry = {
           type: "reasoning",
-          id: `agy-sa-reasoning:${stepIndex}`,
+          id: uniqueId(`agy-sa-reasoning:${stepIndex}`),
           summary: [],
           content: [thinking],
           status: "completed",
@@ -514,7 +749,7 @@ export function antigravitySubAgentTranscriptEntries(
       if (text) {
         const message: AppServerThreadMessageEntry = {
           type: "message",
-          id: `agy-sa-assistant:${stepIndex}`,
+          id: uniqueId(`agy-sa-assistant:${stepIndex}`),
           role: "assistant",
           text,
           turn: SUB_AGENT_TURN,
@@ -524,7 +759,7 @@ export function antigravitySubAgentTranscriptEntries(
       }
       for (const [callIndex, call] of (step.tool_calls ?? []).entries()) {
         const activity = buildToolActivity({
-          id: `agy-sa-tool:${stepIndex}:${callIndex}`,
+          id: uniqueId(`agy-sa-tool:${stepIndex}:${callIndex}`),
           call,
           createdAt,
         });
@@ -575,10 +810,32 @@ function buildReplay(
   };
 }
 
+async function readExactSlice(
+  handle: FileHandle,
+  offset: number,
+  length: number,
+): Promise<Buffer> {
+  const buffer = Buffer.allocUnsafe(length);
+  let totalRead = 0;
+  while (totalRead < length) {
+    const { bytesRead } = await handle.read(buffer, totalRead, length - totalRead, offset + totalRead);
+    if (bytesRead === 0) break;
+    totalRead += bytesRead;
+  }
+  return totalRead === length ? buffer : buffer.subarray(0, totalRead);
+}
+
+type BoundedTranscriptRead = {
+  text: string;
+  /** Head prefix read from byte 0 when `text` was tail-truncated. */
+  headText?: string;
+};
+
 async function readBoundedTranscriptText(
   canonicalBrainRoot: string,
   conversationId: string,
-): Promise<string | undefined> {
+  options?: { includeHeadOnTruncate?: boolean },
+): Promise<BoundedTranscriptRead | undefined> {
   if (!SAFE_BRAIN_ID_PATTERN.test(conversationId)) return undefined;
   const conversationDir = path.join(canonicalBrainRoot, conversationId);
   const canonicalConversationDir = await realpath(conversationDir).catch(() => undefined);
@@ -591,22 +848,26 @@ async function readBoundedTranscriptText(
     if (!resolved || !isInsideCanonicalRoot(resolved, canonicalConversationDir)) {
       continue;
     }
-    const handle = await open(resolved, SAFE_READ_OPEN_FLAGS).catch(() => undefined);
-    if (!handle) continue;
+    const opened = await openSafeRegularFile(resolved).catch(() => undefined);
+    if (!opened) continue;
+    const { handle, stats } = opened;
     try {
-      const stats = await handle.stat();
-      if (!stats.isFile() || stats.size === 0) continue;
+      if (stats.size === 0) continue;
       const readLength = Math.min(stats.size, MAX_TRANSCRIPT_BYTES);
-      const buffer = Buffer.alloc(readLength);
       const offset = Math.max(0, stats.size - readLength);
-      const { bytesRead } = await handle.read(buffer, 0, readLength, offset);
-      const text = buffer.toString("utf8", 0, bytesRead);
+      const tailBytes = await readExactSlice(handle, offset, readLength);
+      let text = tailBytes.toString("utf8");
+      let headText: string | undefined;
       if (offset > 0) {
         // Drop the partial first line when reading the tail of a huge log.
         const newline = text.indexOf("\n");
-        return newline >= 0 ? text.slice(newline + 1) : text;
+        text = newline >= 0 ? text.slice(newline + 1) : "";
+        if (options?.includeHeadOnTruncate) {
+          const headBytes = await readExactSlice(handle, 0, Math.min(stats.size, MAX_HEAD_SENDER_BYTES));
+          headText = headBytes.toString("utf8");
+        }
       }
-      return text;
+      return { text, ...(headText !== undefined ? { headText } : {}) };
     } finally {
       await handle.close();
     }
@@ -640,13 +901,14 @@ export async function readAntigravitySubAgentTranscript(params: {
   const validParentIds = [...new Set(
     params.parentIds.filter((id) => SAFE_BRAIN_ID_PATTERN.test(id)),
   )];
+  const normalizedParentIds = new Set(validParentIds.map((id) => id.toLowerCase()));
   let childConversationId: string | undefined;
   let verifiedByParentLaunch = false;
 
   for (const parentId of validParentIds) {
-    const parentText = await readBoundedTranscriptText(canonicalBrainRoot, parentId);
-    if (!parentText) continue;
-    const launches = extractAntigravitySubAgentLaunches(parseAntigravityTranscriptJsonl(parentText));
+    const parentRead = await readBoundedTranscriptText(canonicalBrainRoot, parentId);
+    if (!parentRead) continue;
+    const launches = extractAntigravitySubAgentLaunchesFromJsonl(parentRead.text);
     const matched = matchAntigravitySubAgentLaunch({
       launches,
       subAgentId: params.subAgentId,
@@ -668,19 +930,26 @@ export async function readAntigravitySubAgentTranscript(params: {
   }
   const normalizedChildId = childConversationId.toLowerCase();
   if (
-    validParentIds.some((id) => id.toLowerCase() === normalizedChildId)
+    normalizedParentIds.has(normalizedChildId)
     || params.isRegisteredConversation?.(normalizedChildId)
   ) {
-    throw new Error("This conversation is now a separate thread.");
+    throw new AntigravitySeparateThreadError("This conversation is now a separate thread.");
   }
 
-  const childText = await readBoundedTranscriptText(canonicalBrainRoot, childConversationId);
-  if (!childText) {
+  const childRead = await readBoundedTranscriptText(canonicalBrainRoot, childConversationId, {
+    includeHeadOnTruncate: !verifiedByParentLaunch,
+  });
+  if (!childRead) {
     throw new Error("Antigravity has no saved conversation for this sub-agent.");
   }
-  const childSteps = parseAntigravityTranscriptJsonl(childText);
-  if (!verifiedByParentLaunch && !hasParentSender(childSteps, new Set(validParentIds))) {
-    throw new Error("Antigravity has no saved conversation for this sub-agent.");
+  const childSteps = parseAntigravityTranscriptJsonl(childRead.text);
+  if (!verifiedByParentLaunch) {
+    const senderSteps = childRead.headText !== undefined
+      ? parseAntigravityTranscriptJsonl(childRead.headText)
+      : childSteps;
+    if (!hasParentSender(senderSteps, normalizedParentIds)) {
+      throw new Error("Antigravity has no saved conversation for this sub-agent.");
+    }
   }
 
   return buildReplay(

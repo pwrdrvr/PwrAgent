@@ -257,7 +257,9 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
           getSession: (_, id) => sessions.get(id), listSessions: () => [...sessions.values()],
           upsertSession: row => { sessions.set(row.sessionId, row); },
         },
-        createAcpTransport, emit: async () => {}, handleServerRequest: async () => ({}),
+        createAcpTransport,
+        resolveBaseEnv: () => ({ HOME: "/nonexistent-vitest-home" }),
+        emit: async () => {}, handleServerRequest: async () => ({}),
       });
       try {
         using held = scenario === "lease" ? await adapter.acquireClientForSession(backendId, "parent") : undefined;
@@ -332,10 +334,12 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
         getSession: (_, id) => sessions.get(id), listSessions: () => [...sessions.values()],
         upsertSession: row => { sessions.set(row.sessionId, row); },
       },
-      createAcpTransport: () => transport, emit: async () => {}, handleServerRequest: async () => ({}),
+      createAcpTransport: () => transport,
+      resolveBaseEnv: () => ({ HOME: "/nonexistent-vitest-home" }),
+      emit: async () => {}, handleServerRequest: async () => ({}),
     });
     try {
-      // 1. Active worker -> eligible for brain fallback.
+      // 1. Active worker -> eligible for brain fallback, with active agentSessionId ordered first.
       await expect(adapter.readAntigravitySubAgent(
         "parent",
         "call_7",
@@ -345,9 +349,10 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
       )).resolves.toMatchObject({ lastAssistantMessage: "From brain transcript" });
       expect(brainSpy).toHaveBeenCalledTimes(1);
       expect(brainSpy).toHaveBeenLastCalledWith(expect.objectContaining({
-        parentIds: ["parent", parentUuid],
+        parentIds: [parentUuid, "parent"],
         subAgentId: childUuid,
         running: true,
+        homeDir: "/nonexistent-vitest-home",
         isRegisteredConversation: expect.any(Function),
       }));
       const isRegistered = brainSpy.mock.calls[0]![0].isRegisteredConversation!;
@@ -365,10 +370,39 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
       )).resolves.toMatchObject({ lastAssistantMessage: "From brain transcript" });
       expect(brainSpy).toHaveBeenCalledTimes(2);
       expect(brainSpy).toHaveBeenLastCalledWith(expect.objectContaining({
-        parentIds: ["parent", parentUuid],
+        parentIds: [parentUuid, "parent"],
         subAgentId: "call_8",
         running: false,
       }));
+
+      // 2b. Confirmed link with empty ACP transcript forwards view.confirmedId to brain fallback.
+      const confirmedView = new AntigravityTranscriptView(async () => true);
+      confirmedView.confirmedId = childUuid;
+      brainSpy.mockResolvedValueOnce({ ...fallbackReplay, threadStatus: "idle" });
+      await expect(adapter.readAntigravitySubAgent(
+        "parent",
+        "call_8a",
+        { agentName: "Reader", status: "success" },
+        confirmedView,
+        async () => ({ agentName: "Reader", status: "success" }),
+      )).resolves.toMatchObject({ lastAssistantMessage: "From brain transcript" });
+      expect(brainSpy).toHaveBeenCalledTimes(3);
+      expect(brainSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+        parentIds: [parentUuid, "parent"],
+        subAgentId: childUuid,
+        running: false,
+      }));
+
+      // 2c. Separate-thread error discovered by fallback propagates instead of being masked.
+      brainSpy.mockRejectedValueOnce(new brainTranscript.AntigravitySeparateThreadError("This conversation is now a separate thread."));
+      await expect(adapter.readAntigravitySubAgent(
+        "parent",
+        "call_8b",
+        { agentName: "Reader", status: "running" },
+        new AntigravityTranscriptView(async () => true),
+        async () => ({ agentName: "Reader", status: "running" }),
+      )).rejects.toThrow(/separate thread/i);
+      expect(brainSpy).toHaveBeenCalledTimes(4);
 
       // 3. Separate registered thread -> must NOT fall back.
       await expect(adapter.readAntigravitySubAgent(
@@ -378,7 +412,7 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
         new AntigravityTranscriptView(async () => true),
         async () => ({ agentName: "Reader", status: "success", monitorThreadId: registeredChildUuid }),
       )).rejects.toThrow(/unique conversation/i);
-      expect(brainSpy).toHaveBeenCalledTimes(2);
+      expect(brainSpy).toHaveBeenCalledTimes(4);
 
       // 4. Operator declined link confirmation -> must NOT fall back.
       const ownerClient = (adapter as unknown as {
@@ -398,7 +432,7 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
           async () => ({ agentName: "Reader", status: "success" }),
         )).rejects.toThrow(/wasn’t opened/);
         expect(confirm).toHaveBeenCalledWith(childUuid, "Reader", "Parent");
-        expect(brainSpy).toHaveBeenCalledTimes(2);
+        expect(brainSpy).toHaveBeenCalledTimes(4);
       } finally {
         linkSpy.mockRestore();
       }
@@ -450,6 +484,7 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
         upsertSession: (metadata) => { sessions.set(metadata.sessionId, metadata); },
       },
       createAcpTransport: () => transport,
+      resolveBaseEnv: () => ({ HOME: "/nonexistent-vitest-home" }),
       emit: async () => {},
       handleServerRequest: async () => ({}),
       recordSubAgents,
@@ -690,6 +725,7 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
         upsertSession: (metadata) => { sessions.set(metadata.sessionId, metadata); },
       },
       createAcpTransport: () => transport,
+      resolveBaseEnv: () => ({ HOME: "/nonexistent-vitest-home" }),
       emit: async () => {},
       handleServerRequest: async () => ({}),
       recordSubAgents,
@@ -881,6 +917,7 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
         upsertSession: (metadata) => { sessions.set(metadata.sessionId, metadata); },
       },
       createAcpTransport: () => transport,
+      resolveBaseEnv: () => ({ HOME: "/nonexistent-vitest-home" }),
       emit: async () => {},
       handleServerRequest: async () => ({}),
       recordSubAgents,
