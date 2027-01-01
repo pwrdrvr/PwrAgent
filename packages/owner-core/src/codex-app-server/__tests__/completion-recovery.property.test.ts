@@ -8,6 +8,7 @@ import type {
 import {
   computeNextCodexArtifactCursor,
   mergePendingTranscriptRepairReplay,
+  summarizeScannedTurnsFromReplay,
   type CodexCompletionRecoveryScannedTurn,
 } from "../completion-recovery";
 
@@ -169,5 +170,112 @@ describe("Codex completion recovery pure invariants", () => {
       }),
       { numRuns: 50 },
     );
+  });
+
+  it("upgrades an in_progress split-review child header once replay reconciliation settles its entry metadata", () => {
+    const replay: AppServerThreadReplay = {
+      entries: [
+        {
+          type: "review",
+          id: "rev-start",
+          review: "current changes",
+          displayText: "Started review",
+          turn: { id: "turn-outer", status: "completed" },
+        },
+        {
+          type: "message",
+          id: "child-msg",
+          role: "assistant",
+          text: "Inner review findings",
+          turn: { id: "turn-child", rootTurnId: "turn-outer", status: "completed" },
+        },
+        {
+          type: "review",
+          id: "rev-exit",
+          review: "All good.",
+          turn: { id: "turn-outer", status: "completed" },
+        },
+      ],
+      messages: [],
+      pagination: { supportsPagination: true, hasPreviousPage: false },
+    };
+
+    const scannedTurns = summarizeScannedTurnsFromReplay(replay, [
+      { id: "turn-child", rootTurnId: "turn-outer", status: "in_progress" },
+      { id: "turn-outer", status: "completed" },
+    ]);
+    expect(scannedTurns).toEqual([
+      {
+        id: "turn-child",
+        rootTurnId: "turn-outer",
+        status: "completed",
+        hasEnteredReview: false,
+        hasExitedReview: false,
+      },
+      {
+        id: "turn-outer",
+        status: "completed",
+        hasEnteredReview: true,
+        hasExitedReview: true,
+      },
+    ]);
+
+    const next = computeNextCodexArtifactCursor({
+      previousCoveredTurnId: "turn-0",
+      coverage: {
+        complete: true,
+        matchedCursor: true,
+        scannedTurns,
+        alreadyCoveredTurnIds: [],
+      },
+      failedReviewTurnIds: new Set(),
+      failedReviewWithoutTurnId: false,
+      usagePersisted: true,
+      workersRepaired: true,
+    });
+    expect(next).toBe("turn-outer");
+  });
+
+  it("propagates open rootTurnId chains in O(N) without quadratic blowup", () => {
+    const count = 2000;
+    const scannedTurns: CodexCompletionRecoveryScannedTurn[] = [
+      {
+        id: "turn-0",
+        status: "completed",
+        hasEnteredReview: false,
+        hasExitedReview: false,
+      },
+      {
+        id: "turn-1",
+        status: "in_progress",
+        hasEnteredReview: false,
+        hasExitedReview: false,
+      },
+    ];
+    // Reverse order forces O(N^2) passes if propagation scans linearly without a graph queue.
+    for (let index = count; index >= 2; index -= 1) {
+      scannedTurns.push({
+        id: `turn-${index}`,
+        status: "completed",
+        rootTurnId: `turn-${index - 1}`,
+        hasEnteredReview: false,
+        hasExitedReview: false,
+      });
+    }
+
+    const next = computeNextCodexArtifactCursor({
+      previousCoveredTurnId: undefined,
+      coverage: {
+        complete: true,
+        matchedCursor: false,
+        scannedTurns,
+        alreadyCoveredTurnIds: [],
+      },
+      failedReviewTurnIds: new Set(),
+      failedReviewWithoutTurnId: false,
+      usagePersisted: true,
+      workersRepaired: true,
+    });
+    expect(next).toBe("turn-0");
   });
 });

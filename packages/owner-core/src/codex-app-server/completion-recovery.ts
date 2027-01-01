@@ -85,7 +85,16 @@ export function computeNextCodexArtifactCursor(params: {
   }
 
   const openTurnIds = new Set<string>();
+  const childrenByRoot = new Map<string, string[]>();
   for (const turn of params.coverage.scannedTurns) {
+    if (typeof turn.rootTurnId === "string" && turn.rootTurnId !== turn.id) {
+      let children = childrenByRoot.get(turn.rootTurnId);
+      if (!children) {
+        children = [];
+        childrenByRoot.set(turn.rootTurnId, children);
+      }
+      children.push(turn.id);
+    }
     if (
       !isCodexTurnStatusSettled(turn.status)
       || (turn.hasEnteredReview && !turn.hasExitedReview)
@@ -94,18 +103,15 @@ export function computeNextCodexArtifactCursor(params: {
     }
   }
   // Propagate open status from an outer review turn to any child turn in the
-  // same scanned delta so the cursor never splits an open native review.
-  let propagated = openTurnIds.size > 0;
-  while (propagated) {
-    propagated = false;
-    for (const turn of params.coverage.scannedTurns) {
-      if (
-        !openTurnIds.has(turn.id)
-        && typeof turn.rootTurnId === "string"
-        && openTurnIds.has(turn.rootTurnId)
-      ) {
-        openTurnIds.add(turn.id);
-        propagated = true;
+  // same scanned delta in O(N) so the cursor never splits an open review.
+  const queue = [...openTurnIds];
+  for (let head = 0; head < queue.length; head += 1) {
+    const children = childrenByRoot.get(queue[head]!);
+    if (!children) continue;
+    for (const childId of children) {
+      if (!openTurnIds.has(childId)) {
+        openTurnIds.add(childId);
+        queue.push(childId);
       }
     }
   }
@@ -219,12 +225,19 @@ export function summarizeScannedTurnsFromReplay(
     if (!turnId) {
       continue;
     }
-    const record = ensure(turnId, entry.turn?.status, entry.turn?.rootTurnId);
+    const record = ensure(turnId, undefined, entry.turn?.rootTurnId);
     if (entry.turn?.status === "failed") {
       record.status = "failed";
     } else if (
-      entry.turn?.status !== undefined
-      && record.status === undefined
+      record.status !== "failed"
+      && entry.turn?.status !== undefined
+      && (
+        record.status === undefined
+        || (
+          !isCodexTurnStatusSettled(record.status)
+          && isCodexTurnStatusSettled(entry.turn.status)
+        )
+      )
     ) {
       record.status = entry.turn.status;
     }

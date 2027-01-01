@@ -1200,4 +1200,55 @@ describe("Codex bounded completion recovery", () => {
     });
     expect(cleared.writes.commits).toBe(1);
   });
+
+  it("scaling budget: keeps warm completion recovery O(1) across 100/200/400-turn histories and bulk-pages gaps > 8 turns", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+    try {
+      for (const historySize of [100, 200, 400]) {
+        const threadId = `scaling-${historySize}`;
+        const turns: FakeWireTurn[] = [];
+        for (let i = 1; i <= historySize; i += 1) {
+          turns.push(makeOrdinaryTurn(`t-${i}`, `Reply ${i}`));
+        }
+        FakeCodexWireTransport.mode = { serverVersion: "0.174.0" };
+        FakeCodexWireTransport.threads.set(threadId, { id: threadId, status: "idle", turns });
+        FakeCodexWireTransport.stats = emptyWireStats();
+
+        const result = await client.readThreadCompletionDelta({
+          threadId,
+          recoverTurnId: `t-${historySize}`,
+          coveredTurnId: `t-${historySize - 1}`,
+        });
+        expect(result.coverage.complete).toBe(true);
+        expect(result.coverage.matchedCursor).toBe(true);
+        expect(result.metrics.headerTurnsRead).toBe(8);
+        expect(result.metrics.hydratedTurns).toBe(1);
+        expect(result.metrics.projectedTurns).toBe(1);
+        expect(result.replay.entries.length).toBe(2);
+        expect(FakeCodexWireTransport.stats.threadReadCalls).toBe(1);
+        expect(FakeCodexWireTransport.stats.turnsListCalls).toBe(1);
+        expect(FakeCodexWireTransport.stats.itemsListCalls).toBe(1);
+        expect(FakeCodexWireTransport.stats.turnIdsHydrated).toEqual([`t-${historySize}`]);
+      }
+
+      // Gap > 8 turns (15 uncovered turns out of 200) must fall back to a
+      // single bulk itemsView:"full" page instead of 15 per-turn item RPCs
+      // or 2+16+100 tiny pages.
+      FakeCodexWireTransport.stats = emptyWireStats();
+      const gapResult = await client.readThreadCompletionDelta({
+        threadId: "scaling-200",
+        recoverTurnId: "t-200",
+        coveredTurnId: "t-185",
+      });
+      expect(gapResult.coverage.complete).toBe(true);
+      expect(gapResult.coverage.matchedCursor).toBe(true);
+      expect(gapResult.coverage.scannedTurns.length).toBe(15);
+      expect(FakeCodexWireTransport.stats.itemsListCalls).toBe(0);
+      // 2 notLoaded header pages (8 + 100) to find t-185 + 1 bulk full page (limit 100) = 3 turnsList calls.
+      expect(FakeCodexWireTransport.stats.turnsListCalls).toBe(3);
+    } finally {
+      await client.close();
+    }
+  });
 });

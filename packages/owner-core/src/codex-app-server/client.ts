@@ -13949,7 +13949,10 @@ export class CodexAppServerClient {
     }
 
     const compatibility = this.getProtocolCompatibility();
-    const walkTurns = async (itemsView: "notLoaded" | "full") => {
+    const walkTurns = async (
+      itemsView: "notLoaded" | "full",
+      initialLimitOverride?: number,
+    ) => {
       const uncoveredDesc: CodexTurn[] = [];
       const seenTurnIds = new Set<string>();
       const seenCursors = new Set<string>();
@@ -13965,9 +13968,11 @@ export class CodexAppServerClient {
       while (true) {
         const limit = params.coveredTurnId === undefined
           ? CODEX_THREAD_HISTORY_PAGE_SIZE
-          : itemsView === "notLoaded" && compatibility.supportsTurnAncestry
-            ? (pageIndex === 0 ? 8 : CODEX_THREAD_HISTORY_PAGE_SIZE)
-            : (pageIndex === 0 ? 2 : pageIndex === 1 ? 16 : CODEX_THREAD_HISTORY_PAGE_SIZE);
+          : pageIndex === 0 && initialLimitOverride !== undefined
+            ? initialLimitOverride
+            : itemsView === "notLoaded" && compatibility.supportsTurnAncestry
+              ? (pageIndex === 0 ? 8 : CODEX_THREAD_HISTORY_PAGE_SIZE)
+              : (pageIndex === 0 ? 2 : pageIndex === 1 ? 16 : CODEX_THREAD_HISTORY_PAGE_SIZE);
         const page = await requestWithThreadMetadataReadRetry(async () =>
           await requestWithFallbacks({
             client: this.connection,
@@ -14067,7 +14072,7 @@ export class CodexAppServerClient {
         // Large uncovered gap (for example after an offline rewind removed
         // `coveredTurnId`): fetch bulk `itemsView: "full"` pages in O(N/100)
         // RPCs instead of issuing one `thread/items/list` per turn.
-        const fullScan = await walkTurns("full");
+        const fullScan = await walkTurns("full", CODEX_THREAD_HISTORY_PAGE_SIZE);
         const bulkResult = await buildPaginatedResult(fullScan, false);
         return {
           ...bulkResult,

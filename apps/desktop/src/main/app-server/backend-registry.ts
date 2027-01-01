@@ -11394,16 +11394,27 @@ export class DesktopBackendRegistry {
         await this.threadUsageLedger.persistReplayUsageLines(replayWithEnvironment);
       });
       if (backend === "codex" && !replay.pagination.hasPreviousPage) {
+        const previousCoveredTurnId = await this.loadCodexArtifactCursor(request.threadId);
+        // Summarize only provider-owned turns from the raw Codex replay so
+        // overlay-merged managed reviews or environment setup entries can never
+        // be persisted as the Codex turn cursor.
+        const scannedTurns = summarizeScannedTurnsFromReplay(replay);
+        const providerTurnIds = new Set(scannedTurns.map((turn) => turn.id));
         const failedReviewTurnIds = new Set<string>();
         let failedReviewWithoutTurnId = false;
+        const providerReviewEntries = replay.entries.filter(
+          (entry): entry is AppServerThreadReviewEntry => entry.type === "review",
+        );
         const missingTodoImporter =
-          reviewEntriesForImport.length > 0 && !this.threadTodoHandler?.importReviews;
-        for (const entry of reviewEntriesForImport) {
+          providerReviewEntries.length > 0 && !this.threadTodoHandler?.importReviews;
+        for (const entry of providerReviewEntries) {
           if (!missingTodoImporter && !failedReviewIds.has(entry.id)) continue;
-          if (entry.turn?.id) failedReviewTurnIds.add(entry.turn.id);
-          else failedReviewWithoutTurnId = true;
+          if (entry.turn?.id && providerTurnIds.has(entry.turn.id)) {
+            failedReviewTurnIds.add(entry.turn.id);
+          } else {
+            failedReviewWithoutTurnId = true;
+          }
         }
-        const scannedTurns = summarizeScannedTurnsFromReplay(replayWithReviewMetadata);
         const candidateCursor = computeNextCodexArtifactCursor({
           previousCoveredTurnId: undefined,
           coverage: {
@@ -11417,7 +11428,17 @@ export class DesktopBackendRegistry {
           usagePersisted: true,
           workersRepaired: true,
         });
-        if (candidateCursor) {
+        const previousIndex = previousCoveredTurnId !== undefined
+          ? scannedTurns.findIndex((turn) => turn.id === previousCoveredTurnId)
+          : -1;
+        const candidateIndex = candidateCursor !== undefined
+          ? scannedTurns.findIndex((turn) => turn.id === candidateCursor)
+          : -1;
+        const shouldCommitCursor =
+          candidateCursor !== undefined
+          && candidateCursor !== previousCoveredTurnId
+          && (previousIndex < 0 || candidateIndex > previousIndex);
+        if (shouldCommitCursor) {
           if (replayContainsCodexNativeSubAgent(replay) && codexRepairSettled) {
             void codexRepairSettled.then((workersRepaired) => {
               if (workersRepaired) {
