@@ -26707,14 +26707,14 @@ export class DesktopBackendRegistry {
     candidates: readonly ThreadArchiveCandidate[],
     policy: DesktopCheckoutHibernationPolicy,
     now: number,
-    owners: CheckoutPathOwners = new CheckoutPathOwners(candidates),
-  ): { target?: string; keep?: string } {
+    owners: CheckoutPathOwners<ThreadArchiveCandidate> = new CheckoutPathOwners<ThreadArchiveCandidate>(candidates),
+  ): { target?: string; keep?: string; coOwners?: ThreadArchiveCandidate[] } {
     return this.threadArchiveCoordinator.checkoutHibernationKeepReason(candidate, candidates, policy, now, owners);
   }
 
   hibernateReviewedCheckout(candidate: ThreadArchiveCandidate, policy: DesktopCheckoutHibernationPolicy,
-    onStage?: (stage: ThreadMaintenanceRunStage) => void): Promise<boolean | string> {
-    return this.threadArchiveCoordinator.hibernateReviewedCheckout(candidate, policy, onStage);
+    onStage?: (stage: ThreadMaintenanceRunStage) => void, coOwners?: readonly ThreadArchiveCandidate[]): Promise<boolean | string> {
+    return this.threadArchiveCoordinator.hibernateReviewedCheckout(candidate, policy, onStage, coOwners);
   }
 
   withArchiveCleanupBatch<T>(work: () => Promise<T>): Promise<T> {

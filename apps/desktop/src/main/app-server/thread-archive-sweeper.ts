@@ -77,11 +77,14 @@ export type CheckoutHibernationSweepDeps = {
    * undefined. Undefined target: the thread has no checkout to hibernate,
    * and is not counted. */
   keepReason: (candidate: ThreadArchiveCandidate, candidates: readonly ThreadArchiveCandidate[],
-    policy: DesktopCheckoutHibernationPolicy, now: number, owners: CheckoutPathOwners) => { target?: string; keep?: string };
+    policy: DesktopCheckoutHibernationPolicy, now: number, owners: CheckoutPathOwners<ThreadArchiveCandidate>) => {
+      target?: string; keep?: string; coOwners?: ThreadArchiveCandidate[];
+    };
   /** Why the checkout itself must stay, from Git, or undefined. */
   inspectWorkspace: (worktreePath: string, policy: DesktopCheckoutHibernationPolicy, signal: AbortSignal) => Promise<string | undefined>;
   /** True when hibernated, false when cancelled, or the reason it was kept. */
-  hibernate: (candidate: ThreadArchiveCandidate, policy: DesktopCheckoutHibernationPolicy) => Promise<boolean | string>;
+  hibernate: (candidate: ThreadArchiveCandidate, policy: DesktopCheckoutHibernationPolicy,
+    coOwners?: readonly ThreadArchiveCandidate[]) => Promise<boolean | string>;
 };
 
 type SweepTally = Pick<DesktopThreadArchiveSweepStatus, "deleted" | "failed" | "error" | "failures" | "hibernation">;
@@ -442,7 +445,11 @@ export class ThreadArchiveSweeper {
     }
     // One owner index for this pass's list. The removal re-checks sharing
     // against a fresh list of its own.
-    const owners = new CheckoutPathOwners(candidates);
+    const owners = new CheckoutPathOwners<ThreadArchiveCandidate>(candidates);
+    // Settled co-owners of one checkout hibernate together on the first owner
+    // evaluated. Skip later co-owners of that path so the same checkout is not
+    // double-counted or reported missing after removal.
+    const hibernatedPaths = new Set<string>();
     // Most candidates are kept on thread state alone, with nothing awaited.
     const pace = eventLoopPacer();
     for (const candidate of candidates) {
@@ -455,6 +462,8 @@ export class ThreadArchiveSweeper {
       try {
         const listed = deps.keepReason(candidate, candidates, policy, Date.now(), owners);
         if (!listed.target) continue;
+        const canonicalTarget = path.resolve(listed.target);
+        if (hibernatedPaths.has(canonicalTarget)) continue;
         hibernation.checked += 1;
         if (listed.keep) {
           keep(listed.keep);
@@ -468,9 +477,11 @@ export class ThreadArchiveSweeper {
           continue;
         }
         if (JSON.stringify(deps.getPolicy()) !== JSON.stringify(policy)) return;
-        const result = await deps.hibernate(candidate, policy);
-        if (result === true) hibernation.hibernated += 1;
-        else keep(result === false ? "Hibernation cancelled" : result);
+        const result = await deps.hibernate(candidate, policy, listed.coOwners);
+        if (result === true) {
+          hibernatedPaths.add(canonicalTarget);
+          hibernation.hibernated += 1;
+        } else keep(result === false ? "Hibernation cancelled" : result);
       } catch (error) {
         if (!this.abort.signal.aborted) {
           this.count(tally, "hibernation", error, { threadId: candidate.thread.id });

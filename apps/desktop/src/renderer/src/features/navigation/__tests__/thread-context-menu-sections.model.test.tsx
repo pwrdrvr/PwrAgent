@@ -242,6 +242,45 @@ it("offers Unsettle on a settled sub-thread inside a settled parent, and Settle 
   const unsettledChildItems = drawnMenu(screen.getByRole("menu"))
     .flatMap((part) => part.kind === "section" ? part.items : []);
   expect(unsettledChildItems).toContain("Settle");
+
+  await act(async () => {
+    fireEvent.contextMenu(screen.getByRole("button", { name: /^Settled parent/ }), { clientX: 48, clientY: 32 });
+  });
+  const settledParentMenu = screen.getByRole("menu");
+  expect(settledParentMenu.textContent).toContain("Unsettle Thread + Sub-Threads");
+  expect(settledParentMenu.textContent).toContain("Unsettle 3 threads");
+  cleanup();
+
+  const unsettledParent: NavigationThreadSummary = { ...parent, title: "Unsettled parent", settledAt: undefined };
+  const unsettledThreads = [unsettledParent, settledChild, unsettledChild];
+  const unsettledProject: NavigationDirectorySummary = {
+    ...project,
+    threadKeys: unsettledThreads.map(threadSummaryIdentityKey),
+  };
+  render(
+    <Sidebar
+      backends={backends}
+      browseMode="directories"
+      directories={[unsettledProject]}
+      inboxThreads={unsettledThreads}
+      loading={false}
+      selectedItemKey={threadSummaryIdentityKey(unsettledParent)}
+      threads={unsettledThreads}
+      onBrowseModeChange={() => undefined}
+      onCreateThread={done}
+      onOpenLaunchpad={done}
+      onSelectThread={() => undefined}
+      onSetThreadSettled={done}
+      onArchiveThread={done}
+      onSetThreadParent={done}
+    />,
+  );
+  await act(async () => {
+    fireEvent.contextMenu(screen.getByRole("button", { name: /^Unsettled parent/ }), { clientX: 48, clientY: 32 });
+  });
+  const unsettledParentMenu = screen.getByRole("menu");
+  expect(unsettledParentMenu.textContent).toContain("Settle Thread + Sub-Threads");
+  expect(unsettledParentMenu.textContent).toContain("Settle 3 threads");
 });
 
 it("keeps one separator between every pair of sections, whatever the row offers", async () => {

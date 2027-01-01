@@ -166,6 +166,43 @@ describe("resolveThreadCardSettleButtonState (five hover card states)", () => {
     ).toBeUndefined();
   });
 
+  it("reports parent + sub-threads count in Settle and Unsettle tooltips whenever a thread has sub-threads", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 20 }),
+        fc.integer({ min: 0, max: 20 }),
+        fc.boolean(),
+        fc.boolean(),
+        (childCount, extraGrandchildren, exact, settled) => {
+          const threadCount = 1 + childCount + extraGrandchildren;
+          const state = resolveThreadCardSettleButtonState(
+            makeThread(settled ? { settledAt: BASE_NOW - 60_000 } : {}),
+            BASE_NOW,
+            { group: { childCount, threadCount, exact } },
+          );
+          const countText = `${exact ? "" : "at least "}${threadCount} threads`;
+          expect(state?.primaryTooltip).toBe(
+            settled
+              ? `Unsettle thread + sub-threads (${countText})`
+              : `Settle thread + sub-threads (${countText})`,
+          );
+        },
+      ),
+      { numRuns: 100 },
+    );
+
+    expect(
+      resolveThreadCardSettleButtonState(makeThread(), BASE_NOW, {
+        group: { childCount: 0, threadCount: 1, exact: true },
+      })?.primaryTooltip,
+    ).toBe("Settle thread");
+    expect(
+      resolveThreadCardSettleButtonState(makeThread({ settledAt: BASE_NOW - 60_000 }), BASE_NOW, {
+        group: { childCount: 0, threadCount: 1, exact: true },
+      })?.primaryTooltip,
+    ).toBe("Move back to Unpinned");
+  });
+
   it("obeys the state-to-button mapping invariants across arbitrary thread combinations", () => {
     const arb = fc.record({
       isRemote: fc.boolean(),

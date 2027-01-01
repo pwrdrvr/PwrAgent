@@ -8,12 +8,14 @@ import {
   type LinkedDirectorySummary,
   type WorktreeSnapshotSummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import {
   archiveCandidateProtectionReason,
   CLAUDE_CHECKOUT_KEEP_REASON,
   type ThreadArchiveCandidate,
 } from "./thread-archive-sweeper";
 import { canonicalWorktreePaths } from "./archive-worktree-references";
+import { type CheckoutPathOwners } from "./checkout-path-owners";
 import { primaryThreadWorktree } from "./missing-thread-workspace";
 
 const DAY_MS = 86_400_000;
@@ -24,9 +26,108 @@ export const SETTLED_CHECKOUT_HIBERNATION_GRACE_MS = 10 * 60_000;
 /** Settle files a thread away: its checkout skips the idle clock once the
  * grace has passed. Any turn start clears `settledAt`, so a settled thread
  * has done no work since. */
-function settledLongEnough({ overlay }: Pick<ThreadArchiveCandidate, "overlay">, now: number): boolean {
+export function settledLongEnough({ overlay }: Pick<ThreadArchiveCandidate, "overlay">, now: number): boolean {
   const settledAt = overlay?.settledAt;
   return settledAt !== undefined && Number.isFinite(settledAt) && now - settledAt >= SETTLED_CHECKOUT_HIBERNATION_GRACE_MS;
+}
+
+const MAX_NATIVE_ANCESTOR_DEPTH = 32;
+
+function isPinnedCandidate({ thread, overlay }: Pick<ThreadArchiveCandidate, "thread" | "overlay">): boolean {
+  return Boolean(thread.isPinned || overlay?.pinnedRank !== undefined);
+}
+
+/**
+ * Whether `candidate` is settled past Undo's grace for shared-checkout
+ * co-ownership. A provider native sub-agent (`codexNativeSubAgent`) is not an
+ * ordinary sub-thread, so Settle on its parent does not stamp `settledAt` on
+ * it; when its owning parent is present and settled past grace, the native
+ * child inherits that settled state while still keeping its own busy/status
+ * protections.
+ */
+function coOwnerSettledLongEnough(
+  candidate: ThreadArchiveCandidate,
+  now: number,
+  candidateByKey?: (key: string) => ThreadArchiveCandidate | undefined,
+): boolean {
+  if (isPinnedCandidate(candidate)) return false;
+  if (settledLongEnough(candidate, now)) return true;
+  if (!candidateByKey) return false;
+  const seen = new Set<string>([buildThreadIdentityKey(candidate.thread.source, candidate.thread.id)]);
+  let current: ThreadArchiveCandidate | undefined = candidate;
+  for (let depth = 0; depth < MAX_NATIVE_ANCESTOR_DEPTH && current; depth += 1) {
+    const parentId = current.thread.codexNativeSubAgent?.parentThreadId;
+    if (!parentId) return false;
+    const parentKey = buildThreadIdentityKey(current.thread.source, parentId);
+    if (seen.has(parentKey)) return false;
+    seen.add(parentKey);
+    const parent = candidateByKey(parentKey);
+    if (!parent || isPinnedCandidate(parent)) return false;
+    if (settledLongEnough(parent, now)) return true;
+    current = parent;
+  }
+  return false;
+}
+
+/**
+ * Whether a non-archived co-owner of `worktreePath` blocks a settled owner
+ * from hibernating the shared checkout. Every co-owner must itself be settled
+ * past Undo's grace and clear of every hibernation protection (not busy, not
+ * kept awake, not pinned, no active watches/subagents/pending work, no pending
+ * archive restore snapshot, and no unregistered external-ownership veto).
+ */
+export function coOwnerBlocksSharedHibernation(
+  coOwner: ThreadArchiveCandidate,
+  worktreePath: string,
+  now: number,
+  busy: boolean,
+  candidateByKey?: (key: string) => ThreadArchiveCandidate | undefined,
+): boolean {
+  if (coOwner.unreadable || coOwner.overlay?.keepCheckoutAwake || busy) return true;
+  if (!coOwnerSettledLongEnough(coOwner, now, candidateByKey)) return true;
+  const externalVeto = [...coOwner.thread.linkedDirectories, ...coOwner.overlay?.extraLinkedDirectories ?? []]
+    .some((directory) =>
+      directory.worktreeOwnership === "external"
+      && samePath(directory.worktreePath ?? directory.path, worktreePath)
+      && !(coOwner.managedWorktreePath && samePath(coOwner.managedWorktreePath, worktreePath)));
+  if (externalVeto) return true;
+  const protection = archiveCandidateProtectionReason(coOwner, { allowPinned: true, allowOwnedClaudeWorktree: true });
+  if (protection && protection !== CLAUDE_CHECKOUT_KEEP_REASON) return true;
+  const snapshot = snapshotForPath(coOwner.overlay?.worktreeSnapshots, worktreePath);
+  if (snapshot?.state === "archived" && snapshot.restoredAt === undefined) return true;
+  return false;
+}
+
+/**
+ * Decides whether `worktreePath` is blocked by sharing with another thread,
+ * and returns the settled co-owners that will hibernate together with
+ * `candidate` when every co-owner is settled past grace and unprotected.
+ *
+ * Unsettled shared checkouts always stay awake (`shared: true`), so two
+ * merely idle unsettled threads never hibernate out from under each other.
+ * When the whole shared group is settled (such as a parent and its
+ * same-worktree sub-threads after Settle), they hibernate together and
+ * record the recovery snapshot on every member.
+ */
+export function resolveSharedHibernationCoOwners(
+  candidate: ThreadArchiveCandidate,
+  worktreePath: string,
+  owners: CheckoutPathOwners<ThreadArchiveCandidate>,
+  now: number,
+  isBusy: (coOwner: ThreadArchiveCandidate) => boolean,
+): { shared: boolean; coOwners: ThreadArchiveCandidate[] } {
+  const others = owners.coOwners(candidate, worktreePath);
+  if (others.length === 0) return { shared: false, coOwners: [] };
+  if (isPinnedCandidate(candidate) || !settledLongEnough(candidate, now)) {
+    return { shared: true, coOwners: [] };
+  }
+  const byKey = (key: string) => owners.get(key);
+  for (const other of others) {
+    if (coOwnerBlocksSharedHibernation(other, worktreePath, now, isBusy(other), byKey)) {
+      return { shared: true, coOwners: [] };
+    }
+  }
+  return { shared: false, coOwners: others };
 }
 
 export function isArchivedCheckoutCandidate({ thread, overlay }: Pick<ThreadArchiveCandidate, "thread" | "overlay">): boolean {

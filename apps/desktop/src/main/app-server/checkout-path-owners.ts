@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
-import type { ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 
 /** The parts of a housekeeping candidate that say which checkouts it uses. */
 export type CheckoutOwnerCandidate = {
@@ -31,36 +31,61 @@ export function isArchivedCheckoutOwner({ thread, overlay }: Pick<CheckoutOwnerC
  * Build one per candidate list and drop it with the list. Revalidation before
  * a removal lists the owners again and builds its own.
  */
-export class CheckoutPathOwners {
-  /** Normalized path, then backend, then thread ids listing it. */
-  private owners?: Map<string, Map<string, Set<string>>>;
+export class CheckoutPathOwners<T extends CheckoutOwnerCandidate = CheckoutOwnerCandidate> {
+  /** Normalized path, then thread identity key, then candidate listing it. */
+  private owners?: Map<string, Map<string, T>>;
+  /** Thread identity key -> candidate, built lazily when ancestor lookups need it. */
+  private candidatesByKey?: Map<string, T>;
 
-  constructor(private readonly candidates: readonly CheckoutOwnerCandidate[]) {}
+  constructor(private readonly candidates: readonly T[]) {}
 
   /** Whether a non-archived thread other than `candidate` lists `worktreePath`. */
   sharedWithAnotherThread(candidate: Pick<CheckoutOwnerCandidate, "thread">, worktreePath: string): boolean {
-    const byBackend = this.index().get(path.resolve(worktreePath));
-    if (!byBackend) return false;
-    const { source, id } = candidate.thread;
-    for (const [backend, ids] of byBackend) {
-      if (backend !== source || ids.size > 1 || !ids.has(id)) return true;
-    }
-    return false;
+    const byKey = this.index().get(path.resolve(worktreePath));
+    if (!byKey) return false;
+    const key = buildThreadIdentityKey(candidate.thread.source, candidate.thread.id);
+    return byKey.size > 1 || (byKey.size === 1 && !byKey.has(key));
   }
 
-  private index(): Map<string, Map<string, Set<string>>> {
+  /** Every non-archived thread other than `candidate` that lists `worktreePath`. */
+  coOwners(candidate: Pick<CheckoutOwnerCandidate, "thread">, worktreePath: string): T[] {
+    const byKey = this.index().get(path.resolve(worktreePath));
+    if (!byKey) return [];
+    const key = buildThreadIdentityKey(candidate.thread.source, candidate.thread.id);
+    const others: T[] = [];
+    for (const [ownerKey, owner] of byKey) {
+      if (ownerKey !== key) others.push(owner);
+    }
+    return others;
+  }
+
+  /** Candidate lookup by identity key across the indexed candidate list. */
+  get(key: string): T | undefined {
+    if (!this.candidatesByKey) {
+      const map = new Map<string, T>();
+      for (const candidate of this.candidates) {
+        map.set(buildThreadIdentityKey(candidate.thread.source, candidate.thread.id), candidate);
+      }
+      this.candidatesByKey = map;
+    }
+    return this.candidatesByKey.get(key);
+  }
+
+  private index(): Map<string, Map<string, T>> {
     if (this.owners) return this.owners;
-    const owners = new Map<string, Map<string, Set<string>>>();
+    const owners = new Map<string, Map<string, T>>();
     for (const candidate of this.candidates) {
       if (isArchivedCheckoutOwner(candidate) || candidate.finishedMonitorWorker) continue;
       const { thread, overlay } = candidate;
+      const threadKey = buildThreadIdentityKey(thread.source, thread.id);
       for (const directory of [...thread.linkedDirectories, ...overlay?.extraLinkedDirectories ?? []]) {
         const key = path.resolve(directory.worktreePath ?? directory.path);
-        const byBackend = owners.get(key) ?? new Map<string, Set<string>>();
-        owners.set(key, byBackend);
-        const ids = byBackend.get(thread.source) ?? new Set<string>();
-        byBackend.set(thread.source, ids);
-        ids.add(thread.id);
+        let byKey = owners.get(key);
+        if (!byKey) {
+          byKey = new Map<string, T>();
+          owners.set(key, byKey);
+        }
+        byKey.set(threadKey, candidate);
       }
     }
     return this.owners = owners;

@@ -111,10 +111,15 @@ export function describeHibernatedThreadWorkspace(
   restoring = false,
 ): ThreadHibernatedWorkspace | undefined {
   if (thread.archivedAt !== undefined) return undefined;
-  const directory = primaryThreadWorktree(thread);
-  if (!directory) return undefined;
+  const directory = thread.linkedDirectories.find(isWorkspaceHandoffDirectory)
+    ?? thread.linkedDirectories.find((candidate) => candidate.kind === "worktree")
+    ?? thread.linkedDirectories[0];
+  const workspacePath = directory?.worktreePath ?? directory?.path;
+  if (!directory || !workspacePath) return undefined;
   const snapshot = (thread.worktreeSnapshots ?? []).find((candidate) =>
-    candidate.state === "hibernated" && samePath(candidate.worktreePath, directory.worktreePath));
+    candidate.state === "hibernated"
+    && samePath(candidate.worktreePath, workspacePath)
+    && (directory.kind === "worktree" || !samePath(candidate.worktreePath, candidate.repositoryPath)));
   if (!snapshot) return undefined;
   const branch = namedBranch(snapshot.sourceBranch);
   return {

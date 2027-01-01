@@ -9979,11 +9979,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     });
   }
 
-  async upsertWorktreeSnapshot(params: {
+  private upsertWorktreeSnapshotSync(params: {
     backend: ThreadOverlayState["backend"];
     snapshot: WorktreeSnapshotSummary;
     threadId: string;
-  }): Promise<ThreadOverlayState> {
+  }): ThreadOverlayState {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
     const current = this.getThread(threadKey) ?? {
       backend: params.backend,
@@ -10003,6 +10003,28 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     };
     this.putThread(threadKey, nextState);
     return nextState;
+  }
+
+  async upsertWorktreeSnapshot(params: {
+    backend: ThreadOverlayState["backend"];
+    snapshot: WorktreeSnapshotSummary;
+    threadId: string;
+  }): Promise<ThreadOverlayState> {
+    return this.upsertWorktreeSnapshotSync(params);
+  }
+
+  async upsertWorktreeSnapshots(
+    entries: ReadonlyArray<{
+      backend: ThreadOverlayState["backend"];
+      snapshot: WorktreeSnapshotSummary;
+      threadId: string;
+    }>,
+  ): Promise<ThreadOverlayState[]> {
+    if (entries.length === 0) return [];
+    if (entries.length === 1) return [this.upsertWorktreeSnapshotSync(entries[0]!)];
+    return this.stateDb.raw.transaction(() =>
+      entries.map((entry) => this.upsertWorktreeSnapshotSync(entry)),
+    )();
   }
 
   async setThreadExecutionMode(params: {
@@ -16961,6 +16983,7 @@ export type OverlayStoreLike = Pick<
   listThreadOverlaysWithCodexEnvironmentRuntime?: SqliteOverlayStore["listThreadOverlaysWithCodexEnvironmentRuntime"];
   listThreadArchiveStates?: SqliteOverlayStore["listThreadArchiveStates"];
   listThreadArchiveStatesFor?: SqliteOverlayStore["listThreadArchiveStatesFor"];
+  upsertWorktreeSnapshots?: SqliteOverlayStore["upsertWorktreeSnapshots"];
   observeArchivedThreads?: SqliteOverlayStore["observeArchivedThreads"];
   forgetThreadArchiveStates?: SqliteOverlayStore["forgetThreadArchiveStates"];
   upsertThreadMessageOrigin?: SqliteOverlayStore["upsertThreadMessageOrigin"];

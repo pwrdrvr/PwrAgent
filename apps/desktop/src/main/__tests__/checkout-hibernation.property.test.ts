@@ -10,7 +10,12 @@ import {
   type WorktreeSnapshotSummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
-import { hibernationKeepReason, SETTLED_CHECKOUT_HIBERNATION_GRACE_MS } from "../app-server/checkout-hibernation";
+import {
+  hibernationKeepReason,
+  resolveSharedHibernationCoOwners,
+  SETTLED_CHECKOUT_HIBERNATION_GRACE_MS,
+} from "../app-server/checkout-hibernation";
+import { CheckoutPathOwners } from "../app-server/checkout-path-owners";
 import { archiveCandidateKeepReason, type ThreadArchiveCandidate } from "../app-server/thread-archive-sweeper";
 
 /**
@@ -229,6 +234,146 @@ describe("checkout hibernation keep rules", () => {
       const context = { busy: input.busy, sharedPath: input.sharedPath };
       expect(hibernationKeepReason(arbitrary.candidate, NOW, arbitrary.policy, context))
         .toBe(hibernationKeepReason(managed.candidate, NOW, managed.policy, context));
+    }));
+  });
+
+  it("allows shared-checkout hibernation iff the whole non-archived group is settled past grace and unprotected", () => {
+    const worktreePath = ROOTS.pwragent;
+    const coOwnerArb = fc.record({
+      source: fc.constantFrom("codex" as const, "claude" as const, "acp:kimi" as const),
+      settledFor: fc.oneof(
+        { weight: 2, arbitrary: fc.constant(undefined) },
+        { weight: 1, arbitrary: fc.constantFrom(SETTLED_CHECKOUT_HIBERNATION_GRACE_MS - 1, SETTLED_CHECKOUT_HIBERNATION_GRACE_MS) },
+        { weight: 2, arbitrary: fc.constant(2 * SETTLED_CHECKOUT_HIBERNATION_GRACE_MS) },
+      ),
+      nativeChildOfRoot: rarely,
+      pinned: rarely,
+      keepAwake: rarely,
+      busy: rarely,
+      prWatch: rarely,
+      activeSubAgent: rarely,
+      mergeHeld: rarely,
+      unreadable: rarely,
+      externalVeto: rarely,
+      archivedPending: rarely,
+      threadStatus: usually<AppServerThreadSummary["threadStatus"]>("notLoaded", "idle", "active"),
+    });
+    const groupArb = fc.record({
+      rootSettledFor: fc.oneof(
+        { weight: 1, arbitrary: fc.constant(undefined) },
+        { weight: 1, arbitrary: fc.constant(SETTLED_CHECKOUT_HIBERNATION_GRACE_MS - 1) },
+        { weight: 3, arbitrary: fc.constant(SETTLED_CHECKOUT_HIBERNATION_GRACE_MS) },
+      ),
+      rootPinned: rarely,
+      coOwners: fc.array(coOwnerArb, { minLength: 1, maxLength: 4 }),
+    });
+
+    fc.assert(fc.property(groupArb, (input) => {
+      const root: ThreadArchiveCandidate = {
+        thread: {
+          id: "root",
+          source: "codex",
+          title: "Root",
+          titleSource: "explicit",
+          projectKey: worktreePath,
+          updatedAt: NOW - 10 * DAY,
+          threadStatus: "notLoaded",
+          linkedDirectories: [{ id: "wt", kind: "worktree", label: "repo", path: "/Users/fixture/repo", worktreePath }],
+          ...(input.rootPinned ? { isPinned: true } : {}),
+        },
+        overlay: {
+          backend: "codex",
+          threadId: "root",
+          executionMode: "default",
+          extraLinkedDirectories: [],
+          ...(input.rootSettledFor !== undefined ? { settledAt: NOW - input.rootSettledFor } : {}),
+        },
+      };
+      const busyKeys = new Set<string>();
+      const others: ThreadArchiveCandidate[] = input.coOwners.map((spec, index) => {
+        const id = `co-${index}`;
+        const source = spec.nativeChildOfRoot ? "codex" : spec.source;
+        if (spec.busy) busyKeys.add(`${source}:${id}`);
+        return {
+          thread: {
+            id,
+            source,
+            title: `Co ${index}`,
+            titleSource: "explicit",
+            projectKey: worktreePath,
+            updatedAt: NOW - 10 * DAY,
+            threadStatus: spec.threadStatus,
+            linkedDirectories: [{
+              id: "wt",
+              kind: source === "claude" ? "local" : "worktree",
+              label: "repo",
+              path: source === "claude" ? worktreePath : "/Users/fixture/repo",
+              ...(source === "claude" ? {} : { worktreePath }),
+              ...(spec.externalVeto ? { worktreeOwnership: "external" as const } : {}),
+            }],
+            ...(spec.nativeChildOfRoot ? { codexNativeSubAgent: { parentThreadId: "root" } } : {}),
+            ...(spec.pinned ? { isPinned: true } : {}),
+          },
+          overlay: {
+            backend: source,
+            threadId: id,
+            executionMode: "default",
+            extraLinkedDirectories: [],
+            ...(spec.settledFor !== undefined ? { settledAt: NOW - spec.settledFor } : {}),
+            ...(spec.keepAwake ? { keepCheckoutAwake: true } : {}),
+            ...(spec.archivedPending ? {
+              worktreeSnapshots: [{
+                id: "arch",
+                backend: source,
+                threadId: id,
+                worktreePath,
+                repositoryPath: "/Users/fixture/repo",
+                snapshotRef: "refs/pwragent/snapshots/arch",
+                snapshotCommit: "c",
+                createdAt: 1,
+                state: "archived" as const,
+                ignoredFilesExcluded: true,
+              }],
+            } : {}),
+          },
+          activePrWatch: spec.prWatch,
+          activeSubAgent: spec.activeSubAgent,
+          mergeHeld: spec.mergeHeld,
+          unreadable: spec.unreadable,
+        };
+      });
+
+      const all = [root, ...others];
+      const owners = new CheckoutPathOwners<ThreadArchiveCandidate>(all);
+      const result = resolveSharedHibernationCoOwners(
+        root,
+        worktreePath,
+        owners,
+        NOW,
+        (candidate) => busyKeys.has(`${candidate.thread.source}:${candidate.thread.id}`),
+      );
+      const rootSettled = !input.rootPinned
+        && input.rootSettledFor !== undefined
+        && input.rootSettledFor >= SETTLED_CHECKOUT_HIBERNATION_GRACE_MS;
+      const expectedAllowed = rootSettled && input.coOwners.every((spec) => {
+        const ownSettled = !spec.pinned && (
+          (spec.settledFor !== undefined && spec.settledFor >= SETTLED_CHECKOUT_HIBERNATION_GRACE_MS)
+          || spec.nativeChildOfRoot
+        );
+        return ownSettled
+          && !spec.keepAwake
+          && !spec.busy
+          && !spec.prWatch
+          && !spec.activeSubAgent
+          && !spec.mergeHeld
+          && !spec.unreadable
+          && !spec.externalVeto
+          && !spec.archivedPending
+          && (spec.threadStatus === "idle" || spec.threadStatus === "notLoaded");
+      });
+
+      expect(result.shared).toBe(!expectedAllowed);
+      expect(result.coOwners).toHaveLength(expectedAllowed ? others.length : 0);
     }));
   });
 });

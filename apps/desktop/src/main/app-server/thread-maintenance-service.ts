@@ -169,12 +169,14 @@ export type CheckoutHibernationReviewDeps = {
   /** The candidate's checkout, and why the rules keep it, from thread state.
    * No target: the thread has no checkout hibernation could remove. */
   keepReason: (candidate: ThreadArchiveCandidate, candidates: readonly ThreadArchiveCandidate[],
-    policy: DesktopCheckoutHibernationPolicy, now: number, owners: CheckoutPathOwners) => { target?: string; keep?: string };
+    policy: DesktopCheckoutHibernationPolicy, now: number, owners: CheckoutPathOwners<ThreadArchiveCandidate>) => {
+      target?: string; keep?: string; coOwners?: ThreadArchiveCandidate[];
+    };
   inspect: (worktreePath: string, policy: DesktopCheckoutHibernationPolicy, signal: AbortSignal) => Promise<HibernationWorkspaceInspection>;
   /** Re-checks everything, then hibernates. True when hibernated, false when
    * cancelled, or the reason it was kept. */
   hibernate: (candidate: ThreadArchiveCandidate, policy: DesktopCheckoutHibernationPolicy,
-    onStage?: (stage: ThreadMaintenanceRunStage) => void) => Promise<boolean | string>;
+    onStage?: (stage: ThreadMaintenanceRunStage) => void, coOwners?: readonly ThreadArchiveCandidate[]) => Promise<boolean | string>;
 };
 
 /** The registry hooks the hibernate step uses. */
@@ -194,7 +196,8 @@ export function checkoutHibernationReviewDeps(host: () => CheckoutHibernationRev
     inspect: async (worktreePath, policy, signal) => await inspectHibernationWorkspace(worktreePath, {
       signal, limitBytes: policy.maxSnapshotMb * 1024 * 1024, removeRebuildableOutput: policy.removeRebuildableOutput,
     }),
-    hibernate: async (candidate, policy, onStage) => await host().hibernateReviewedCheckout(candidate, policy, onStage),
+    hibernate: async (candidate, policy, onStage, coOwners) =>
+      await host().hibernateReviewedCheckout(candidate, policy, onStage, coOwners),
   };
 }
 
@@ -213,7 +216,7 @@ type RetainedScan = {
   candidates?: ThreadArchiveCandidate[];
   /** Each root's project, as the archive step resolved it. */
   projects: Map<string, string | undefined>;
-  hibernate: Map<string, { candidate: ThreadArchiveCandidate; row: ThreadMaintenanceHibernateCheckout }>;
+  hibernate: Map<string, { candidate: ThreadArchiveCandidate; row: ThreadMaintenanceHibernateCheckout; coOwners?: ThreadArchiveCandidate[] }>;
   /** Hibernation's settings as the review ran them. The run uses these, not
    * whatever Settings says by then. */
   hibernatePolicy?: DesktopCheckoutHibernationPolicy;
@@ -623,7 +626,7 @@ export class ThreadMaintenanceService {
     };
     // One owner index for this scan's list; the apply re-checks sharing
     // against a fresh list before each removal.
-    const owners = new CheckoutPathOwners(candidates);
+    const owners = new CheckoutPathOwners<ThreadArchiveCandidate>(candidates);
     // Who uses each checkout or a directory inside it, read once for this
     // scan's list. Removing a build output re-reads its owners fresh.
     const checkoutOwners = new CheckoutDirectoryOwners(candidates);
@@ -638,14 +641,14 @@ export class ThreadMaintenanceService {
     // out here is still offered there.
     progress.list("hibernate");
     let found = 0;
-    type OnDisk = { candidate: ThreadArchiveCandidate; target: string; reason?: string };
+    type OnDisk = { candidate: ThreadArchiveCandidate; target: string; reason?: string; coOwners?: ThreadArchiveCandidate[] };
     const resolveProject = this.deps.resolveProject ?? createMaintenanceProjectResolver(this.abort.signal);
     const listedRoots = await mapLimit(roots, INSPECT_CONCURRENCY, async (candidate): Promise<OnDisk | undefined> => {
       if (this.abort.signal.aborted) return undefined;
       await pace();
       if (this.abort.signal.aborted) return undefined;
       try {
-        const { target, keep: reason } = deps.keepReason(candidate, candidates, policy, now, owners);
+        const { target, keep: reason, coOwners } = deps.keepReason(candidate, candidates, policy, now, owners);
         if (!target) return undefined;
         if (hibernatedSnapshotFor(candidate) || reason === HIBERNATION_KEEP_REASONS.alreadyHibernated) return undefined;
         if (this.deps.isCheckoutOnDisk && !await this.deps.isCheckoutOnDisk(target)) return undefined;
@@ -656,16 +659,35 @@ export class ThreadMaintenanceService {
           if (!project || path.resolve(project) !== path.resolve(projectFilter)) return undefined;
         }
         progress.discovery({ detail: "Finding idle checkouts on disk", found: ++found });
-        return { candidate, target, reason };
+        return { candidate, target, reason, ...(coOwners?.length ? { coOwners } : {}) };
       } catch (error) {
         fail("hibernate", error, { threadId: candidate.thread.id });
         return undefined;
       }
     });
-    const onDisk = listedRoots.filter((item) => item !== undefined);
+    // Settled co-owners of one checkout are all eligible for the same path.
+    // Offer one representative row per checkout, preferring a top-level parent
+    // over a sub-thread, so the review never lists the same worktree twice.
+    const eligibleRank = (item: OnDisk): number =>
+      (item.candidate.overlay?.parentThreadId || item.candidate.thread.codexNativeSubAgent ? 2 : 0)
+      + (item.candidate.thread.source === "claude" ? 1 : 0);
+    const bestEligibleByPath = new Map<string, OnDisk>();
+    for (const item of listedRoots) {
+      if (!item || item.reason !== undefined) continue;
+      const canonical = path.resolve(item.target);
+      const existing = bestEligibleByPath.get(canonical);
+      if (!existing
+        || eligibleRank(item) < eligibleRank(existing)
+        || (eligibleRank(item) === eligibleRank(existing)
+          && item.candidate.thread.id.localeCompare(existing.candidate.thread.id) < 0)) {
+        bestEligibleByPath.set(canonical, item);
+      }
+    }
+    const onDisk = listedRoots.filter((item): item is OnDisk =>
+      item !== undefined && (item.reason !== undefined || bestEligibleByPath.get(path.resolve(item.target)) === item));
     const checkoutSpaces = new Map<string, Promise<ThreadMaintenanceSpace | undefined>>();
     progress.check("hibernate", onDisk.length);
-    const evaluated = await mapLimit(onDisk, INSPECT_CONCURRENCY, progress.track(({ candidate }) => candidate.thread.title, async ({ candidate, target, reason }, lane) => {
+    const evaluated = await mapLimit(onDisk, INSPECT_CONCURRENCY, progress.track(({ candidate }) => candidate.thread.title, async ({ candidate, target, reason, coOwners }, lane) => {
       if (this.abort.signal.aborted) return undefined;
       try {
         let pending = checkoutSpaces.get(target);
@@ -694,7 +716,7 @@ export class ThreadMaintenanceService {
         };
         const archiveKey = archivedWith.get(buildThreadIdentityKey(candidate.thread.source, candidate.thread.id));
         if (archiveKey) row.archiveKey = archiveKey;
-        return { row, candidate };
+        return { row, candidate, ...(coOwners?.length ? { coOwners } : {}) };
       } catch (error) {
         fail("hibernate", error, { threadId: candidate.thread.id });
         return undefined;
@@ -1137,7 +1159,8 @@ export class ThreadMaintenanceService {
         }
         const outcome = await this.deps.hibernation.hibernate(refreshed,
           retained.hibernatePolicy ?? { ...this.deps.hibernation.getPolicy(), enabled: true },
-          (stage) => change(itemId, { stage }));
+          (stage) => change(itemId, { stage }),
+          entry.coOwners);
         if (outcome === true) {
           hibernateStep.done += 1;
           if (entry.row.space?.allocatedBytes !== undefined) hibernateStep.allocatedBytesRemoved = (hibernateStep.allocatedBytesRemoved ?? 0) + entry.row.space.allocatedBytes;

@@ -275,6 +275,22 @@ async function sweep(registry: DesktopBackendRegistry) {
   return registry.getThreadArchiveSweepStatus().hibernation;
 }
 
+function maintenance(registry: DesktopBackendRegistry) {
+  return new ThreadMaintenanceService({
+    getPolicy: () => registry.getThreadArchivePolicy(),
+    snapshotLimitBytes: 100 * MB,
+    listCandidates: async () => await registry.listAutoArchiveCandidates(),
+    refreshCandidate: async (candidate) => await registry.refreshArchiveCandidate(candidate),
+    isBusy: (candidate) => registry.isArchiveCandidateBusy(candidate),
+    auditArchivedCheckouts: async () => ({ candidates: [], kept: {}, emptyFolders: 0 }),
+    archiveFamily: vi.fn(async () => true),
+    removeArchivedCheckouts: vi.fn(async () => ({ removed: [], kept: [], failed: [], emptyFoldersRemoved: 0, emptyFoldersFailed: [] })),
+    isManagedCheckoutPath: () => true,
+    trashItem: vi.fn(async () => {}),
+    hibernation: checkoutHibernationReviewDeps(() => registry),
+  });
+}
+
 /** The provider turn start is out of scope; the restore hook before it is not. */
 function stubProviderTurnStart(registry: DesktopBackendRegistry, onStart?: () => void) {
   return vi.spyOn(registry as unknown as { startTurnWithoutHandoff: (params: { threadId: string }) => Promise<unknown> },
@@ -538,6 +554,85 @@ describe("idle checkout hibernation and restore", () => {
       expect(await git(fixture.repo, ["show", `${snapshot!.snapshotRef}:file.txt`])).toBe(edit);
     } finally {
       installOwnerHostServices(host);
+    }
+  }));
+
+  it("hibernates a settled parent and its settled same-worktree Claude sub-threads together, and wakes all of them when any child wakes", ownFixtureTest(async () => {
+    const fixture = await createFixture();
+    const edit = "uncommitted change in settled shared family\n";
+    await writeFile(path.join(fixture.worktree, "file.txt"), edit);
+    const { registry, store } = fixture.open();
+    const settledAt = Date.now() - 15 * 60_000;
+    const childOne = { backend: "claude" as const, threadId: "claude-child-1" };
+    const childTwo = { backend: "claude" as const, threadId: "claude-child-2" };
+    const claude = (registry as unknown as {
+      claudeBackend: {
+        listThreads: (params?: { archived?: boolean }) => Promise<AppServerThreadSummary[]>;
+        readThreadSummary: (threadId: string) => Promise<AppServerThreadSummary | undefined>;
+      };
+    }).claudeBackend;
+    const childSummary = (id: string, title: string): AppServerThreadSummary => ({
+      id, title, titleSource: "explicit", source: "claude", threadStatus: "notLoaded",
+      projectKey: fixture.worktree, updatedAt: Date.now() - 60_000,
+      linkedDirectories: [{ id: fixture.worktree, kind: "local", label: "repo", path: fixture.worktree }],
+    });
+    const claudeChildren = [
+      childSummary(childOne.threadId, "Design and review"),
+      childSummary(childTwo.threadId, "Review and fix"),
+    ];
+    vi.spyOn(claude, "listThreads").mockImplementation(async (params) => params?.archived ? [] : claudeChildren);
+    vi.spyOn(claude, "readThreadSummary").mockImplementation(async (threadId) =>
+      claudeChildren.find((item) => item.id === threadId));
+    // All three threads are recent, settled past Undo's 10-minute grace, and linked in one tray.
+    ArchiveWorktreeTransport.threads[0]!.updatedAt = Math.floor((Date.now() - 60_000) / 1000);
+    await store.setThreadParent({ ...childOne, parentThreadId: THREAD_ID, parentThreadBackend: "codex" });
+    await store.setThreadParent({ ...childTwo, parentThreadId: THREAD_ID, parentThreadBackend: "codex" });
+    store.setThreadsSettled({
+      threads: [identity, childOne, childTwo],
+      settled: true,
+      at: settledAt,
+    });
+
+    // If one child is not settled yet, the shared checkout stays awake.
+    store.setThreadsSettled({ threads: [childTwo], settled: false, at: Date.now() });
+    const keptWhileUnsettled = await sweep(registry);
+    expect(keptWhileUnsettled?.hibernated).toBe(0);
+    expect(keptWhileUnsettled?.kept["Shared with another thread"]).toBeGreaterThan(0);
+    expect(await exists(fixture.worktree)).toBe(true);
+
+    // Once every co-owner is settled past grace, Thread maintenance offers one
+    // deduplicated row for the shared checkout and the sweep hibernates it in one SQLite commit.
+    store.setThreadsSettled({ threads: [childTwo], settled: true, at: settledAt });
+    const scan = await maintenance(registry).scan({ steps: ["hibernate"] });
+    expect(scan.hibernate?.items.map((item) => ({ backend: item.backend, threadId: item.threadId })))
+      .toEqual([{ backend: "codex", threadId: THREAD_ID }]);
+    const { result: hibernation, writes: hibernateWrites } = await measureSqliteWrites(async () => await sweep(registry));
+    expect(hibernation).toEqual({ checked: 1, hibernated: 1, kept: {} });
+    expect(hibernateWrites.commits).toBe(1);
+    expect(await exists(fixture.worktree)).toBe(false);
+
+    const [parentSnap, childOneSnap, childTwoSnap] = await Promise.all([
+      store.getThreadOverlayState(identity).then((o) => o?.worktreeSnapshots?.[0]),
+      store.getThreadOverlayState(childOne).then((o) => o?.worktreeSnapshots?.[0]),
+      store.getThreadOverlayState(childTwo).then((o) => o?.worktreeSnapshots?.[0]),
+    ]);
+    expect(parentSnap?.state).toBe("hibernated");
+    expect(childOneSnap?.state).toBe("hibernated");
+    expect(childTwoSnap?.state).toBe("hibernated");
+    expect(childOneSnap?.snapshotRef).toBe(parentSnap?.snapshotRef);
+    expect(childTwoSnap?.snapshotRef).toBe(parentSnap?.snapshotRef);
+
+    // Waking one child restores the checkout and transitions all three overlays in one SQLite commit.
+    const { writes: restoreWrites } = await measureSqliteWrites(async () => {
+      await registryModules(registry).threadArchiveCoordinator.ensureCheckoutAwake(childOne);
+    });
+    expect(restoreWrites.commits).toBe(1);
+    expect(await exists(fixture.worktree)).toBe(true);
+    expect(await readFile(path.join(fixture.worktree, "file.txt"), "utf8")).toBe(edit);
+    for (const member of [identity, childOne, childTwo]) {
+      const snap = (await store.getThreadOverlayState(member))?.worktreeSnapshots?.[0];
+      expect(snap?.state).toBe("restored");
+      expect(snap?.restoredAt).toBeDefined();
     }
   }));
 
@@ -1827,22 +1922,6 @@ describe("Thread maintenance's hibernate step", () => {
     const next = (await registry.listAutoArchiveCandidates())[0]!;
     expect(next.thread.linkedDirectories).toContainEqual(expect.objectContaining({ kind: "worktree", path: replacement, worktreePath: fixture.worktree }));
   }));
-
-  function maintenance(registry: DesktopBackendRegistry) {
-    return new ThreadMaintenanceService({
-      getPolicy: () => registry.getThreadArchivePolicy(),
-      snapshotLimitBytes: 100 * MB,
-      listCandidates: async () => await registry.listAutoArchiveCandidates(),
-      refreshCandidate: async (candidate) => await registry.refreshArchiveCandidate(candidate),
-      isBusy: (candidate) => registry.isArchiveCandidateBusy(candidate),
-      auditArchivedCheckouts: async () => ({ candidates: [], kept: {}, emptyFolders: 0 }),
-      archiveFamily: vi.fn(async () => true),
-      removeArchivedCheckouts: vi.fn(async () => ({ removed: [], kept: [], failed: [], emptyFoldersRemoved: 0, emptyFoldersFailed: [] })),
-      isManagedCheckoutPath: () => true,
-      trashItem: vi.fn(async () => {}),
-      hibernation: checkoutHibernationReviewDeps(() => registry),
-    });
-  }
 
   // Removing the checkout must leave the same repository quota and filter membership.
   it("keeps a hibernated Codex thread in its live repository's archive quota", ownFixtureTest(async () => {

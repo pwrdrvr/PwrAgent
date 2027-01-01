@@ -54,6 +54,7 @@ export type RegistryReviewStore = Pick<BackendRegistryOverlayStoreLike, "upsertM
 
 export type RegistryArchiveStore = Pick<BackendRegistryOverlayStoreLike,
   "setThreadArchiveTombstone" | "setThreadKeepCheckoutAwake" | "upsertWorktreeSnapshot"
+  | "upsertWorktreeSnapshots"
   | "forgetThreadArchiveStates" | "getArchiveCleanupOverlayStates" | "listFinishedMonitorWorkerThreadKeys"
   | "listThreadArchiveStates" | "listThreadArchiveStatesFor" | "observeArchivedThreads"
   | "readArchiveCleanupChangeToken"

@@ -4320,6 +4320,16 @@ function SidebarContent(props: SidebarProps) {
         contextMenuArchiveGroup.threadCount
       } threads`
     : "";
+  const contextMenuSettleGroupLabel = contextMenuArchiveGroup
+    ? `Settle ${contextMenuArchiveGroup.exact ? "" : "at least "}${
+        contextMenuArchiveGroup.threadCount
+      } threads`
+    : "";
+  const contextMenuUnsettleGroupLabel = contextMenuArchiveGroup
+    ? `Unsettle ${contextMenuArchiveGroup.exact ? "" : "at least "}${
+        contextMenuArchiveGroup.threadCount
+      } threads`
+    : "";
   const contextMenuPrimaryDirectory = contextMenu
     ? getThreadPrimaryDirectory(contextMenu.thread)
     : undefined;
@@ -4999,6 +5009,10 @@ function SidebarContent(props: SidebarProps) {
       // menu up by the time the closing card asks.
       return () => setContextMenu((current) => current?.requestedPosition === position ? undefined : current);
     };
+    const settleDescendants = loadedDescendants(live, navigationThreadByKey);
+    const settleGroup = hasChildThreads || settleDescendants.length > 0
+      ? countArchiveGroup(live, navigationThreads, navigationThreadByKey)
+      : undefined;
     const settle = buildThreadCardSettleAction(
       live,
       props.snoozeClockNow ?? Date.now(),
@@ -5006,7 +5020,8 @@ function SidebarContent(props: SidebarProps) {
         windowOwnerTakesSettle: federationTarget ? props.federationOwnerSettle === true : undefined,
         canSettle: Boolean(props.onSetThreadSettled),
         canSnooze: Boolean(props.onSetThreadSnooze),
-        descendants: loadedDescendants(live, navigationThreadByKey),
+        descendants: settleDescendants,
+        ...(settleGroup && settleGroup.childCount > 0 ? { group: settleGroup } : {}),
       },
       {
         onSetSettled: (target, settled) => {
@@ -5967,9 +5982,35 @@ function SidebarContent(props: SidebarProps) {
                               type="button"
                               onClick={(event) => event.preventDefault()}
                             >
-                              <span>Settle</span>
+                              <span>
+                                {contextMenuHasChildThreads ? "Settle Thread + Sub-Threads" : "Settle"}
+                              </span>
                               <span className="thread-context-menu__item-detail">
                                 {threadSettleRefusalText(contextMenuSettleRefusal)}
+                              </span>
+                            </button>
+                          ) : contextMenuHasChildThreads ? (
+                            <button
+                              aria-label={contextMenuThreadSettled
+                                ? `Unsettle Thread and Sub-Threads. ${contextMenuUnsettleGroupLabel}`
+                                : `Settle Thread and Sub-Threads. ${contextMenuSettleGroupLabel}`}
+                              aria-keyshortcuts={contextMenuThreadSettled
+                                ? undefined
+                                : ariaKeyShortcutsFor(keybindings, "threads.settle")}
+                              className="thread-context-menu__button--stacked"
+                              role="menuitem"
+                              type="button"
+                              onClick={() => setThreadSettled(contextMenuPinThread!, !contextMenuThreadSettled)}
+                            >
+                              <span>
+                                {contextMenuThreadSettled
+                                  ? "Unsettle Thread + Sub-Threads"
+                                  : "Settle Thread + Sub-Threads"}
+                              </span>
+                              <span className="thread-context-menu__item-detail">
+                                {contextMenuThreadSettled
+                                  ? contextMenuUnsettleGroupLabel
+                                  : contextMenuSettleGroupLabel}
                               </span>
                             </button>
                           ) : (
