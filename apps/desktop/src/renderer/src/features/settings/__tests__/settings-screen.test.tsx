@@ -1869,6 +1869,17 @@ describe("SettingsScreen", () => {
         },
       });
     });
+    const followUps = screen.getByRole("radiogroup", { name: "Follow-up behavior" });
+    expect(within(followUps).getByRole("radio", { name: /^Queue/ }))
+      .toHaveAttribute("aria-checked", "true");
+    fireEvent.click(within(followUps).getByRole("radio", { name: /^Steer/ }));
+    await waitFor(() => {
+      expect(settings.writeConfig).toHaveBeenCalledWith({
+        general: {
+          followUpBehavior: "steer",
+        },
+      });
+    });
     expect(
       getLabeledSwitch("Show pinned threads in a group at the top"),
     ).toHaveAttribute("aria-checked", "true");

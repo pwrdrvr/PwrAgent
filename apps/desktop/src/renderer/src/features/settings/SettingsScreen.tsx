@@ -1281,6 +1281,11 @@ function SettingsSectionBody(props: {
             general: { autoFixReviews },
           });
         }}
+        onFollowUpBehaviorChange={async (followUpBehavior) => {
+          await props.settings.writeConfig({
+            general: { followUpBehavior },
+          });
+        }}
         onPinnedThreadsOnTopChange={async (pinnedThreadsOnTop: boolean) => {
           await props.settings.writeConfig({
             general: { pinnedThreadsOnTop },

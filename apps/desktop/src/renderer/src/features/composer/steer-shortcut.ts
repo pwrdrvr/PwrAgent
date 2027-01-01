@@ -21,8 +21,8 @@ export function formatModifiedEnterShortcut(): string {
  * cannot drift apart. `accel` is the platform's primary accelerator: ⌘ on
  * macOS, Ctrl on Windows and Linux.
  *
- * By default Enter queues and the accelerator steers. "Steer by default" swaps
- * them, and then the accelerator always queues. It must not turn back into a
+ * By default Enter queues and the accelerator steers. Follow-up behavior set to
+ * Steer swaps them, and then the accelerator always queues. It must not turn back into a
  * steer when this turn cannot take one: the operator pressed it to queue.
  */
 export function resolveEnterDelivery(options: {
@@ -38,7 +38,7 @@ export function resolveEnterDelivery(options: {
 
 /**
  * The hint on a mid-turn send button: what it does, and the key for the other
- * action. With "Steer by default" on and no steer possible, it says why Enter
+ * action. With Follow-up behavior on Steer and no steer possible, it says why Enter
  * queues instead. Undefined when there is nothing to add to the label.
  */
 export function describeSendDelivery(options: {

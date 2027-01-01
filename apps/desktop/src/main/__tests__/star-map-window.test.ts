@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   KEYBINDINGS_CHANGED_CHANNEL,
   NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL,
+  SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL,
 } from "../../shared/ipc";
 
 const mocks = vi.hoisted(() => {
@@ -97,7 +98,7 @@ describe("star map window", () => {
     expect(mocks.registerWindowChannels).toHaveBeenCalledWith(
       mocks.windows[0],
       "star-map",
-      expect.arrayContaining([KEYBINDINGS_CHANGED_CHANNEL]),
+      expect.arrayContaining([KEYBINDINGS_CHANGED_CHANNEL, SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL]),
     );
   });
 });

@@ -13,23 +13,15 @@ const FILE_PATH = "/Users/operator/.pwragent/keybindings.toml";
 /** A bridge whose file is a map in memory, written the way main writes it. */
 function installKeybindingsApi(
   initial: Record<string, string[]> = {},
-  options: { readError?: string; writeError?: string } = {},
+  options: { readError?: string } = {},
 ) {
   let overrides: Record<string, string[]> = { ...initial };
-  let steerByDefault = false;
-  const snapshot = (): KeybindingsSnapshot => ({
-    overrides: { ...overrides },
-    ...(steerByDefault ? { steerByDefault: true as const } : {}),
-    filePath: FILE_PATH,
-  });
+  const snapshot = (): KeybindingsSnapshot => ({ overrides: { ...overrides }, filePath: FILE_PATH });
   const writes: KeybindingWriteRequest[] = [];
   const writeKeybindings = vi.fn(async (request: KeybindingWriteRequest) => {
     writes.push(request);
-    if (options.writeError !== undefined) throw new Error(options.writeError);
     if (request.kind === "reset_all") {
       overrides = {};
-    } else if (request.kind === "set_steer_by_default") {
-      steerByDefault = request.enabled;
     } else if (request.kind === "reset") {
       const { [request.actionId]: _removed, ...rest } = overrides;
       overrides = rest;
@@ -95,33 +87,6 @@ afterEach(() => {
 });
 
 describe("KeyboardSettings", () => {
-  it("keeps steer by default off until enabled and reads it back from the file", async () => {
-    const { writes } = installKeybindingsApi();
-    await renderPage();
-    const toggle = () => screen.getByRole("switch", { name: "Steer by default" });
-    expect(toggle()).not.toBeChecked();
-    await act(async () => { fireEvent.click(toggle()); });
-    cleanup();
-    _resetKeybindingsStoreForTests();
-    await renderPage();
-    expect(toggle()).toBeChecked();
-    await act(async () => { fireEvent.click(toggle()); });
-    expect(toggle()).not.toBeChecked();
-    expect(writes).toEqual([
-      { kind: "set_steer_by_default", enabled: true },
-      { kind: "set_steer_by_default", enabled: false },
-    ]);
-  });
-
-  it("says why steer by default could not be saved and leaves it as it was", async () => {
-    installKeybindingsApi({}, { writeError: "keybindings.toml line 3 does not parse" });
-    await renderPage();
-    const toggle = screen.getByRole("switch", { name: "Steer by default" });
-    await act(async () => { fireEvent.click(toggle); });
-    expect(screen.getByRole("alert")).toHaveTextContent("keybindings.toml line 3 does not parse");
-    expect(toggle).not.toBeChecked();
-  });
-
   it("lists every action with its chords in macOS notation", async () => {
     installKeybindingsApi();
     await renderPage();

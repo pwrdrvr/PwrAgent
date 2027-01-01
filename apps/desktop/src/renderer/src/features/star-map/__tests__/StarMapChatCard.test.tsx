@@ -13,7 +13,7 @@ import {
 } from "@testing-library/react";
 import fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { setSteerByDefaultForTests } from "../../../test/steer-by-default";
+import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerReadThreadResponse, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendCapabilities } from "@pwragent/shared/contracts/backend";
@@ -2858,8 +2858,8 @@ describe("StarMapChatCard sending into a live turn", () => {
   it.each([
     ["steers when the provider can", true],
     ["queues when the provider cannot", false],
-  ])("steer by default: Enter %s", async (_name, steerTurn) => {
-    setSteerByDefaultForTests(true);
+  ])("Follow-up behavior Steer: Enter %s", async (_name, steerTurn) => {
+    setFollowUpBehaviorForTests("steer");
     try {
       const queue = admittingQueue("t-local", "queue-steer-default");
       const desktopApi = busyApi({
@@ -2889,7 +2889,7 @@ describe("StarMapChatCard sending into a live turn", () => {
       });
       expect(steerTurn ? queue.startTurn : desktopApi.steerTurn).not.toHaveBeenCalled();
     } finally {
-      setSteerByDefaultForTests(false);
+      setFollowUpBehaviorForTests("queue");
     }
   });
 

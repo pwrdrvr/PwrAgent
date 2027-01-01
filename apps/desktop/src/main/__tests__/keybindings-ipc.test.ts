@@ -126,35 +126,6 @@ describe("keybindings store", () => {
     expect(writeKeybindingsFile(filePath, { kind: "reset_all" }).overrides).toEqual({});
   });
 
-  it("keeps steer by default in the file, and only while it is on", async () => {
-    const { readKeybindingsFile, writeKeybindingsFile } = await import(
-      "../keybindings/keybindings-store"
-    );
-    // Off is the default, so turning it off first creates no file.
-    writeKeybindingsFile(filePath, { kind: "set_steer_by_default", enabled: false });
-    expect(fs.existsSync(filePath)).toBe(false);
-
-    writeKeybindingsFile(filePath, { kind: "set", actionId: "threads.rename", chords: ["F2"] });
-    writeKeybindingsFile(filePath, { kind: "set_steer_by_default", enabled: true });
-    expect(fs.readFileSync(filePath, "utf8")).toMatch(/\[composer\]\nsteer_by_default = true/);
-    // Reset All lists shortcuts, so it leaves this choice alone.
-    expect(writeKeybindingsFile(filePath, { kind: "reset_all" })).toEqual({
-      overrides: {},
-      steerByDefault: true,
-      filePath,
-    });
-
-    writeKeybindingsFile(filePath, { kind: "set_steer_by_default", enabled: false });
-    expect(readKeybindingsFile(filePath)).toEqual({ overrides: {}, filePath });
-    expect(fs.readFileSync(filePath, "utf8")).not.toContain("steer_by_default");
-  });
-
-  it("reads a steer by default that is not true or false as off", async () => {
-    const { readKeybindingsFile } = await import("../keybindings/keybindings-store");
-    fs.writeFileSync(filePath, '[composer]\nsteer_by_default = "yes"\n');
-    expect(readKeybindingsFile(filePath)).toEqual({ overrides: {}, filePath });
-  });
-
   it("moves a chord between actions in one save, or not at all", async () => {
     const { readKeybindingsFile, writeKeybindingsFile } = await import(
       "../keybindings/keybindings-store"
@@ -329,7 +300,6 @@ describe("keybindings ipc", () => {
     const { KEYBINDINGS_WRITE_CHANNEL } = await import("../../shared/ipc");
     registerKeybindingsIpcHandlers({ filePath });
     const write = handlers.get(KEYBINDINGS_WRITE_CHANNEL)!;
-    expect(() => write({}, { kind: "set_steer_by_default", enabled: "yes" })).toThrow(/true or false/);
 
     expect(() => write({}, null)).toThrow();
     expect(() => write({}, { kind: "set", actionId: "threads.nope", chords: [] })).toThrow();

@@ -1,4 +1,4 @@
-import { steerByDefault } from "../../lib/keybindings-store";
+import { followUpBehavior } from "../../lib/follow-up-behavior";
 import { formatActionChord, formatPrimaryAccel } from "../../lib/keyboard-accel";
 
 /**
@@ -39,7 +39,7 @@ export const COMPOSER_TIPS: readonly (() => string | undefined)[] = [
   withChord("navigation.jump_to_thread", (chord) => `To start a thread fast: ${chord}, type a project, then Enter`),
   withChord("navigation.jump_to_thread", (chord) => `${chord}, a PR number, and Enter opens that PR’s thread`),
   withChord("navigation.search_threads", (chord) => `${chord} searches the text of every transcript`),
-  () => `While a turn runs, ${steerByDefault() ? "Enter" : formatPrimaryAccel("Enter")} steers your message in`,
+  () => `While a turn runs, ${followUpBehavior() === "steer" ? "Enter" : formatPrimaryAccel("Enter")} steers your message in`,
   () => {
     const back = formatActionChord("navigation.back");
     const forward = formatActionChord("navigation.forward");

@@ -1,12 +1,14 @@
 import { useState } from "react";
 import {
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+  DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT,
   DESKTOP_TERMINAL_DOCK_DEFAULT,
   MAX_AGENT_NOTIFICATION_BOUND,
   type DesktopAgentNotificationPolicy,
   type DesktopColorTheme,
   type DesktopContextMoonStyle,
   type DesktopSettingsSnapshot,
+  type DesktopFollowUpBehavior,
   type DesktopTerminalDock,
 } from "@pwragent/shared/contracts/settings";
 import {
@@ -35,6 +37,7 @@ import {
 } from "./SettingsLayout";
 import { DensityPicker } from "./DensityPicker";
 import { AlertNumberField } from "./PricingSettings";
+import { formatPrimaryAccel } from "../../lib/keyboard-accel";
 import { TypeSettingsGroups } from "./FontSettings";
 import { sourceBadge } from "./settings-fields";
 
@@ -45,6 +48,15 @@ const CONTEXT_MOON_OPTIONS: Array<{
 }> = [
   { label: "Wax to full", meta: "Full at 100%", value: "wax" },
   { label: "Lunar cycle", meta: "Full at 50%, then wanes", value: "lunar-cycle" },
+];
+
+const FOLLOW_UP_BEHAVIOR_OPTIONS: Array<{
+  label: string;
+  meta: string;
+  value: DesktopFollowUpBehavior;
+}> = [
+  { label: "Queue", meta: "Sends when the turn ends", value: "queue" },
+  { label: "Steer", meta: "Joins the running turn", value: "steer" },
 ];
 
 const TERMINAL_DOCK_OPTIONS: Array<{
@@ -239,6 +251,7 @@ export function GeneralSettings(props: {
   onOperatorRequestNoticesChange: (value: boolean) => Promise<void>;
   onAutoFixReviewsChange: (value: boolean) => Promise<void>;
   onPinnedThreadsOnTopChange: (value: boolean) => Promise<void>;
+  onFollowUpBehaviorChange: (value: DesktopFollowUpBehavior) => Promise<void>;
   onInteractiveSvgChange: (patch: {
     interactiveSvgSkipNotice?: boolean;
     interactiveSvgAutoOpen?: boolean;
@@ -266,6 +279,10 @@ export function GeneralSettings(props: {
     props.snapshot.general.attentionPromoteOnTurnEnd;
   const autoFixReviews = props.snapshot.general.autoFixReviews;
   const pinnedThreadsOnTop = props.snapshot.general.pinnedThreadsOnTop;
+  const followUpBehavior = props.snapshot.general.followUpBehavior ?? {
+    value: DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT,
+    source: "default" as const,
+  };
   const interactiveSvgSkipNotice =
     props.snapshot.general.interactiveSvgSkipNotice;
   const interactiveSvgAutoOpen = props.snapshot.general.interactiveSvgAutoOpen;
@@ -510,6 +527,19 @@ export function GeneralSettings(props: {
           a group label inside its card. */}
       <SettingsSection title="Threads">
         <div className="settings-fields">
+          <SettingsGroupLabel>Messages</SettingsGroupLabel>
+          <SegmentedField
+            label="Follow-up behavior"
+            searchKeywords={["steer", "queue", "enter key", "send", "composer", "interrupt"]}
+            sub={`What a message does when you send it while a turn runs. ${formatPrimaryAccel("Enter")} does the opposite for one message.`}
+            source={sourceBadge(followUpBehavior)}
+            disabled={props.saving}
+            options={FOLLOW_UP_BEHAVIOR_OPTIONS}
+            value={followUpBehavior.value}
+            onChange={(value) => {
+              return props.onFollowUpBehaviorChange(value);
+            }}
+          />
           <SettingsGroupLabel>Attention lens</SettingsGroupLabel>
           <ToggleField
             checked={attentionPromoteOnTurnEnd.value}

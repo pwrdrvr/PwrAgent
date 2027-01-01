@@ -82,16 +82,6 @@ export function useKeybindings(): KeybindingsState {
   return useSyncExternalStore(subscribe, getKeybindingsState, getKeybindingsState);
 }
 
-/** Whether Enter steers a running turn instead of queueing behind it. */
-export function steerByDefault(): boolean {
-  return getKeybindingsState().snapshot?.steerByDefault === true;
-}
-
-/** {@link steerByDefault}, following changes from any window or profile. */
-export function useSteerByDefault(): boolean {
-  return useSyncExternalStore(subscribe, steerByDefault, steerByDefault);
-}
-
 /** The label of the action's first chord ("⇧⌘P"), or `undefined` if unbound. */
 export function chordLabelFor(
   state: KeybindingsState,

@@ -1,4 +1,4 @@
-import { useSteerByDefault } from "../../lib/keybindings-store";
+import { useFollowUpBehavior } from "../../lib/follow-up-behavior";
 import { isPlatformPrimaryAccel } from "../../lib/keyboard-accel";
 import { parseArtifactSlashCommand } from "@pwragent/shared/artifact-review";
 import { useAccessReset } from "./CyberAccess";
@@ -13316,7 +13316,7 @@ function useComposerController(props: ComposerProps) {
     const pendingSteerReason = pendingSteer
       ? "Another message is already steering in"
       : undefined;
-    const preferSteer = useSteerByDefault();
+    const preferSteer = useFollowUpBehavior() === "steer";
     const canSteerNow = turnSendActionsVisible && supportsSteering && !pendingSteer;
     const steerFirst = preferSteer && canSteerNow && !effectiveScheduledSendAt;
     const submitTooltip = useSendDeliveryTooltip(

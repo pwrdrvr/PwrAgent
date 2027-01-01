@@ -150,6 +150,7 @@ import type {
   DesktopAppearanceTheme,
   DesktopTextSize,
   DesktopContextMoonStyle,
+  DesktopFollowUpBehavior,
   DesktopTerminalDock,
   DesktopAgentNotificationPolicy,
   DesktopAppearanceFonts,
@@ -244,6 +245,7 @@ import {
   DESKTOP_TEXT_SIZE_DEFAULT,
   DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+  DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT,
   DESKTOP_TERMINAL_DOCK_DEFAULT,
   DESKTOP_SPEND_ALERT_POLICY_DEFAULT,
   DESKTOP_TOOL_OUTPUT_ALERT_POLICY_DEFAULT,
@@ -6455,6 +6457,15 @@ export class DesktopSettingsService {
     };
   }
 
+  private resolveFollowUpBehavior(
+    configValue: DesktopFollowUpBehavior | undefined,
+  ): DesktopSettingsValue<DesktopFollowUpBehavior> {
+    return {
+      value: configValue ?? DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT,
+      source: configValue === undefined ? "default" : "config",
+    };
+  }
+
   private resolveTerminalDock(
     configValue: DesktopTerminalDock | undefined,
   ): DesktopSettingsValue<DesktopTerminalDock> {
@@ -6719,6 +6730,7 @@ export class DesktopSettingsService {
         general?.autoFixReviews,
         true,
       ),
+      followUpBehavior: this.resolveFollowUpBehavior(general?.followUpBehavior),
     };
   }
 

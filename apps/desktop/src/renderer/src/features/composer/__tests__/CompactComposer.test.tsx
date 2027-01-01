@@ -17,7 +17,7 @@ import {
   modelSettingsPill,
   openModelSettings,
 } from "../../../test/model-settings";
-import { setSteerByDefaultForTests } from "../../../test/steer-by-default";
+import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ProviderAccessModeOption } from "@pwragent/shared/provider-access-mode";
 import {
@@ -610,24 +610,24 @@ describe("CompactComposer", () => {
       return { onSend, onSteer };
     }
 
-    it.each([false, true])("steer by default respects Ctrl on Windows (ctrlKey=%s)", async (ctrlKey) => {
+    it.each([false, true])("Follow-up behavior Steer: respects Ctrl on Windows (ctrlKey=%s)", async (ctrlKey) => {
       (window as PwrWindow).pwragent = { platform: "win32" };
-      setSteerByDefaultForTests(true);
+      setFollowUpBehaviorForTests("steer");
       try {
         const { onSend, onSteer } = await pressEnter({ ctrlKey });
         expect(onSend).toHaveBeenCalledTimes(ctrlKey ? 1 : 0);
         expect(onSteer).toHaveBeenCalledTimes(ctrlKey ? 0 : 1);
       } finally {
-        setSteerByDefaultForTests(false);
+        setFollowUpBehaviorForTests("queue");
       }
     });
 
     it.each([
       ["cannot steer", { busy: true, canSteer: false }],
       ["knows a steer would fail", { busy: true, steerBlockedReason: "Kimi can't take messages mid-turn" }],
-    ])("steer by default queues on either key when the host %s", async (_state, props) => {
+    ])("Follow-up behavior Steer: queues on either key when the host %s", async (_state, props) => {
       (window as PwrWindow).pwragent = { platform: "darwin" };
-      setSteerByDefaultForTests(true);
+      setFollowUpBehaviorForTests("steer");
       try {
         for (const metaKey of [false, true]) {
           const { onSend, onSteer } = await pressEnter({ metaKey }, props);
@@ -637,13 +637,13 @@ describe("CompactComposer", () => {
           cleanup();
         }
       } finally {
-        setSteerByDefaultForTests(false);
+        setFollowUpBehaviorForTests("queue");
       }
     });
 
-    it("steer by default steers a highlighted slash command, as its button says", async () => {
+    it("Follow-up behavior Steer: steers a highlighted slash command, as its button says", async () => {
       (window as PwrWindow).pwragent = { platform: "darwin" };
-      setSteerByDefaultForTests(true);
+      setFollowUpBehaviorForTests("steer");
       try {
         const { onSend, onSteer } = await pressEnter({}, {
           busy: true,
@@ -654,7 +654,7 @@ describe("CompactComposer", () => {
         expect(onSteer).toHaveBeenCalledWith("/simplify");
         expect(onSend).not.toHaveBeenCalled();
       } finally {
-        setSteerByDefaultForTests(false);
+        setFollowUpBehaviorForTests("queue");
       }
     });
 
@@ -664,7 +664,7 @@ describe("CompactComposer", () => {
       const { onSend } = renderComposer({ busy: true, onSteer });
       typeDraft();
       // Main pushes the file's new contents to every window.
-      setSteerByDefaultForTests(true);
+      setFollowUpBehaviorForTests("steer");
       try {
         const button = screen.getByRole("button", { name: "Steer" });
         fireEvent.mouseEnter(button);
@@ -675,7 +675,7 @@ describe("CompactComposer", () => {
         expect(onSteer).toHaveBeenCalledWith("after this, deploy");
         expect(onSend).not.toHaveBeenCalled();
       } finally {
-        setSteerByDefaultForTests(false);
+        setFollowUpBehaviorForTests("queue");
       }
     });
 

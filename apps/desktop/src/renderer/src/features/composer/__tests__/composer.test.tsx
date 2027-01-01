@@ -24,7 +24,7 @@ import { LaunchpadFirstTurnError } from "../../../lib/launchpad-creation-client"
 import { handoffLaunchpadComposer } from "../launchpad-composer-handoff";
 import { hydrateComposerDraft } from "../composer-draft-hydration";
 import * as rateLimitSchedule from "../rate-limit-schedule";
-import { setSteerByDefaultForTests } from "../../../test/steer-by-default";
+import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
 import { buildDirectoryReferenceMarkdown } from "../../../lib/directory-references";
 import "@testing-library/jest-dom/vitest";
 import axe from "axe-core";
@@ -16436,8 +16436,8 @@ describe("Composer", () => {
       };
     }
 
-    it.each(["Enter", "button", "accelerator"])("steer by default routes %s to the displayed action", async (input) => {
-      setSteerByDefaultForTests(true);
+    it.each(["Enter", "button", "accelerator"])("Follow-up behavior Steer routes %s to the displayed action", async (input) => {
+      setFollowUpBehaviorForTests("steer");
       try {
         const { startTurn, steerTurn, textarea } = renderSteerable("darwin");
         const button = screen.getByRole("button", { name: "Steer" });
@@ -16447,16 +16447,16 @@ describe("Composer", () => {
         await waitFor(() => expect(queue ? startTurn : steerTurn).toHaveBeenCalledTimes(1));
         expect(queue ? steerTurn : startTurn).not.toHaveBeenCalled();
       } finally {
-        setSteerByDefaultForTests(false);
+        setFollowUpBehaviorForTests("queue");
       }
     });
 
     // The accelerator means "queue" under the preference. It must not fall
     // back to a steer where this turn cannot take one.
     it.each(["a model that cannot steer", "a steer still going in", "a /review draft"])(
-      "steer by default keeps Command+Enter a queue with %s",
+      "Follow-up behavior Steer: keeps Command+Enter a queue with %s",
       async (state) => {
-        setSteerByDefaultForTests(true);
+        setFollowUpBehaviorForTests("steer");
         try {
           const { createReview, startTurn, steerTurn, textarea } = renderSteerable("darwin", {
             supportsSteering: state !== "a model that cannot steer",
@@ -16482,13 +16482,13 @@ describe("Composer", () => {
           expect(steerTurn).not.toHaveBeenCalled();
           expect(screen.queryByText(/Steering is not available/)).toBeNull();
         } finally {
-          setSteerByDefaultForTests(false);
+          setFollowUpBehaviorForTests("queue");
         }
       },
     );
 
-    it("steer by default names why Enter queues", async () => {
-      setSteerByDefaultForTests(true);
+    it("Follow-up behavior Steer: names why Enter queues", async () => {
+      setFollowUpBehaviorForTests("steer");
       try {
         renderSteerable("darwin", { supportsSteering: false });
         fireEvent.mouseEnter(screen.getByRole("button", { name: "Queue" }));
@@ -16496,7 +16496,7 @@ describe("Composer", () => {
           "Queue after this turn · GPT-5.5 can't take messages mid-turn",
         );
       } finally {
-        setSteerByDefaultForTests(false);
+        setFollowUpBehaviorForTests("queue");
       }
     });
 

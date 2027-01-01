@@ -66,12 +66,6 @@ function parseWriteRequest(payload: unknown): KeybindingWriteRequest {
   }
   const request = payload as Record<string, unknown>;
   if (request.kind === "reset_all") return { kind: "reset_all" };
-  if (request.kind === "set_steer_by_default") {
-    if (typeof request.enabled !== "boolean") {
-      throw new Error("keybindings:write requires enabled to be true or false");
-    }
-    return { kind: "set_steer_by_default", enabled: request.enabled };
-  }
   if (request.kind === "set_many") {
     if (!Array.isArray(request.changes) || request.changes.length === 0) {
       throw new Error("keybindings:write requires a non-empty list of changes");
@@ -97,7 +91,7 @@ function parseWriteRequest(payload: unknown): KeybindingWriteRequest {
     }
     return { kind: "set", actionId, chords: chords as string[] };
   }
-  throw new Error("keybindings:write requires kind set, set_many, set_steer_by_default, reset or reset_all");
+  throw new Error("keybindings:write requires kind set, set_many, reset or reset_all");
 }
 
 export function registerKeybindingsIpcHandlers(options: { filePath?: string } = {}): void {
