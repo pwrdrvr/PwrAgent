@@ -866,9 +866,12 @@ describe("Antigravity ACP overlapping-prompt steering model", () => {
     }
   });
 
+  const preCompactUsed = 412_012;
+  const higherSummaryUsed = 425_000;
+
   async function checkSteeredCompactContinuation(
     confirmViaThoughtBeforeFill: boolean,
-    emitSummaryUsage: boolean,
+    summaryUsed: number | undefined,
     postCompactUsed: number,
   ): Promise<void> {
     const runDir = mkdtempSync(path.join(tempDir, "steer-compact-continue-"));
@@ -945,7 +948,7 @@ describe("Antigravity ACP overlapping-prompt steering model", () => {
       });
       transport.emitSessionUpdate(session.sessionId, {
         sessionUpdate: "usage_update",
-        used: 412_012,
+        used: preCompactUsed,
         size: 1_048_576,
       });
       usageEvents.length = 0;
@@ -965,12 +968,16 @@ describe("Antigravity ACP overlapping-prompt steering model", () => {
       prompts[0]!.resolve({ stopReason: "end_turn" });
       await flushMicrotasks();
 
-      if (emitSummaryUsage) {
+      if (summaryUsed !== undefined) {
         transport.emitSessionUpdate(session.sessionId, {
           sessionUpdate: "usage_update",
-          used: 425_000,
+          used: summaryUsed,
           size: 1_048_576,
         });
+        // Even exactly half the pre-compact fill is still a possible summary.
+        expect(client.isSessionCompacting(session.sessionId)).toBe(true);
+        expect(usageEvents).toEqual([]);
+        expect(store.getSession("acp:antigravity", session.sessionId)?.agentInstructionsDigest).toBe("digest-before-compact");
       }
 
       if (confirmViaThoughtBeforeFill) {
@@ -994,14 +1001,15 @@ describe("Antigravity ACP overlapping-prompt steering model", () => {
       // usage was emitted immediately as an ordinary fill.
       expect(client.isSessionCompacting(session.sessionId)).toBe(false);
       expect(usageEvents).toEqual([
-        ...(emitSummaryUsage ? [{ used: 425_000, source: "compaction" }] : []),
+        ...(summaryUsed !== undefined ? [{ used: summaryUsed, source: "compaction" }] : []),
         { used: postCompactUsed, source: undefined },
       ]);
-      // When the drop is less than 50% (above half of 412,012), contextFillHalved did not
-      // clear the digest mid-turn; finishTrackedTurn must clear it at turn settlement.
-      if (postCompactUsed >= 412_012 / 2) {
-        expect(store.getSession("acp:antigravity", session.sessionId)?.agentInstructionsDigest).toBe("digest-before-compact");
-      }
+      // Only a drop below half the last live reading clears the digest before
+      // settlement. A buffered summary counts even before it reaches usageEvents.
+      const previousUsed = summaryUsed ?? preCompactUsed;
+      expect(store.getSession("acp:antigravity", session.sessionId)!.agentInstructionsDigest).toBe(
+        postCompactUsed < previousUsed / 2 ? undefined : "digest-before-compact",
+      );
 
       // User steering with rejectIfCompacting=true must now succeed immediately.
       const userSteer = client.steerSession({
@@ -1035,11 +1043,31 @@ describe("Antigravity ACP overlapping-prompt steering model", () => {
   }
 
   it("clears compacting and accepts steering after a steered /compact continues in-turn at 10% context", async () => {
-    await checkSteeredCompactContinuation(true, true, 104_858);
+    await checkSteeredCompactContinuation(true, higherSummaryUsed, 104_858);
   });
 
   it("clears compacting via summary-drop and clears instructions digest at turn end when post-compaction drop is under 50%", async () => {
-    await checkSteeredCompactContinuation(true, true, 250_000);
+    await checkSteeredCompactContinuation(true, higherSummaryUsed, 250_000);
+  });
+
+  it("clears the digest at half the original fill when /compact reported a higher summary", async () => {
+    await checkSteeredCompactContinuation(false, higherSummaryUsed, 206_006);
+  });
+
+  it("resumes one token below half the original fill without a summary", async () => {
+    await checkSteeredCompactContinuation(false, undefined, 206_005);
+  });
+
+  it("buffers exactly half the original fill until a further drop confirms compaction", async () => {
+    await checkSteeredCompactContinuation(false, 206_006, 206_005);
+  });
+
+  it("clears the digest one token below half the /compact summary fill", async () => {
+    await checkSteeredCompactContinuation(false, higherSummaryUsed, 212_499);
+  });
+
+  it("retains the digest until settlement at exactly half the /compact summary fill", async () => {
+    await checkSteeredCompactContinuation(false, higherSummaryUsed, 212_500);
   });
 
   it("does not misclassify a pre-handoff ordinary usage_update as a compaction summary when summary usage is slightly lower", async () => {
@@ -1162,7 +1190,11 @@ describe("Antigravity ACP overlapping-prompt steering model", () => {
           fc.tuple(fc.constant(false), fc.integer({ min: 20_000, max: 180_000 })),
         ),
         async (confirmViaThoughtBeforeFill, [emitSummaryUsage, postCompactUsed]) => {
-          await checkSteeredCompactContinuation(confirmViaThoughtBeforeFill, emitSummaryUsage, postCompactUsed);
+          await checkSteeredCompactContinuation(
+            confirmViaThoughtBeforeFill,
+            emitSummaryUsage ? higherSummaryUsed : undefined,
+            postCompactUsed,
+          );
         },
       ),
       { numRuns: 5 },
