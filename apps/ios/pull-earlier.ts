@@ -1,3 +1,32 @@
+/** True while the visual viewport is zoomed relative to the layout viewport.
+ * On iOS 26.2 WKWebView, dismissing the keyboard after SwiftUI resizes the web
+ * view can leave visualViewport.scale stuck at the old/new height ratio even
+ * though WKScrollView.zoomScale is 1 and visualViewport covers the full layout
+ * viewport at offset (0, 0). Only discount a non-1 scale when visual geometry
+ * matches the full layout viewport with zero offset; genuine pinch-zoom and
+ * incomplete viewport stubs stay blocked. */
+export function viewportZoomed(
+  viewport = window.visualViewport,
+  layoutWidth?: number,
+  layoutHeight?: number,
+) {
+  if (!viewport || viewport.scale === 1) return false;
+  const width = layoutWidth ?? document.documentElement?.clientWidth ?? 0;
+  const height = layoutHeight ?? document.documentElement?.clientHeight ?? 0;
+  if (typeof viewport.width === "number" && Number.isFinite(viewport.width) && viewport.width > 0
+    && typeof viewport.height === "number" && Number.isFinite(viewport.height) && viewport.height > 0
+    && typeof viewport.offsetLeft === "number" && typeof viewport.offsetTop === "number"
+    && Number.isFinite(width) && width > 0
+    && Number.isFinite(height) && height > 0
+    && Math.abs(viewport.width - width) <= 1
+    && Math.abs(viewport.height - height) <= 1
+    && Math.abs(viewport.offsetLeft) <= 1
+    && Math.abs(viewport.offsetTop) <= 1) {
+    return false;
+  }
+  return true;
+}
+
 /** WebKit owns the nested scroller's pan. Observe touch travel without taking
  * its recognizer, blocking selection, or moving the page under the finger. */
 export function pullEarlier(pane: HTMLElement, signal: AbortSignal, available: () => boolean,
@@ -6,7 +35,7 @@ export function pullEarlier(pane: HTMLElement, signal: AbortSignal, available: (
   let drag: { id: number; x: number; y: number; at: number; locked: boolean; armed: boolean;
     ancestors: { node: HTMLElement; left: number }[] } | undefined;
   const safe = () => !signal.aborted && !document.hidden && available()
-    && !document.querySelector("dialog[open]") && (window.visualViewport?.scale ?? 1) === 1
+    && !document.querySelector("dialog[open]") && !viewportZoomed()
     && (window.getSelection()?.isCollapsed ?? true)
     && !document.activeElement?.matches("textarea, input, select, [contenteditable=true]");
   const cancel = () => { if (drag) { drag = undefined; paint("idle"); } };
