@@ -56,9 +56,12 @@ describe("messaging-runtime-harness", () => {
     expect(loggersEvaluatedDuringCollection.has("pwragent:federation-runtime")).toBe(true);
     expect(loggersEvaluatedDuringCollection.has("pwragent:state")).toBe(true);
     expect(loggersEvaluatedDuringCollection.has("pwragent:messaging")).toBe(true);
-    // The lazily-loaded controller module is already evaluated during collection,
-    // so importing it again triggers no top-level module evaluation.
+    // Both the runtime and lazily-loaded controller share the
+    // "pwragent:messaging" logger name, so re-importing each module confirms
+    // neither waited until hook/test execution to evaluate.
     const loggerCallsBefore = harnessMocks.getMainLoggerCalls;
+    await import("../messaging/messaging-runtime");
+    expect(harnessMocks.getMainLoggerCalls).toBe(loggerCallsBefore);
     await import("../messaging/core/messaging-controller");
     expect(harnessMocks.getMainLoggerCalls).toBe(loggerCallsBefore);
   });
