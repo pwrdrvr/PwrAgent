@@ -293,6 +293,10 @@ async function replay(steps, delays) {
     // Thinking ends below the messages. Without it, the place can be the end.
     if (!before.thought || after.reading !== "bottom") expect(after.reading, name + " keeps the place").toBe(before.reading);
     expect(after.draft, name + " keeps the draft").toBe(before.draft);
+    if (before.draft) {
+      expect(document.querySelector("footer").hidden, name + " keeps the composer open").toBe(false);
+      expect(document.querySelector("footer").classList.contains("read-only"), name + " keeps the composer editable").toBe(false);
+    }
   };
   const check = name => {
     const id = opened();
@@ -583,3 +587,8 @@ it.each([["at the end", undefined], ["further up", 60]])("draws a long saved thr
   expect(steps.every(step => step.reading === last.reading)).toBe(true);
   expect(seen()).toEqual(last);
 });
+
+it("keeps a draft typed before the first history read finishes across a kill", () =>
+  replay([{ op: "away", ms: 200000, runs: false }, { op: "open", thread: "a" }, { op: "tick", ms: 60 }, { op: "type", text: "one" },
+    { op: "kill", ms: 0, returned: false }, { op: "scroll", to: 0 }, { op: "grow", thread: "a" }, { op: "add", thread: "a", count: 1 },
+    { op: "turn", thread: "a", fresh: false }, { op: "turn", thread: "a", fresh: false }, { op: "think", thread: "a" }], [1, 40]));

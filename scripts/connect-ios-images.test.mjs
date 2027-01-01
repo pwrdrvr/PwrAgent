@@ -848,6 +848,35 @@ it("keeps a draft’s images when the app starts again in its thread", async () 
   await vi.waitFor(() => expect(net.files.size).toBe(1));
 });
 
+it("keeps an image-only draft offline when the thread has no saved transcript copy", async () => {
+  const net = await network();
+  net.saved = savedStore();
+  let page = await launch(net);
+  await page.thread("same on " + gatewayId);
+  page.paste(page.$("footer textarea"), { files: [png(1)] });
+  await page.ready(composer, 1);
+  Object.defineProperty(page.window.document, "hidden", { configurable: true, value: true });
+  page.window.document.dispatchEvent(new page.window.Event("visibilitychange"));
+  await vi.waitFor(() => expect(net.keychain.get("local." + gatewayId)).toContain("images"));
+  await vi.waitFor(() => expect(net.saved.handle({ saved: "read", pairing: "app", key: "app" })).toContain("same"));
+  // Remove the thread's saved transcript copy (as when cleared, evicted, or killed before history arrived).
+  for (const [key, copy] of [...net.saved.copies]) if (copy.pairing !== "app" && copy.key !== "list") net.saved.copies.delete(key);
+  net.unreachable = true;
+  page = await launch(net);
+  await vi.waitFor(() => expect(page.$("#detail-title").textContent).toBe("same on " + gatewayId));
+  await vi.waitFor(() => expect(page.$("footer").hidden).toBe(false));
+  expect(page.$("footer").classList.contains("read-only")).toBe(false);
+  expect(page.shots(composer)).toHaveLength(1);
+  await page.ready(composer, 1);
+  expect(page.$("#receipt").textContent).toBe("Not connected. Your draft stays on this iPhone.");
+  // Reconnecting sends the image cleanly.
+  net.unreachable = false;
+  await vi.waitFor(() => expect(page.$("#send").getAttribute("aria-disabled")).toBe("false"), 5000);
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "", images: [1] }]);
+});
+
 it("does not open a composer over drafts that it could not read", async () => {
   const net = await network(), start = await reopened(net);
   net.unreachable = true;

@@ -7713,6 +7713,75 @@ it("shows its lists and the open thread from storage before any connection, and 
   expect(detail.querySelectorAll("article")).toHaveLength(3);
 });
 
+it("restores an unsent draft offline without a saved transcript copy, keeps empty threads closed, and applies read-only on reconnect", async () => {
+  const store = savedStore(), local = new Map();
+  let holdHistory = true;
+  const first = await phone({
+    store,
+    local,
+    configureViewer(viewer) {
+      const read = viewer.read;
+      viewer.read = (method, args) => method === "thread.history" && holdHistory ? new Promise(() => {}) : read(method, args);
+    },
+  });
+  first.main.querySelector(".thread").click();
+  await first.tick(1);
+  // The composer opened before thread.history answered.
+  expect(document.querySelector("footer").hidden).toBe(false);
+  const firstEditor = document.querySelector("footer textarea");
+  firstEditor.value = "Unsent before history";
+  firstEditor.dispatchEvent(new window.Event("input"));
+  visibility(true);
+  await first.tick(10);
+  // Only the app place and list were saved; the thread itself has no saved copy yet.
+  expect(savedIn(store)).toEqual(["list"]);
+  expect(local.get(ownerId)).toContain("Unsent before history");
+  resetPage();
+
+  // Restart offline: the draft still opens editable, without claiming a saved transcript copy.
+  let online = false;
+  const second = await phone({
+    store,
+    local,
+    configureViewer(viewer) {
+      if (!online) throw new Error("Offline");
+      viewer.scopes = 3;
+    },
+  });
+  expect(second.detailTitle.textContent).toBe("Thread 0");
+  expect(document.querySelector("footer").hidden).toBe(false);
+  expect(readOnly()).toBe(false);
+  expect(document.querySelector("footer textarea").value).toBe("Unsent before history");
+  expect(document.getElementById("receipt").textContent).toBe("Not connected. Your draft stays on this iPhone.");
+  expect(second.detail.textContent).not.toContain("No messages yet.");
+  expect(second.detailStatus.textContent).not.toContain("Saved copy");
+
+  // A thread with neither a saved copy nor a draft keeps its composer closed while offline.
+  back();
+  await second.tick(1);
+  second.main.querySelectorAll(".thread")[1].click();
+  await second.tick(1);
+  expect(second.detailTitle.textContent).toBe("Thread 1");
+  expect(document.querySelector("footer").hidden).toBe(true);
+
+  // Returning to Thread 0 offline still restores its draft, and a read-only reconnect immediately enforces read-only.
+  back();
+  await second.tick(1);
+  second.main.querySelectorAll(".thread")[0].click();
+  await second.tick(1);
+  expect(document.querySelector("footer").hidden).toBe(false);
+  expect(readOnly()).toBe(false);
+  expect(document.querySelector("footer textarea").value).toBe("Unsent before history");
+
+  holdHistory = false;
+  online = true;
+  await second.tick(35000);
+  expect(document.querySelector("footer").hidden).toBe(false);
+  expect(readOnly()).toBe(true);
+  expect(document.querySelector("footer textarea").value).toBe("Unsent before history");
+  expect(document.getElementById("send").getAttribute("aria-disabled")).toBe("true");
+});
+
 it("keeps the saved thread on screen while Cloudflare wants a sign-in", async () => {
   const store = savedStore();
   const first = await phone({ store });
