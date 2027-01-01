@@ -2,7 +2,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { publishOperatorPullRequest, type OperatorPublication } from "../factory-operator-publication";
+import { ForgeCreateRefused } from "../pr-status/forge-tool-contract";
+import { handbackMessage, operatorPublicationPending, publishOperatorPullRequest, type OperatorPublication } from "../factory-operator-publication";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 
 async function publication() {
@@ -57,8 +58,11 @@ it("never resends on a negative lookup after an uncertain result, then reconcile
   try {
     f.send.mockImplementation(() => {});
     for (const _ of [1, 2]) await expect(publishOperatorPullRequest(f.ports)).rejects.toThrow("PR unconfirmed");
+    expect(await operatorPublicationPending(f.ports.directory, f.ports.item)).toBe(true);
+    expect(await operatorPublicationPending(f.ports.directory, { ...f.ports.item, branch: "other" })).toBe(false);
     f.reveal();
     await expect(publishOperatorPullRequest(f.ports)).resolves.toMatchObject({ number: 73 });
+    expect(await operatorPublicationPending(f.ports.directory, f.ports.item)).toBe(false);
     expect(f.send).toHaveBeenCalledOnce();
   } finally {
     await f.close();
@@ -83,4 +87,57 @@ it.each(["tip", "lease", "existing", "repository"])("refuses a changed %s before
   } finally {
     await f.close();
   }
+});
+
+it.each(["lease", "forbidden", "rejected"])("frees only the unsent or refused create after %s", async code => {
+  const f = await publication();
+  try {
+    let held = true;
+    const authorize = async () => () => { if (!held) throw new Error("Lost lease"); };
+    await expect(publishOperatorPullRequest({ ...f.ports, authorize, execute: async prepare => {
+      const dispatch = await prepare({ ...f.ports.origin, provider: "github" }, "topic");
+      held = code !== "lease";
+      dispatch();
+      throw new ForgeCreateRefused(code, "GitHub denied this create");
+    } })).rejects.toThrow(code === "lease" ? "Lost lease" : "GitHub denied this create");
+    await expect(publishOperatorPullRequest(f.ports)).resolves.toMatchObject({ number: 73 });
+    expect(f.send).toHaveBeenCalledOnce();
+  } finally {
+    await f.close();
+  }
+});
+
+it("confirms the actual result when main advances, the turn ends and the list still lags", async () => {
+  const f = await publication();
+  try {
+    const { ports, pull } = f;
+    ports.item.git.baseTipCommit = "c".repeat(40);
+    ports.execute = async prepare => {
+      (await prepare({ ...ports.origin, provider: "github" }, "topic"))();
+      ports.authorize = async () => { throw new Error("Turn ended"); };
+      return { pullRequest: { ...pull, url: pull.html_url, head: { ...pull.head, repository: pull.head.repo.full_name } } };
+    };
+    await expect(publishOperatorPullRequest(ports)).resolves.toMatchObject({ number: 73, factory: { reconciled: false } });
+    expect(f.attach).toHaveBeenCalledOnce();
+    f.reveal();
+    ports.item.git.baseTipCommit = "d".repeat(40);
+    ports.item.policyKey = "revised";
+    await expect(publishOperatorPullRequest(ports)).resolves.toMatchObject({ number: 73, factory: { reconciled: true } });
+    expect(f.attach).toHaveBeenCalledOnce();
+  } finally {
+    await f.close();
+  }
+});
+
+it("explains exact receipts despite a live turn and never credits an old range", () => {
+  const f = automaticFixture();
+  f.activity.agentRunning = true;
+  const item = f.item();
+  const pins = { headOid: item.headOid!, baseOid: item.git.baseTipCommit!, policyKey: item.policyKey, at: 10 };
+  item.run = { ...f.identity, workflowId: "pr-late", updatedAt: 10, resumedGates: [],
+    failed: { ...pins, stepId: "review", reason: "Denied" }, done: [{ ...pins, stepId: "investigate" }] };
+  expect(handbackMessage(item, false)).toContain("Investigate · passed");
+  expect(handbackMessage(item, false)).toContain("/review · failed");
+  item.git.baseTipCommit = "f".repeat(40);
+  expect(handbackMessage(item, false)).not.toContain("· passed");
 });

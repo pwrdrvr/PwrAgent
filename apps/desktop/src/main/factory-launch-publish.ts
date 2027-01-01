@@ -103,6 +103,11 @@ export function publicationReceipts(
   const thread = [input.backend, input.threadId, input.ownerProjectKey, input.worktreePath];
   const pushOwner = digest(thread);
   const identity = digest([...thread, input.headOid, input.baseOid, input.policyKey, input.baseBranch, input.claimId]);
+  // Only the caller that made this reservation may undo it, and only for
+  // evidence that the create never ran or was definitively refused.
+  const cancelUnsent = async (effect: string) => {
+    if (await prior(effect) === identity) await unlink(path(effect));
+  };
   const prior = async (effect: string) => {
     try {
       return await readFile(path(effect), "utf8");
@@ -184,7 +189,7 @@ export function publicationReceipts(
       if (await prior(effect) === identity) await unlink(path(effect));
     };
   };
-  return { identity, pushOwner, prior, reserve, reserveRefresh, generation, deliver };
+  return { identity, pushOwner, prior, reserve, cancelUnsent, reserveRefresh, generation, deliver };
 }
 
 async function publishFactoryLaunch(

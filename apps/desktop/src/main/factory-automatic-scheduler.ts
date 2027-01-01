@@ -292,6 +292,9 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
   let requested = false;
   let pending: Promise<void> | undefined;
   const busy = new Set<string>();
+  const denials = new Map<string, string>();
+  const scope = (item: FactoryLocalItem) => JSON.stringify([item.key, item.headOid, item.git.baseTipCommit,
+    item.policyKey, item.disposition.nextStep?.step.id, item.run?.updatedAt]);
   /** Rows already checked behind their current stopped turn. A check lists every thread and asks peers and Git. */
   const refusals = new Map<string, { row: string; at: number }>();
   const read = (item: FactoryLocalItem) => store.get(item.backend, item.threadId);
@@ -327,7 +330,15 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         if (decision === "quota" && previous && !disposed && ports.ready(item, setup)) {
           return waitForQuota(item.run!, step, headOid);
         }
-        if (decision !== "allowed") return;
+        if (decision !== "allowed") {
+          if (denials.size >= 512) denials.clear();
+          const reason = setup.plan.holds[0] ?? setup.ownership.warnings[0] ?? setup.codingBudget?.holdReason
+            ?? (setup.automation.paused ? "Automation is paused."
+              : "Check the thread, owner, grants and confirmed plan in PR Late setup.");
+          denials.set(scope(item), reason);
+          return;
+        }
+        denials.delete(scope(item));
       }
       if (selection.reconcileOnly && (!setup.tracked || !setup.ownership.complete || setup.automation.mode !== "live"
         || setup.automation.paused || !setup.eligibleThreadRefs.includes(item.threadRef)
@@ -586,6 +597,7 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
 
   return {
     request,
+    lastDenial: (item: FactoryLocalItem) => denials.get(scope(item)),
     async drain() { while (pending) await pending; },
     dispose() { disposed = true; requested = false; },
     async approve(payload: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> {

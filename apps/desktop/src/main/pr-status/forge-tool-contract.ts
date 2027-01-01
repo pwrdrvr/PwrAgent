@@ -36,6 +36,9 @@ export class ForgeReadError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
 
+/** Only a refusal of the create POST, never a failed read, label or other follow-up. */
+export class ForgeCreateRefused extends ForgeReadError {}
+
 export function validateForgeReadArgs(operation: string, value: unknown): asserts value is ForgeReadArgs {
   if (!FORGE_READ_OPERATIONS.includes(operation as ForgeReadOperation) || !value || typeof value !== "object" || Array.isArray(value)) {
     throw new ForgeReadError("invalid_arguments", "Provide a known forge read operation and an argument object.");

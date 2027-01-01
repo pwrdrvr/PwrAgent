@@ -89,7 +89,7 @@ export async function guardFactoryLaunchCreatePullRequest(
   target: CreateTarget,
   canonicalKey: CanonicalKey,
   items: LocalItems,
-  offer?: { base?: string },
+  offer?: { base?: string; uxChildRef?(owner: FactoryLocalItem): string | undefined },
 ) {
   const { repository, head } = target;
   if (repository.provider !== "github") return;
@@ -108,7 +108,12 @@ export async function guardFactoryLaunchCreatePullRequest(
   // for this inventory only, never across approval and dispatch.
   const exclusions = new Map<string, ReadonlySet<string>>();
   let candidate: FactoryLocalItem | undefined;
-  for (const item of await items(projects)) {
+  const inventory = await items(projects);
+  const self = offer && inventory.find(item => item.threadId === target.threadId && item.backend === target.backend);
+  const child = self && offer?.uxChildRef?.(self);
+  for (const item of inventory) {
+    if (child && item.threadRef === child && item.worktreePath === self?.worktreePath && item.branch === branch
+      && !item.agentRunning && !item.run?.running && !item.peer && item.projectKey === self?.projectKey) continue;
     if (item.branch === branch || (item.backend === target.backend && item.threadId === target.threadId)) {
       const project = item.ownerProjectKey ?? item.projectKey;
       const automation = enrolled(config, project);
@@ -123,6 +128,14 @@ export async function guardFactoryLaunchCreatePullRequest(
         && !item.git.conflictedFiles?.length && item.policyKey && !item.continuation) {
         candidate = item;
         continue;
+      }
+      if (offer && item === self && automation && !automation.excludedThreadRefs.includes(item.threadRef)) {
+        const reason = item.run?.running ? "Wait for the claimed step to settle."
+          : item.review?.open || item.review?.status === "running" ? "Finish the review and resolve its findings."
+          : offer.base && item.baseBranch !== offer.base ? "Use the configured base branch."
+          : item.git?.dirtyFiles || item.git?.untrackedFiles || item.git?.rebaseInProgress || item.git?.conflictedFiles?.length
+            ? "Commit or preserve edits and resolve conflicts." : "Refresh the owning thread, branch and repository.";
+        throw new ForgeReadError("forbidden", "PR Late cannot confirm this request. " + reason + " Check Factory.");
       }
       checkLocalPr(config, item, exclusions);
     }

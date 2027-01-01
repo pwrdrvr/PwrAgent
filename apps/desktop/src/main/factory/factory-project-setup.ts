@@ -1,7 +1,8 @@
+import { reviewFloor } from "@pwragent/shared/factory-workflow";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
-import { capableCodingModel, factoryCodingAccountRef, reviewFloor } from "./factory-selection-policy";
+import { capableCodingModel, factoryCodingAccountRef } from "./factory-selection-policy";
 import { factoryPolicyDailyLimits } from "@pwragent/owner-core/factory-day-cost";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import {
@@ -185,6 +186,7 @@ function evaluateModelPlan(
       const seen = new Set<string>();
       let available = false;
       let covered = false;
+      let quotaWait = false;
       const order = rows.map((row, index) => {
         const route = coding.get(row.model);
         const binding = [row.model, row.backend, row.accountRef, row.reasoningEffort, row.contextWindow];
@@ -209,6 +211,7 @@ function evaluateModelPlan(
         const summary = label + " · " + route.backend + " · " + (effort ?? "default") + " · " + route.accountRef.slice(0, 8);
         summaries.push(summary);
         if (route.sessionRequirement && !summaries.includes(route.sessionRequirement)) summaries.push(route.sessionRequirement);
+        if (!route.subscriptionEligible && route.quotaOnly) quotaWait = true;
         if (route.subscriptionEligible) {
           covered = true;
           coveredPlans.push(summary);
@@ -219,6 +222,7 @@ function evaluateModelPlan(
         return binding;
       });
       if (!available) invalid("No verified account and plan for " + role + ". Choose an available model in PR Late setup.");
+      if (!covered && quotaWait) quotaHolds++;
       if (!covered) subscriptionIneligible.push("No verified subscription route for " + role + ".");
       return [role, "ordered", order];
     }
@@ -238,6 +242,8 @@ function evaluateModelPlan(
     }
     if (!route.roles.includes(role)) invalid(`Independent review is unavailable for ${route.backend} (${id}).`);
     const { reasoningEffort, contextWindow } = modelOptions?.[role] ?? {};
+    // Keep legacy single-model cost attestations readable. The dispatch inspector
+    // and live selection both apply the review floor before a turn can start.
     if (reasoningEffort && !route.reasoningEfforts.includes(reasoningEffort)) invalid(`Unsupported ${role} effort for ${id}.`);
     if (contextWindow && contextWindow !== route.contextWindow) invalid(`Unsupported ${role} context window for ${id}.`);
     if (route.sessionRequirement && !summaries.includes(route.sessionRequirement)) summaries.push(route.sessionRequirement);

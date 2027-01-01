@@ -123,6 +123,16 @@ export type FactoryProjectModelRole = "decision" | "investigation" | "review" | 
 
 export type FactoryCodingRole = Exclude<FactoryProjectModelRole, "decision">;
 
+export function reviewFloor(backend: string, model: string, effort?: string) {
+  if (backend === "codex") {
+    if (!["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"].includes(model) || !["high", "xhigh", "max", "ultra"].includes(effort ?? "")) {
+      return "Choose GPT-6.2-Sol or GPT-6.3-Astra at High or higher for Codex review.";
+    }
+  } else if (effort && /^(none|minimal|low)$/i.test(effort)) {
+    return "Choose at least Medium effort for independent review.";
+  }
+}
+
 export interface FactoryRoleAlternative {
   backend: string;
   model: string;
@@ -471,7 +481,7 @@ export interface FactoryWorkflowRunningStep {
 
 export interface FactoryWorkflowResumedGate {
   /** One operator-added prompt waived at this range. Never a successful turn receipt. */
-  skipped?: true;
+  skipped?: boolean;
   baseOid?: string;
   policyKey?: string;
   stepId: string;

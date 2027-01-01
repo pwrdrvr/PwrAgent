@@ -300,7 +300,7 @@ it("skips only a failed added prompt once and never turns the waiver into a succ
   try {
     const { ports, setup, item, identity, projectKey, checkout } = automaticFixture();
     ports.store = new SqliteFactoryWorkflowRunStore(db);
-    const extra = { kind: "prompt", id: "extra", text: "Check labels", label: "Labels", gate: "auto" } as const;
+    const extra = { kind: "prompt", id: "extra", text: "Check labels", label: "Labels", gate: "auto", enabled: true, badge: undefined } as const;
     setup.workflow.steps.splice(2, 0, extra);
     setup.workflow.source = "customized";
     setup.assignment.override = { basedOnRevision: 1, steps: setup.workflow.steps };

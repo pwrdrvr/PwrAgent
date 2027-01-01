@@ -90,6 +90,7 @@ const factoryPlannedStep = row({
   blockedReason: opt(label),
   stale: opt(bool),
   badgeApplied: opt(badgeAppliedFields),
+  currentFailure: opt(label),
 });
 
 const factoryLocalDisposition = row({
@@ -179,6 +180,7 @@ const factoryWorkflowResumedGate = row({
   stepId: label,
   headOid: label,
   at: u53,
+  skipped: opt(bool),
 });
 
 const attemptFields = row({
@@ -187,6 +189,8 @@ const attemptFields = row({
   model: label,
   reasoningEffort: opt(label),
   reservedUsd: decimal,
+  provider: opt(label),
+  unlimitedCoding: opt(bool),
 });
 
 const factoryWorkflowLogEntry = row({
@@ -283,6 +287,7 @@ const factoryLocalItem = row({
   run: opt(factoryWorkflowRun),
   continuation: opt(factoryPostMergeContinuationProjection),
   continuationLoopEnabled: opt(bool),
+  canSkipPrompt: opt(bool),
 });
 
 const factoryRepoPullRequest = row({

@@ -111,7 +111,7 @@ function FactoryLocalDrawerSheet(props: {
   const issue = protectedLate && item.plan.find(entry => entry.currentFailure);
   const running = item.run?.running;
   const stalled = protectedLate && running && !running.uxHold && !running.quotaHold && !item.agentRunning
-    && item.review.status !== "running" && Date.now() - running.startedAt >= 10 * 60_000;
+    && item.review.status !== "running" && Date.now() - Math.max(running.startedAt, item.lastActivityAt) >= 10 * 60_000;
   const localOnly = item.prMode === "local";
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
   const decision = props.canApprove === false ? undefined : launchApproval(item);
@@ -528,13 +528,16 @@ function FactoryLocalDrawerSheet(props: {
               {" "}with policy <code>{approval.policyKey}</code>.
             </p>
           )}
-          {issue && <div className="factory-stage-trace" role="status">
+          {protectedLate && !item.disposition.auto && item.disposition.pillKind === "blocked"
+            && !nextStep?.blockedReason && <p role="status">{item.disposition.reasonLine}</p>}
+          {issue && <div className="factory-stage-trace">
             <strong>{issue.step.label} failed · {item.headOid?.slice(0, 10)}</strong>
-            <p>{issue.currentFailure}</p>
+            <p role="status">{issue.currentFailure}</p>
             {item.agentRunning && <p>A turn is running. Retry becomes available when it ends and the branch is clean.</p>}
             {item.peer ? <p>Act on {item.peer.instanceLabel}.</p> : <>
               {(issue.step.kind === "prompt" || issue.step.kind === "review") && <p>
-                Investigation and repair need a model on {item.backend}. For human dispatch, open the thread and start a separate turn.
+                Investigation and repair stay on {item.harnessLabel ?? item.backend}. Human-only providers cannot run this step automatically.
+                A separate turn does not complete it.
               </p>}
               <button type="button" className="factory-link-btn" onClick={onEditWorkflow}>
                 Choose models or exclude this thread
@@ -547,9 +550,8 @@ function FactoryLocalDrawerSheet(props: {
                   onClick={() => onAdvanceStep({ stepId: issue.step.id, approval, override: "skip" })}>
                   Skip {issue.step.label} for this commit
                 </button>}
-              <p>Exclusion stops automation for this thread. To open just one PR, push this commit and request
-                {" "}<code>create_pull_request</code> in the owning thread. Confirm the branch and commit on the approval card.
-                Unfinished steps stay unfinished.</p>
+              <p>Exclusion stops this thread’s automation. For one PR, push this commit and request
+                {" "}<code>create_pull_request</code> here. Confirm the exact branch and commit. Unfinished steps stay unfinished.</p>
             </>}
           </div>}
           {protectedLate && running?.uxHold && <p>{running.uxHold}</p>}

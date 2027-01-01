@@ -73,7 +73,7 @@ import type {
 import { ForgePrToolService, type AttachedReviewRead, type ForgePrToolScope } from "../pr-status/forge-pr-tool-service";
 import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr, prepareFactoryLaunchCreate } from "../factory-launch-ingress";
 import { resolveActiveProfileDir } from "../profile";
-import { handbackIdentity, publishOperatorPullRequest, type OperatorPublication } from "../factory-operator-publication";
+import { handbackIdentity, handbackMessage, operatorPublicationPending, publishOperatorPullRequest, type OperatorPublication } from "../factory-operator-publication";
 import type { FactoryLaunchPublicationPorts } from "../factory-launch-publish";
 import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
@@ -5511,7 +5511,7 @@ class DesktopAppServerService {
     };
 
     let observation: Awaited<ReturnType<typeof discoverFactoryLaunchThreads>> | undefined;
-    return await collectFactoryLocalItems(
+    const localItems = await collectFactoryLocalItems(
       {
         listThreads: async () => {
           const localThreads = registry
@@ -5610,6 +5610,20 @@ class DesktopAppServerService {
       },
       projectKeys,
     );
+    // Keep operator receipts out of the scheduler cursor. A fresh check at
+    // confirm also fences a handback started after discovery.
+    const directory = path.join(resolveActiveProfileDir(), "state", "factory-launch");
+    return await Promise.all(localItems.map(async item => {
+      if (item.workflowId !== "pr-late" || item.peer) return item;
+      const pending = await operatorPublicationPending(directory, item);
+      const denied = !options?.launch && item.disposition.auto && this.factoryLaunchScheduler?.lastDenial(item);
+      if (!pending && !denied) return item;
+      const reasonLine = pending
+        ? "PR unconfirmed. Check GitHub. Request create_pull_request again to attach the exact PR without resending."
+        : "Last dispatch held · " + denied;
+      return { ...item, disposition: { ...item.disposition, auto: false, pillKind: "blocked" as const,
+        pill: pending ? "PR unconfirmed" : "Dispatch held", reasonLine } };
+    }));
   }
 
   async readFactoryPeerLocalItemsForFederation(
@@ -6427,6 +6441,9 @@ class DesktopAppServerService {
     // A reservation proves that its owner holds the thread, so it needs no turn history.
     const turn = reservation ? undefined
       : this.factoryStoppedTurns.decide(buildThreadIdentityKey(backend, threadId), item.run, selected, activity);
+    if (!reservation && await operatorPublicationPending(path.join(resolveActiveProfileDir(), "state", "factory-launch"), item)) {
+      throw new Error("PR unconfirmed. Check the existing PR in the owning thread.");
+    }
     const uxChild = this.factoryLaunchOwner?.uxChildRef?.(item);
     const otherPublisher = threads.some((thread) => thread.threadRef !== item.threadRef
       && !(thread.threadRef === uxChild && thread.status === "idle" && !thread.pullRequests.length
@@ -9780,11 +9797,11 @@ class DesktopAppServerService {
       { repository, head: args.head, backend: context.backend, threadId: context.threadId },
       (project) => this.resolveCanonicalRepositoryKeyForProject(project),
       (projects) => this.readLocalOnlyFactoryItems(projects),
-      offer && context.turnId ? { base: args.base } : undefined,
+      offer && context.turnId ? { base: args.base, uxChildRef: item => this.factoryLaunchOwner?.uxChildRef?.(item) } : undefined,
     );
   }
 
-  private async operatorFactoryCreate(item: FactoryLocalItem, args: ForgePrToolArgs, context: AgentToolCallContext) {
+  private async operatorFactoryCreate(item: FactoryLocalItem, args: ForgePrToolArgs, context: AgentToolCallContext, preview = false, reconcileOnly = false) {
     const { backend, threadId, projectKey } = item;
     const key = buildThreadIdentityKey(backend, threadId);
     const { turnId, signal } = context;
@@ -9807,6 +9824,7 @@ class DesktopAppServerService {
       const current = await this.guardFactoryPrCreation(args, scope, context, true);
       if (!current || handbackIdentity(item) !== handbackIdentity(current)) throw changed();
       const setup = await owner.readSetup(projectKey);
+      if (setup.automation.paused) throw new ForgeReadError("forbidden", "Automation is paused. Check the project grant in Factory.");
       if (!setup.ownership.complete || !setup.tracked || !setup.eligibleThreadRefs.includes(item.threadRef)
         || !["semi_auto", "enforce"].includes(setup.effectiveMode)
         || (setup.openPrAuthority === "auto_draft" && !args.draft)) throw changed();
@@ -9829,7 +9847,7 @@ class DesktopAppServerService {
           throw new ForgeReadError("cancelled", "The PR exists. Refresh Factory and attach " + url + " to this thread.");
         }
       },
-    });
+    }, preview, reconcileOnly);
   }
 
   /** The repository and settled arguments of a call, so an approval prompt names them and a bad call fails first. */
@@ -9840,13 +9858,14 @@ class DesktopAppServerService {
       if (item) {
         const settled = { ...args, base: item.baseBranch, head: item.branch };
         const prepared = await this.forgePrToolService().prepare(operation, settled, scope, context.signal);
-        const pending = item.plan.filter(entry => entry.status !== "done" && entry.status !== "skipped"
-          && entry.step.kind !== "open_pr").map(entry => entry.step.label);
-        const message = "Open one " + (args.draft ? "draft" : "ready") + " PR from " + item.branch + " at " + item.headOid
-          + " into " + item.baseBranch + " instead of waiting for PR Late? "
-          + (pending.length ? "Unfinished steps stay unfinished · " + pending.join(", ") : "This hands publication back to the thread.");
+        const request = { ...settled, repository: prepared.repository };
+        const preview = await this.operatorFactoryCreate(item, request, context, true);
+        const reconcile = "reconcile" in preview && preview.reconcile;
+        const message = reconcile
+          ? "Attach the existing PR for " + item.branch + " at " + item.headOid + "? No new PR will be created."
+          : handbackMessage(item, args.draft === true);
         return { ...prepared, args: settled, factoryHandback: {
-          message, run: () => this.operatorFactoryCreate(item, { ...settled, repository: prepared.repository }, context),
+          message, run: () => this.operatorFactoryCreate(item, request, context, false, reconcile),
         } };
       }
     }

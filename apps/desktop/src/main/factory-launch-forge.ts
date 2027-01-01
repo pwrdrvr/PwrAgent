@@ -13,7 +13,7 @@ function route({ origin }: FactoryLaunchTarget) {
   return `repos/${encodeURIComponent(origin.owner)}/${encodeURIComponent(origin.repo)}/pulls`;
 }
 
-function confirmedPull(target: FactoryLaunchTarget, pull: Pull, draft = false) {
+export function confirmedPull(target: FactoryLaunchTarget, pull: Pull, draft = false, operator = false) {
   const { host, owner, repo } = target.origin;
   const name = `${owner}/${repo}`.toLowerCase();
   const url = `https://${host}/${owner}/${repo}/pull/${pull.number}`;
@@ -21,13 +21,13 @@ function confirmedPull(target: FactoryLaunchTarget, pull: Pull, draft = false) {
     || pull.html_url?.toLowerCase() !== url.toLowerCase() || pull.state !== "open" || pull.draft !== draft
     || pull.head?.repo?.full_name?.toLowerCase() !== name || pull.base?.repo?.full_name?.toLowerCase() !== name
     || pull.head.ref !== target.branch || pull.head.sha !== target.headOid
-    || pull.base.ref !== target.baseBranch || pull.base.sha !== target.baseOid) {
+    || pull.base.ref !== target.baseBranch || (operator ? !/^[a-f0-9]{40}$/.test(pull.base.sha ?? "") : pull.base.sha !== target.baseOid)) {
     throw new Error("Check the existing PR. Its state, repository, head or base differs from the reviewed branch.");
   }
   return { prUrl: url, prNumber: pull.number, prTitle: pull.title };
 }
 
-export async function findFactoryLaunchPull(target: FactoryLaunchTarget, request: Request, closed?: Set<number>, draft = false) {
+export async function findFactoryLaunchPull(target: FactoryLaunchTarget, request: Request, closed?: Set<number>, draft = false, operator = false) {
   const head = encodeURIComponent(`${target.origin.owner}:${target.branch}`);
   const rows = await request({ ...target.origin, provider: "github" }, {
     path: `${route(target)}?state=all&head=${head}&per_page=100`,
@@ -44,7 +44,7 @@ export async function findFactoryLaunchPull(target: FactoryLaunchTarget, request
       continue;
     }
     if (found) throw new Error("Several PRs match this branch. Reconcile them in Factory.");
-    found = confirmedPull(target, row, draft);
+    found = confirmedPull(target, row, draft, operator);
   }
   return found;
 }

@@ -760,3 +760,22 @@ it("an operator retry supplies one-call forge consent even when the configured g
   expect(approvals).toEqual([false, true]);
   owner.dispose();
 });
+
+it("reports denied admission only on its range and clears it when the plan is approved", async () => {
+  const { ports, item, setup, checkout, events } = automaticFixture();
+  setup.plan.holds.push("Confirm model accounts");
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  expect(owner.lastDenial(item())).toBe("Confirm model accounts");
+  expect(events).toHaveLength(0);
+  checkout.headOid = "b".repeat(40);
+  expect(owner.lastDenial(item())).toBeUndefined();
+  checkout.headOid = "a".repeat(40);
+  setup.plan.holds = [];
+  owner.request();
+  await owner.drain();
+  expect(events.length).toBeGreaterThan(0);
+  expect(owner.lastDenial(item())).toBeUndefined();
+  owner.dispose();
+});

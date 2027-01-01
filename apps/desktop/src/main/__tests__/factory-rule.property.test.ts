@@ -1,3 +1,5 @@
+import { approvedTurnCost } from "../factory-launch-owner";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { factoryPreferenceProblem, FACTORY_USAGE_TTL_MS, matchingTurnRules } from "@pwragent/owner-core/turn-routing-engine";
@@ -248,7 +250,7 @@ it.each([true, false])("never interprets a Factory choice as human dispatch on A
   f.request.automation.modelOptions!.investigation = { alternatives: [alternate] };
   setProviderAutomationPoliciesResolver(() => restricted ? {
     [kind]: { provider: kind, mode: "require_human_dispatch" },
-  } : {});
+  } : undefined);
   try {
     const result = await f.choose([]);
     if (restricted) {
@@ -273,4 +275,11 @@ it.each([32, 64, 128])("resolves ordered choices once for %i rules", async count
   expect(decision.chosenIndex).toBe(1);
   expect(decision.skipped).toHaveLength(count + 1);
   expect(f.counts()).toEqual({ catalogs: 1, readings: 0 });
+});
+
+it("binds the capped owner cost to the selected role, including alternatives", () => {
+  const { setup: { automation } } = automaticFixture();
+  automation.modelOptions = { repair: { alternatives: [{ model: "strong", accountRef: "a", backend: "claude" }] } };
+  expect(approvedTurnCost(automation, "repair", "strong")).toBe(2);
+  expect(approvedTurnCost(automation, "review", "strong")).toBeUndefined();
 });

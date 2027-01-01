@@ -1,3 +1,4 @@
+import { ForgeCreateRefused } from "./forge-tool-contract";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -1081,6 +1082,12 @@ export class GithubPrToolClient {
               signal: ctx.signal,
               prepareDispatch: async () => { check = await ctx.prepareCreate?.(r, head); },
               beforeDispatch: () => check?.(),
+            }).catch(error => {
+              if (error instanceof ForgeReadError
+                && ["forbidden", "rejected", "unauthenticated", "not_found", "rate_limited"].includes(error.code)) {
+                throw new ForgeCreateRefused(error.code, error.message);
+              }
+              throw error;
             }));
           number = positive(created.number, "pull request number");
         }

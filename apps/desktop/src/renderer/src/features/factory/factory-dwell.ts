@@ -1162,6 +1162,14 @@ function buildRowStatusDisplay(
     if (local.disposition.pillKind === "blocked") {
       return { label: local.disposition.pill, tone: "danger" };
     }
+    const failure = local.plan.find(entry => entry.currentFailure);
+    if (failure) return { label: failure.step.label + " failed", tone: "danger" };
+    const running = local.run?.running;
+    if (local.workflowId === "pr-late" && running && !running.uxHold && !running.quotaHold
+      && !local.agentRunning && local.review.status !== "running"
+      && Date.now() - Math.max(running.startedAt, local.lastActivityAt) >= 10 * MINUTE_MS) {
+      return { label: "Check " + (local.plan.find(entry => entry.step.id === running.stepId)?.step.label ?? "step"), tone: "warning" };
+    }
     if (local.agentRunning) {
       const stepLabel = local.disposition.nextStep?.step.label ?? "running";
       return { label: `${stepLabel} · running`, tone: "info" };

@@ -1,3 +1,4 @@
+import { reviewFloor } from "@pwragent/shared/factory-workflow";
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { factorySubscriptionClassifier, type FactoryClaudeExtraUsage } from "@pwragent/shared/factory-budget";
@@ -89,16 +90,6 @@ export function codingHold(request: CodingRequest) {
 // The existing PR Late coding exclusion applies to both approved slots.
 export function capableCodingModel(model: string | undefined): model is string {
   return Boolean(model?.trim()) && !/(?:^|[-:._])(mini|nano|haiku|flash|jev|luna)(?:$|[-:._])/i.test(model!);
-}
-
-export function reviewFloor(backend: string, model: string, effort?: string) {
-  if (backend === "codex") {
-    if (!["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"].includes(model) || !["high", "xhigh", "max", "ultra"].includes(effort ?? "")) {
-      return "Choose GPT-6.2-Sol or GPT-6.3-Astra at High or higher for Codex review.";
-    }
-  } else if (effort && /^(none|minimal|low)$/i.test(effort)) {
-    return "Choose at least Medium effort for independent review.";
-  }
 }
 
 /** Every cause that leaves this thread without a verified session, not only an ended turn. */

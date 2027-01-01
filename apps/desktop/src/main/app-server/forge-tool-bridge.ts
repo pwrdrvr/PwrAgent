@@ -713,6 +713,9 @@ export class ForgeToolBridge {
       });
       return {};
     }
+    if (automation && handback) {
+      throw new ForgeReadError("approval_required", "Request this PR in the owning thread with an operator present to confirm it once.");
+    }
     if (automation) {
       throw new ForgeReadError("approval_required", rule
         ? `${forgeAgentToolRuleSentence(rule, group, access, wording)} An automation cannot answer an approval. The operator can set the rule to Allow in Settings → Git → Agent forge tools.`

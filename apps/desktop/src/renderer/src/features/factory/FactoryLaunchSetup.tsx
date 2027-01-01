@@ -1,3 +1,4 @@
+import { reviewFloor } from "@pwragent/shared/factory-workflow";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatFactoryBackendName, type FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
@@ -330,9 +331,15 @@ function RoleModels({ role, draft, choices, edit, disabled }: {
     model: id, backend: primary?.backend ?? "", accountRef: options?.accountRef ?? primary?.accountRef ?? "",
     reasoningEffort: options?.reasoningEffort, contextWindow: options?.contextWindow,
   }, ...options?.alternatives ?? []];
-  const offered = choices.filter(row => row.roles.includes(role));
+  const [announcement, announce] = useState("");
+  const container = useRef<HTMLDivElement>(null);
+  const offered = choices.filter(row => row.roles.includes(role)
+    && (role !== "review" || !reviewFloor(row.backend, row.model, "high")));
   function change([first, ...alternatives]: FactoryRoleAlternative[]) {
     const next = changeLaunchModel(draft, role, first?.model ?? "");
+    const reordered = first && alternatives.length + 1 === rows.length
+      && rows.every(row => [first, ...alternatives].includes(row))
+      && [first, ...alternatives].some((row, index) => row !== rows[index]);
     const modelOptions = { ...next.automation.modelOptions };
     if (first) {
       modelOptions[role] = {
@@ -340,7 +347,8 @@ function RoleModels({ role, draft, choices, edit, disabled }: {
         ...(alternatives.length ? { alternatives } : {}),
       };
     } else delete modelOptions[role];
-    edit({ ...next, automation: { ...next.automation, modelOptions } });
+    edit({ ...next, ...(reordered ? { turn: draft.turn, jev: draft.jev } : {}),
+      codingBudgetMode: draft.codingBudgetMode, automation: { ...next.automation, modelOptions } });
   }
   const available = offered.filter(choice => !rows.some(row => row.model === choice.model));
   const pick = (model: string, index: number) => {
@@ -351,16 +359,17 @@ function RoleModels({ role, draft, choices, edit, disabled }: {
       reasoningEffort: role === "review" && reasoningEfforts.includes("high") ? "high" : undefined };
     change(rows);
   };
-  return <div className="factory-role-models">
+  return <div className="factory-role-models" ref={container}>
+    <span className="sr-only" role="status">{announcement}</span>
     <strong>{label}</strong>
     {rows.map((row, index) => {
       const choice = offered.find(option => option.model === row.model && option.accountRef === row.accountRef);
       const efforts = choice?.reasoningEfforts.filter(value => role !== "review"
-        || (choice.backend === "codex" ? ["high", "xhigh", "max", "ultra"].includes(value) : !["none", "minimal", "low"].includes(value))) ?? [];
+        || !reviewFloor(choice.backend, row.model, value)) ?? [];
       return <div key={index} className="factory-launch-grid">
         <label>{label} · {index + 1}
           <Select value={row.model} disabled={disabled} options={[
-            ...(!choice ? [{ value: row.model, label: row.model ? row.model + " · unavailable" : "Choose model" }] : []),
+            ...(!choice ? [{ value: row.model, label: row.model ? row.model + " · verify account, plan and role" : "Choose model" }] : []),
             ...[...choice ? [choice] : [], ...available].map(option => ({
               value: option.model, label: formatFactoryBackendName(option.backend) + " / " + option.model,
             })),
@@ -374,8 +383,18 @@ function RoleModels({ role, draft, choices, edit, disabled }: {
         </label>}
         <div className="factory-launch-actions">
           {index > 0 && <button className="factory-link-btn" type="button" disabled={disabled}
-            onClick={() => { rows.splice(index, 1); rows.splice(index - 1, 0, row); change(rows); }}>Move up</button>}
+            aria-label={"Move up " + label + " model " + (index + 1) + " " + row.model}
+            onClick={() => {
+              const next = rows.slice();
+              next.splice(index, 1);
+              next.splice(index - 1, 0, row);
+              change(next);
+              announce(row.model + " moved to position " + index);
+              requestAnimationFrame(() => container.current?.querySelectorAll(".factory-launch-grid")[index - 1]
+                ?.querySelector<HTMLButtonElement>(".factory-launch-actions button")?.focus());
+            }}>Move up</button>}
           {row.model && <button className="factory-link-btn" type="button" disabled={disabled}
+            aria-label={"Remove " + label + " model " + (index + 1) + " " + row.model}
             onClick={() => change(rows.filter(other => other !== row))}>Remove</button>}
         </div>
         {choice?.sessionRequirement && <p>{choice.sessionRequirement}</p>}

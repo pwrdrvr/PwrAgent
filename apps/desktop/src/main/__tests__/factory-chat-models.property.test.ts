@@ -114,5 +114,5 @@ it("binds the ordered role list to the plan across storage and rejects a partial
   alternatives.reverse();
   expect(factoryModelPlan(models, backends, decision, selection).digest).not.toBe(plan.digest);
   row.investigation_alternatives = JSON.stringify([{ ...alternatives[0], accountRef: "abc" }]);
-  expect(readProjectAutomation(row).automation).toBeUndefined();
+  expect(readProjectAutomation(row).automation).toMatchObject({ paused: true, mode: "observe", models: {} });
 });
