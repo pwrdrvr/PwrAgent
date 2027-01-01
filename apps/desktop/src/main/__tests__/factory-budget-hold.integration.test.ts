@@ -117,7 +117,7 @@ describe("a branch held by the daily limit", () => {
     });
     expect(state.queue.summary.heldCount).toBe(1);
     expect(state.queue.needsYou).toEqual([expect.objectContaining({
-      title: "PWR-1044", reason: "/review · " + current,
+      title: "PWR-1044", reason: "Budget too low now: $25.00 left of $60.00 · held until 00:00 UTC",
       nextStep: { id: "review", label: "/review", status: "current", detail: "Not run", reservesUsd: 35 },
       hold: { step: "/review", until: new Date(MIDNIGHT).toISOString(), reason: current, budgetState: "short",
         budgetNow: { limitUsd: 60, limitSource: "default", remainingUsd: 25, needUsd: 35 },
@@ -132,7 +132,7 @@ describe("a branch held by the daily limit", () => {
     const run = holdReview(m, await refusal(m.reserve("review", TURN_USD, "pwr-1044", "review")));
     const [item] = (await readState(m, [localItem(run, "c".repeat(40))])).queue.needsYou;
     // Before the fix this read "Investigate · Factory daily budget exceeded…", as if Investigate had been refused.
-    expect(item!.reason).toMatch(/^Investigate is next \(Re-run · new work\) · \/review held until 00:00 UTC\. The budget now has \$25\.00 left of \$60\.00/);
+    expect(item!.reason).toBe("Budget too low now: $25.00 left of $60.00 · held until 00:00 UTC · /review was refused");
     expect(item).toMatchObject({
       nextStep: {
         id: "investigate", label: "Investigate", status: "current", reservesUsd: 35,

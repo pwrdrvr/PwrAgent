@@ -538,6 +538,11 @@ it("tells the phone what the budget has now, not what it had when Factory refuse
   const short = phoneHold(40);
   expect(short.board).toMatchObject({ state: "held", detail: expect.stringContaining("$5.00 left of $40.00") });
   expect(short.board.detail).not.toContain("Resume for this thread");
+  // The phone shows `until` as a retry, and a new day does not help a turn that exceeds the whole limit.
+  for (const row of Object.values(phoneHold(20)).slice(0, 2)) {
+    expect(row).toMatchObject({ state: "held", detail: expect.stringContaining("a new day does not help") });
+    expect(row).not.toHaveProperty("until", expect.any(Number));
+  }
 });
 
 it("offers the phone no retry for an excluded thread, and no hold for a merged branch or after 00:00 UTC", () => {

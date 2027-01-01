@@ -142,9 +142,8 @@ function workflow(run: FactoryWorkflowRun, thread: NavigationThreadSummary, proj
   if (wait && run.running) return { ...row, state: "needs_you", detail: wait };
   const budget = budgetHold(hold, thread, projectKey);
   if (budget?.merged) return row;
-  // The phone reads `until` as a retry. The end of a hold does not start a thread that something else stops.
   if (budget) return { ...row, state: "held", detail: boundedText(budget.summary, 300),
-    until: budget.state === "no_effect" ? undefined : number(budget.until) };
+    until: budget.retryAt === undefined ? undefined : number(budget.retryAt) };
   if (hold) return { ...row, state: hold.stepId ? "held" : "paused", until: number(hold.until),
     detail: !hold.stepId ? "Autopilot paused. Check the project settings on this computer."
       : /budget|daily limit|spending limit/iu.test(hold.reason ?? "")

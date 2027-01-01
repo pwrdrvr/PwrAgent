@@ -705,20 +705,22 @@ function FactoryLocalDrawerSheet(props: {
           <div className="factory-decision-card__autopilot">
             {protectedLate ? (
               <>
-                {budgetHold ? <span data-testid="factory-budget-hold">
-                  {localHold?.stepLabel && localHold.stepId !== nextStep?.step.id ? `${localHold.stepLabel} was refused. ` : ""}
-                  {budgetHold.summary}
-                  {item.peer ? ` Check the budget and resume on ${item.peer.instanceLabel || "the owning machine"}.` : ""}
-                  {budgetHold.summary.includes(budgetHold.recorded.text) ? null
-                    : <><br />{budgetHold.recorded.text}</>}
-                </span> : <span>
+                {budgetHold ? <div className="factory-budget-hold" data-testid="factory-budget-hold">
+                  <p>
+                    {localHold?.stepLabel && localHold.stepId !== nextStep?.step.id ? `${localHold.stepLabel} was refused. ` : ""}
+                    {budgetHold.summary}
+                    {item.peer && budgetHold.state !== "no_effect"
+                      ? ` Check the budget and resume on ${item.peer.instanceLabel || "the owning machine"}.` : ""}
+                  </p>
+                  <p className="factory-budget-hold__recorded">{budgetHold.recorded.text}</p>
+                </div> : <span>
                   {isHeld ? factoryHeldStepReason(localHold, nextStep?.step.id) ?? "This thread is paused."
                     : stoppedTurn && nextStep
                       ? `The last turn in this thread ${stoppedTurn.status === "failed" ? "failed" : "was stopped"}, so Factory is waiting. `
                         + `It continues after another turn completes${decision ? `, or ${item.run?.running ? "continue" : "start"} ${nextStep.step.label} now` : ""}.`
                       : "Manage eligibility and permissions on the owning machine."}
                 </span>}
-                {isHeld && !item.peer && <button type="button" className="factory-link-btn" disabled={busy}
+                {isHeld && !item.peer && budgetHold?.state !== "no_effect" && <button type="button" className="factory-link-btn" disabled={busy}
                   onClick={() => onAdvanceStep({ stepId: nextStep?.step.id ?? "commit", override: "release_hold" })}>
                   Resume for this thread
                 </button>}

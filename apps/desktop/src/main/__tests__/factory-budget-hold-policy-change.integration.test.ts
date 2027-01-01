@@ -123,7 +123,7 @@ describe("a budget hold after the repository limit rises from the $60 default to
     const { budget, row } = await readState(m, branch(store.get("codex", "pwr-1044")));
     expect(budget).toMatchObject({ limitSource });
     expect(row.hold).toMatchObject({ budgetState, reason: expect.stringContaining(shown) });
-    expect(row.reason).toContain(shown);
+    expect(row.reason).toContain(shown.replace(/ \(.*/u, ""));
     // The ledger is the oracle. The text offers Resume only when the same request would now be admitted.
     const admitted = await m.reserve("again", TURN_USD, "pwr-1044").then(() => true, () => false);
     expect(row.hold!.reason!.includes("Resume for this thread")).toBe(admitted);
@@ -141,7 +141,7 @@ describe("a budget hold after the repository limit rises from the $60 default to
     expect(budget.remainingUsd).toBe(500);
     expect(queue.summary.heldCount).toBe(0);
     expect(row.hold).toBeUndefined();
-    expect(row.reason).not.toMatch(/Held|Refused|\$/);
+    expect(row.reason).not.toMatch(/Held|Refused|budget|\$/i);
   });
 
   it.each([
@@ -162,7 +162,7 @@ describe("a budget hold after the repository limit rises from the $60 default to
     const { m, settings, store } = await heldInvestigation();
     settings.markdown = policy500;
     const { row } = await readState(m, branch(store.get("codex", "pwr-1044"), T0, 0));
-    expect(row.hold).toMatchObject({ budgetState: "no_effect", reason: expect.stringContaining("This branch has no commits left to merge") });
+    expect(row.hold).toMatchObject({ budgetState: "no_effect", reason: expect.stringContaining("This branch has no commits to merge") });
     expect(row.reason).not.toMatch(/Resume|\$/);
   });
 
@@ -216,7 +216,7 @@ async function replay(changes: readonly Change[]) {
     const held = m.state.now < MIDNIGHT;
     expect(queue.summary.heldCount).toBe(held ? 1 : 0);
     if (!held) {
-      expect(row.reason).not.toMatch(/Held|Refused|\$/);
+      expect(row.reason).not.toMatch(/Held|Refused|budget|\$/i);
       continue;
     }
     // The probe's reservation is returned in full, so it changes no later step.

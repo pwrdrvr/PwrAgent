@@ -1729,10 +1729,9 @@ function decisionPillForStep(step: FactoryWorkflowStep): string {
   }
 }
 
-/** Names the refused step apart from the next one once the plan has moved. */
-function budgetHoldLine(next: FactoryPlannedStep, hold: FactoryLocalHold | undefined, { summary }: FactoryBudgetHold): string {
-  if (!hold?.stepLabel || hold.stepId === next.step.id) return `${next.step.label} · ${summary}`;
-  return `${next.step.label} is next${next.subLabel ? ` (${next.subLabel})` : ""} · ${hold.stepLabel} h${summary.slice(1)}`;
+/** The pill beside this line names the next step. Names the refused one too once the plan has moved. */
+function budgetHoldLine(next: FactoryPlannedStep, hold: FactoryLocalHold | undefined, { headline }: FactoryBudgetHold): string {
+  return hold?.stepLabel && hold.stepId !== next.step.id ? `${headline} · ${hold.stepLabel} was refused` : headline;
 }
 
 /**
@@ -1744,7 +1743,7 @@ export function factoryItemBudgetHold(
   context: FactoryBudgetHoldContext, now: number,
 ): FactoryBudgetHold | undefined {
   const finished = item.continuation ? "The pull request for this branch merged"
-    : item.git.baseAheadCommitCount === 0 ? "This branch has no commits left to merge" : undefined;
+    : item.git.baseAheadCommitCount === 0 ? "This branch has no commits to merge" : undefined;
   return factoryBudgetHold(factoryLocalHold(item.run, now), {
     ...(item.peer ? {} : { ...context, threadRef: item.threadRef }), ...(finished ? { finished } : {}),
   }, now);
@@ -1947,7 +1946,7 @@ export function disposeLocalThread(params: {
   const pill = decisionPillForStep(nextStep.step);
   // Without its reason, a waiting branch looks like one Factory ignored.
   const hold = factoryLocalHold(run, now);
-  // This reads no budget. Its line only says when the refusal happened, and `withCurrentFactoryBudgetHold` adds what is true now.
+  // This reads no budget. Its line only says that the budget holds the thread, and `withCurrentFactoryBudgetHold` adds what is true now.
   const budgetHold = factoryBudgetHold(hold, {}, now);
   // The reason belongs to the step that was refused. New commits or a newer base can
   // send the plan back to an earlier step, which must not be shown as the one refused.

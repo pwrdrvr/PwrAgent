@@ -360,9 +360,8 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     const at = Date.UTC(2026, 11, 26, 0, 5);
     vi.useFakeTimers({ toFake: ["Date"], now: until - 400 });
     try {
-      const old = "Held until 00:00 UTC. Refused 2026-12-26 00:05 UTC: needed $35.00 with $25.00 left of $60.00 (PwrAgent’s default).";
       const item = makeLocalPrePrItem({ workflowId: "pr-late", prMode: "late" });
-      item.disposition = { ...item.disposition, reasonLine: "Investigate · " + old, nextStep: {
+      item.disposition = { ...item.disposition, reasonLine: "Held by the daily budget until 00:00 UTC", nextStep: {
         status: "current", phase: "pre_pr", step: { kind: "prompt", id: "investigate", label: "Investigate", gate: "auto" } } };
       item.plan = [item.disposition.nextStep!];
       item.run = { backend: "codex", threadId: item.threadId, workflowId: "pr-late", done: [], resumedGates: [], updatedAt: at, heldUntil: until,
@@ -384,7 +383,7 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
         onAgentEvent: vi.fn(() => () => undefined),
       });
       render(<FactoryWindow />);
-      const row = await screen.findByText(/^Investigate · Held until 00:00 UTC\. The budget now has \$465\.00 left of \$500\.00 \(repository policy\)/);
+      const row = await screen.findByText("Budget has room now: $465.00 left of $500.00 · resume or wait until 00:00 UTC");
       expect(row).toHaveClass("factory-rail-row__reason");
       expect(row.textContent).not.toContain("$60");
       expect(screen.getByTestId("factory-budget-hold")).toHaveTextContent("Refused 2026-12-26 00:05 UTC: needed $35.00");

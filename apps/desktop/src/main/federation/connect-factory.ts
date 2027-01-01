@@ -69,7 +69,7 @@ export function factoryFeed(index: NavigationQueryIndex, cards: readonly ThreadT
       kind: "workflow", title: boundedText(thread.title || "Factory workflow", 200),
       ...place(project), updatedAt: run.updatedAt,
       detail: reason ? boundedText(reason, 300) : undefined,
-      todoId: undefined, state, until: budget?.state === "no_effect" ? undefined : hold?.until,
+      todoId: undefined, state, until: budget && !merged ? budget.retryAt : hold?.until,
       steps: log.slice(-8).map(step => boundedText(step.stepLabel, 92) + " · " + step.event.replace("_", " ")),
     });
   }

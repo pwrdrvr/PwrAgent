@@ -194,7 +194,6 @@ describe("a held PR Late branch", () => {
   const reason = "Needs $35.00; $25.00 left of $60.00 (PwrAgent’s default). Held until 00:00 UTC, "
     + "or set autopilot.daily_spend_usd in .pwragent/FACTORY.md, then resume.";
   /** Without a live budget the line only says what happened, and when. */
-  const recorded = "Refused 2026-12-28 00:05 UTC: needed $35.00 with $25.00 left of $60.00 (PwrAgent’s default).";
   /** Investigation passed at `base`, then review was refused and held until midnight. */
   const run: FactoryWorkflowRun = {
     backend: "codex", threadId: "pwr-1044", workflowId: BUILTIN_PR_LATE_WORKFLOW_ID, resumedGates: [], updatedAt: NOW,
@@ -216,10 +215,10 @@ describe("a held PR Late branch", () => {
     return disposeLocalThread({ plan, autopilotMode: "semi_auto", headOid, agentRunning: false, now: NOW, run });
   }
 
-  it("shows the refused step and its dated refusal while the plan still stands at it", () => {
+  it("says that the budget holds the step, without the amounts it was refused at", () => {
     const disposition = read(base);
     expect(disposition.nextStep?.step.id).toBe("review");
-    expect(disposition.reasonLine).toBe("/review · Held until 00:00 UTC. " + recorded);
+    expect(disposition.reasonLine).toBe("Held by the daily budget until 00:00 UTC");
   });
 
   // The report: the base moved after review was held, so the plan returned to Investigate
@@ -230,8 +229,7 @@ describe("a held PR Late branch", () => {
   ])("names the held step apart from the next one after %s", (_case, baseOid, headOid, why) => {
     const disposition = read(baseOid, headOid);
     expect(disposition.nextStep?.step.id).toBe("investigate");
-    expect(disposition.reasonLine).toBe("Investigate is next (Re-run · new work) · /review held until 00:00 UTC. " + recorded);
-    expect(disposition.reasonLine).not.toContain("Investigate · Needs");
+    expect(disposition.reasonLine).toBe("Held by the daily budget until 00:00 UTC · /review was refused");
     expect(factoryReceiptStaleReason(run.done[0], { headOid, baseOid, policyKey })).toBe(why);
   });
 
@@ -573,8 +571,10 @@ describe("a budget hold against the live budget", () => {
       expect(status.summary.includes("Resume for this thread")).toBe(status.state === "room");
       expect(status.state === "no_effect").toBe(stopped);
       expect(status.state === "unknown").toBe(!stopped && !current);
-      // The recorded amounts reach the summary only as a dated refusal.
-      if (status.state !== "unknown") expect(status.summary).not.toContain("Refused");
+      // The Queue cuts the headline short, so its first words tell a branch that can continue from one that cannot.
+      expect(status.headline.startsWith("Budget has room now: $")).toBe(status.state === "room");
+      // The recorded amounts stay out of everything that describes now.
+      expect(status.headline + status.summary).not.toContain("Refused");
       expect(status.recorded.text).toContain("Refused 2026-12-28 00:05 UTC");
       expect(status.summary.startsWith("Held until 00:00 UTC. ")).toBe(true);
       expect(status.summary.length).toBeLessThanOrEqual(300);
@@ -603,7 +603,7 @@ describe("a budget hold against the live budget", () => {
     const local = { run, git, threadRef: "thread" };
     expect(factoryItemBudgetHold(local, context, NOW)?.state).toBe("room");
     expect(factoryItemBudgetHold({ ...local, peer: { instanceId: "m2", instanceLabel: "M2" } }, context, NOW))
-      .toMatchObject({ state: "unknown", summary: expect.stringContaining("Refused 2026-12-28 00:05 UTC") });
+      .toMatchObject({ state: "unknown", summary: "Held until 00:00 UTC. The current budget is not known here." });
     expect(factoryItemBudgetHold(local, context, MIDNIGHT)).toBeUndefined();
   });
 

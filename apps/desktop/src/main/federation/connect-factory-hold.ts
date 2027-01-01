@@ -6,7 +6,11 @@ import {
 import { resolveLandedPullRequest } from "@pwragent/shared/landed-pull-request";
 import { currentFactoryBoardSource } from "../factory/factory-board-checks";
 
-type PhoneBudgetHold = FactoryBudgetHold & { merged: boolean };
+type PhoneBudgetHold = FactoryBudgetHold & {
+  merged: boolean;
+  /** The phone shows this as a retry. Absent when the end of the hold does not help. */
+  retryAt?: number;
+};
 
 /**
  * Budget holds for the phone and voice, against this owner's live budget. They are
@@ -38,6 +42,7 @@ export function connectFactoryBudgetHolds(now: number) {
       resumeAt: "in Factory on this computer",
       ...(merged ? { finished: "The pull request for this branch merged" } : {}),
     }, now);
-    return current && { ...current, merged };
+    return current && { ...current, merged,
+      ...(current.state === "no_effect" || current.state === "over_limit" ? {} : { retryAt: current.until }) };
   };
 }

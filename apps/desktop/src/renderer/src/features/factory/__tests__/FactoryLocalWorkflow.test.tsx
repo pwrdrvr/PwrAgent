@@ -11,6 +11,7 @@ import {
   type FactoryWorkflowLibrarySnapshot,
   type FactoryWorkflowStep,
 } from "@pwragent/shared/factory-workflow";
+import type { FactoryBudgetHoldContext } from "@pwragent/shared/factory-budget-hold";
 import { localItemToFactoryRow, type FactoryRow } from "../factory-board";
 import { FactoryDecisionDrawer } from "../FactoryDecisionDrawer";
 import { FactoryKanbanView } from "../FactoryKanbanView";
@@ -466,7 +467,8 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
       const budget = { day: "2026-12-26", spentUsd: 0, heldUsd: 35, usedUsd: 35, limitUsd: 500, remainingUsd: 465,
         limits: [{ source: "setup" as const, usd: 500 }, { source: "repository" as const, usd: 500 }] };
       const advance = vi.fn();
-      const drawer = (budgetReadAt = Date.now()) => <FactoryLocalDrawer item={item} budgetContext={{ budget, budgetReadAt }} showRepo={false}
+      const drawer = (budgetReadAt = Date.now(), assignment?: FactoryBudgetHoldContext["assignment"]) => <FactoryLocalDrawer item={item}
+        budgetContext={{ budget, budgetReadAt, assignment }} showRepo={false}
         snippets={[]} skills={[]} drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
         onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={advance} />;
       const view = render(drawer());
@@ -477,13 +479,24 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
       expect(advance).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ override: "release_hold" }));
       // A budget read before the refusal proves nothing about now.
       view.rerender(drawer(at - 1));
-      expect(screen.getByTestId("factory-budget-hold").textContent).toBe("Held until 00:00 UTC. " + history);
+      expect(screen.getByTestId("factory-budget-hold").textContent).toBe("Held until 00:00 UTC. The current budget is not known here." + history);
+      // Resuming does nothing for an excluded thread, so the button goes away with the advice.
+      const assignment = { attestedPlanDigest: "plan", automation: { mode: "live" as const, paused: false, spendUsd: 500,
+        excludedThreadRefs: [item.threadRef] } };
+      view.rerender(drawer(Date.now(), assignment));
+      expect(screen.getByTestId("factory-budget-hold").textContent).toBe(
+        "Held until 00:00 UTC. This thread is excluded in Project setup, so resuming would not start it." + history);
+      expect(screen.queryByRole("button", { name: "Resume for this thread" })).toBeNull();
       // This machine's budget says nothing about a peer's branch, and only its owner can resume it.
       item.peer = { instanceId: "peer", instanceLabel: "Studio" };
       view.rerender(drawer());
-      expect(screen.getByTestId("factory-budget-hold").textContent).toBe("Held until 00:00 UTC. " + history
-        + " Check the budget and resume on Studio.");
+      expect(screen.getByTestId("factory-budget-hold").textContent).toBe("Held until 00:00 UTC. The current budget is not known here."
+        + " Check the budget and resume on Studio." + history);
       expect(screen.queryByRole("button", { name: "Resume for this thread" })).toBeNull();
+      // A peer's branch with nothing to merge gets no advice to resume either.
+      item.git = { ...item.git, baseAheadCommitCount: 0 };
+      view.rerender(drawer());
+      expect(screen.getByTestId("factory-budget-hold")).not.toHaveTextContent("resume on Studio");
     } finally {
       vi.useRealTimers();
     }
