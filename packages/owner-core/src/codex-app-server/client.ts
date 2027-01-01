@@ -14616,7 +14616,7 @@ export class CodexAppServerClient {
     /** The thread's Agent instructions, sent as Codex developer instructions. */
     developerInstructions?: string;
     includeStartScope?: boolean;
-  }): Promise<{ threadId: string; codexHome?: string; model?: string; reasoningEffort?: string }> {
+  }): Promise<{ threadId: string; codexHome?: string }> {
     params = this.withAgentEnvironmentPolicy(params);
     await this.ensureInitialized();
     const codexHome = params.includeStartScope ? extractStringProperty(this.initializeResult, "codexHome", "codex_home") : undefined;
@@ -14653,17 +14653,9 @@ export class CodexAppServerClient {
     );
     await this.recordThreadNameWithCodex(result);
 
-    const resultThread = asRecord(asRecord(result)?.thread);
-    const reportedModel = extractStringProperty(result, "model")
-      ?? extractStringProperty(resultThread, "model");
-    const reportedReasoningEffort = extractStringProperty(result, "reasoningEffort", "reasoning_effort", "effort")
-      ?? extractStringProperty(resultThread, "reasoningEffort", "reasoning_effort", "effort");
-
     return {
       threadId,
       ...(codexHome ? { codexHome } : {}),
-      ...(reportedModel ? { model: reportedModel } : {}),
-      ...(reportedReasoningEffort ? { reasoningEffort: reportedReasoningEffort } : {}),
     };
   }
 
