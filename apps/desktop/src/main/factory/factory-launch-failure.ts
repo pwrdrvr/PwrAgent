@@ -18,27 +18,52 @@ export class FactoryReviewRefused extends Error {
   }
 }
 
-// Presentation only. Older owners saved the same reasons followed by longer
-// agent instructions, which the workflow store may have truncated.
-function operatorAction(kind: string, reason: string, label: string, head: string) {
+// Notices reach connected viewers. Use diagnostics only to select fixed copy,
+// even when an older owner appended instructions or Git output to a known reason.
+function recovery(kind: "review" | "verify", reason: string, label: string, head: string) {
   const retry = `In Factory, choose “Retry ${label} at ${head.slice(0, 10)}”.`;
   if (kind === "verify") {
-    return reason.includes("differs from the trusted") || reason.startsWith("This branch changes verification configuration.")
-      ? `Compare the verification configuration with the trusted base and resolve the difference before retrying. ${retry}`
-      : `Inspect the verification failure first. ${retry}`;
+    if (reason.startsWith("This branch changes verification configuration.")
+      || reason.startsWith("Verification configuration differs from the trusted base.")) {
+      return {
+        explanation: "Verification configuration differs from the trusted base.",
+        operatorAction: "Review the configuration changes with the owner. Update the branch to match the trusted base, "
+          + "then let Factory reassess the new range.",
+      };
+    }
+    return {
+      explanation: "Verification failed.",
+      operatorAction: reason.startsWith("Working package configuration differs from the trusted")
+        ? `Restore the trusted verification configuration in the checkout. ${retry}`
+        : `Inspect the verification failure first. ${retry}`,
+    };
   }
-  if (reason.startsWith(reviewRefusals.already_reviewed) || reason.startsWith("Factory review held (duplicate_")) {
-    return "Inspect the existing review in the implementing thread. Do not start a duplicate review.";
+  if (reason.startsWith(reviewRefusals.already_reviewed)) {
+    return {
+      explanation: reviewRefusals.already_reviewed,
+      operatorAction: "Inspect the existing review in the implementing thread. Do not start a duplicate review.",
+    };
   }
-  if (reason.startsWith(reviewRefusals.after_repair) || reason.startsWith(reviewRefusals.review_fix_turn)
-    || reason.startsWith("Factory review held (limit)")) {
-    return "Only the operator can request /review again. Once a non-repair operator turn finishes in the implementing thread, "
-      + `check that the head still matches. ${retry} Never retry automatically.`;
+  const manualRetry = "Once a non-repair operator turn finishes in the implementing thread, "
+    + `check that the head still matches. ${retry} Never retry automatically.`;
+  if (reason.startsWith("Factory review held (duplicate_turn)") || reason.startsWith("Factory review held (duplicate_diff)")) {
+    return {
+      explanation: "A review request was already recorded.",
+      operatorAction: "Check whether a review started in the implementing thread. If it did, inspect it and do not retry. "
+        + "If none started, only the operator can retry. " + manualRetry,
+    };
   }
-  return `Inspect the managed review in the implementing thread first. ${retry}`;
+  const refusal = [reviewRefusals.after_repair, reviewRefusals.review_fix_turn].find(text => reason.startsWith(text));
+  if (refusal || reason.startsWith("Factory review held (limit)")) {
+    return {
+      explanation: refusal ?? reviewRefusals.limit,
+      operatorAction: "Only the operator can request /review again. " + manualRetry,
+    };
+  }
+  return { explanation: "Review could not finish.", operatorAction: `Inspect the managed review in the implementing thread first. ${retry}` };
 }
 
-export function factoryLaunchFailure(item: FactoryLocalItem) {
+function currentFailure(item: FactoryLocalItem) {
   const { run, headOid, policyKey } = item;
   const failure = run?.failed;
   if (item.prMode !== "late" || item.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || run?.workflowId !== item.workflowId
@@ -46,21 +71,29 @@ export function factoryLaunchFailure(item: FactoryLocalItem) {
     || failure.headOid !== headOid || failure.baseOid !== item.git.baseTipCommit || failure.policyKey !== policyKey) return;
   const step = item.plan.find(entry => entry.step.id === failure.stepId)?.step;
   if (!step || (step.kind !== "review" && step.kind !== "verify")) return;
+  return { step, headOid, failure, ...recovery(step.kind, failure.reason, step.label, headOid) };
+}
+
+export function factoryLaunchFailure(item: FactoryLocalItem) {
+  const current = currentFailure(item);
+  if (!current) return;
+  const { step, headOid, failure, operatorAction } = current;
   return {
     stepId: step.id, step: step.label, headSha: headOid, baseSha: failure.baseOid, at: failure.at,
-    reason: failure.reason.slice(0, 240), operatorAction: operatorAction(step.kind, failure.reason, step.label, headOid),
+    reason: failure.reason.slice(0, 240), operatorAction,
   };
 }
 
 export function factoryLaunchFailureNotice(item: FactoryLocalItem, claimId: string) {
-  const failure = factoryLaunchFailure(item);
-  if (!failure) return;
+  const current = currentFailure(item);
+  if (!current) return;
+  const { step, headOid, explanation, operatorAction } = current;
   const { backend, threadId, projectKey, projectLabel, branch } = item;
   return {
     owner: { backend, threadId },
     sourceProject: { key: projectKey, label: projectLabel, path: projectKey.slice("directory:".length) },
     key: "factory-launch-failed-" + claimId,
-    title: `Factory · ${failure.step} blocked on ${branch} at ${failure.headSha.slice(0, 10)}`,
-    detail: `${failure.reason}\n${failure.operatorAction}`,
+    title: `Factory · ${step.label} blocked on ${branch} at ${headOid.slice(0, 10)}`,
+    detail: `${explanation}\n${operatorAction}`,
   };
 }

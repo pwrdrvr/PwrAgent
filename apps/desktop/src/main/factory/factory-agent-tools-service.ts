@@ -1347,6 +1347,8 @@ export function createFactoryAgentToolsHandler(
       // An operator asking for status can itself put Commit first. Keep the
       // range-bound failure and any unexpired budget note visible independently.
       const failure = factoryLaunchFailure(item);
+      const reason = failure && (item.agentRunning || next?.step.id === failure.stepId)
+        ? failure.reason : disposition.reasonLine;
       const hold = next ? factoryLocalHold(item.run, now) : undefined;
       if (hold && !activeExecution) queueHeldCount += 1;
       const rerun = next?.stale ? factoryReceiptStaleReason(item.run?.done.findLast((receipt) => receipt.stepId === next.step.id), {
@@ -1357,7 +1359,7 @@ export function createFactoryAgentToolsHandler(
         && (next.step.kind === "prompt" || next.step.kind === "review") ? budget?.nextReservationUsd : undefined;
       const summary = {
         key: item.key, threadRef: item.threadRef, title: item.title, branch: item.branch,
-        headSha: item.headOid, reason: failure?.reason ?? disposition.reasonLine, agentRunning: item.agentRunning,
+        headSha: item.headOid, reason, agentRunning: item.agentRunning,
         ...(failure ? { failure } : {}),
         // The step that starts next. A hold names the step it refused, which can be a later one.
         ...(next ? { nextStep: {

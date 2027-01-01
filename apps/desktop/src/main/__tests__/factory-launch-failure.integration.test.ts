@@ -6,6 +6,7 @@ import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
 import { createFactoryAgentToolsHandler } from "../factory/factory-agent-tools-service";
 import { factoryLaunchCommands } from "../factory/factory-launch-checks";
+import { factoryLaunchFailure, factoryLaunchFailureNotice, FactoryReviewRefused } from "../factory/factory-launch-failure";
 import { createFactoryLaunchVerify } from "../factory/factory-launch-verify";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 
@@ -68,8 +69,8 @@ it.each([
     const operatorAction = stepId === "review"
       ? "Only the operator can request /review again. Once a non-repair operator turn finishes in the implementing thread, "
         + "check that the head still matches. In Factory, choose “Retry /review at aaaaaaaaaa”. Never retry automatically."
-      : "Compare the verification configuration with the trusted base and resolve the difference before retrying. "
-        + "In Factory, choose “Retry Verify at aaaaaaaaaa”.";
+      : "Review the configuration changes with the owner. Update the branch to match the trusted base, "
+        + "then let Factory reassess the new range.";
     const failure = { stepId, step, reason, operatorAction, headSha: checkout.headOid, baseSha: git.baseTipCommit };
     activity.agentRunning = true;
     owner.request();
@@ -86,8 +87,14 @@ it.each([
     expect((await status()).queue.needsYou[0]).toMatchObject({
       agentRunning: false, failure, reason, nextStep: { id: stepId, status: "blocked" },
     });
+    git.dirtyFiles = 1;
+    expect((await status()).queue.needsYou[0]).toMatchObject({
+      failure, reason: "Commit or set aside unfinished edits.", nextStep: { id: "commit", status: "blocked" },
+    });
+    git.dirtyFiles = 0;
     expect(notify).toHaveBeenCalledOnce();
-    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ owner: identity, detail: `${reason}\n${operatorAction}` }));
+    const explanation = stepId === "review" ? refusal : "Verification configuration differs from the trusted base.";
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ owner: identity, detail: `${explanation}\n${operatorAction}` }));
     expect(attempt).toHaveBeenCalledOnce();
     expect(run).not.toHaveBeenCalled();
     expect(external).not.toHaveBeenCalled();
@@ -107,6 +114,59 @@ it.each([
     owner.dispose();
     rmSync(evidenceDir, { recursive: true, force: true });
   }
+});
+
+it.each(["duplicate_turn", "duplicate_diff", "already_reviewed"] as const)(
+  "distinguishes a recorded attempt from a completed review for %s", async refusalCode => {
+    const { ports, item, errors } = automaticFixture();
+    const complete = ports.owner.advance;
+    const reason = new FactoryReviewRefused(refusalCode).message;
+    const notice = vi.fn();
+    ports.notifyFailure = notice;
+    const review = vi.fn(() => ({ status: "blocked" as const, reason }));
+    ports.owner.advance = async input => input.step.kind === "review" ? review() : complete(input);
+    const owner = createFactoryAutomaticScheduler(ports);
+    try {
+      owner.request();
+      await owner.drain();
+      owner.request();
+      await owner.drain();
+      const action = factoryLaunchFailure(item())?.operatorAction;
+      if (refusalCode === "already_reviewed") {
+        expect(action).toContain("Inspect the existing review");
+        expect(action).not.toContain("Retry");
+      } else {
+        expect(action).toContain("Check whether a review started");
+        expect(action).toContain("If none started");
+        expect(action).toContain("non-repair operator turn");
+        expect(action).toContain("Retry /review at aaaaaaaaaa");
+      }
+      expect(review).toHaveBeenCalledOnce();
+      expect(notice).toHaveBeenCalledOnce();
+      expect(notice.mock.calls[0]![0].detail).toContain(action);
+      expect(errors).toEqual([]);
+    } finally {
+      owner.dispose();
+    }
+  },
+);
+
+it.each([
+  ["review", refusal],
+  ["verify", mismatch],
+  ["verify", "Command failed"],
+])("keeps %s diagnostics out of a shared notice even after a known prefix (%s)", (stepId, prefix) => {
+  const { item, identity } = automaticFixture();
+  const local = item();
+  const reason = prefix + " fatal: /private/checkout/secret-name";
+  local.run = {
+    ...identity, workflowId: local.workflowId, done: [], resumedGates: [], updatedAt: 100,
+    failed: { stepId, headOid: local.headOid, baseOid: local.git.baseTipCommit, policyKey: local.policyKey, reason, at: 100 },
+  };
+  expect(factoryLaunchFailure(local)?.reason).toBe(reason);
+  const notice = factoryLaunchFailureNotice(local, "claim");
+  expect(notice?.detail).toContain(factoryLaunchFailure(local)?.operatorAction);
+  expect(JSON.stringify(notice)).not.toContain("secret-name");
 });
 
 it.each(["budget", "lost claim"])("does not announce a terminal failure for a %s", async condition => {

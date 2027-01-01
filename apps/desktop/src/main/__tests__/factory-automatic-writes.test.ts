@@ -72,12 +72,13 @@ it("writes one passive owner notice for a failed launch across duplicate deliver
   const { dbPath, tempDir } = createTempStateDb("factory-failure-");
   const db = StateDb.open(dbPath);
   try {
-    const { ports, identity, errors } = automaticFixture();
+    const { ports, identity, errors, item } = automaticFixture();
     const todos = new ThreadTodoService({ store: new ThreadTodoStore(db) });
     ports.store = new SqliteFactoryWorkflowRunStore(db);
     const complete = ports.owner.advance;
+    const diagnostic = "fatal: cannot inspect /private/checkout/secret-name";
     ports.owner.advance = async input => input.step.kind === "review"
-      ? { status: "blocked", reason: "Review refused." } : complete(input);
+      ? { status: "blocked", reason: diagnostic } : complete(input);
     ports.notifyFailure = notice => {
       todos.raiseFactoryNotice(notice);
       todos.raiseFactoryNotice(notice);
@@ -95,7 +96,9 @@ it("writes one passive owner notice for a failed launch across duplicate deliver
     expect(errors).toEqual([]);
     const cards = todos.list({ status: "open" });
     expect(cards).toHaveLength(1);
-    expect(cards[0]).toMatchObject({ ...identity, detail: expect.stringContaining("Review refused.") });
+    expect(item().run?.failed?.reason).toBe(diagnostic);
+    expect(cards[0]).toMatchObject({ ...identity, detail: expect.stringContaining("Review could not finish.") });
+    expect(JSON.stringify(cards)).not.toContain("secret-name");
     expect(cards[0]?.action).toBeUndefined();
     expectSqliteWriteBudget({
       scenario: "factory-launch-failure-notice",
