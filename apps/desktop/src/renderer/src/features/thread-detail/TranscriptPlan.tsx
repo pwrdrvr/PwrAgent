@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { renderCodexFileCitations } from "@pwragent/shared/codex-file-citations";
+import { renderCodexInlineDirectives } from "@pwragent/shared/codex-inline-directives";
 import type { AppServerThreadPlanEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   DesktopApplicationsSnapshot,
@@ -64,7 +64,7 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
   const completedCount = props.entry.steps.filter(
     (step) => step.status === "completed"
   ).length;
-  const planMarkdown = renderCodexFileCitations(props.entry.markdown ?? "");
+  const planMarkdown = renderCodexInlineDirectives(props.entry.markdown ?? "");
   const markdown = planMarkdown.trim();
   // A proposal (markdown) can be copied, saved and reviewed; a checklist of
   // progress cannot.

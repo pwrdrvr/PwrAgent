@@ -8,11 +8,18 @@ import { stripCodexGitActionDirectives } from "./codex-git-action-directives";
  */
 export type CodexFileCitationStyle = "link" | "name";
 
-const NAME = "codex-file-citation";
-// Shorter prefixes, such as a trailing ":c", can end ordinary prose.
+const CITATION = "codex-file-citation";
+const FOLLOWUP = "codex-followup";
+// Both names start this way. Shorter prefixes, such as a trailing ":c", can
+// end ordinary prose.
 const MIN_PARTIAL_NAME = "codex-f";
 const MAX_DIRECTIVE_LENGTH = 8192;
-const CANDIDATE = new RegExp(`(?<!:):{1,3}${NAME}\\{`, "g");
+const CANDIDATE = new RegExp(`(?<!:)(?::{1,3}${CITATION}\\{|:${FOLLOWUP}\\[)`, "g");
+// Label text that would start a heading, list, quote, rule, fence, HTML block,
+// task checkbox or link definition at the start of a line.
+const BLOCK_OPENER =
+  /^(?:#{1,6}(?=\s|$)|[-+*](?=\s|$)|>|~~~|=+$|-+$|([-_*])[ \t]*(?:\1[ \t]*){2,}$|<(?=[a-z/!?])(?![a-z][a-z\d+.-]+:)|\[[ x]\](?=\s|$)|\[[^\]]*\](?=:|$))/i;
+const BLOCK_START = /^[ \t]*(?:(?:>|[-+*]|\d{1,9}[.)])[ \t]*)*(?:\[[ x]\][ \t]+)?$/i;
 const LITERAL_NODE_TYPES = new Set([
   "code",
   "definition",
@@ -34,24 +41,32 @@ type ParsedAttributes =
   | { kind: "complete"; attributes: Map<string, string>; end: number }
   | { kind: "incomplete" | "malformed" };
 
+type ParsedFollowup =
+  | { kind: "complete"; label: string; end: number }
+  | { kind: "incomplete" | "malformed" };
+
 /** Codex assistant text as the Markdown a reader should see. */
 export function codexAssistantMarkdown(
   text: string,
   citations: CodexFileCitationStyle = "link",
 ): string {
-  return renderCodexFileCitations(stripCodexGitActionDirectives(text), citations);
+  return renderCodexInlineDirectives(stripCodexGitActionDirectives(text), citations);
 }
 
 /**
- * Codex marks files it made or read with an inline directive:
+ * Codex marks files it made or read, and next steps it suggests, with inline
+ * directives:
  *
  *   :codex-file-citation{path="/work/report.pdf" purpose="output"}
+ *   :codex-followup[Add **charts**]{prompt="Add a revenue chart"}
  *
- * Rewrites each one as ordinary Markdown. Code, HTML, and existing links stay
- * as written, and so does a malformed directive. A directive cut off at the
- * end of the text is still streaming, so it is hidden until it completes.
+ * Rewrites each one as ordinary Markdown. A follow-up reads as its label; its
+ * prompt is never shown. One pass handles both, because a prompt can quote
+ * another directive. Code, HTML, and existing links stay as written, and so
+ * does a malformed directive. A directive cut off at the end of the text is
+ * still streaming, so it is hidden until it completes.
  */
-export function renderCodexFileCitations(
+export function renderCodexInlineDirectives(
   text: string,
   style: CodexFileCitationStyle = "link",
 ): string {
@@ -60,28 +75,33 @@ export function renderCodexFileCitations(
   const partialStart = partialNameStart(text);
   const starts = [...text.matchAll(CANDIDATE)].map((match) => ({
     start: match.index,
-    attributesStart: match.index + match[0].length,
+    bodyStart: match.index + match[0].length,
   }));
   if (starts.length === 0 && partialStart === undefined) return text;
 
   const isLiteral = literalOffsets(text);
   let output = "";
   let cursor = 0;
-  for (const { start, attributesStart } of starts) {
+  for (const { start, bodyStart } of starts) {
     if (start < cursor || isEscaped(text, start) || isLiteral(start)) continue;
-    const parsed = parseAttributes(text, attributesStart);
+    const parsed = text[bodyStart - 1] === "["
+      ? parseFollowup(text, bodyStart)
+      : parseAttributes(text, bodyStart);
     if (parsed.kind === "incomplete") {
       return output + text.slice(cursor, start);
     }
-    const path = parsed.kind === "complete" ? parsed.attributes.get("path") : undefined;
-    if (parsed.kind !== "complete" || !path?.trim()) continue;
+    if (parsed.kind !== "complete") continue;
+    const markdown = "label" in parsed
+      ? followupMarkdown(text, start, parsed)
+      : citationMarkdown(parsed.attributes, style);
+    if (!markdown) continue;
 
     let before = text.slice(cursor, start);
     // "Done!" directly before a link would turn the link into an image.
-    if (before.endsWith("!") && !isEscaped(text, start - 1)) {
+    if (markdown.startsWith("[") && before.endsWith("!") && !isEscaped(text, start - 1)) {
       before = `${before.slice(0, -1)}\\!`;
     }
-    output += before + citationMarkdown(path, lineSuffix(parsed.attributes), style);
+    output += before + markdown;
     cursor = parsed.end;
   }
 
@@ -97,8 +117,12 @@ export function renderCodexFileCitations(
 }
 
 function partialNameStart(text: string): number | undefined {
-  const match = /(?<!:):{1,3}(codex-f[a-z-]*)$/.exec(text);
-  return match && NAME.startsWith(match[1] ?? "") ? match.index : undefined;
+  const match = /(?<!:)(:{1,3})(codex-f[a-z-]*)$/.exec(text);
+  if (!match) return undefined;
+  const [, colons, name] = match;
+  return CITATION.startsWith(name) || (colons === ":" && FOLLOWUP.startsWith(name))
+    ? match.index
+    : undefined;
 }
 
 function isEscaped(text: string, offset: number): boolean {
@@ -126,6 +150,133 @@ function literalOffsets(text: string): (offset: number) => boolean {
     while (index < ranges.length && ranges[index].end <= offset) index += 1;
     return index < ranges.length && ranges[index].start <= offset;
   };
+}
+
+/**
+ * Reads `label]{attributes}`. A lone backtick in the label can pair with one
+ * in the prompt or later in the line, so a failed reading is tried again with
+ * only the code spans that close before the next `]{`.
+ */
+function parseFollowup(text: string, start: number): ParsedFollowup {
+  const line = /^[^\r\n]*/.exec(text.slice(start, start + MAX_DIRECTIVE_LENGTH))?.[0] ?? "";
+  const streaming = start + line.length === text.length;
+
+  let incomplete = false;
+  for (const codeCrossesBrace of [true, false]) {
+    const { length, unclosedCode } = scanLabel(line, codeCrossesBrace);
+    const end = start + (length ?? line.length);
+    if (length === undefined || end + 1 === text.length) {
+      incomplete ||= streaming;
+      continue;
+    }
+    if (text[end + 1] === "{") {
+      const parsed = parseEscapedAttributes(text, end + 2);
+      if (parsed.kind === "complete") {
+        return { kind: "complete", label: text.slice(start, end), end: parsed.end };
+      }
+      incomplete ||= parsed.kind === "incomplete";
+    }
+    // The bracket may sit in a code span whose end has not arrived.
+    incomplete ||= streaming && codeCrossesBrace && unclosedCode;
+  }
+  return { kind: incomplete ? "incomplete" : "malformed" };
+}
+
+/**
+ * The length of the label at the start of a line: up to the bracket that
+ * closes it, past nesting, escapes and code.
+ */
+function scanLabel(
+  line: string,
+  codeCrossesBrace: boolean,
+): { length?: number; unclosedCode: boolean } {
+  let depth = 1;
+  let unclosedCode = false;
+  let index = 0;
+  while (index < line.length) {
+    const char = line[index];
+    if (char === "`") {
+      const run = backtickRun(line, index);
+      const brace = codeCrossesBrace ? -1 : line.indexOf("]{", index);
+      const close = closingRun(line, index + run, brace < 0 ? line.length : brace, run);
+      unclosedCode ||= close === undefined;
+      index = (close ?? index) + run;
+      continue;
+    }
+    if (char === "[") depth += 1;
+    if (char === "]") {
+      depth -= 1;
+      if (depth === 0) return { length: index, unclosedCode };
+    }
+    index += char === "\\" ? 2 : 1;
+  }
+  return { unclosedCode };
+}
+
+function backtickRun(text: string, start: number): number {
+  let end = start;
+  while (text[end] === "`") end += 1;
+  return end - start;
+}
+
+/** The start of the next backtick run of exactly this length. */
+function closingRun(text: string, from: number, limit: number, length: number): number | undefined {
+  let index = text.indexOf("`", from);
+  while (index >= 0 && index < limit) {
+    const run = backtickRun(text, index);
+    if (run === length) return index;
+    index = text.indexOf("`", index + run);
+  }
+  return undefined;
+}
+
+/**
+ * The label as written, kept from changing the Markdown around it: it opens no
+ * block, and a lone backtick or closing bracket pairs with nothing after it.
+ */
+function followupMarkdown(
+  text: string,
+  start: number,
+  followup: { label: string; end: number },
+): string | undefined {
+  // A backslash before a trailing space must not end up escaping what follows.
+  let label = escapeLoneBackticks(followup.label.trimStart().replace(/(?<!\\)\s+$/, ""));
+  if (!label.trim()) return undefined;
+  const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+  if (BLOCK_START.test(text.slice(lineStart, start))) {
+    label = BLOCK_OPENER.test(label)
+      ? `\\${label}`
+      : label.replace(/^(\d{1,9})(?=[.)](?:\s|$))/, "$1\\");
+  }
+  return label.endsWith("]") && text[followup.end] === "(" ? `${label}\\` : label;
+}
+
+function escapeLoneBackticks(label: string): string {
+  let output = "";
+  let index = 0;
+  while (index < label.length) {
+    if (label[index] !== "`") {
+      const length = label[index] === "\\" ? 2 : 1;
+      output += label.slice(index, index + length);
+      index += length;
+      continue;
+    }
+    const run = backtickRun(label, index);
+    const close = closingRun(label, index + run, label.length, run);
+    output += close === undefined ? "\\`".repeat(run) : label.slice(index, close + run);
+    index = (close ?? index) + run;
+  }
+  return output;
+}
+
+/**
+ * Codex escapes quotes in prompts. A prompt may instead end in a literal
+ * backslash, but that reading waits until the line is over: until then, the
+ * quote may be an escaped one in a prompt that is still streaming.
+ */
+function parseEscapedAttributes(text: string, start: number): ParsedAttributes {
+  const escaped = scanAttributes(text, start, true);
+  return escaped.kind === "malformed" ? scanAttributes(text, start, false) : escaped;
 }
 
 /**
@@ -208,10 +359,12 @@ function positiveInteger(value: string | undefined): number | undefined {
 }
 
 function citationMarkdown(
-  path: string,
-  lines: { start: number; end?: number } | undefined,
+  attributes: ReadonlyMap<string, string>,
   style: CodexFileCitationStyle,
-): string {
+): string | undefined {
+  const path = attributes.get("path");
+  if (!path?.trim()) return undefined;
+  const lines = lineSuffix(attributes);
   if (/^https?:\/\//i.test(path)) {
     const label = path.replace(/^https?:\/\//i, "").replace(/[?#].*$/, "").replace(/\/+$/, "");
     // An entity such as `&copy;` in a query would otherwise decode.

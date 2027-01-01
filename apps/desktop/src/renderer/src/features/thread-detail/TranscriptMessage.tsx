@@ -24,7 +24,7 @@ import {
   summarizeThreadDependencyPrompt,
 } from "@pwragent/shared/contracts/thread-system-messages";
 import { splitCombinedDelivery } from "@pwragent/shared/combined-delivery";
-import { codexAssistantMarkdown } from "@pwragent/shared/codex-file-citations";
+import { codexAssistantMarkdown } from "@pwragent/shared/codex-inline-directives";
 import { threadTodoMessageOriginFromUnknown } from "@pwragent/shared/contracts/thread-todos";
 import type {
   AppServerBackendKind,

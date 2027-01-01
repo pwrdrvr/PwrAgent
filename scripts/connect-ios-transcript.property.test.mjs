@@ -141,3 +141,8 @@ it("shows a Codex file citation as its file name", () => {
   const text = 'Report: :codex-file-citation{path="/work/out/play test_1.pdf" purpose="output"}';
   expect(body(text).textContent).toBe("Report: play test_1.pdf");
 });
+
+it("shows a Codex follow-up as its label", () => {
+  const text = 'Next: :codex-followup[Format `Sheet1`]{prompt="Format the sheet"}';
+  expect(body(text).textContent).toBe("Next: Format Sheet1");
+});

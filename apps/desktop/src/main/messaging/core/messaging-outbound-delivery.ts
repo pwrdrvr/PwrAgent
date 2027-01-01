@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { codexAssistantMarkdown } from "@pwragent/shared/codex-file-citations";
+import { codexAssistantMarkdown } from "@pwragent/shared/codex-inline-directives";
 import { assistantTextWithoutVisualizations } from "@pwragent/shared/codex-git-action-directives";
 import type {
   AppServerBackendKind,
