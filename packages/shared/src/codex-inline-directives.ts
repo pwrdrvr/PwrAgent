@@ -15,10 +15,11 @@ const FOLLOWUP = "codex-followup";
 const MIN_PARTIAL_NAME = "codex-f";
 const MAX_DIRECTIVE_LENGTH = 8192;
 const CANDIDATE = new RegExp(`(?<!:)(?::{1,3}${CITATION}\\{|:${FOLLOWUP}\\[)`, "g");
+const CITATION_CANDIDATE = new RegExp(`(?<!:):{1,3}${CITATION}\\{`, "g");
 // Label text that would start a heading, list, quote, rule, fence, HTML block,
 // task checkbox or link definition at the start of a line.
 const BLOCK_OPENER =
-  /^(?:#{1,6}(?=\s|$)|[-+*](?=\s|$)|>|~~~|=+$|-+$|([-_*])[ \t]*(?:\1[ \t]*){2,}$|<(?=[a-z/!?])(?![a-z][a-z\d+.-]+:)|\[[ x]\](?=\s|$)|\[[^\]]*\](?=:|$))/i;
+  /^(?:#{1,6}(?=\s|$)|[-+*](?=\s|$)|>|~~~|=+$|-+$|([-_*])[ \t]*(?:\1[ \t]*){2,}$|<(?=[a-z/!?])(?![a-z][a-z\d+.-]+:|[^\s<>@]+@[^\s<>]+>)|\[[ x]\](?=\s|$)|\[[^\]]*\](?=:|$))/i;
 const BLOCK_START = /^[ \t]*(?:(?:>|[-+*]|\d{1,9}[.)])[ \t]*)*(?:\[[ x]\][ \t]+)?$/i;
 const LITERAL_NODE_TYPES = new Set([
   "code",
@@ -70,10 +71,18 @@ export function renderCodexInlineDirectives(
   text: string,
   style: CodexFileCitationStyle = "link",
 ): string {
+  return renderDirectives(text, style, CANDIDATE);
+}
+
+function renderDirectives(
+  text: string,
+  style: CodexFileCitationStyle,
+  candidate: RegExp,
+): string {
   if (!text.includes(`:${MIN_PARTIAL_NAME}`)) return text;
 
   const partialStart = partialNameStart(text);
-  const starts = [...text.matchAll(CANDIDATE)].map((match) => ({
+  const starts = [...text.matchAll(candidate)].map((match) => ({
     start: match.index,
     bodyStart: match.index + match[0].length,
   }));
@@ -83,7 +92,7 @@ export function renderCodexInlineDirectives(
   let output = "";
   let cursor = 0;
   for (const { start, bodyStart } of starts) {
-    if (start < cursor || isEscaped(text, start) || isLiteral(start)) continue;
+    if (start < cursor || isEscaped(text, start) || isLiteral(start, cursor)) continue;
     const parsed = text[bodyStart - 1] === "["
       ? parseFollowup(text, bodyStart)
       : parseAttributes(text, bodyStart);
@@ -92,7 +101,7 @@ export function renderCodexInlineDirectives(
     }
     if (parsed.kind !== "complete") continue;
     const markdown = "label" in parsed
-      ? followupMarkdown(text, start, parsed)
+      ? followupMarkdown(text, start, parsed, style)
       : citationMarkdown(parsed.attributes, style);
     if (!markdown) continue;
 
@@ -109,7 +118,7 @@ export function renderCodexInlineDirectives(
     partialStart !== undefined
     && partialStart >= cursor
     && !isEscaped(text, partialStart)
-    && !isLiteral(partialStart)
+    && !isLiteral(partialStart, cursor)
   ) {
     return output + text.slice(cursor, partialStart);
   }
@@ -131,8 +140,12 @@ function isEscaped(text: string, offset: number): boolean {
   return backslashes % 2 === 1;
 }
 
-/** Candidates arrive in source order, as do the ranges, so one pass serves all. */
-function literalOffsets(text: string): (offset: number) => boolean {
+/**
+ * Candidates arrive in source order, as do the ranges, so one pass serves all.
+ * A range that starts before the cursor began inside a directive already
+ * replaced, such as at a backtick in its prompt, so it is not really there.
+ */
+function literalOffsets(text: string): (offset: number, cursor: number) => boolean {
   const ranges: Array<{ start: number; end: number }> = [];
   const collect = (node: MarkdownNode): void => {
     const start = node.position?.start.offset;
@@ -146,23 +159,27 @@ function literalOffsets(text: string): (offset: number) => boolean {
   collect(fromMarkdown(text) as MarkdownNode);
 
   let index = 0;
-  return (offset) => {
-    while (index < ranges.length && ranges[index].end <= offset) index += 1;
+  return (offset, cursor) => {
+    while (
+      index < ranges.length
+      && (ranges[index].end <= offset || ranges[index].start < cursor)
+    ) index += 1;
     return index < ranges.length && ranges[index].start <= offset;
   };
 }
 
 /**
  * Reads `label]{attributes}`. A lone backtick in the label can pair with one
- * in the prompt or later in the line, so a failed reading is tried again with
- * only the code spans that close before the next `]{`.
+ * in the prompt or the next follow-up, so only code spans that close before the
+ * next `]{` count. A label whose code contains `]{` fails that reading, and is
+ * read again with every code span.
  */
 function parseFollowup(text: string, start: number): ParsedFollowup {
   const line = /^[^\r\n]*/.exec(text.slice(start, start + MAX_DIRECTIVE_LENGTH))?.[0] ?? "";
   const streaming = start + line.length === text.length;
 
   let incomplete = false;
-  for (const codeCrossesBrace of [true, false]) {
+  for (const codeCrossesBrace of [false, true]) {
     const { length, unclosedCode } = scanLabel(line, codeCrossesBrace);
     const end = start + (length ?? line.length);
     if (length === undefined || end + 1 === text.length) {
@@ -238,12 +255,19 @@ function followupMarkdown(
   text: string,
   start: number,
   followup: { label: string; end: number },
+  style: CodexFileCitationStyle,
 ): string | undefined {
   // A backslash before a trailing space must not end up escaping what follows.
   let label = escapeLoneBackticks(followup.label.trimStart().replace(/(?<!\\)\s+$/, ""));
+  // A label can cite a file. Nothing else in it is a directive.
+  label = renderDirectives(label, style, CITATION_CANDIDATE);
   if (!label.trim()) return undefined;
-  const lineStart = text.lastIndexOf("\n", start - 1) + 1;
-  if (BLOCK_START.test(text.slice(lineStart, start))) {
+  // A heading drops a closing run of "#".
+  label = label.replace(/(^|[ \t])(#+)$/, "$1\\$2");
+  const before = text.slice(text.lastIndexOf("\n", start - 1) + 1, start);
+  // In a table row, a bare pipe ends the cell, even in code.
+  if (before.includes("|")) label = label.replace(/\\.|\|/g, (match) => match === "|" ? "\\|" : match);
+  if (BLOCK_START.test(before)) {
     label = BLOCK_OPENER.test(label)
       ? `\\${label}`
       : label.replace(/^(\d{1,9})(?=[.)](?:\s|$))/, "$1\\");

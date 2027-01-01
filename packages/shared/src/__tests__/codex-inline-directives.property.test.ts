@@ -126,3 +126,15 @@ it("no streamed prefix shows a half-written follow-up, and a finished one stays"
     expect(whole).not.toContain("codex-followup");
   }), { numRuns: 30 });
 });
+
+it("follow-ups in one sentence each read as their own label", () => {
+  fc.assert(fc.property(
+    fc.array(fc.tuple(labelText, prompt), { minLength: 2, maxLength: 3 }),
+    (followups) => {
+      const body = followups.map(([label, hidden]) => suggest(label, hidden)).join(" or ");
+      const alone = followups.map(([label]) => words(fromMarkdown(`x${label}`) as Node).slice(1));
+      const shown = fromMarkdown(renderCodexInlineDirectives(`Next: ${body}.`)) as Node;
+      expect(words(shown)).toBe(`Next: ${alone.join(" or ")}.`);
+    },
+  ));
+});

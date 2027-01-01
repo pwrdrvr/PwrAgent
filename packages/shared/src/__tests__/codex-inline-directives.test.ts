@@ -86,6 +86,19 @@ describe("follow-ups", () => {
     ["an indented label", suggest("    Go "), "Go"],
     ["a heading", suggest("# Go"), "\\# Go"],
     ["a numbered list", `> ${suggest("1. Go")}`, "> 1\\. Go"],
+    ["a heading that ends in #", `# ${suggest("Learn C #")}`, "# Learn C \\#"],
+    ["an email", suggest("<a@b.co>"), "<a@b.co>"],
+    ["a table cell", `| ${suggest("x | `y|z`")} | c |`, "| x \\| `y\\|z` | c |"],
+    [
+      "a neighbor after a lone backtick",
+      `${suggest("Type a ` char")} or ${suggest("Format `Sheet1`")}`,
+      "Type a \\` char or Format `Sheet1`",
+    ],
+    [
+      "a neighbor after a prompt with a lone backtick",
+      `${suggest("One", "prompt=\"use `\"")} or ${suggest("Two", "prompt=\"use `\"")}`,
+      "One or Two",
+    ],
     ["neighbors", `${suggest("One")}, ${suggest("Two")} ${cite("/w/a.md")}`, "One, Two [a.md](</w/a.md>)"],
   ])("shows the label of %s", (_name, text, expected) => {
     expect(renderCodexInlineDirectives(text)).toBe(expected);
@@ -98,6 +111,12 @@ describe("follow-ups", () => {
     ["a bracket in unfinished code", ":codex-followup[Inspect `items] x"],
   ])("waits for the rest of a directive cut off after %s", (_name, text) => {
     expect(renderCodexInlineDirectives(`Next: ${text}`)).toBe("Next: ");
+  });
+
+  it("renders a file cited in a label, and keeps its path out of chat apps", () => {
+    const text = suggest(`Open ${cite("/Users/me/a.pdf")}`);
+    expect(renderCodexInlineDirectives(text)).toBe("Open [a.pdf](</Users/me/a.pdf>)");
+    expect(renderCodexInlineDirectives(text, "name")).toBe("Open `a.pdf`");
   });
 
   it.each([
