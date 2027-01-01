@@ -9,7 +9,7 @@ export class ArchiveCleanupTransport implements JsonRpcTransport {
   static latest: ArchiveCleanupTransport;
   activeIds = ["active", "transition"];
   archivedIds = ["archive-one", "archive-two", "archive-three"];
-  rows?: { active: Array<{ id: string; cwd: string }>; archived: Array<{ id: string; cwd: string }> };
+  rows?: { active: Array<{ id: string; cwd: string; updatedAt?: number }>; archived: Array<{ id: string; cwd: string; updatedAt?: number }> };
   repeatActiveCursor = false;
   repeatArchivedCursor = false;
   readonly listings: Array<{ archived: boolean; cursor?: string; sortKey?: string }> = [];
@@ -87,10 +87,13 @@ export class ArchiveCleanupTransport implements JsonRpcTransport {
           ? this.repeatArchivedCursor && cursor ? cursor : String(page + 1) : null,
       };
       if (this.rows) {
-        const rows = archived ? this.rows.archived : this.rows.active;
+        const sourceRows = archived ? this.rows.archived : this.rows.active;
+        const rows = request.params?.sortKey === "updated_at"
+          ? [...sourceRows].sort((left, right) => (right.updatedAt ?? 1) - (left.updatedAt ?? 1))
+          : sourceRows;
         const end = page + Math.min(request.params?.limit ?? 25, 100);
         const nextCursor = end < rows.length ? String(end) : null;
-        result = { data: rows.slice(page, end).map((row) => ({ ...row, name: row.id, updatedAt: 1 })),
+        result = { data: rows.slice(page, end).map((row) => ({ ...row, name: row.id, updatedAt: row.updatedAt ?? 1 })),
           nextCursor: !archived && this.repeatActiveCursor && cursor ? cursor : nextCursor };
       }
     }

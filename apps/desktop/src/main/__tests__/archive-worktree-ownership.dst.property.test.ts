@@ -426,19 +426,45 @@ describe("archive workspace admission & reference release (DST)", () => {
           const overlays = new Map<string, ThreadOverlayState>();
           const claudeActive: AppServerThreadSummary[] = [];
 
-          // Track the exact sequencing of mutations vs the final admission reads.
+          // Track per-source mutation sequences, per-source final admission checks,
+          // and the last pacing/enrichment boundary during admission.
           let opSeq = 0;
-          let blockingMutationSeq: number | undefined;
-          let lastAdmissionCheckSeq = 0;
+          let codexBlockingSeq: number | undefined;
+          let overlayBlockingSeq: number | undefined;
+          let claudeBlockingSeq: number | undefined;
+          let lastCodexCheckSeq = 0;
+          let lastOverlayCheckSeq = 0;
+          let lastClaudeCheckSeq = 0;
+          let lastPacingOrEnrichSeq = 0;
           let inAdmission = false;
 
-          const markBlocking = () => {
+          const markCodexBlocking = () => {
             opSeq += 1;
-            if (blockingMutationSeq === undefined) blockingMutationSeq = opSeq;
+            if (codexBlockingSeq === undefined) codexBlockingSeq = opSeq;
           };
-          const markCheck = () => {
+          const markOverlayBlocking = () => {
             opSeq += 1;
-            if (inAdmission) lastAdmissionCheckSeq = opSeq;
+            if (overlayBlockingSeq === undefined) overlayBlockingSeq = opSeq;
+          };
+          const markClaudeBlocking = () => {
+            opSeq += 1;
+            if (claudeBlockingSeq === undefined) claudeBlockingSeq = opSeq;
+          };
+          const markCodexCheck = () => {
+            opSeq += 1;
+            if (inAdmission) lastCodexCheckSeq = opSeq;
+          };
+          const markOverlayCheck = () => {
+            opSeq += 1;
+            if (inAdmission) lastOverlayCheckSeq = opSeq;
+          };
+          const markClaudeCheck = () => {
+            opSeq += 1;
+            if (inAdmission) lastClaudeCheckSeq = opSeq;
+          };
+          const markPacingOrEnrich = () => {
+            opSeq += 1;
+            if (inAdmission) lastPacingOrEnrichSeq = opSeq;
           };
 
           const inventory = new ArchiveCleanupInventory(
@@ -454,7 +480,7 @@ describe("archive workspace admission & reference release (DST)", () => {
                     sortKey?: "created_at" | "updated_at";
                   }) => {
                     await scheduler.schedule(Promise.resolve(), `codex:list:${params.archived}:${params.sortKey ?? "created"}`);
-                    markCheck();
+                    markCodexCheck();
                     const all = [...codexRows.values()]
                       .filter((row) => row.archived === params.archived && (!params.cwd || row.thread.projectKey === params.cwd))
                       .sort((left, right) => params.sortKey === "updated_at" ? right.updatedAt - left.updatedAt : 0);
@@ -470,6 +496,7 @@ describe("archive workspace admission & reference release (DST)", () => {
                     params: { directoryFilter?: (cwd: string | undefined) => Promise<boolean> },
                   ) => {
                     await scheduler.schedule(Promise.resolve(), "codex:enrich");
+                    markPacingOrEnrich();
                     return await Promise.all(threads.map(async (row) => {
                       if (!row.projectKey || (params.directoryFilter && !await params.directoryFilter(row.projectKey))) {
                         return row;
@@ -497,12 +524,12 @@ describe("archive workspace admission & reference release (DST)", () => {
                 },
                 claude: {
                   archiveCleanupChangeToken: async () => {
-                    markCheck();
+                    markClaudeCheck();
                     return claudeToken;
                   },
                   listThreads: async ({ archived }: { archived: boolean }) => {
                     await scheduler.schedule(Promise.resolve(), `claude:list:${archived}`);
-                    markCheck();
+                    markClaudeCheck();
                     return archived ? [] : [...claudeActive];
                   },
                   readListedThreadSummary: async () => undefined,
@@ -511,7 +538,7 @@ describe("archive workspace admission & reference release (DST)", () => {
               stores: {
                 archive: {
                   readArchiveCleanupChangeToken: () => {
-                    markCheck();
+                    markOverlayCheck();
                     return overlayToken;
                   },
                   getArchiveCleanupOverlayStates: async ({ threadIds }: { threadIds: string[] }) => {
@@ -549,6 +576,7 @@ describe("archive workspace admission & reference release (DST)", () => {
             assertCurrent() {},
             checkpoint: async () => {
               await scheduler.schedule(Promise.resolve(), "cleanup:checkpoint");
+              markPacingOrEnrich();
             },
             settleCheckpoint: async () => {},
           };
@@ -588,7 +616,7 @@ describe("archive workspace admission & reference release (DST)", () => {
                 const row = codexRows.get("target")!;
                 row.archived = false;
                 row.updatedAt = ++clock;
-                markBlocking();
+                markCodexBlocking();
               } else if (event === "external-codex-user") {
                 const id = `ext-codex-${index}`;
                 codexRows.set(id, {
@@ -596,7 +624,7 @@ describe("archive workspace admission & reference release (DST)", () => {
                   archived: false,
                   updatedAt: ++clock,
                 });
-                markBlocking();
+                markCodexBlocking();
               } else if (event === "external-overlay-attach") {
                 overlays.set("unrelated-0", {
                   backend: "codex",
@@ -610,14 +638,14 @@ describe("archive workspace admission & reference release (DST)", () => {
                   }],
                 });
                 overlayToken = `ov-${++clock}`;
-                markBlocking();
+                markOverlayBlocking();
               } else if (event === "external-claude-user") {
                 claudeActive.push({
                   ...makeThread(`ext-claude-${index}`, { projectKey: targetWt }),
                   source: "claude",
                 });
                 claudeToken = `cl-${++clock}`;
-                markBlocking();
+                markClaudeBlocking();
               } else {
                 const id = `unrelated-extra-${index}`;
                 codexRows.set(id, {
@@ -634,6 +662,15 @@ describe("archive workspace admission & reference release (DST)", () => {
           await Promise.all([admissionPromise, ...eventPromises]);
 
           const hasBlockingEvent = events.some((event) => event !== "unrelated-activity");
+          if (!admissionError) {
+            // Whenever admission returns without error, its final Codex, overlay,
+            // and Claude checks must all follow the last pacing checkpoint and
+            // Git enrichment boundary.
+            expect(lastCodexCheckSeq, "final Codex check must follow pacing/enrichment").toBeGreaterThan(lastPacingOrEnrichSeq);
+            expect(lastOverlayCheckSeq, "final overlay check must follow pacing/enrichment").toBeGreaterThan(lastPacingOrEnrichSeq);
+            expect(lastClaudeCheckSeq, "final Claude check must follow pacing/enrichment").toBeGreaterThan(lastPacingOrEnrichSeq);
+          }
+
           if (!hasBlockingEvent) {
             expect(admissionError).toBeUndefined();
             expect(admissionResult?.thread.id).toBe("target");
@@ -643,11 +680,14 @@ describe("archive workspace admission & reference release (DST)", () => {
                 || thread.linkedDirectories.some((dir) => (dir.worktreePath ?? dir.path) === targetWt),
             );
             expect(activeOnTarget).toEqual([]);
-          } else if (blockingMutationSeq !== undefined && blockingMutationSeq < lastAdmissionCheckSeq) {
-            // Whenever a blocking external mutation landed before admission's final
-            // provider/token check, admission must either throw (target active again /
-            // ownership changing) or report an active user holding targetWt.
-            if (!admissionError) {
+          } else {
+            // Check each source against its own final admission check sequence so
+            // mutations landing after a source's final read cannot cause false
+            // failures while any earlier blocking event must be detected.
+            const codexBeforeFinalCheck = codexBlockingSeq !== undefined && codexBlockingSeq < lastCodexCheckSeq;
+            const overlayBeforeFinalCheck = overlayBlockingSeq !== undefined && overlayBlockingSeq < lastOverlayCheckSeq;
+            const claudeBeforeFinalCheck = claudeBlockingSeq !== undefined && claudeBlockingSeq < lastClaudeCheckSeq;
+            if ((codexBeforeFinalCheck || overlayBeforeFinalCheck || claudeBeforeFinalCheck) && !admissionError) {
               const activeOnTarget = (admissionResult?.activeThreads ?? []).filter(
                 (thread) =>
                   thread.projectKey === targetWt

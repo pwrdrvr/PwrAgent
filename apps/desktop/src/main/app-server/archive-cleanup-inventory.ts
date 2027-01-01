@@ -743,18 +743,22 @@ export class ArchiveCleanupInventory {
     index: ArchiveFleetIndex,
     context: ArchiveCleanupContext | undefined,
     directoryFilter?: (cwd: string | undefined) => Promise<boolean>,
-  ): Promise<{ changedKeys: Set<string> }> {
+    skipTiedWatermark = false,
+  ): Promise<{ changedKeys: Set<string>; overflowed: boolean }> {
     const watermark = index.codexWatermark!;
     let newest = watermark;
     const changed: AppServerThreadSummary[] = [];
+    const page0UpdatedAt = new Map<string, number>();
     const cursors = new Set<string>();
     const directoryObservations = new Map<string, Promise<ThreadDirectoryEnrichment>>();
     let cursor: string | undefined;
     let pages = 0;
+    const isOlderThanWatermark = (updatedAt: number): boolean =>
+      skipTiedWatermark ? updatedAt <= watermark : updatedAt < watermark;
     for (; ; pages += 1) {
       if (pages >= ARCHIVE_FLEET_DELTA_PAGES) {
         index.requestRebuild("provider changes exceeded the incremental read");
-        return { changedKeys: new Set() };
+        return { changedKeys: new Set(), overflowed: true };
       }
       await context?.checkpoint();
       const page = await this.context.providers.codex.listArchiveCleanupThreadsPage!({
@@ -765,11 +769,13 @@ export class ArchiveCleanupInventory {
       for (const row of page.threads) {
         if (typeof row.updatedAt !== "number") {
           index.requestRebuild("provider row without updatedAt");
-          return { changedKeys: new Set() };
+          return { changedKeys: new Set(), overflowed: false };
         }
+        if (pages === 0) page0UpdatedAt.set(row.id, row.updatedAt);
         // Rows at the watermark itself are read again: a timestamp tie cannot
-        // prove the row predates the complete read.
-        if (row.updatedAt < watermark) {
+        // prove the row predates the complete read (except after a tied-watermark
+        // overflow already triggered a fresh rebuild).
+        if (isOlderThanWatermark(row.updatedAt)) {
           reachedOlder = true;
           continue;
         }
@@ -780,27 +786,43 @@ export class ArchiveCleanupInventory {
       if (reachedOlder || !cursor) break;
       if (cursors.has(cursor)) {
         index.requestRebuild("provider recency cursor repeated");
-        return { changedKeys: new Set() };
+        return { changedKeys: new Set(), overflowed: false };
       }
       cursors.add(cursor);
     }
     if (pages > 0) {
       // A multi-page recency read yielded at pacing checkpoints between pages,
       // so a newer external restore could have moved ahead of page 0's cursor.
-      // Recheck page 0 once without trailing checkpoints.
+      // Recheck page 0 once without trailing checkpoints; if >=5 newer updates
+      // pushed past the original page-0 boundary, fail closed to a rebuild
+      // without advancing codexWatermark.
       context?.assertCurrent();
       const head = await this.context.providers.codex.listArchiveCleanupThreadsPage!({
         archived: false, limit: ARCHIVE_FLEET_DELTA_PAGE_SIZE, sortKey: "updated_at",
         checkpoint: async () => { context?.assertCurrent(); }, directoryObservations, directoryFilter,
       });
-      const changedIndexById = new Map(changed.map((row, idx) => [row.id, idx]));
+      let headReachedOlder = false;
+      let headOverlappedPage0 = false;
+      const headRows: AppServerThreadSummary[] = [];
       for (const row of head.threads) {
         if (typeof row.updatedAt !== "number") {
           index.requestRebuild("provider row without updatedAt");
-          return { changedKeys: new Set() };
+          return { changedKeys: new Set(), overflowed: false };
         }
-        if (row.updatedAt < watermark) continue;
-        newest = Math.max(newest, row.updatedAt);
+        if (page0UpdatedAt.get(row.id) === row.updatedAt) headOverlappedPage0 = true;
+        if (isOlderThanWatermark(row.updatedAt)) {
+          headReachedOlder = true;
+          continue;
+        }
+        headRows.push(row);
+      }
+      if (head.nextCursor?.trim() && !headReachedOlder && !headOverlappedPage0) {
+        index.requestRebuild("provider changes overflowed recency head recheck");
+        return { changedKeys: new Set(), overflowed: false };
+      }
+      const changedIndexById = new Map(changed.map((row, idx) => [row.id, idx]));
+      for (const row of headRows) {
+        newest = Math.max(newest, row.updatedAt!);
         const existingIndex = changedIndexById.get(row.id);
         if (existingIndex !== undefined) changed[existingIndex] = row;
         else {
@@ -832,7 +854,7 @@ export class ArchiveCleanupInventory {
       }
     }
     index.codexWatermark = newest;
-    return { changedKeys };
+    return { changedKeys, overflowed: false };
   }
 
   /**
@@ -1026,41 +1048,39 @@ export class ArchiveCleanupInventory {
       );
       return { keys, lists };
     };
+    let skipTiedWatermark = false;
+    let archivedTargetVerified = false;
     const maxAdmissionPasses = 4;
     for (let pass = 0; pass < maxAdmissionPasses; pass += 1) {
       const status = await this.prepareArchiveFleetForAdmission(index, scope, params);
       params.context?.assertCurrent();
-      let { keys, lists } = await buildLists();
-      params.context?.assertCurrent();
-
       if (status === "rebuilt") {
-        // A full rebuild just scanned every provider and overlay from scratch;
-        // only retry if an external token, nearby path write, or owner
-        // observed-active mark changed while related rows were being enriched.
-        const overlayChanged = this.readOverlayArchiveCleanupChangeToken() !== index.overlayToken;
-        const claudeChanged = await this.readClaudeArchiveCleanupChangeToken() !== index.claudeToken;
-        const pathWriteChanged = await index.pathWriteRelates(scope);
-        const ownerObservedActive = index.hasDirtyChange(key, "observed-active");
-        if (!index.needsRebuild && !overlayChanged && !claudeChanged && !pathWriteChanged && !ownerObservedActive) {
-          return lists;
-        }
-        continue;
+        archivedTargetVerified = true;
+      } else if (params.verifyArchivedTarget && !archivedTargetVerified) {
+        // Verify archived target membership before buildLists and the final
+        // Codex recency delta so its checkpoint never follows the delta, and
+        // any rebuild it triggers still passes post-buildLists checks.
+        await this.verifyArchiveFleetArchivedTarget(index, params);
+        params.context?.assertCurrent();
+        archivedTargetVerified = true;
       }
+      const { keys, lists } = await buildLists();
+      params.context?.assertCurrent();
 
       // Run the provider recency check after paced overlay reads and Git
-      // enrichment so an external restore or new checkout user during those
-      // checkpoints cannot slip past removal admission.
-      const delta = await this.readArchiveFleetCodexDelta(index, params.context, deltaFilter);
-      params.context?.assertCurrent();
-      if (index.needsRebuild) continue;
-
-      if (params.verifyArchivedTarget) {
-        const verified = await this.verifyArchiveFleetArchivedTarget(index, params);
+      // enrichment — including after a full rebuild — whenever Codex recency
+      // reads are available, so an external restore or new checkout user
+      // during rebuild or buildLists checkpoints cannot slip past admission.
+      const canReadCodexDelta =
+        this.context.providers.codex.archiveCleanupRecencyReads === true
+        && index.codexWatermark !== undefined
+        && !this.host().isCodexBootstrapDeferredFn();
+      let delta: { changedKeys: Set<string>; overflowed: boolean } = { changedKeys: new Set(), overflowed: false };
+      if (canReadCodexDelta) {
+        delta = await this.readArchiveFleetCodexDelta(index, params.context, deltaFilter, skipTiedWatermark);
         params.context?.assertCurrent();
-        if (verified === "rebuilt") {
-          ({ keys, lists } = await buildLists());
-          return lists;
-        }
+        if (delta.overflowed) skipTiedWatermark = true;
+        if (index.needsRebuild) continue;
       }
 
       const overlayChanged = this.readOverlayArchiveCleanupChangeToken() !== index.overlayToken;
@@ -1086,19 +1106,15 @@ export class ArchiveCleanupInventory {
         }
       }
 
-      if (!overlayChanged && !claudeChanged && !pathWriteChanged && !ownerObservedActive) {
-        if (!relatedChanged) return lists;
-        // Rebuild related lists from the updated index. If the delta already
-        // proved the target is active or another active user holds the scope,
-        // return immediately without an extra provider recency page.
-        ({ keys, lists } = await buildLists());
-        params.context?.assertCurrent();
-        const updatedTarget = lists.byKey.get(key);
-        const blocksRemoval =
-          !updatedTarget
-          || (!updatedTarget.row.archived && !(params.backend === "codex" && params.codexRolloutMissing === true))
-          || lists.activeThreads.some((thread) => buildThreadIdentityKey(thread.source, thread.id) !== key);
-        if (blocksRemoval) return lists;
+      if (
+        !index.needsRebuild
+        && !overlayChanged
+        && !claudeChanged
+        && !pathWriteChanged
+        && !ownerObservedActive
+        && !relatedChanged
+      ) {
+        return lists;
       }
     }
     throw new Error("Workspace ownership kept changing during archive verification; the worktree was kept.");

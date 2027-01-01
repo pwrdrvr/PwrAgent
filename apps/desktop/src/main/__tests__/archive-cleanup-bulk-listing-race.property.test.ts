@@ -1099,6 +1099,217 @@ describe("bulk archive background cleanup with overlapping active listings", () 
     }
   });
 
+  // Finding 1 regression: when admission triggers a full fleet rebuild (e.g. after a foreign
+  // overlayToken change), an external restore landing during buildLists() enrichment must still
+  // be caught by the post-buildLists() Codex recency delta.
+  it("catches an external restore arriving during buildLists checkpoints on a rebuilt admission", async () => {
+    vi.useFakeTimers();
+    fsModel.removed.clear();
+    fsModel.aliases.clear();
+    const targetWt = "/contrived/worktrees/rebuilt-target";
+    const fleet: Fleet = {
+      rows: new Map([
+        ["rebuilt-target", { thread: raw("rebuilt-target", targetWt, 1_000), archived: false, updatedAt: 1_000 }],
+        ["unrelated-0", { thread: raw("unrelated-0", "/contrived/projects/unrelated-0", 500), archived: false, updatedAt: 500 }],
+      ]),
+      overlays: new Map<string, ThreadOverlayState>(),
+      targets: ["rebuilt-target"],
+      checkouts: new Set([targetWt]),
+    };
+    let overlayVersion = "ov-1";
+    const removals: Array<{ checkout: string; users: string[] }> = [];
+    let admissionStarted = false;
+    let restoredDuringBuildLists = false;
+    const fixture = buildFleetRegistry(fsModel, fleet, createMemoryCheckpoint(), {
+      overlayToken: () => overlayVersion,
+      beforeAdmission: async () => {
+        admissionStarted = true;
+        // Force prepareArchiveFleetForAdmission to take the status === "rebuilt" branch.
+        overlayVersion = "ov-2";
+      },
+      onRemove: (checkout) => {
+        const users = [...fleet.rows].filter(([, row]) => !row.archived && row.thread.projectKey === checkout).map(([id]) => id);
+        removals.push({ checkout, users });
+      },
+    });
+    const originalEnrich = fixture.client.enrichArchiveCleanupThreads.getMockImplementation()!;
+    fixture.client.enrichArchiveCleanupThreads.mockImplementation(async (threads, params) => {
+      const result = await originalEnrich(threads, params);
+      if (admissionStarted && !restoredDuringBuildLists && threads.some((row) => row.id === "rebuilt-target")) {
+        restoredDuringBuildLists = true;
+        const row = fleet.rows.get("rebuilt-target")!;
+        row.archived = false;
+        row.updatedAt = 3_000_000;
+      }
+      return result;
+    });
+    const completions = new Set<string>();
+    fixture.registry.onEvent((event: AgentEvent) => {
+      if (event.notification.method === "thread/archiveCleanup/completed") {
+        completions.add((event.notification.params as { threadId: string }).threadId);
+      }
+    });
+    try {
+      await fixture.registry.archiveThread({ backend: "codex", threadId: "rebuilt-target", backgroundCleanup: true });
+      for (let guard = 0; guard < 100 && !completions.has("rebuilt-target"); guard += 1) {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
+      }
+      expect(completions.has("rebuilt-target")).toBe(true);
+      expect(restoredDuringBuildLists).toBe(true);
+      expect(removals).toEqual([]);
+      expect(fsModel.removed.has(targetWt)).toBe(false);
+    } finally {
+      await fixture.registry.close();
+    }
+  });
+
+  // Finding 2 regression: a non-blocking active thread in an ancestor directory is returned by
+  // ArchiveFleetIndex.related(scope). When a delta updates that ancestor thread, admission must
+  // still run a trailing Codex recency check after the follow-up buildLists() so an external
+  // restore of the target during that buildLists() cannot slip through.
+  it("does not skip post-buildLists verification when a related ancestor active thread changes in the delta", async () => {
+    vi.useFakeTimers();
+    fsModel.removed.clear();
+    fsModel.aliases.clear();
+    const targetWt = "/contrived/worktrees/ancestor-target";
+    const fleet: Fleet = {
+      rows: new Map([
+        ["ancestor-target", { thread: raw("ancestor-target", targetWt, 1_000), archived: false, updatedAt: 1_000 }],
+        // Ancestor directory of targetWt: included by ArchiveFleetIndex.related(targetWt)
+        // but does NOT block targetWt in lookupCanonicalArchiveOwnership.
+        ["ancestor-active", { thread: raw("ancestor-active", "/contrived/worktrees", 500), archived: false, updatedAt: 500 }],
+      ]),
+      overlays: new Map<string, ThreadOverlayState>(),
+      targets: ["ancestor-target"],
+      checkouts: new Set([targetWt]),
+    };
+    const removals: Array<{ checkout: string; users: string[] }> = [];
+    let admissionStarted = false;
+    let admissionEnrichCalls = 0;
+    let restoredOnSecondBuildLists = false;
+    const fixture = buildFleetRegistry(fsModel, fleet, createMemoryCheckpoint(), {
+      beforeAdmission: async () => {
+        admissionStarted = true;
+        // Move ancestor-active to an ancestor path update (adding an extra linked path change)
+        // so Pass 1's delta marks ancestor-active changed (relatedChanged = true).
+        const row = fleet.rows.get("ancestor-active")!;
+        row.thread = raw("ancestor-active", "/contrived", 2_000_000);
+        row.updatedAt = 2_000_000;
+      },
+      onRemove: (checkout) => {
+        const users = [...fleet.rows].filter(([, row]) => !row.archived && row.thread.projectKey === checkout).map(([id]) => id);
+        removals.push({ checkout, users });
+      },
+    });
+    const originalEnrich = fixture.client.enrichArchiveCleanupThreads.getMockImplementation()!;
+    fixture.client.enrichArchiveCleanupThreads.mockImplementation(async (threads, params) => {
+      const result = await originalEnrich(threads, params);
+      if (admissionStarted && threads.some((row) => row.id === "ancestor-target")) {
+        admissionEnrichCalls += 1;
+        if (admissionEnrichCalls === 2 && !restoredOnSecondBuildLists) {
+          restoredOnSecondBuildLists = true;
+          const row = fleet.rows.get("ancestor-target")!;
+          row.archived = false;
+          row.updatedAt = 3_000_000;
+        }
+      }
+      return result;
+    });
+    const completions = new Set<string>();
+    fixture.registry.onEvent((event: AgentEvent) => {
+      if (event.notification.method === "thread/archiveCleanup/completed") {
+        completions.add((event.notification.params as { threadId: string }).threadId);
+      }
+    });
+    try {
+      await fixture.registry.archiveThread({ backend: "codex", threadId: "ancestor-target", backgroundCleanup: true });
+      for (let guard = 0; guard < 100 && !completions.has("ancestor-target"); guard += 1) {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
+      }
+      expect(completions.has("ancestor-target")).toBe(true);
+      expect(restoredOnSecondBuildLists).toBe(true);
+      expect(removals).toEqual([]);
+      expect(fsModel.removed.has(targetWt)).toBe(false);
+    } finally {
+      await fixture.registry.close();
+    }
+  });
+
+  // Finding 4 regression: during a multi-page Codex recency delta, if >=5 newer active updates
+  // land alongside an external restore of the target (pushing the target to rank 6, past the
+  // 5-row head recheck), the head recheck must fail closed to a rebuild without advancing
+  // codexWatermark past the restored target.
+  it("fails closed to a rebuild when >=5 newer updates overflow a multi-page Codex delta head recheck", async () => {
+    vi.useFakeTimers();
+    fsModel.removed.clear();
+    fsModel.aliases.clear();
+    const targetWt = "/contrived/worktrees/overflow-target";
+    const fleet: Fleet = {
+      rows: new Map([
+        ["overflow-target", { thread: raw("overflow-target", targetWt, 1_000), archived: false, updatedAt: 1_000 }],
+      ]),
+      overlays: new Map<string, ThreadOverlayState>(),
+      targets: ["overflow-target"],
+      checkouts: new Set([targetWt]),
+    };
+    for (let index = 0; index < 6; index += 1) {
+      const id = `peer-${index}`;
+      fleet.rows.set(id, { thread: raw(id, `/contrived/projects/${id}`, 500 + index), archived: false, updatedAt: 500 + index });
+    }
+    const removals: Array<{ checkout: string; users: string[] }> = [];
+    const fixture = buildFleetRegistry(fsModel, fleet, createMemoryCheckpoint(), {
+      beforeAdmission: async () => {
+        // Force a 2-page delta (6 rows >= watermark with page size 5).
+        for (let index = 0; index < 6; index += 1) {
+          fleet.rows.get(`peer-${index}`)!.updatedAt = 2_000_000 + index;
+        }
+      },
+      onRemove: (checkout) => {
+        const users = [...fleet.rows].filter(([, row]) => !row.archived && row.thread.projectKey === checkout).map(([id]) => id);
+        removals.push({ checkout, users });
+      },
+    });
+    const originalListPage = fixture.client.listArchiveCleanupThreadsPage.getMockImplementation()!;
+    let injectedOverflow = false;
+    fixture.client.listArchiveCleanupThreadsPage.mockImplementation(async (params) => {
+      const page = await originalListPage(params);
+      if (params.sortKey === "updated_at" && params.cursor && !injectedOverflow) {
+        injectedOverflow = true;
+        // After page 1 returns and before the head recheck runs, restore overflow-target
+        // at 3_000_000 AND bump 5 other peers above it (3_000_001..3_000_005) so the 5-row
+        // head recheck sees only those 5 peers and pushes overflow-target to rank 6.
+        const target = fleet.rows.get("overflow-target")!;
+        target.archived = false;
+        target.updatedAt = 3_000_000;
+        for (let index = 0; index < 5; index += 1) {
+          fleet.rows.get(`peer-${index}`)!.updatedAt = 3_000_001 + index;
+        }
+      }
+      return page;
+    });
+    const completions = new Set<string>();
+    fixture.registry.onEvent((event: AgentEvent) => {
+      if (event.notification.method === "thread/archiveCleanup/completed") {
+        completions.add((event.notification.params as { threadId: string }).threadId);
+      }
+    });
+    try {
+      await fixture.registry.archiveThread({ backend: "codex", threadId: "overflow-target", backgroundCleanup: true });
+      for (let guard = 0; guard < 120 && !completions.has("overflow-target"); guard += 1) {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
+      }
+      expect(completions.has("overflow-target")).toBe(true);
+      expect(injectedOverflow).toBe(true);
+      expect(removals).toEqual([]);
+      expect(fsModel.removed.has(targetWt)).toBe(false);
+    } finally {
+      await fixture.registry.close();
+    }
+  });
+
   it("property: bulk background archive cleanups never misclassify still-archived threads as active under interleaved listings and restores", async () => {
     await fc.assert(
       fc.asyncProperty(scenarioArb, async (scenario) => {

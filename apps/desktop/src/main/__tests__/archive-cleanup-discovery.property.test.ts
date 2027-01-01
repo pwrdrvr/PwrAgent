@@ -31,7 +31,7 @@ vi.mock("node:fs/promises", async (original) => {
   return { ...actual, stat: vi.fn(actual.stat) };
 });
 
-type Row = { id: string; cwd: string };
+type Row = { id: string; cwd: string; updatedAt?: number };
 type Noise = { archived: boolean; claude: boolean; cwd: number };
 type CleanupBoundary = {
   enqueueArchiveCleanup(intent: ArchiveCleanupIntent): Promise<{ cleanup: Array<{ removedWorktree: boolean }> }>;
@@ -82,7 +82,7 @@ async function fixture(noise: Noise[], roots = 1, overlayOnly = false, real?: { 
   const rows: { active: Row[]; archived: Row[] } = { active: [], archived: [{ id: "target", cwd: overlayOnly ? "/fixture/primary" : candidates[0]! }] };
   const claude: { active: AppServerThreadSummary[]; archived: AppServerThreadSummary[] } = { active: [], archived: [] };
   noise.forEach((item, i) => {
-    const row = { id: `noise-${i}`, cwd: `/fixture/unrelated-${item.cwd}` };
+    const row = { id: `noise-${i}`, cwd: `/fixture/unrelated-${item.cwd}`, updatedAt: 1 + i };
     const kind = item.archived ? "archived" : "active";
     if (item.claude) claude[kind].push({ id: row.id, source: "claude", title: row.id, titleSource: "explicit", projectKey: row.cwd, linkedDirectories: [] });
     else rows[kind].push(row);
@@ -188,7 +188,8 @@ it("bounds a 1876-identity single archive to candidate discovery plus fresh admi
     await run.cleanup();
     expect(run.removed).toBe(1);
     expect(run.inspected.size).toBe(1876);
-    expect({ ...run.effects, providerPages: run.transport.listings.length }).toEqual({ git: 2, workspace: 0, providerPages: 38 });
+    // 19 pages for candidate discovery + 19 pages for full admission rebuild + 1 bounded recency delta page after buildLists checkpoints.
+    expect({ ...run.effects, providerPages: run.transport.listings.length }).toEqual({ git: 2, workspace: 0, providerPages: 39 });
   } finally { await run.registry.close(); }
 });
 

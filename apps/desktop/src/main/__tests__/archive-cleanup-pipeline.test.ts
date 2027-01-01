@@ -1393,15 +1393,26 @@ describe("archive cleanup pipeline", () => {
     expect(limits.slice(0, 2)).toEqual([25, 25]);
     if (change === "none" || change === "active" || change === "deleted" || change === "paged") {
       expect(scopedCwds).toEqual(["/contrived/second/repo"]);
-      expect(limits.slice(2)).toEqual(change === "paged" ? [100, 100, 5, 100, 100] : [100, 100, 5]);
+      // Every rebuilt or incremental admission finishes with a bounded 5-row
+      // Codex recency check after buildLists() checkpoints; `active` retries
+      // once so the rebuilt active-owner list is also followed by a final delta.
+      expect(limits.slice(2)).toEqual(
+        change === "paged"
+          ? [100, 100, 5, 100, 100, 5]
+          : change === "deleted"
+            ? [100, 100, 5]
+            : change === "active"
+              ? [100, 100, 5, 5, 5]
+              : [100, 100, 5, 5],
+      );
     }
-    if (change === "external") expect(limits.slice(2)).toEqual([100, 100, 100, 100]);
+    if (change === "external") expect(limits.slice(2)).toEqual([100, 100, 5, 100, 100, 5]);
     if (change === "stopped") {
       expect(prune).toHaveBeenCalledOnce();
-      expect(limits.slice(2)).toEqual([100, 100]);
+      expect(limits.slice(2)).toEqual([100, 100, 5]);
       limits.length = 0;
       await drivePacer(fixture.registry, coordinator.repairArchivedThreadWorktrees());
-      expect(limits).toEqual([25, 25, 100, 100, 5]);
+      expect(limits).toEqual([25, 25, 100, 100, 5, 5]);
     } else if (change === "lifecycle") {
       expect(result.containerCleanup.every((item) => item.error?.includes("workspace state changed"))).toBe(true);
     } else if (change === "none" || change === "unrelated" || change === "paged") {
