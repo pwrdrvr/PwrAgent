@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.49 - 2027-01-01
+- Factory Verify - Run verification in a repository's Codex environment. Keep setup errors, review findings, and verification failures visible while PR checks update.
+- Pull Requests - Show when GitHub polling is unavailable or PR details are still loading, and resume polling sooner after a network interruption.
+- File Links - Open files linked from replies on iPhone, including source links at the referenced line. Open Codex file citations directly on Desktop.
+- Federation - Keep remote assistant replies intact, load older history when scrolling up, and recover when the history cursor moves.
+- Antigravity - Open sub-agent transcripts and settle turns when a tool step is canceled.
+- Codex - Show follow-up labels and preserve unfinished directives in completed messages.
+
 ## v1.6.48 - 2026-12-30
 - iPhone and GPT Live - Browse more permitted computers through a paired gateway, choose a Mac to host a voice call, and check Factory progress from the phone or during a call.
 - iPhone Code Review - Review pull and merge requests from the phone. Open a new thread immediately while its computer finishes setting it up.
