@@ -39,6 +39,7 @@ interface CheckLog {
 }
 
 interface RecordBody {
+  environment?: string;
   identity: string;
   at: number;
   logs: CheckLog[];
@@ -126,9 +127,9 @@ function checkCancellation(input: FactoryCheckTarget) {
 
 async function prepareChecks(input: FactoryCheckTarget & { authorize: () => Promise<void> }, checks: FactoryCheckPorts) {
   checkCancellation(input);
-  const { commands, confirm } = await checks.prepare(input);
+  const { commands, confirm, setup, environment } = await checks.prepare(input);
   return {
-    commands,
+    commands, setup, environment,
     authorize: async () => {
       await input.authorize();
       checkCancellation(input);
@@ -146,13 +147,23 @@ export async function runFactoryChecks(
   input: FactoryCheckTarget & { authorize: () => Promise<void> },
   checks: FactoryCheckPorts,
   record: (entry: CheckLog) => void,
+  recordSetup?: (environment: string) => void,
 ) {
-  const { commands, authorize } = await prepareChecks(input, checks);
+  const { commands, authorize, setup, environment } = await prepareChecks(input, checks);
   if (!commands.length) throw new FactoryCheckError("No trusted verification commands.");
+  let prepared: NodeJS.ProcessEnv | undefined;
+  if (Boolean(setup) !== Boolean(environment)) throw new FactoryCheckError("Incomplete Verify environment plan.");
+  if (setup && environment) {
+    await authorize();
+    input.assertClaim?.();
+    prepared = await setup();
+    checkCancellation(input);
+    recordSetup?.(environment);
+  }
   for (const args of commands) {
     await authorize();
     input.assertClaim?.();
-    const output = await checks.run(input.worktreePath, args, input.signal, input.baseOid, () => input.assertClaim?.());
+    const output = await checks.run(input.worktreePath, args, input.signal, input.baseOid, () => input.assertClaim?.(), prepared);
     const command = ["pnpm", ...args].join(" ");
     record({
       command, exitCode: output.exitCode, outputDigest: digest(JSON.stringify([output.stdout, output.stderr])),
@@ -210,7 +221,10 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
       });
       const { body, signature } = JSON.parse(raw) as { body: RecordBody; signature: string };
       if (sign(body, key) !== signature) throw new FactoryCheckError("The local verification signature is invalid.");
-      const { commands, authorize } = await prepareChecks(input, checks);
+      const { commands, authorize, environment } = await prepareChecks(input, checks);
+      if (!body.failure && body.environment !== environment) {
+        throw new FactoryCheckError("The Verify environment changed. Start a new Verify attempt.");
+      }
       const result = completion(input, body, signature, commands);
       if (existing && (!isDeepStrictEqual(result.verification, existing.verification)
         || existing.headOid !== result.headOid || existing.baseOid !== result.baseOid
@@ -225,7 +239,9 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
     const body: RecordBody = { identity: identity(input), at: Date.now(), logs: [] };
     let commands: string[][] = [];
     try {
-      commands = await runFactoryChecks(input, checks, (log) => body.logs.push(log));
+      commands = await runFactoryChecks(input, checks, (log) => body.logs.push(log), (id) => {
+        body.environment = id;
+      });
       input.assertClaim?.();
     } catch (error) {
       body.failure = error instanceof FactoryCheckError ? error.message : "Verification could not finish.";

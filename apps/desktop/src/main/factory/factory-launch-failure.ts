@@ -4,6 +4,13 @@ import { BUILTIN_PR_LATE_WORKFLOW_ID, type FactoryLocalItem } from "@pwragent/sh
 // Verify appends a private evidence reference before saving the failure.
 // Share only the fixed messages with the checks that produce them.
 export const factoryVerificationFailures = {
+  environmentInvalid: "Set verify.environment to a file name from .codex/environments without .toml.",
+  environmentMissing: "The selected Verify environment is missing from the trusted base.",
+  environmentUnreadable: "The selected Verify environment must be a readable, regular TOML file up to 128 KiB.",
+  environmentEmpty: "The selected Verify environment has no setup script for this platform.",
+  environmentFailed: "The Verify environment setup failed.",
+  environmentTimeout: "The Verify environment setup timed out.",
+  environmentTools: "The Verify environment did not provide usable Node.js and pnpm tools.",
   branchConfiguration: "This branch changes verification configuration.",
   staleConfiguration: "The checkout lacks the trusted base's verification configuration.",
   workingConfiguration: "Restore the trusted manifest and move ignored verification configuration outside the checkout.",
@@ -37,6 +44,18 @@ function recovery(kind: "review" | "verify", reason: string, label: string, head
   const retry = `In Factory, choose “Retry ${label} at ${head.slice(0, 10)}”.`;
   if (kind === "verify") {
     const { branchConfiguration, staleConfiguration, workingConfiguration, signature } = factoryVerificationFailures;
+    const failures = factoryVerificationFailures;
+    const config = [failures.environmentInvalid, failures.environmentMissing, failures.environmentUnreadable, failures.environmentEmpty];
+    const setup = [failures.environmentFailed, failures.environmentTimeout, failures.environmentTools];
+    const problem = [...config, ...setup].find(message => reason.startsWith(message));
+    if (problem) {
+      return {
+        explanation: problem,
+        operatorAction: config.some(message => message === problem)
+          ? "Fix the environment on the default branch, then refresh the worktree."
+          : "Inspect setup on the owner. " + retry,
+      };
+    }
     if (reason.startsWith(staleConfiguration)) {
       return {
         explanation: staleConfiguration,

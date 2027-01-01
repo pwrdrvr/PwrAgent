@@ -1749,6 +1749,35 @@ export function wrapPowerShellCommand(
   ].join("\n");
 }
 
+/** Factory supplies its own owned runner and a minimal environment. Use the
+ * same shell capture as thread setup without login profiles or hydration. */
+export async function captureVerificationSetup(
+  script: string, env: NodeJS.ProcessEnv,
+  run: (launch: { command: string; args: string[]; env: NodeJS.ProcessEnv }) => Promise<void>,
+) {
+  const capture = createShellEnvironmentCaptureTarget();
+  if (!capture) throw new Error("Cannot capture setup.");
+  try {
+    if (process.platform === "win32") {
+      const encoded = Buffer.from(wrapPowerShellCommand(script, capture.filePath), "utf16le").toString("base64");
+      await run({
+        command: resolvePowerShellCommand(env),
+        args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], env,
+      });
+    } else {
+      const bash = existsSync("/bin/bash");
+      await run({
+        command: bash ? "/bin/bash" : "/bin/sh",
+        args: [...(bash ? ["--noprofile", "--norc"] : []), "-c", wrapShellCommand("", script, capture.filePath)],
+        env,
+      });
+    }
+    return readCapturedShellEnvironment(capture.filePath);
+  } finally {
+    cleanupShellEnvironmentCaptureTarget(capture);
+  }
+}
+
 function wrapShellCommand(
   shell: string,
   command: string,

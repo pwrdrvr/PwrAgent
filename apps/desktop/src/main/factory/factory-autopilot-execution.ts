@@ -192,8 +192,13 @@ export function createFactoryAutopilotExecution(
       if (startedVerifiers.has(verifyKey)) return;
       startedVerifiers.add(verifyKey);
       const requiresUiProof = needsUiVerification(run.changedFiles, effect.uiPaths);
+      if (run.policy.verify.environmentError) {
+        startedVerifiers.delete(verifyKey);
+        recordDispatchFailure(run, "Verifier", "Fix verify.environment on the default branch, then start a new run with the corrected policy.");
+        return;
+      }
       const brief = buildVerifierBrief({
-        run,
+        run, policy: run.policy,
         headOid: effect.headOid,
         commands: effect.commands,
         uiPaths: effect.uiPaths,

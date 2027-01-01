@@ -140,6 +140,7 @@ test("keeps the Local-only dry-run heading and decisions readable at 650px", asy
   const plan = page.getByTestId("factory-dry-run-plan");
   await expect(plan.getByText(/Local only · no tracker/)).toBeVisible();
   await expect(plan.getByText("Would start", { exact: true }).first()).toBeVisible();
+  await expect(plan.getByText("PwrAgent · ci.toml")).toBeVisible();
   await expect(plan.getByText("Independent /review at the head commit")).toBeVisible();
   expect(await plan.locator("header").evaluate((header) => {
     const heading = header.querySelector("h3")!.getBoundingClientRect();
@@ -520,6 +521,34 @@ test("capture Factory worktree pool before and after", async ({ page }) => {
       await expect(section).toBeVisible();
       await expect(page.getByTestId("factory-worktree-pool-section")).toHaveCount(label === "after" ? 1 : 0);
       await section.screenshot({ path: resolve(PR_SHOT_DIR, `pwr-379-${label}-${theme}.png`) });
+    }
+  }
+});
+
+test("Verify environment keeps repository setup distinct from the suggested YAML", async ({ page }) => {
+  await page.setViewportSize({ width: 650, height: 800 });
+  for (const theme of ["light", "dark"]) {
+    for (const state of ["default", "ready", "missing"]) {
+      await page.goto("/factory-placement.html?surface=policy&variant=fail-closed&theme=" + theme + "&verify=" + state);
+      await page.getByRole("navigation", { name: "Autopilot sections" }).getByRole("button", { name: "Verify" }).click();
+      const section = page.getByRole("region", { name: "Verify environment" });
+      await expect(section).toContainText(state === "missing" ? "Verify is on hold"
+        : state === "ready" ? "PwrAgent · ci.toml" : "Owner tools");
+      if (state === "default") {
+        await section.locator("summary").click();
+        await section.getByLabel("Environment for YAML").click();
+        await page.getByRole("option", { name: "linux.toml" }).click();
+        await expect(section).toContainText('environment: "linux"');
+        await expect(section).toContainText("Owner tools");
+      }
+      await expect(section).toContainText("trunk");
+      await section.evaluate(element => element.scrollIntoView({ block: "center" }));
+      await page.evaluate(() => document.fonts.ready);
+      expect(await section.evaluate(el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      if (CAPTURE_SHOTS) {
+        await mkdir(PR_SHOT_DIR, { recursive: true });
+        await page.screenshot({ path: resolve(PR_SHOT_DIR, "verify-" + theme + "-" + state + ".png") });
+      }
     }
   }
 });

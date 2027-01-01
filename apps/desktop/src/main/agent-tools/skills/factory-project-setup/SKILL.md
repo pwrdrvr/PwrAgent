@@ -109,13 +109,19 @@ Use only the sections the project needs. The policy reader accepts these YAML fi
 | autopilot | mode (off, observe, semi_auto, enforce), preferred_backend, daily_spend_usd (nonnegative), max_concurrent_runs (1–20) |
 | intake | trackers (local, github, linear, atlassian), github_labels (string list), linear_team, linear_project, atlassian_site (`acme.atlassian.net` or a cloud ID), atlassian_project (Jira project key), atlassian_jql (extra filter, no ORDER BY), confluence_space, atlassian_prd_pages (up to 10 Confluence page IDs or URLs), label, red_main (boolean) |
 | triage | spec_needed_threshold (0–1), sensitive_forces_human (boolean) |
-| verify | commands, ui_paths (string lists) |
+| verify | commands, ui_paths (string lists), environment (optional Codex environment file stem) |
 | risk_routing | allow_github_approved_ready, allow_low_risk_fast_path (booleans), low_risk_max_lines, low_risk_max_files (nonnegative integers) |
 | review | max_rounds (0–3), later_rounds (new_diff or full_diff), coverage (substantial or exact_head), two_tier_enabled, max_agent_batches (1–8), threshold, concern_threshold, drift_threshold (0–1), tier1_provider (auto, local_clef, typesafe_jev or openai_decisions) |
 | seats | by_band with low, medium, high (0, 1 or 2 each), or those bands directly under seats. always_human extends mandatory path patterns. agent_approval_counts is fixed to false. |
 | workflow | name and steps |
 
 Repository steps use id, kind, label, badge, gate and enabled. Kind-specific YAML keys are auto_commit_idle_min, resolve_findings, fix_rounds, when, text and draft. Use inline prompt text in repository steps. Named documents under `.pwragent/workflows/<name>.md` accept top-level name, description and steps, followed by Markdown instructions. Use the main policy’s workflow section to select repository-wide steps.
+
+### Verify environment
+
+Set `environment: environment` under the `verify` mapping to use `.codex/environments/environment.toml`. Choose the exact case-sensitive file stem, not the display name. The project policy and setup definition must both be on the default branch. Factory shows available IDs and the active definition in Project setup. A copied line takes effect after the repository policy change lands.
+
+PR Late and Local Delivery run the platform setup once per new Verify attempt in the worktree. Only checked tool paths and tool-home variables pass to commands. Actions, cleanup, shell profiles and cached thread variables are excluded. On macOS and Linux the shell loads `~/.nvm/nvm.sh` when present. For nvm installed elsewhere, load it explicitly in setup. Setup may populate the Corepack cache. The checks keep Corepack offline. A missing definition, missing platform setup or failed setup holds Verify. Fix the definition on the default branch or repair the owner toolchain, then retry. Omit the key for owner tools. Update older owners before relying on the setting.
 
 ## Enroll in dry run
 

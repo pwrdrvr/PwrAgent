@@ -2310,13 +2310,17 @@ function evaluateReadyTransitions(
   const verifierDone = !verifierRequired || (run.verification?.headOid === head && run.verification.verifierPassed === true);
   const verifierFailed = verifierRequired && run.verification?.headOid === head && run.verification.verifierPassed === false;
 
-  if (verifierFailed && (run.stage === "verify" || (run.stage === "land" && !run.queuedInMergeQueue))) {
+  const invalidEnvironment = run.policy.verify.environmentError;
+  if ((verifierFailed || invalidEnvironment) && (run.stage === "verify" || (run.stage === "land" && !run.queuedInMergeQueue)
+    || (invalidEnvironment && run.stage === "review"))) {
     run.stage = "verify";
     run.status = "needs_you";
     run.activeRole = undefined;
-    run.blockerReason = (run.blockerKind === "verifier_failed" && run.blockerReason) || "Verification failed at current head";
+    run.blockerReason = invalidEnvironment
+      ? "Fix verify.environment on the default branch, then start a new run with the corrected policy."
+      : (run.blockerKind === "verifier_failed" && run.blockerReason) || "Verification failed at current head";
     run.blockerKind = "verifier_failed";
-    run.activeSummary = "Verification failed";
+    run.activeSummary = invalidEnvironment ? "Verification held" : "Verification failed";
     return;
   }
 

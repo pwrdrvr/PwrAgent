@@ -1,3 +1,4 @@
+import { verifyEnvironmentLabel } from "./FactoryVerifyEnvironment";
 import { formatLocalBranchRef } from "@pwragent/shared/git-branch-ref";
 import { useEffect, useId, useMemo, useRef } from "react";
 import {
@@ -121,6 +122,7 @@ export interface FactoryDryRunPlanProps {
   gates?: readonly FactoryLandingGate[];
   authority?: FactoryAuthoritySummary;
   localBaseBranch?: string;
+  verifyPolicy?: import("@pwragent/shared/factory-autopilot").FactoryPolicy["verify"];
   verifyCommands?: readonly string[];
   variant?: "backlog" | "setup";
   live?: boolean;
@@ -289,6 +291,7 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
 
       {plan.localOnly ? (
         <dl className="factory-plan__local-gates">
+          <dt>Environment</dt><dd>{verifyEnvironmentLabel(props.verifyPolicy)}</dd>
           <dt>Verify</dt>
           <dd>{props.verifyCommands?.length ? props.verifyCommands.join(" · ") : "No Verify commands configured"}</dd>
           <dt>Review</dt><dd>Independent /review at the head commit</dd>

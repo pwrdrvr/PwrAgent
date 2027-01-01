@@ -119,14 +119,27 @@ export async function readLocalDeliveryTargetWarning(projectPath: string, baseRe
   }
 }
 
-export async function verifyFactoryLocalDelivery(input: {
+interface LocalVerificationInput {
   cwd: string;
   baseRef: string;
   commands: readonly string[];
+  setup?: (authorize: () => void) => Promise<NodeJS.ProcessEnv>;
   expectedBaseOid?: string;
   expectedHeadOid?: string;
   authorize?: () => void;
-}) {
+}
+
+export async function verifyFactoryLocalDelivery(input: LocalVerificationInput) {
+  try {
+    return await runLocalVerification(input);
+  } finally {
+    // The workflow records both success and failure. A lost grant must
+    // supersede either outcome, including a failure inside setup.
+    input.authorize?.();
+  }
+}
+
+async function runLocalVerification(input: LocalVerificationInput) {
   const { cwd, baseRef, commands } = input;
   if (commands.length === 0) throw new Error("Set verify.commands in .pwragent/FACTORY.md on the local base branch.");
   const proof = await readLocalDeliveryProof(localDeliveryGit, cwd, baseRef);
@@ -135,10 +148,20 @@ export async function verifyFactoryLocalDelivery(input: {
     throw new Error("The local worktree or base moved. Refresh and run Verify again.");
   }
   await requireClean(localDeliveryGit, cwd, "The Factory worktree");
+  let env: NodeJS.ProcessEnv = gitEnv();
+  if (input.setup) {
+    input.authorize?.();
+    env = await input.setup(() => input.authorize?.());
+    await requireClean(localDeliveryGit, cwd, "The Factory worktree");
+    const current = await readLocalDeliveryProof(localDeliveryGit, cwd, baseRef);
+    if (current.headOid !== proof.headOid || current.baseOid !== proof.baseOid) {
+      throw new Error("The worktree head or local base moved during environment setup. Run Verify again.");
+    }
+  }
   for (const [index, command] of commands.entries()) {
     input.authorize?.();
     try {
-      await execCommand(command, { cwd, env: gitEnv(), timeout: 300_000, maxBuffer: 1024 * 1024, windowsHide: true });
+      await execCommand(command, { cwd, env, timeout: 300_000, maxBuffer: 1024 * 1024, windowsHide: true });
     } catch {
       throw new Error(`Verification command ${index + 1} failed. Run the command in the Factory worktree for details.`);
     }

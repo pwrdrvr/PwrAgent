@@ -46,6 +46,7 @@ import { useFederationHealth } from "../../lib/useFederationHealth";
 import { OUTPOST_HOST_POLICY_CAPABILITY } from "@pwragent/shared/contracts/federation";
 import { FactoryWorkflowLibraryView, FactoryWorkflowSection } from "./FactoryWorkflowEditor";
 import { FactoryAuthoritySummary, FactoryGateSummary } from "./FactoryAuthoritySummary";
+import { FactoryVerifyEnvironment } from "./FactoryVerifyEnvironment";
 import { FactoryOpenPrAuthorityField } from "./FactoryOpenPrAuthorityField";
 import {
   PlacementIsolationSection,
@@ -118,8 +119,11 @@ export function formatFactoryProjectMarkdownExport(
   if (policy.intake.linearTeam) {
     lines.push("intake:", `  linear_team: ${JSON.stringify(policy.intake.linearTeam)}`);
   }
-  if (policy.verify.commands?.length) {
-    lines.push("verify:", "  commands:", ...policy.verify.commands.map((command) => `    - ${JSON.stringify(command)}`));
+  if (policy.verify.commands?.length || policy.verify.environment || policy.verify.uiPaths?.length) {
+    lines.push("verify:");
+    if (policy.verify.environment) lines.push("  environment: " + JSON.stringify(policy.verify.environment));
+    if (policy.verify.commands?.length) lines.push("  commands:", ...policy.verify.commands.map(command => "    - " + JSON.stringify(command)));
+    if (policy.verify.uiPaths?.length) lines.push("  ui_paths:", ...policy.verify.uiPaths.map(file => "    - " + JSON.stringify(file)));
   }
   if (workflowContext?.library) {
     const resolved = resolveEffectiveProjectWorkflow(
@@ -171,6 +175,7 @@ export function FactoryLocalAutopilotPanel(props: {
   selectedProject: FactoryProjectOption;
   selectedPrNumber?: number;
   snapshot?: FactoryAutopilotProjectSnapshot;
+  policyReadPending?: boolean;
   busy?: boolean;
   ownerUnavailable?: string;
   error?: string;
@@ -584,6 +589,7 @@ export function FactoryLocalAutopilotPanel(props: {
         {([
           ["mode", "Mode"],
           ["workflow", "Workflow"],
+          ["verify", "Verify"],
           ["review", "Review"],
           ["intake", "Intake"],
           ["backend", "Backend"],
@@ -770,6 +776,9 @@ export function FactoryLocalAutopilotPanel(props: {
           />
         </div>
       ) : null}
+
+      <FactoryVerifyEnvironment policy={snapshot?.projectKey === selectedProject.key ? snapshot.policy : undefined}
+        pending={props.policyReadPending} />
 
       <div id="factory-ap-sec-review" className="factory-ap-field">
         <label htmlFor={reviewPolicySelectId}>Review policy</label>

@@ -4811,6 +4811,7 @@ function FactoryWorkspace(props: {
                       openPrAuthority={primaryOpenPr}
                       openPrRequest={primaryRepoWorkflow ? factoryOpenPrAuthority(primaryRepoWorkflow.steps.find((step) => step.kind === "open_pr")) : undefined}
                       localBaseBranch={autopilotSnapshots[primaryProject.key]?.policy.source.ref}
+                      verifyPolicy={autopilotSnapshots[primaryProject.key]?.policy.verify}
                       verifyCommands={autopilotSnapshots[primaryProject.key]?.policy.verify.commands}
                       openPrCeiling={projectWorkflowLibrary.assignments[primaryProject.key]?.openPrAuthority ?? primaryOpenPr}
                       resolveOpenPrAuthority={primaryProject.origin && !primaryProject.remoteOnly && api?.saveFactoryWorkflowLibrary
@@ -5477,6 +5478,8 @@ function FactoryWorkspace(props: {
                 ? activeDrawerItem.row.pr?.number
                 : undefined}
               snapshot={effectiveAutopilotSnapshot}
+              policyReadPending={Boolean(props.autopilot && !effectiveAutopilotSnapshot
+                && !readHealth.sourcesById["policy:" + effectiveAutopilotProject.key])}
               ownerUnavailable={ownership.holder?.deviceName}
               busy={autopilotBusy || federationPolicyBusy}
               error={autopilotError}

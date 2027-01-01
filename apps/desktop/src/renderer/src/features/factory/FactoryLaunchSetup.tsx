@@ -14,6 +14,7 @@ import { formatSpendUsd } from "@pwragent/shared/setup-proposal";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useUnsavedSettingsChanges } from "../settings/UnsavedSettingsChanges";
+import { FactoryVerifyEnvironment } from "./FactoryVerifyEnvironment";
 import { FactoryLaunchSteps } from "./FactoryLaunchSteps";
 import {
   changeLaunchModel, decisionCallsOffRequest, launchDraft, launchRequest, launchRoles, launchThreads, type LaunchDraft,
@@ -179,6 +180,7 @@ function LaunchProject(props: Props & {
               {saved.ownership.warnings.map((warning, index) => <p key={index}>{warning}</p>)}
             </div>
           )}
+          {saved.verifyEnvironment && <FactoryVerifyEnvironment policy={saved.verifyEnvironment} />}
           {!draft && <LaunchSummary snapshot={saved} />}
           {!draft && (
             <div className="factory-launch-actions">

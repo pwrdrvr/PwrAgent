@@ -665,10 +665,15 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     }));
     const exportedMarkdown = formatFactoryProjectMarkdownExport({
       ...pwrSnap,
-      policy: { ...pwrSnap.policy, preferredBackend: "claude", review: { ...pwrSnap.policy.review, maxRounds: 0 } },
+      policy: {
+        ...pwrSnap.policy, preferredBackend: "claude", review: { ...pwrSnap.policy.review, maxRounds: 0 },
+        verify: { environment: "ci", availableEnvironments: ["ci", "private"], commands: [], uiPaths: ["src/**"] },
+      },
     });
     expect(exportedMarkdown).toContain('preferred_backend: "claude"');
     expect(exportedMarkdown).toContain("max_rounds: 0");
+    expect(exportedMarkdown).toContain('verify:\n  environment: "ci"\n  ui_paths:\n    - "src/**"');
+    expect(exportedMarkdown).not.toContain("private");
 
     // Finding #2 & #9: Backlog Delivery loop has NO hardcoded PWR/LAB and hides unchecked ThirdRepo to-do; enrolling without team key omits linearTeamKey.
     await act(async () => { fireEvent.click(within(apPanel).getByRole("button", { name: "Backlog" })); });

@@ -368,7 +368,7 @@ function normalizeAction(
   };
 }
 
-function resolvePlatformScript(
+export function resolvePlatformScript(
   scripts: ScriptConfig | undefined,
   platform: NodeJS.Platform,
 ): string | undefined {

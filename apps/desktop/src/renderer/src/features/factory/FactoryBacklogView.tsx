@@ -2142,6 +2142,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     plan={dryRunPlan}
                     authority={loopAuthoritySummary}
                     gates={loopLandingGates}
+                    verifyPolicy={activeAutopilotSnapshot?.policy.verify}
                     verifyCommands={activeAutopilotSnapshot?.policy.verify.commands}
                     localBaseBranch={activeAutopilotSnapshot?.policy.source.ref}
                     variant="backlog"

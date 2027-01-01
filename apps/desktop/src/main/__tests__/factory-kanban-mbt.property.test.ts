@@ -1032,6 +1032,30 @@ describe("Factory Kanban cross-layer MBT", () => {
     expect(pr2.localState?.mergeable).toBe("conflicting");
   });
 
+  it.each([
+    ["passed", "mergeable", "Verify held", "warning"],
+    ["failed", "mergeable", "CI failed", "danger"],
+    ["passed", "conflicting", "Conflicts", "danger"],
+  ] as const)("distinguishes a Verify environment hold with %s checks and %s head", (checks, mergeable, label, tone) => {
+    const run = makeWorldRun(1, "needs_you");
+    run.policy = { ...WORLD_POLICY, verify: { ...WORLD_POLICY.verify, environmentError: "missing" } };
+    run.blockerKind = "verifier_failed";
+    const [row] = factoryRows({
+      projectKey: PROJECT_KEY,
+      repository: { host: "github.com", id: REPO_ID, owner: REPO.owner, name: REPO.name },
+      authority: { source: "local_owner_github", observedAt: 50_000 },
+      inventory: "observed", truncated: false,
+      pullRequests: [{
+        number: 1, title: "Setup", url: "https://github.com/northwind-labs/Aster/pull/1",
+        lifecycle: "open", draft: false, firstParty: true,
+        revision: { headOid: HEADS[0], baseOid: BASE_OID }, activity: { checks },
+        localState: { threads: [], agentRunning: false, snoozed: false, settled: false, mergeable },
+      }],
+    }, undefined, new Map(), [run]);
+    expect(factoryKanbanColumn(row!)).toBe("Needs you");
+    expect(factoryCardStatus(row!)).toEqual({ label, tone });
+  });
+
   it("shows Paused, Taken over, and Needs approval pills instead of green ready pills when checks passed", () => {
     const basePr = {
       number: 1,

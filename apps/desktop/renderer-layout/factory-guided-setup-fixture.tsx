@@ -772,6 +772,7 @@ function GuidedSetupSceneApp() {
                       localOnly={localDelivery}
                       localBaseBranch={localDelivery ? localBaseRef : "main"}
                       worktreePoolSize={localDelivery ? 0 : undefined}
+                      verifyPolicy={{ commands: ["pnpm lint", "pnpm test"], uiPaths: [], environment: "ci", environmentName: "PwrAgent" }}
                       verifyCommands={["pnpm lint", "pnpm test"]}
                       openPrAuthority="ask"
                       openPrCeiling="ask"
