@@ -539,6 +539,9 @@ describe("a budget hold against the live budget", () => {
         for (const amount of note.match(/\$\d+\.\d\d/gu)!) expect(read.text).toContain(amount);
         expect(read.text).not.toMatch(/raise|resume|FACTORY\.md|Held/u);
       }));
+    // The phone shows this text, so only the names of the limits pass through it.
+    expect(readFactoryDailyLimitRefusal("Needs $35.00; $25.00 left of $60.00 (/Users/fixture/private). Held until 00:00 UTC."))
+      .toEqual({ needUsd: 35, text: "needed $35.00 with $25.00 left of $60.00" });
     expect(readFactoryDailyLimitRefusal("Factory daily budget exceeded. Continues after 00:00 UTC.")).toEqual({ text: "the daily budget was exceeded" });
     for (const note of [undefined, "", "Factory daily thread limit reached. Continues after 00:00 UTC.", "Paused Autopilot for this thread",
       "Factory was paused during this step.", "Private budget accounting"]) expect(readFactoryDailyLimitRefusal(note)).toBeUndefined();

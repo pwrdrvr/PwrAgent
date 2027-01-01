@@ -273,6 +273,8 @@ export interface FactoryRecordedRefusal {
   text: string;
 }
 
+/** A note is free text, so only a limit's own name is read back from it. */
+const recordedSource = (from = "") => Object.values(factoryDailyLimitSources).some((name) => from === ` (${name})`) ? from : "";
 const refusedWaiting = /^Needs \$(\d+\.\d\d); \$(\d+\.\d\d) left of \$(\d+\.\d\d)( \([^)]*\))?\./u;
 const refusedTurn = /^One turn needs \$(\d+\.\d\d), over the \$(\d+\.\d\d) daily limit( \([^)]*\))?\./u;
 
@@ -285,13 +287,13 @@ export function readFactoryDailyLimitRefusal(note: string | undefined): FactoryR
   if (!note) return undefined;
   const waiting = refusedWaiting.exec(note);
   if (waiting) {
-    const [, need, left, limit, from = ""] = waiting;
-    return { needUsd: Number(need), text: `needed $${need} with $${left} left of $${limit}${from}` };
+    const [, need, left, limit, from] = waiting;
+    return { needUsd: Number(need), text: `needed $${need} with $${left} left of $${limit}${recordedSource(from)}` };
   }
   const turn = refusedTurn.exec(note);
   if (turn) {
-    const [, need, limit, from = ""] = turn;
-    return { needUsd: Number(need), text: `one turn needed $${need}, over the $${limit} daily limit${from}` };
+    const [, need, limit, from] = turn;
+    return { needUsd: Number(need), text: `one turn needed $${need}, over the $${limit} daily limit${recordedSource(from)}` };
   }
   // Refusals without amounts, as earlier versions wrote all of them.
   return note.startsWith("Factory daily budget exceeded") ? { text: "the daily budget was exceeded" } : undefined;

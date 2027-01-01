@@ -53,10 +53,12 @@ export function factoryFeed(index: NavigationQueryIndex, cards: readonly ThreadT
     const project = threadProject(thread, index);
     const saved = factoryLocalHold(run, now);
     const budget = budgetHold(saved, thread, project?.key);
-    const hold = budget?.merged ? undefined : saved;
+    // A held repair keeps `running`, so a merged branch must not fall through to it.
+    const merged = budget?.merged === true;
+    const hold = merged ? undefined : saved;
     const log = run.log ?? [];
-    const wait = run.running?.quotaHold ? "Waiting for quota" : run.running?.uxHold ? "Waiting for UX review" : undefined;
-    const state = hold || wait ? "held" : run.running ? "running" : run.failed ? "failed" : "recent";
+    const wait = merged ? undefined : run.running?.quotaHold ? "Waiting for quota" : run.running?.uxHold ? "Waiting for UX review" : undefined;
+    const state = merged ? "recent" : hold || wait ? "held" : run.running ? "running" : run.failed ? "failed" : "recent";
     // A hold note or exception may include command output. Only expose
     // the state category and the configured step label.
     const pause = !hold?.stepId ? "Autopilot paused"

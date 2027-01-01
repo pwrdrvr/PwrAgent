@@ -506,7 +506,7 @@ const live = { mode: "live" as const, paused: false, excludedThreadRefs: [] as s
   mergeAuthority: "observe" as const, spendUsd: 500, turnMaxUsd: 35, models: {} };
 
 /** The same hold as the phone board and the phone's Factory list show it, under an owner's live settings. */
-function phoneHold(limitUsd: number, change: { automation?: Partial<typeof live>; thread?: Partial<typeof thread>; now?: number; runs?: number } = {}) {
+function phoneHold(limitUsd: number, change: { automation?: Partial<typeof live>; thread?: Partial<typeof thread>; run?: Partial<FactoryWorkflowRun>; now?: number; runs?: number } = {}) {
   const now = change.now ?? Date.UTC(2026, 11, 26, 12);
   const index = inventory();
   index.threads = [{ ...thread, ...change.thread }];
@@ -521,7 +521,7 @@ function phoneHold(limitUsd: number, change: { automation?: Partial<typeof live>
       remainingUsd: Math.max(0, limitUsd - 35), limits: [{ source: "repository", usd: limitUsd }] };
   };
   try {
-    const runs = Array.from({ length: change.runs ?? 1 }, () => refused);
+    const runs = Array.from({ length: change.runs ?? 1 }, () => ({ ...refused, ...change.run }));
     const board = factoryBoard(index, [], runs, now).rows.find(row => row.kind === "workflow")!;
     const boardReads = reads;
     const feed = factoryFeed(index, [], runs, () => false, String, now)[0]!;
@@ -548,13 +548,16 @@ it("offers the phone no retry for an excluded thread, and no hold for a merged b
     expect(row.detail).toContain("This thread is excluded in Project setup, so resuming would not start it.");
   }
   const sha = "a".repeat(40);
-  const merged = phoneHold(500, { thread: { gitBranch: "topic", gitWorkingState: { headCommit: sha }, prs: [{ provider: "github",
-    org: "acme", repo: "orchard", number: 1, state: "merged", lifecycleState: "merged", headRefName: "topic", headSha: sha }] } as Partial<typeof thread> });
+  const landed = { gitBranch: "topic", gitWorkingState: { headCommit: sha }, prs: [{ provider: "github",
+    org: "acme", repo: "orchard", number: 1, state: "merged", lifecycleState: "merged", headRefName: "topic", headSha: sha }] } as Partial<typeof thread>;
+  const merged = phoneHold(500, { thread: landed });
+  // A held review repair keeps `running`. After the merge nothing runs, and no quota or UX wait is left either.
+  const repair = phoneHold(500, { thread: landed, run: { running: { ...run.running!, uxHold: "Waiting for the UX review" } } });
   const tomorrow = phoneHold(500, { now: refused.heldUntil! });
-  for (const row of [merged.board, merged.feed, tomorrow.board, tomorrow.feed]) {
+  for (const row of [merged.board, merged.feed, repair.board, repair.feed, tomorrow.board, tomorrow.feed]) {
     expect(row.state).toBe("recent");
     expect(row.until).toBeUndefined();
-    expect(row.detail ?? "").not.toMatch(/budget|Held/i);
+    expect(row.detail ?? "").not.toMatch(/budget|Held|Waiting/i);
   }
 });
 
