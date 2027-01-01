@@ -1370,6 +1370,7 @@ export function createFactoryAgentToolsHandler(
       const reserves = next && item.prMode === "late" && item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
         && (next.step.kind === "prompt" || next.step.kind === "review") ? budget?.nextReservationUsd : undefined;
       const summary = {
+        ...(failure && item.agentRunning ? { recovery: { stepId: failure.stepId, waitingForIdle: true, action: failure.operatorAction } } : {}),
         key: item.key, threadRef: item.threadRef, title: item.title, branch: item.branch,
         headSha: item.headOid, reason, agentRunning: item.agentRunning,
         ...(failure ? { failure } : {}),

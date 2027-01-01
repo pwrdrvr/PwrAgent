@@ -72,6 +72,8 @@ import type {
 } from "@pwragent/shared/contracts/pull-request-artifacts";
 import { ForgePrToolService, type AttachedReviewRead, type ForgePrToolScope } from "../pr-status/forge-pr-tool-service";
 import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr, prepareFactoryLaunchCreate } from "../factory-launch-ingress";
+import { resolveActiveProfileDir } from "../profile";
+import { handbackIdentity, publishOperatorPullRequest, type OperatorPublication } from "../factory-operator-publication";
 import type { FactoryLaunchPublicationPorts } from "../factory-launch-publish";
 import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
@@ -9686,18 +9688,18 @@ class DesktopAppServerService {
     return await this.getPullRequestArtifactsService().publishPullRequestReviewArtifact(request);
   }
 
-  private forgePrToolService(context?: AgentToolCallContext): ForgePrToolService {
+  private forgePrToolService(context?: AgentToolCallContext, handback?: Parameters<OperatorPublication["execute"]>[0]): ForgePrToolService {
     this.githubPrToolClient ??= new GithubPrToolClient({ ci: this.getForgeCiClient() });
     this.gitlabPrToolClient ??= new GitlabPrToolClient({ gitlab: this.getPrFetcher().gitlab });
     return new ForgePrToolService({
       enabled: (provider) => getDesktopSettingsService().isForgeEnabled(provider),
       clients: { github: this.githubPrToolClient, gitlab: this.gitlabPrToolClient },
-      prepareCreate: context ? (repository, head) => prepareFactoryLaunchCreate(
+      prepareCreate: handback ?? (context ? (repository, head) => prepareFactoryLaunchCreate(
         () => getExistingDesktopConfigStore()?.read("factory"),
         { repository, head, backend: context.backend, threadId: context.threadId },
         (project) => this.resolveCanonicalRepositoryKeyForProject(project),
         (projects) => this.readLocalOnlyFactoryItems(projects),
-      ) : undefined,
+      ) : undefined),
       defaultMergeMethod: () => getDesktopSettingsService().resolveDefaultMergeMethod(),
       assertCanMerge: (repository, number) => {
         const marker = repository.provider === "gitlab" ? "-/merge_requests" : "pull";
@@ -9769,20 +9771,85 @@ class DesktopAppServerService {
       : undefined;
   }
 
-  private async guardFactoryPrCreation(args: ForgePrToolArgs, scope: ForgePrToolScope, context: AgentToolCallContext) {
+  private async guardFactoryPrCreation(
+    args: ForgePrToolArgs, scope: ForgePrToolScope, context: AgentToolCallContext, offer = false,
+  ) {
     const repository = this.forgePrToolService().resolveRepository(args, scope);
-    await guardFactoryLaunchCreatePullRequest(
+    return await guardFactoryLaunchCreatePullRequest(
       getExistingDesktopConfigStore()?.read("factory"),
       { repository, head: args.head, backend: context.backend, threadId: context.threadId },
       (project) => this.resolveCanonicalRepositoryKeyForProject(project),
       (projects) => this.readLocalOnlyFactoryItems(projects),
+      offer && context.turnId ? { base: args.base } : undefined,
     );
+  }
+
+  private async operatorFactoryCreate(item: FactoryLocalItem, args: ForgePrToolArgs, context: AgentToolCallContext) {
+    const { backend, threadId, projectKey } = item;
+    const key = buildThreadIdentityKey(backend, threadId);
+    const { turnId, signal } = context;
+    const registry = getDesktopBackendRegistry();
+    const owner = this.factoryLaunchOwner;
+    const project = await this.resolveFactoryProject(projectKey);
+    const origin = project?.origin;
+    const repository = args.repository;
+    const step = item.plan.find(entry => entry.step.kind === "open_pr")?.step;
+    const changed = () => new ForgeReadError("cancelled", "PR Late ownership, policy or branch changed. Refresh Factory and request confirmation again.");
+    if (!owner || !origin || !repository || !step || !turnId || this.openingFactoryPullRequests.has(key)
+      || repository.host !== origin.host || repository.owner.toLowerCase() !== origin.owner.toLowerCase()
+      || repository.repo.toLowerCase() !== origin.repo.toLowerCase()) throw changed();
+    const reservation = {
+      kind: "turn" as const, turnId,
+      ownsReservation: () => registry.getActiveTurnForThread({ backend, threadId })?.turnId === turnId && !signal?.aborted,
+    };
+    const scope = await this.forgePrToolScope(context);
+    const authorize = async () => {
+      const current = await this.guardFactoryPrCreation(args, scope, context, true);
+      if (!current || handbackIdentity(item) !== handbackIdentity(current)) throw changed();
+      const setup = await owner.readSetup(projectKey);
+      if (!setup.ownership.complete || !setup.tracked || !setup.eligibleThreadRefs.includes(item.threadRef)
+        || !["semi_auto", "enforce"].includes(setup.effectiveMode)
+        || (setup.openPrAuthority === "auto_draft" && !args.draft)) throw changed();
+      await this.confirmFactoryLaunch(current, { step, resume: false, reconcileOnly: false, gate: false, operator: true }, reservation);
+      const checkForge = await registry.prepareOperatorPullRequestPolicy(threadId, repository, backend);
+      return () => {
+        checkForge();
+        if (!getDesktopSettingsService().isForgeEnabled("github") || !this.factoryLaunchReady(current, setup, reservation)
+          || createFactoryWorkflowRunStorage().get(backend, threadId)?.running) throw changed();
+      };
+    };
+    const ports = this.factoryLaunchPublicationPorts();
+    return publishOperatorPullRequest({
+      item, directory: path.join(resolveActiveProfileDir(), "state", "factory-launch"),
+      draft: args.draft === true, origin, git: defaultThreadGitRunner, request: ports.requestGithub, authorize,
+      execute: prepare => this.forgePrToolService(context, prepare).execute("create_pull_request", args, scope, signal),
+      attach: async url => {
+        const result = await registry.attachThreadPullRequest({ backend, threadId, url });
+        if (!result || typeof result !== "object" || !("ok" in result) || !result.ok) {
+          throw new ForgeReadError("cancelled", "The PR exists. Refresh Factory and attach " + url + " to this thread.");
+        }
+      },
+    });
   }
 
   /** The repository and settled arguments of a call, so an approval prompt names them and a bad call fails first. */
   async prepareForgePrToolForAgent(operation: ForgePrToolOperation, args: ForgePrToolArgs, context: AgentToolCallContext): Promise<ForgePrToolPreflightResult> {
     const scope = await this.forgePrToolScope(context);
-    if (operation === "create_pull_request") await this.guardFactoryPrCreation(args, scope, context);
+    if (operation === "create_pull_request") {
+      const item = await this.guardFactoryPrCreation(args, scope, context, true);
+      if (item) {
+        const settled = { ...args, base: item.baseBranch, head: item.branch };
+        const prepared = await this.forgePrToolService().prepare(operation, settled, scope, context.signal);
+        const pending = item.plan.filter(entry => entry.status !== "done" && entry.status !== "skipped"
+          && entry.step.kind !== "open_pr").map(entry => entry.step.label);
+        const message = "Open one " + (args.draft ? "draft" : "ready") + " PR from " + item.branch + " at " + item.headOid
+          + " into " + item.baseBranch + " instead of waiting for PR Late? "
+          + (pending.length ? "Unfinished steps stay unfinished · " + pending.join(", ") : "This hands publication back to the thread.");
+        return { ...prepared, args: settled, factoryHandback: {
+          message, run: () => this.operatorFactoryCreate(item, { ...settled, repository: prepared.repository }, context),
+        } };
+      }
+    }
     if (operation === "publish_stack_layer") {
       const prepared = await this.forgePrToolService().prepare(operation, args, scope, context.signal);
       const { repository } = prepared;

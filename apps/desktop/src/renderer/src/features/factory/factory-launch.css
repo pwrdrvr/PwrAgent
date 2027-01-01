@@ -88,6 +88,19 @@
   gap: 8px;
 }
 
+.factory-role-models {
+  display: grid;
+  grid-column: 1 / -1;
+  min-width: 0;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.factory-role-models > label,
+.factory-role-models .factory-launch-grid > label {
+  min-width: 0;
+}
+
 .factory-launch-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));

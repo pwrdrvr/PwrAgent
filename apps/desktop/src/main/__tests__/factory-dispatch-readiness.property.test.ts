@@ -24,7 +24,7 @@ type World = {
   confirmed: boolean;
   codexHeld: boolean;
 };
-const ids = ["gpt-main", "gpt-other", "opus", "sonnet[1m]", "gpt-mini", "gemini-pro"];
+const ids = ["gpt-6.3-astra", "gpt-6.2-sol", "opus", "sonnet[1m]", "gpt-mini", "gemini-pro"];
 
 function world({ sessions, codexThreads, models, confirmed, codexHeld, gemini }: World) {
   const claude = new Map(sessions.map((session, i) => ["claude-" + i, session]));
@@ -33,14 +33,14 @@ function world({ sessions, codexThreads, models, confirmed, codexHeld, gemini }:
     { kind: "codex", available: true, account: { accountId: "codex-account", planType: "pro" },
       ...codexHeld ? { quotaHeldUntil: 1_000 } : {},
       capabilities: { startTurn: true, reviewRunner: true },
-      launchpadOptions: { models: [{ id: "gpt-main" }, { id: "gpt-other" }, { id: "gpt-mini" }] } },
+      launchpadOptions: { models: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-mini"].map(id => ({ id, supportsReasoning: true, reasoningEfforts: ["high"] })) } },
     // Any live session supplies the summary's account, so a closed thread can sit beside a verified catalog.
     { kind: "claude", available: true, capabilities: { startTurn: true, reviewRunner: true },
       ...live ? { account: { accountId: account, planType: "max" } } : {},
       launchpadOptions: { models: [{ id: "opus" }, { id: "sonnet[1m]" }] } },
     ...gemini ? [{ kind: "acp:gemini", available: gemini === "up", account: { accountId: "gemini-account", planType: "pro" },
       capabilities: { startTurn: true, reviewRunner: true },
-      launchpadOptions: { models: [{ id: "gemini-pro" }, { id: "gpt-other" }] } }] : [],
+      launchpadOptions: { models: [{ id: "gemini-pro" }, { id: "gpt-6.2-sol" }] } }] : [],
   ] as unknown as BackendSummary[];
   const busy = ({ threadId }: { threadId: string }) => ["background", "starting"].includes(claude.get(threadId) ?? "")
     || codexThreads[Number(threadId.replace("codex-", ""))] === "busy";
@@ -144,7 +144,7 @@ it("groups threads without changing what any one of them would be told", () => {
 
 const base: World = {
   sessions: ["closed"], codexThreads: [], confirmed: true, codexHeld: false,
-  models: { investigation: "opus", review: "gpt-main", repair: "opus" },
+  models: { investigation: "opus", review: "gpt-6.3-astra", repair: "opus" },
 };
 
 it("tells an ordinary completed Claude thread apart from one Claude itself keeps open", () => {
@@ -170,22 +170,22 @@ it("tells an ordinary completed Claude thread apart from one Claude itself keeps
 });
 
 it("offers a Codex reviewer for a Claude review and marks only the confirmed fallback as approved", () => {
-  const models = { ...base.models, investigation: "opus", review: "opus", fallback: "gpt-other" };
+  const models = { ...base.models, investigation: "opus", review: "opus", fallback: "gpt-6.2-sol" };
   const review = (confirmed: boolean) => {
     const f = world({ ...base, sessions: ["retained"], models, confirmed });
     return factoryProjectDispatchHolds(f.setup, f.owner, f.backends, 100)[0]!.alternatives;
   };
   expect(review(true)).toEqual([
-    { backend: "codex", model: "gpt-other", approval: "approved_fallback" },
-    { backend: "codex", model: "gpt-main", approval: "operator" },
+    { backend: "codex", model: "gpt-6.2-sol", approval: "approved_fallback" },
+    { backend: "codex", model: "gpt-6.3-astra", approval: "operator" },
   ]);
   expect(review(false).map((item) => item.approval)).toEqual(["operator", "operator"]);
 });
 
 // Dispatch and routing_rule_test refuse a busy thread on every provider, before they look at any session.
 it("reports running work on every provider, and never calls a starting Claude session closed", () => {
-  const f = world({ ...base, sessions: ["starting"], codexThreads: ["busy", "plain"], models: { investigation: "gpt-main", review: "gpt-main", repair: "gpt-main" } });
-  const active = { model: "gpt-main", reason: FACTORY_THREAD_ACTIVE, alternatives: [], alternativeCount: 0, roles: [...roles], threads: 1 };
+  const f = world({ ...base, sessions: ["starting"], codexThreads: ["busy", "plain"], models: { investigation: "gpt-6.3-astra", review: "gpt-6.3-astra", repair: "gpt-6.3-astra" } });
+  const active = { model: "gpt-6.3-astra", reason: FACTORY_THREAD_ACTIVE, alternatives: [], alternativeCount: 0, roles: [...roles], threads: 1 };
   expect(factoryProjectDispatchHolds(f.setup, f.owner, f.backends, 100)).toEqual([
     { ...active, threadBackend: "claude" }, { ...active, threadBackend: "codex" },
   ]);
@@ -193,7 +193,7 @@ it("reports running work on every provider, and never calls a starting Claude se
 
 it.each<Session>(["closed", "retained"])("inspects the catalog and running work once per cause rather than once per %s thread", (session) => {
   const visits = (count: number) => {
-    const f = world({ ...base, sessions: Array<Session>(count).fill(session), models: { investigation: "gpt-main", review: "gpt-mini", repair: "gpt-main" } });
+    const f = world({ ...base, sessions: Array<Session>(count).fill(session), models: { investigation: "gpt-6.3-astra", review: "gpt-mini", repair: "gpt-6.3-astra" } });
     let reads = 0;
     const backends = f.backends.map((entry) => ({ ...entry, launchpadOptions: { models: entry.launchpadOptions!.models!.map((model) => new Proxy(model, {
       get: (target, key) => { reads++; return Reflect.get(target, key); },
@@ -210,7 +210,7 @@ it.each<Session>(["closed", "retained"])("inspects the catalog and running work 
 
 it("does not recommend a paid alternative to an unlimited subscription route", () => {
   const f = world({
-    ...base, sessions: ["retained"], models: { ...base.models, review: "opus", fallback: "gpt-main" },
+    ...base, sessions: ["retained"], models: { ...base.models, review: "opus", fallback: "gpt-6.3-astra" },
   });
   f.setup.codingBudget = { mode: "unlimited", effectiveUnlimited: false, holdReason: "Paid usage" };
   f.setup.automation.codingBudgetMode = "unlimited";

@@ -1,7 +1,7 @@
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
-import { capableCodingModel, factoryCodingAccountRef } from "./factory-selection-policy";
+import { capableCodingModel, factoryCodingAccountRef, reviewFloor } from "./factory-selection-policy";
 import { factoryPolicyDailyLimits } from "@pwragent/owner-core/factory-day-cost";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import {
@@ -176,6 +176,51 @@ function evaluateModelPlan(
       }
       summaries.push(`Decision · ${route.provider} / ${id} (${route.accountRef.slice(0, 8)})`);
       return [role, route.provider, id, route.accountRef, ...ref ? [ref] : []];
+    }
+    const options = modelOptions?.[role];
+    if (options?.alternatives?.length) {
+      const primary = { model: id, accountRef: ref, reasoningEffort: options.reasoningEffort,
+        contextWindow: options.contextWindow, backend: undefined };
+      const rows = [primary, ...options.alternatives];
+      const seen = new Set<string>();
+      let available = false;
+      let covered = false;
+      const order = rows.map((row, index) => {
+        const route = coding.get(row.model);
+        const binding = [row.model, row.backend, row.accountRef, row.reasoningEffort, row.contextWindow];
+        const key = JSON.stringify([row.model, row.reasoningEffort]);
+        const label = role + " " + (index + 1) + " · " + row.model;
+        if (!row.accountRef || seen.has(key) || role === "fallback") invalid("Choose distinct verified " + role + " options.");
+        seen.add(key);
+        // Bind the saved account, including the plan, even while a provider is offline.
+        // A returning provider must match it exactly at dispatch.
+        if (!route || row.accountRef !== route.accountRef || (row.backend && row.backend !== route.backend)) {
+          summaries.push(label + " · unavailable on the approved account");
+          return binding;
+        }
+        const effort = row.reasoningEffort;
+        const floor = role === "review" ? reviewFloor(route.backend, row.model, effort ?? "high") : undefined;
+        if (floor || !route.roles.includes(role) || (effort && !route.reasoningEfforts.includes(effort))
+          || (row.contextWindow && row.contextWindow !== route.contextWindow)) {
+          invalid(floor ?? "Unsupported route for " + label);
+          return binding;
+        }
+        available = true;
+        const summary = label + " · " + route.backend + " · " + (effort ?? "default") + " · " + route.accountRef.slice(0, 8);
+        summaries.push(summary);
+        if (route.sessionRequirement && !summaries.includes(route.sessionRequirement)) summaries.push(route.sessionRequirement);
+        if (route.subscriptionEligible) {
+          covered = true;
+          coveredPlans.push(summary);
+          if (route.subscriptionDisclosure && !subscriptionDisclosures.includes(route.subscriptionDisclosure)) {
+            subscriptionDisclosures.push(route.subscriptionDisclosure);
+          }
+        }
+        return binding;
+      });
+      if (!available) invalid("No verified account and plan for " + role + ". Choose an available model in PR Late setup.");
+      if (!covered) subscriptionIneligible.push("No verified subscription route for " + role + ".");
+      return [role, "ordered", order];
     }
     const route = coding.get(id);
     if (awaiting.has(id)) {
@@ -425,7 +470,8 @@ export function projectSetupSnapshot(
 /** Readback alone explains dispatch. The authority never reads this field. */
 export function explainProjectDispatch(env: FactorySetupEnvironment, setup: Setup): Setup {
   const dispatchHolds = env.dispatchHolds?.(setup);
-  return dispatchHolds?.length ? { ...setup, dispatchHolds } : setup;
+  const codingChoices = env.modelChoices?.().coding;
+  return { ...setup, ...(codingChoices ? { codingChoices } : {}), ...(dispatchHolds?.length ? { dispatchHolds } : {}) };
 }
 
 export async function operatorProjectSetup(ports: FactorySetupOwnerPorts, input: FactoryProjectSetupRequest): Promise<Setup> {

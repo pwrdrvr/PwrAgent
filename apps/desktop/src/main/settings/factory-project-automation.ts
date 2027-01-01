@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
@@ -70,7 +71,7 @@ export const modelFields = {
 export const modelRoles = Object.keys(modelFields) as FactoryProjectModelRole[];
 
 export const modelOptionFields = modelRoles.flatMap((role) => [
-  role + "_account_ref", ...role === "decision" ? [] : [role + "_reasoning_effort", role + "_context_window"],
+  role + "_account_ref", ...role === "decision" ? [] : [role + "_reasoning_effort", role + "_context_window", role + "_alternatives"],
 ]);
 
 export const automationFields = [
@@ -152,6 +153,14 @@ export function projectAutomationFields({ automation, attestedPlanDigest, decisi
   return Object.assign(row, modelOptionValues(automation.modelOptions));
 }
 
+export const factoryAlternatives = z.array(z.strictObject({
+  backend: z.string().trim().min(1).max(128),
+  model: z.string().trim().min(1).max(128),
+  accountRef: z.string().regex(/^[a-f0-9]{64}$/),
+  reasoningEffort: z.string().trim().min(1).max(64).optional(),
+  contextWindow: z.int().positive().optional(),
+})).min(1).max(3);
+
 export function readModelOptions(row: Record<string, unknown>, models: FactoryProjectAutomation["models"]) {
   const modelOptions: FactoryModelOptions = {};
   for (const role of modelRoles) {
@@ -163,10 +172,20 @@ export function readModelOptions(row: Record<string, unknown>, models: FactoryPr
     }
     const reasoningEffort = row[role + "_reasoning_effort"];
     const contextWindow = row[role + "_context_window"];
+    const raw = row[role + "_alternatives"];
+    if (raw !== undefined) {
+      if (role === "fallback" || !models[role] || typeof raw !== "string" || raw.length > 8192) return undefined;
+      try {
+        modelOptions[role] = { alternatives: factoryAlternatives.parse(JSON.parse(raw)) };
+      } catch {
+        return undefined;
+      }
+    }
     if (accountRef === undefined && reasoningEffort === undefined && contextWindow === undefined) continue;
     if (!models[role] || (reasoningEffort !== undefined && (typeof reasoningEffort !== "string" || !reasoningEffort.trim()))
       || (contextWindow !== undefined && (typeof contextWindow !== "number" || !Number.isSafeInteger(contextWindow) || contextWindow <= 0))) return undefined;
     modelOptions[role] = {
+      ...modelOptions[role],
       ...(accountRef ? { accountRef } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(contextWindow ? { contextWindow } : {}),
@@ -179,6 +198,9 @@ export function modelOptionValues(modelOptions: FactoryModelOptions | undefined)
   const row: Record<string, string | number> = {};
   for (const role of modelRoles) {
     const options = modelOptions?.[role];
+    if (options && "alternatives" in options && options.alternatives?.length) {
+      row[role + "_alternatives"] = JSON.stringify(factoryAlternatives.parse(options.alternatives));
+    }
     if (options?.accountRef) row[role + "_account_ref"] = options.accountRef;
     if (options && "reasoningEffort" in options && options.reasoningEffort) row[role + "_reasoning_effort"] = options.reasoningEffort;
     if (options && "contextWindow" in options && options.contextWindow) row[role + "_context_window"] = options.contextWindow;

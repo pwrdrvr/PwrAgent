@@ -455,7 +455,12 @@ export class ForgeToolBridge {
         notes = asyncRequest.notes;
       } else {
         const approval = await this.approveForgeToolWrite(operation, settled, context, group, repository,
-          prepared?.mergeMethods, prepared?.mergeQueue, onApprovalDelivered);
+          prepared?.mergeMethods, prepared?.mergeQueue, onApprovalDelivered, prepared?.factoryHandback?.message);
+        if (prepared?.factoryHandback) {
+          this.assertForgeWriteTurn(operation, context);
+          context.signal?.throwIfAborted();
+          return await prepared.factoryHandback.run();
+        }
         notes = approval.notes;
         // The operator's pick from the merge menu replaces the settled method.
         if (approval.mergeMethod) settled = { ...settled, method: approval.mergeMethod };
@@ -627,6 +632,7 @@ export class ForgeToolBridge {
     mergeMethods?: ForgePrToolPreflightResult["mergeMethods"],
     mergeQueue?: ForgePrToolPreflightResult["mergeQueue"],
     onApprovalDelivered?: () => void,
+    handback?: string,
   ): Promise<{ notes?: ForgeWriteApprovalNotes; mergeMethod?: ThreadTodoMergeMethod }> {
     this.assertForgeWriteTurn(operation, context);
     const identity = await this.resolveForgeAgentIdentity(context);
@@ -649,7 +655,7 @@ export class ForgeToolBridge {
       this.assertForgeToolAllowed(group, operation);
       throw new ForgeReadError("tools_disabled", `${FORGE_AGENT_TOOL_GROUP_LABELS[group]} is Off in Settings → Git → Agent forge tools, so ${operation} is unavailable.`);
     }
-    if (access === "allow" && !stackInterrupt) {
+    if (access === "allow" && !stackInterrupt && !handback) {
       if (!rule) return {};
       const description = forgeAgentToolRuleDescription(rule, wording);
       backendRegistryLog.info("running forge write allowed by a project rule", {
@@ -689,14 +695,14 @@ export class ForgeToolBridge {
         requestId,
         serverName: forge,
         mode: "form",
-        message: stackInterrupt ? "Interrupt the running layer turns waiting on this stack operation?"
-          : forgeToolApprovalMessage(operation, args, repository?.provider ?? "github", mergeQueue),
+        message: handback ?? (stackInterrupt ? "Interrupt the running layer turns waiting on this stack operation?"
+          : forgeToolApprovalMessage(operation, args, repository?.provider ?? "github", mergeQueue)),
         requestedSchema: { type: "object", properties: {} },
         _meta: meta,
       },
     };
     const automation = this.host().findHeadlessAutomationTurnForRequest(context.backend, notification);
-    if (!stackInterrupt && !forceApprovalInAuto && access === "auto" && await this.forgeAutoRunsWithoutApproval(group, context, automation)) {
+    if (!handback && !stackInterrupt && !forceApprovalInAuto && access === "auto" && await this.forgeAutoRunsWithoutApproval(group, context, automation)) {
       signal.throwIfAborted();
       backendRegistryLog.info("running Auto forge write without an approval card", {
         backend: context.backend,
@@ -728,7 +734,8 @@ export class ForgeToolBridge {
     if (sessionGrant && this.forgeToolSessionApprovals.get(sessionKey)?.get(grantTarget) === grantKey) return {};
     const cardWording = { ...wording, projectLabel: await this.forgeProjectLabel(repository) };
     signal.throwIfAborted();
-    meta.subtitle = forceApprovalInAuto && access === "auto"
+    meta.subtitle = handback ? "Only this PR. No step is marked passed and no future permission changes."
+      : forceApprovalInAuto && access === "auto"
       ? `Deleting a pull request artifact permanently removes all its versions, so Auto still asks.${grantNote}`
       : rule
         ? `${forgeAgentToolRuleSentence(rule, group, access, cardWording)}${grantNote}`
@@ -738,7 +745,7 @@ export class ForgeToolBridge {
     // "Always allow" choices for this card. Only offered options can be
     // chosen, and only for this request.
     const ruleRepository = repository ? normalizeForgeRuleRepository(repository) : undefined;
-    const rememberOptions = ruleRepository && !stackInterrupt
+    const rememberOptions = ruleRepository && !stackInterrupt && !handback
       ? buildForgeApprovalRememberOptions({
         group,
         repository: ruleRepository,

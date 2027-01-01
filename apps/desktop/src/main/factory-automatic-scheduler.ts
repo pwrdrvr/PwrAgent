@@ -185,13 +185,14 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
       || (!approval && !disposition.auto && !disposition.stoppedTurn)) return;
     if (approval) {
       if (approval.stepId !== step.id || (!retry && (step.kind !== "open_pr" || factoryOpenPrAuthority(step) !== "ask"))) return;
-      approved = step.kind !== "open_pr" || factoryOpenPrAuthority(step) === "ask";
+      approved = true;
     }
     if (step.kind === "open_pr" && run?.done.some((done) => done.stepId === step.id && done.headOid === item.headOid
       && done.baseOid === git.baseTipCommit && done.policyKey === item.policyKey)) return;
   }
   if (!reconcileOnly && step.kind === "open_pr"
-    && (step.draft || factoryOpenPrAuthority(step) !== (approved ? "ask" : "auto_ready"))) return;
+    && (step.draft || (factoryOpenPrAuthority(step) !== "auto_ready"
+      && !(approved && factoryOpenPrAuthority(step) === "ask")))) return;
   return {
     // An approval covers the turn that the operator saw. Only Open PR, which starts no turn, keeps it while it runs.
     reconcileOnly, resume: Boolean(claim), gate, operator: Boolean(approval) || (approved && step.kind === "open_pr"),
@@ -216,7 +217,8 @@ function admission(setup: FactoryProjectSetupSnapshot, item: FactoryLocalItem, s
     && Boolean(plan.digest) && !plan.holds.length && plan.digest === setup.assignment.attestedPlanDigest
     && workflow.workflowId === item.workflowId && workflow.prMode === item.prMode
     && isDeepStrictEqual(effective, step)
-    && (step.kind !== "open_pr" || setup.openPrAuthority === (approved ? "ask" : "auto_ready"));
+    && (step.kind !== "open_pr" || (setup.openPrAuthority === factoryOpenPrAuthority(step)
+      && (setup.openPrAuthority === "auto_ready" || (approved && setup.openPrAuthority === "ask"))));
   if (!granted) return "denied";
   if ((step.kind === "prompt" || step.kind === "review") && setup.codingBudget?.mode === "unlimited"
     && !setup.codingBudget.effectiveUnlimited) return quotaOnlyHold(setup) ? "quota" : "denied";

@@ -107,6 +107,10 @@ function FactoryLocalDrawerSheet(props: {
   const nextStep = item.disposition.nextStep;
   const { pausedAfter, stoppedTurn } = item.disposition;
   const protectedLate = isPublicationWorkflow(item);
+  const issue = protectedLate && item.plan.find(entry => entry.currentFailure);
+  const running = item.run?.running;
+  const stalled = protectedLate && running && !running.uxHold && !running.quotaHold && !item.agentRunning
+    && item.review.status !== "running" && Date.now() - running.startedAt >= 10 * 60_000;
   const localOnly = item.prMode === "local";
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
   const decision = props.canApprove === false ? undefined : launchApproval(item);
@@ -449,11 +453,11 @@ function FactoryLocalDrawerSheet(props: {
           </div>
           <ol className="factory-prepr-stepper__list">
             {item.plan.map((entry, idx) => (
-              <li key={entry.step.id} className="factory-prepr-step" data-status={entry.status}>
+              <li key={entry.step.id} className="factory-prepr-step" data-status={entry.currentFailure ? "blocked" : entry.status}>
                 <span className="factory-prepr-step__dot" aria-hidden="true">
                   {entry.status === "done"
                     ? "✓"
-                    : entry.status === "blocked"
+                    : entry.status === "blocked" || entry.currentFailure
                       ? "✕"
                       : entry.status === "skipped"
                         ? "–"
@@ -523,7 +527,26 @@ function FactoryLocalDrawerSheet(props: {
               {" "}with policy <code>{approval.policyKey}</code>.
             </p>
           )}
-          {protectedLate && !item.run?.failed && nextStep?.blockedReason && <p>{nextStep.blockedReason}</p>}
+          {issue && <div className="factory-stage-trace" role="status">
+            <strong>{issue.step.label} failed · {item.headOid?.slice(0, 10)}</strong>
+            <p>{issue.currentFailure}</p>
+            {item.agentRunning && <p>A turn is running. Retry becomes available when it ends and the branch is clean.</p>}
+            {item.peer ? <p>Act on {item.peer.instanceLabel}.</p> : <>
+              {(issue.step.kind === "prompt" || issue.step.kind === "review") && <p>
+                Investigation and repair need a model on {item.backend}. For human dispatch, open the thread and start a separate turn.
+              </p>}
+              <button type="button" className="factory-link-btn" onClick={onEditWorkflow}>
+                Choose models or exclude this thread
+              </button>
+              <p>Exclusion stops automation for this thread. To open just one PR, push this commit and request
+                {" "}<code>create_pull_request</code> in the owning thread. Confirm the branch and commit on the approval card.
+                Unfinished steps stay unfinished.</p>
+            </>}
+          </div>}
+          {protectedLate && running?.uxHold && <p>{running.uxHold}</p>}
+          {stalled && <p role="status">{item.plan.find(row => row.step.id === running.stepId)?.step.label ?? "Step"} has no active turn.
+            Check the thread and the forge before starting more work.</p>}
+          {protectedLate && !issue && nextStep?.blockedReason && <p>{nextStep.blockedReason}</p>}
           <div className="factory-decision-card__eyebrow">{eyebrow}</div>
           {resolvedNextPrompt ? (
             <div className="factory-decision-card__quote">

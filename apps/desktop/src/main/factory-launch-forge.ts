@@ -13,12 +13,12 @@ function route({ origin }: FactoryLaunchTarget) {
   return `repos/${encodeURIComponent(origin.owner)}/${encodeURIComponent(origin.repo)}/pulls`;
 }
 
-function confirmedPull(target: FactoryLaunchTarget, pull: Pull) {
+function confirmedPull(target: FactoryLaunchTarget, pull: Pull, draft = false) {
   const { host, owner, repo } = target.origin;
   const name = `${owner}/${repo}`.toLowerCase();
   const url = `https://${host}/${owner}/${repo}/pull/${pull.number}`;
   if (!pull.number || !Number.isSafeInteger(pull.number) || pull.number <= 0
-    || pull.html_url?.toLowerCase() !== url.toLowerCase() || pull.state !== "open" || pull.draft !== false
+    || pull.html_url?.toLowerCase() !== url.toLowerCase() || pull.state !== "open" || pull.draft !== draft
     || pull.head?.repo?.full_name?.toLowerCase() !== name || pull.base?.repo?.full_name?.toLowerCase() !== name
     || pull.head.ref !== target.branch || pull.head.sha !== target.headOid
     || pull.base.ref !== target.baseBranch || pull.base.sha !== target.baseOid) {
@@ -27,7 +27,7 @@ function confirmedPull(target: FactoryLaunchTarget, pull: Pull) {
   return { prUrl: url, prNumber: pull.number, prTitle: pull.title };
 }
 
-export async function findFactoryLaunchPull(target: FactoryLaunchTarget, request: Request, closed?: Set<number>) {
+export async function findFactoryLaunchPull(target: FactoryLaunchTarget, request: Request, closed?: Set<number>, draft = false) {
   const head = encodeURIComponent(`${target.origin.owner}:${target.branch}`);
   const rows = await request({ ...target.origin, provider: "github" }, {
     path: `${route(target)}?state=all&head=${head}&per_page=100`,
@@ -44,7 +44,7 @@ export async function findFactoryLaunchPull(target: FactoryLaunchTarget, request
       continue;
     }
     if (found) throw new Error("Several PRs match this branch. Reconcile them in Factory.");
-    found = confirmedPull(target, row);
+    found = confirmedPull(target, row, draft);
   }
   return found;
 }

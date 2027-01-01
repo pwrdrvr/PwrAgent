@@ -1,7 +1,7 @@
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { factorySubscriptionClassifier, type FactoryClaudeExtraUsage } from "@pwragent/shared/factory-budget";
-import type { FactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
+import type { FactoryModelOptions, FactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
 import { usageAccountKey } from "../usage-account-identity";
 import { defaultReasoningEffort, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
 import type { FactoryModel } from "@pwragent/shared/turn-routing";
@@ -13,7 +13,7 @@ import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-au
 import type { LaunchRole } from "./factory-launch-review-ports";
 
 type Slot = LaunchRole | "fallback";
-type Options = { accountRef?: string; reasoningEffort?: string; contextWindow?: number };
+type Options = NonNullable<FactoryModelOptions[Slot]>;
 type Plan = Pick<FactoryProjectAutomation, "models" | "spendUsd" | "repairAuthority" | "turnMaxUsd" | "mode" | "paused" | "excludedThreadRefs">
   & { modelOptions?: Partial<Record<Slot, Options>> };
 export type CodingRequest = {
@@ -91,6 +91,16 @@ export function capableCodingModel(model: string | undefined): model is string {
   return Boolean(model?.trim()) && !/(?:^|[-:._])(mini|nano|haiku|flash|jev|luna)(?:$|[-:._])/i.test(model!);
 }
 
+export function reviewFloor(backend: string, model: string, effort?: string) {
+  if (backend === "codex") {
+    if (!["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"].includes(model) || !["high", "xhigh", "max", "ultra"].includes(effort ?? "")) {
+      return "Choose GPT-6.2-Sol or GPT-6.3-Astra at High or higher for Codex review.";
+    }
+  } else if (effort && /^(none|minimal|low)$/i.test(effort)) {
+    return "Choose at least Medium effort for independent review.";
+  }
+}
+
 /** Every cause that leaves this thread without a verified session, not only an ended turn. */
 export const CLAUDE_SESSION_UNVERIFIED = "No live Claude session verifies the account and plan on this thread. "
   + "Claude closes its session after an ordinary completed turn.";
@@ -160,10 +170,14 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
       return owner.factoryClaudeAccount(threadId) ? "The live Claude session does not match this model's context window."
         : CLAUDE_SESSION_UNVERIFIED;
     }
-    const reasoningEffort = options?.reasoningEffort ?? factoryReasoningEffort(model)
+    const reasoningEffort = options?.reasoningEffort ?? (role === "review" && entry.kind === "codex" ? "high" : factoryReasoningEffort(model))
       ?? (candidate.supportsReasoning ? defaultReasoningEffort(entry.launchpadOptions, candidate) : undefined);
     if (reasoningEffort !== undefined && (!reasoningEffort || !candidate.supportsReasoning
       || !reasoningEffortsForModel(entry.launchpadOptions, candidate).includes(reasoningEffort))) return "Reasoning effort unavailable: " + reasoningEffort;
+    if (role === "review") {
+      const floor = reviewFloor(entry.kind, model, reasoningEffort);
+      if (floor) return floor;
+    }
     // A quota wait may resume automatically. Check every permanent refusal first.
     if (quotaOnly || (entry.quotaHeldUntil !== undefined && entry.quotaHeldUntil > now)) {
       if (unlimitedCoding) quotaHolds.add(slot);
@@ -171,20 +185,35 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
     }
     return { slot, backend: entry.kind, model, reasoningEffort, accountRef, planDigest, factoryAccountId };
   }
-  return { resolve, quotaHolds, models: [...catalog.keys()] };
+  function ordered(request: Parameters<typeof resolve>[0]) {
+    const { role, automation } = request;
+    const rows = [{ model: automation.models[role], target: resolve(request, role) }];
+    for (const options of automation.modelOptions?.[role]?.alternatives ?? []) {
+      const target = resolve(request, role, { model: options.model, options });
+      rows.push({ model: options.model, target: typeof target !== "string" && target.backend !== options.backend
+        ? "Provider differs from the approved route." : target });
+    }
+    const index = rows.findIndex(row => typeof row.target !== "string");
+    const failed = index < 0 ? rows : rows.slice(0, index);
+    const reason = rows.length === 1 ? rows[0]!.target
+      : failed.map(row => row.model + " · " + row.target).join(" ");
+    return { rows, index, failed, selected: rows[index]?.target ?? reason };
+  }
+  return { resolve, ordered, quotaHolds, models: [...catalog.keys()] };
 }
 
-/** Resolve just the two operator-attested slots once, independent of rule count. */
+/** Resolve each attested tuple once, independent of rule count. */
 export function codingTargets(request: CodingRequest, owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
   const { automation, role } = request;
-  const { resolve, quotaHolds } = codingResolver(owner, backends, now);
-  const primary = resolve(request, role);
-  const fallback = automation.models.fallback && resolve(request, "fallback");
+  const { resolve, ordered, quotaHolds } = codingResolver(owner, backends, now);
+  const { rows, selected, failed, index } = ordered(request);
+  const fallback = automation.models.fallback;
+  if (fallback) rows.push({ model: fallback, target: resolve(request, "fallback") });
   const choose = (member?: FactoryModel): CodingTarget | string => {
-    if (!member) return primary;
+    if (!member) return selected;
     let reason = "Model not approved for this role or fallback.";
-    for (const [slot, target] of [[role, primary], ["fallback", fallback]] as const) {
-      if (!target || automation.models[slot] !== member.model) continue;
+    for (const { model, target } of rows) {
+      if (model !== member.model) continue;
       if (typeof target === "string") reason = target;
       else if (member.backend !== target.backend) reason = "Backend does not match the approved model.";
       else if (member.reasoningEffort !== undefined && member.reasoningEffort !== target.reasoningEffort) {
@@ -193,5 +222,5 @@ export function codingTargets(request: CodingRequest, owner: CodingOwner, backen
     }
     return reason;
   };
-  return Object.assign(choose, { quotaOnly: quotaHolds.has(role) });
+  return Object.assign(choose, { quotaOnly: quotaHolds.has(role), failed, index });
 }

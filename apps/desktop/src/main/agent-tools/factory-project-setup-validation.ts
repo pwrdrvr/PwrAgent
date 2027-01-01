@@ -55,6 +55,9 @@ const accountRef = z.string().regex(/^[a-f0-9]{64}$/).describe(modelSelectionDes
 const codingOptions = z.strictObject({
   reasoningEffort: stepId.optional(), contextWindow: z.int().positive().optional(), accountRef: accountRef.optional(),
 });
+const orderedOptions = codingOptions.extend({
+  alternatives: z.array(codingOptions.extend({ backend: stepId, model: stepId, accountRef })).min(1).max(3).optional(),
+});
 const selection = z.strictObject({
   models: z.strictObject({
     decision: stepId.optional(), investigation: stepId.optional(), review: stepId.optional(),
@@ -62,8 +65,8 @@ const selection = z.strictObject({
   }).describe(modelSelectionDescriptions.models),
   modelOptions: z.strictObject({
     decision: z.strictObject({ accountRef }).optional(),
-    investigation: codingOptions.optional(), review: codingOptions.optional(),
-    repair: codingOptions.optional(), fallback: codingOptions.optional(),
+    investigation: orderedOptions.optional(), review: orderedOptions.optional(),
+    repair: orderedOptions.optional(), fallback: codingOptions.optional(),
   }).optional(),
 });
 

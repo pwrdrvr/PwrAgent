@@ -121,7 +121,15 @@ function currentFailure(item: FactoryLocalItem) {
     || !failure || !headOid || !item.git.baseTipCommit || !policyKey
     || failure.headOid !== headOid || failure.baseOid !== item.git.baseTipCommit || failure.policyKey !== policyKey) return;
   const step = item.plan.find(entry => entry.step.id === failure.stepId)?.step;
-  if (!step || (step.kind !== "review" && step.kind !== "verify")) return;
+  if (!step) return;
+  if (step.kind !== "review" && step.kind !== "verify") {
+    const operatorAction = step.kind === "open_pr"
+      ? "Check for an existing PR first. Approve in Factory or confirm create_pull_request once in the implementing thread. Check Settings → Git → Agent forge tools if disabled."
+      : step.kind === "prompt"
+        ? "Choose an approved model for " + item.backend + " in PR Late setup. If human dispatch is required, open the thread and dispatch separately."
+        : "Check the worktree and retry this step in Factory.";
+    return { step, headOid, failure, explanation: "Factory could not complete the step.", operatorAction };
+  }
   return { step, headOid, failure, ...recovery(step.kind, failure.reason, step.label, headOid) };
 }
 
@@ -139,6 +147,7 @@ export function factoryLaunchFailureNotice(item: FactoryLocalItem, claimId: stri
   const current = currentFailure(item);
   if (!current) return;
   const { step, headOid, explanation, operatorAction } = current;
+  if (step.kind !== "review" && step.kind !== "verify") return;
   const { backend, threadId, projectKey, projectLabel, branch } = item;
   return {
     owner: { backend, threadId },

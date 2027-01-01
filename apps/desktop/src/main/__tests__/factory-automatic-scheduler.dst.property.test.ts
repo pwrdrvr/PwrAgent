@@ -737,3 +737,26 @@ it.each([5, 10, 20])("checks %i threads behind a stopped turn once, not on every
   expect(work).toEqual({ setups: 8 * count, checks: 8 * count });
   owner.dispose();
 });
+
+it("an operator retry supplies one-call forge consent even when the configured gate is automatic", async () => {
+  const { ports, item, identity, projectKey } = automaticFixture();
+  const complete = ports.owner.advance;
+  const approvals: boolean[] = [];
+  ports.owner.advance = async input => {
+    if (input.step.kind === "open_pr") {
+      approvals.push(Boolean(input.approved));
+      if (!input.approved) return { status: "blocked", reason: "Operator approval required" };
+    }
+    return complete(input);
+  };
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  const current = item();
+  expect(current.run?.failed?.stepId).toBe("open_pr");
+  await owner.approve({ ...identity, projectKey, stepId: "open_pr", approval: {
+    headOid: current.headOid!, baseOid: current.git.baseTipCommit!, policyKey: current.policyKey!,
+  } });
+  expect(approvals).toEqual([false, true]);
+  owner.dispose();
+});

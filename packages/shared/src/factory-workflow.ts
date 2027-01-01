@@ -123,7 +123,17 @@ export type FactoryProjectModelRole = "decision" | "investigation" | "review" | 
 
 export type FactoryCodingRole = Exclude<FactoryProjectModelRole, "decision">;
 
+export interface FactoryRoleAlternative {
+  backend: string;
+  model: string;
+  accountRef: string;
+  reasoningEffort?: string;
+  contextWindow?: number;
+}
+
 export type FactoryModelOptions = Partial<Record<FactoryCodingRole, {
+  /** Additional operator-attested choices in dispatch order. Never tried after submission. */
+  alternatives?: FactoryRoleAlternative[];
   reasoningEffort?: string;
   /** Constraint on the advertised model, never a request to enlarge its window. */
   contextWindow?: number;
@@ -309,6 +319,15 @@ export interface FactoryProjectSetupSnapshot {
   codingBudget?: FactoryCodingBudgetState;
   /** Present on operator and Agent readback only. Schedulers decide from the authority itself. */
   dispatchHolds?: FactoryProjectDispatchHold[];
+  codingChoices?: {
+    backend: string;
+    model: string;
+    accountRef: string;
+    roles: string[];
+    reasoningEfforts: string[];
+    contextWindow?: number;
+    sessionRequirement?: string;
+  }[];
   /** Present only while the saved approval matches the current model and account. */
   decisionCalls?: FactoryDecisionCallApproval;
   projectKey: string;
@@ -462,6 +481,7 @@ export interface FactoryWorkflowLogEntry {
   /** Keep the admission separate from the step receipt, which a signed repair can replace. */
   attempt?: {
     role: "investigation" | "review" | "repair";
+    provider?: string;
     turnId: string;
     model: string;
     reasoningEffort?: string;
@@ -502,6 +522,8 @@ export type FactoryPlannedStepStatus =
   | "pending";
 
 export interface FactoryPlannedStep {
+  /** A turn can move the cursor back to Commit while this exact range still has a failure. */
+  currentFailure?: string;
   /** Includes inferred checkpoints, which need no stored completion. */
   pauseScope?: { baseOid: string; policyKey: string };
   step: FactoryWorkflowStep;
@@ -1581,6 +1603,11 @@ export function deriveLocalPrePrPlan(
     }
   }
 
+  if (late && failureApplies && run?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+    && failed.headOid === head && failed.baseOid === base && failed.policyKey === thread.policyKey) {
+    const entry = plan.find(row => row.step.id === failed.stepId);
+    if (entry && entry.status !== "done" && entry.status !== "skipped") entry.currentFailure = failed.reason;
+  }
   return { plan, badges };
 }
 
@@ -1869,6 +1896,14 @@ export function disposeLocalThread(params: {
     return {
       lane: "needs_you", reasonRank: 2, pill: "UX review", pillKind: "decision",
       reasonLine: run.running.uxHold, auto: false, nextStep,
+    };
+  }
+
+  if (agentRunning && run?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID) {
+    const issue = plan.find(entry => entry.currentFailure);
+    if (issue) return {
+      lane: "pre_pr", reasonRank: 2, pill: issue.step.label + " failed · turn running", pillKind: "running",
+      reasonLine: issue.currentFailure!, auto: false, nextStep,
     };
   }
 

@@ -79,7 +79,7 @@ function checkLocalPr(
   } else if (automation.excludedThreadRefs.includes(item.threadRef)) {
     return;
   }
-  throw new ForgeReadError("forbidden", "PR Late owns publication for this branch. Let Factory open the PR after review and checks. Do not use gh to bypass this workflow.");
+  throw new ForgeReadError("forbidden", "PR Late owns publication for this branch. Use create_pull_request from the owning thread on a clean, pushed branch with no unsettled step or review to request one operator confirmation in Factory. Do not use gh to bypass this workflow.");
 }
 
 // A second thread can target the same branch. Check the target, including owner:branch,
@@ -89,6 +89,7 @@ export async function guardFactoryLaunchCreatePullRequest(
   target: CreateTarget,
   canonicalKey: CanonicalKey,
   items: LocalItems,
+  offer?: { base?: string },
 ) {
   const { repository, head } = target;
   if (repository.provider !== "github") return;
@@ -106,9 +107,25 @@ export async function guardFactoryLaunchCreatePullRequest(
   // Multiple threads can share a checkout. Index each matching project once
   // for this inventory only, never across approval and dispatch.
   const exclusions = new Map<string, ReadonlySet<string>>();
+  let candidate: FactoryLocalItem | undefined;
   for (const item of await items(projects)) {
     if (item.branch === branch || (item.backend === target.backend && item.threadId === target.threadId)) {
+      const project = item.ownerProjectKey ?? item.projectKey;
+      const automation = enrolled(config, project);
+      if (offer && !candidate && automation && !automation.excludedThreadRefs.includes(item.threadRef)
+        && item.threadId === target.threadId && item.backend === target.backend && branch === item.branch
+        && source.toLowerCase() === repository.owner.toLowerCase() && await canonicalKey(project) === key
+        && item.prMode === "late" && item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+        && !item.peer && !item.detached && item.worktreePath && item.headOid && item.git.baseTipCommit
+        && item.baseBranch && item.baseBranch !== branch && (!offer.base || item.baseBranch === offer.base)
+        && !item.run?.running && item.review.status !== "running" && !item.review.open
+        && !item.git.dirtyFiles && !item.git.untrackedFiles && !item.git.rebaseInProgress
+        && !item.git.conflictedFiles?.length && item.policyKey && !item.continuation) {
+        candidate = item;
+        continue;
+      }
       checkLocalPr(config, item, exclusions);
     }
   }
+  return candidate;
 }

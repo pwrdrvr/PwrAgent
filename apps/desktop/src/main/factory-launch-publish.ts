@@ -90,7 +90,10 @@ function completed(input: FactoryLaunchInput, detail: string, headOid = input.he
 
 // The run owns admission. An exclusive owner-profile receipt also fences distinct
 // runs targeting one branch and survives a lost response or a process restart.
-function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: FactoryLaunchInput) {
+export function publicationReceipts(
+  dir: string, target: FactoryLaunchTarget,
+  input: Pick<FactoryLaunchInput, "backend" | "threadId" | "ownerProjectKey" | "worktreePath" | "headOid" | "baseOid" | "policyKey" | "baseBranch" | "claimId">,
+) {
   const { host, owner, repo } = target.origin;
   const branch = [host.toLowerCase(), owner.toLowerCase(), repo.toLowerCase(), target.branch];
   const digest = (values: unknown[]) => createHash("sha256").update(JSON.stringify(values)).digest("hex");
@@ -188,8 +191,9 @@ async function publishFactoryLaunch(
   ports: PublisherPorts, input: FactoryLaunchInput, target: FactoryLaunchTarget, git: ThreadGitRunner,
 ): Promise<FactoryLaunchResult> {
   const review = reviewFor(input);
-  const authority = input.approved ? "ask" : "auto_ready";
-  if (input.step.draft || input.openPrAuthority !== authority || factoryOpenPrAuthority(input.step) !== authority) {
+  const authority = factoryOpenPrAuthority(input.step);
+  if (input.step.draft || input.openPrAuthority !== authority
+    || (authority !== "auto_ready" && !(authority === "ask" && input.approved))) {
     return { status: "blocked", reason: `Approve one ready PR for ${input.headOid} against ${input.baseOid} in Factory.` };
   }
   const authorize = async () => {

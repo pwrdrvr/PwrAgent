@@ -152,6 +152,8 @@ it("requires exact account, context and plan while keeping review independent of
   expect((await f.choose()).source).toBe("held");
   request.stepKind = "review";
   request.role = "review";
+  request.automation.models.review = "gpt-6.3-astra";
+  backends[0]!.launchpadOptions!.models![0]!.id = "gpt-6.3-astra";
   expect((await f.choose()).effective?.backend).toBe("codex");
   request.automation.models.review = "large[1m]";
   expect((await f.choose()).diagnostics.join()).toMatch(/independent/);
@@ -198,4 +200,37 @@ it("does not redirect a pinned Codex provider, inherit foreign efforts or spend 
   f.request.automation.excludedThreadRefs = [];
   f.backends[0]!.account = undefined;
   expect((await f.choose()).source).toBe("held");
+});
+
+it.each(["investigation", "repair"] as const)("claims the first compatible attested %s row on a pinned Claude thread", async role => {
+  const f = fixture();
+  const { request, backends, owner } = f;
+  request.role = role;
+  request.stepKind = role === "repair" ? "review" : "prompt";
+  request.backend = "claude";
+  request.automation.models[role] = "primary";
+  const alternate = { backend: "claude" as const, model: "large[1m]", accountRef: factoryCodingAccountRef(backends[1]!)!,
+    reasoningEffort: "high", contextWindow: 1_000_000 };
+  request.automation.modelOptions![role] = { alternatives: [alternate] };
+  expect((await f.choose([])).effective).toMatchObject({ slot: role, backend: "claude", model: alternate.model, reasoningEffort: "high" });
+  owner.factoryClaudeAccount = () => undefined;
+  expect((await f.choose([])).effective).toBeUndefined();
+  owner.factoryClaudeAccount = () => f.account.accountId;
+  alternate.accountRef = "f".repeat(64);
+  expect((await f.choose([])).effective).toBeUndefined();
+});
+
+it.each([
+  ["gpt-6.2-sol", "low", false], ["gpt-6.2-sol", "medium", false], ["gpt-6.1", "high", false],
+  ["gpt-6.2-sol", "high", true], ["gpt-6.3-astra", "high", true],
+] as const)("enforces the independent review floor on %s %s", async (model, reasoningEffort, eligible) => {
+  const f = fixture();
+  const { request, backends } = f;
+  const offered = backends[0]!.launchpadOptions!.models![0]!;
+  Object.assign(offered, { id: model, reasoningEfforts: ["low", "medium", "high"] });
+  request.role = "review";
+  request.stepKind = "review";
+  request.automation.models.review = model;
+  request.automation.modelOptions!.review = { reasoningEffort };
+  expect(Boolean((await f.choose([])).effective)).toBe(eligible);
 });

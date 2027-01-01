@@ -182,3 +182,31 @@ it.each([
   await appServerService.runForgePrToolForAgent("create_pull_request", { repository, head: "topic" }, context);
   expect(execute).toHaveBeenCalledTimes(1);
 });
+
+it("keeps the matching failed step visible across turn start and drops it on head change", () => {
+  const f = automaticFixture();
+  const { headOid, policyKey, git, disposition } = f.item();
+  const stepId = disposition.nextStep!.step.id;
+  const reason = "Implementing session is pinned to its provider.";
+  f.ports.store.compareAndSet(undefined, {
+    ...f.identity, workflowId: "pr-late", updatedAt: 1, done: [], resumedGates: [],
+    failed: { stepId, reason, headOid, baseOid: git.baseTipCommit, policyKey, at: 1 },
+  });
+  f.activity.agentRunning = true;
+  expect(f.item().disposition.reasonLine).toContain(reason);
+  expect(f.item().disposition.auto).toBe(false);
+  f.checkout.headOid = "e".repeat(40);
+  expect(f.item().disposition.reasonLine).not.toContain(reason);
+});
+
+it("offers one-call operator confirmation to the owning thread without authorizing direct execution", async () => {
+  const f = automaticFixture("auto_ready", projectKey);
+  const { execute } = owner("live");
+  Object.assign(appServerService, { readLocalOnlyFactoryItems: async () => [f.item()] });
+  const caller = { ...context, ...f.identity, turnId: "active" };
+  const args = { repository, head: "topic", base: "main", title: "Changes", body: "Details" };
+  const prepared = await appServerService.prepareForgePrToolForAgent("create_pull_request", args, caller);
+  expect(prepared.factoryHandback?.message).toContain(f.checkout.headOid);
+  await expect(appServerService.runForgePrToolForAgent("create_pull_request", args, caller)).rejects.toThrow("PR Late");
+  expect(execute).not.toHaveBeenCalled();
+});
