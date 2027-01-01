@@ -134,6 +134,7 @@ export class VoiceScreen {
   private placeLabel = "No thread open";
   private typingAt = -Infinity;
   private restored?: string;
+  private followWords = true;
   private readonly platform: Omit<VoicePlatform, "dial" | "approvals">;
   private call?: PhoneCall;
   private host?: Computer;
@@ -173,6 +174,8 @@ export class VoiceScreen {
       if (this.call?.sendText(this.input.value)) {
         this.input.value = "";
         this.paintText();
+        this.followWords = true;
+        this.feed.scrollTop = this.feed.scrollHeight;
       }
     };
     this.input.oninput = () => {
@@ -180,9 +183,17 @@ export class VoiceScreen {
       this.call?.typing();
       this.paintText();
     };
+    document.addEventListener("input", event => {
+      if ((event.target as HTMLElement)?.matches("input, textarea, [contenteditable=true]")) this.typingAt = this.platform.now();
+    });
+    this.feed.addEventListener("scroll", () => { this.followWords = this.feed.scrollHeight - this.feed.scrollTop - this.feed.clientHeight < 40; });
+    window.visualViewport?.addEventListener("resize", () => {
+      if (this.page.open && this.followWords) requestAnimationFrame(() => { this.feed.scrollTop = this.feed.scrollHeight; });
+    });
     this.input.onfocus = () => this.page.setAttribute("data-typing", "");
     this.input.onblur = () => this.page.removeAttribute("data-typing");
     this.textCheck.onclick = () => this.call?.retryText();
+    this.composer.querySelector("div")!.append(this.textCheck);
     this.port.returnSends?.(this.input, () => {
       if (!this.composer.querySelector<HTMLButtonElement>("[type=submit]")!.disabled) this.composer.requestSubmit();
     });
@@ -244,6 +255,7 @@ export class VoiceScreen {
 
   private start(earlier?: Pick<VoiceView, "words" | "muted">) {
     if (this.running) return this.show();
+    this.followWords = true;
     this.previous = earlier ? this.call?.diagnostics() : undefined;
     const host = earlier && this.host ? this.host : this.port.computer();
     this.request = this.problem = undefined;
@@ -258,7 +270,7 @@ export class VoiceScreen {
     this.host = host;
     const call: PhoneCall = this.call = new PhoneCall({ ...this.platform, dial: (signal, lost) => this.port.dial(host, signal, lost), approvals: this.port.approvals,
       alwaysLaunch: this.port.alwaysLaunch, rememberLaunch: this.port.rememberLaunch },
-      view => { if (this.call === call) this.changed(view); }, thread => this.open(thread));
+      view => { if (this.call === call) this.changed(view); }, thread => this.open(thread, true));
     if (earlier) call.view.words = earlier.words.map(word => ({ ...word, done: true }));
     else this.show();
     // Only the person turns the microphone on again.
@@ -275,11 +287,16 @@ export class VoiceScreen {
       return this.start({ words: [...view.words, note], muted: view.muted });
     }
     // An end that the person did not ask for must be seen, not only stop.
-    if (view.state === "ended" && view.reason && !this.page.open) this.show();
+    const active = document.activeElement as HTMLElement | null;
+    const editingElsewhere = active && !this.page.contains(active) && active.matches("input, textarea, [contenteditable=true]");
+    if (view.state === "ended" && view.reason && !this.page.open && !editingElsewhere) this.show();
     this.paint(view);
   }
 
   private show() {
+    this.port.returnSends?.(this.input, () => {
+      if (!this.composer.querySelector<HTMLButtonElement>("[type=submit]")!.disabled) this.composer.requestSubmit();
+    });
     if (!this.page.open) this.page.showModal();
     this.strip.hidden = true;
     document.body.classList.remove("has-voice-strip");
@@ -294,21 +311,22 @@ export class VoiceScreen {
   }
 
   private bindMinimize() {
-    const header = this.page.querySelector<HTMLElement>(".voice-top")!;
-    let drag: { id: number; x: number; y: number } | undefined;
-    header.addEventListener("pointerdown", event => {
+    let drag: { id: number; x: number; y: number; down: boolean } | undefined;
+    this.page.addEventListener("pointerdown", event => {
       if (event.button !== 0 || !event.isPrimary || (event.target as HTMLElement).closest("button, input, textarea, a")) return;
-      drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
-      header.setPointerCapture?.(event.pointerId);
+      const down = !!(event.target as HTMLElement).closest(".voice-top, .voice-now");
+      if (!down && event.clientX >= 24) return;
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY, down };
+      this.page.setPointerCapture?.(event.pointerId);
     });
-    header.addEventListener("pointerup", event => {
+    this.page.addEventListener("pointerup", event => {
       const start = drag;
       drag = undefined;
       if (!start || start.id !== event.pointerId || !this.page.open) return;
       const dx = event.clientX - start.x, dy = event.clientY - start.y;
-      if (dy > 60 && dy > Math.abs(dx) * 1.5 || start.x < 24 && dx > 80 && dx > Math.abs(dy) * 1.5) this.hide();
+      if (start.down && dy > 60 && dy > Math.abs(dx) * 1.5 || start.x < 24 && dx > 80 && dx > Math.abs(dy) * 1.5) this.hide();
     });
-    header.addEventListener("pointercancel", () => { drag = undefined; });
+    this.page.addEventListener("pointercancel", () => { drag = undefined; });
   }
 
   private paintText() {
@@ -327,15 +345,19 @@ export class VoiceScreen {
       : view?.textSupported === false ? "Update PwrAgent on " + (this.host ? this.port.name(this.host) : "the computer") + " to type here."
       : !call?.textReady ? "Your text stays here while the call connects or is interrupted." : "Text goes to this GPT Live call. Your microphone setting stays the same.";
     if (this.textNote.textContent !== note) this.textNote.textContent = note;
-    this.textCheck.hidden = !message || !["unknown", "missing"].includes(message.state);
+    this.textNote.dataset.default = String(!!call?.textReady && !tooLong);
+    this.input.style.height = "auto";
+    this.input.style.height = Math.max(44, Math.min(96, this.input.scrollHeight)) + "px";
+    this.textCheck.hidden = view?.state === "ended" || !message || !["unknown", "missing"].includes(message.state);
+    send.hidden = !this.textCheck.hidden;
     this.textCheck.disabled = !call?.textReady;
     this.textCheck.textContent = message?.state === "missing" ? "Retry this message" : "Check delivery";
   }
 
-  private open(thread: VoiceThread) {
+  private open(thread: VoiceThread, automatic = false) {
     const { host } = this;
     if (!host) return;
-    if (this.platform.hidden() || this.platform.now() - this.typingAt < 2_000
+    if (this.platform.hidden() || automatic && this.platform.now() - this.typingAt < 2_000
       || [...document.querySelectorAll("dialog[open]")].some(dialog => dialog !== this.page)) {
       this.call?.deferOpen(thread);
       return;
@@ -409,11 +431,11 @@ export class VoiceScreen {
   }
 
   private paintStrip(view: VoiceView, label: string) {
-    const shown = this.running && !this.page.open;
+    const shown = (this.running || !!view.reason) && !this.page.open;
     this.strip.hidden = !shown;
     document.body.classList.toggle("has-voice-strip", shown);
     if (!shown) return;
-    const key = label + view.microphone + (view.launch?.request ?? "") + (view.ask && !settled(view.ask) ? view.ask.ask : "");
+    const key = label + view.microphone + view.muted + (view.launch?.request ?? "") + (view.ask && !settled(view.ask) ? view.ask.ask : "");
     if (this.strip.dataset.key === key) return;
     this.strip.dataset.key = key;
     const waits = view.launch || view.ask && !settled(view.ask);
@@ -422,13 +444,17 @@ export class VoiceScreen {
     back.setAttribute("aria-label", (waits ? "Needs your answer. " : label + ". ") + (view.microphone === "on" ? "Microphone on." : "Microphone off.") + " Show the call");
     const mute = press(view.muted ? "Unmute" : "Mute", () => this.call?.mute(!this.view?.muted), "voice-strip-mute");
     mute.setAttribute("aria-pressed", String(view.muted));
-    this.strip.replaceChildren(back, mute, press("End call", () => { this.call?.end(); this.hide(); }, "voice-end"));
+    const focused = this.strip.contains(document.activeElement) ? (document.activeElement as HTMLElement).className : undefined;
+    const end = view.state === "ended" ? press("Dismiss", () => this.paint({ ...view, reason: undefined }), "voice-end")
+      : press("End call", () => { this.call?.end(); this.hide(); }, "voice-end");
+    this.strip.replaceChildren(back, ...view.state === "ended" ? [] : [mute], end);
+    if (focused) [...this.strip.querySelectorAll("button")].find(button => button.className === focused)?.focus({ preventScroll: true });
   }
 
   private paintWords(words: VoiceView["words"]) {
     if (this.drawn.words === words) return;
     this.drawn.words = words;
-    const bottom = this.feed.scrollHeight - this.feed.scrollTop - this.feed.clientHeight < 40;
+    const bottom = this.followWords;
     words.forEach((entry, at) => {
       const node = (this.words.children[at] ?? this.words.appendChild(el("p"))) as HTMLElement;
       node.className = entry.role;

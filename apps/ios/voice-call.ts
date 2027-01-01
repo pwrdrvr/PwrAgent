@@ -272,6 +272,7 @@ export class PhoneCall {
       if (ask && !settled(ask)) this.dismiss(ask.ask);
     } else void this.audio?.play().catch(() => {});
     this.publish({});
+    if (!on) this.flush();
   }
 
   /** The phone locked, or another app is in front. The call goes on. */
@@ -327,13 +328,13 @@ export class PhoneCall {
   private async sendTextRequest(message: VoiceMessage, check: boolean) {
     const { line } = this;
     if (!line || !this.textReady || this.view.message !== message) return;
-    this.textState(message, "sending", check ? "Checking delivery…" : "Sending…");
+    this.textState(message, "sending", check && message.state !== "pending" ? "Checking delivery…" : "Sending…");
     try {
       const reply = await line.call(check
         ? { tag: "textStatus", call: this.id, line: this.dials, message: message.id }
         : { tag: "text", call: this.id, line: this.dials, message: message.id, text: message.text, viewing: message.place });
       if (this.over || this.view.message !== message || line !== this.line) return;
-      const notes = { pending: "Sending…", accepted: "Sent to GPT Live", uncertain: "GPT Live may have some or all of this. Don’t send it again without checking the outcome.", missing: "No receipt yet. Retry uses this same message ID." };
+      const notes = { pending: "Sending…", accepted: "Sent to GPT Live", uncertain: "GPT Live may have some or all of this. Ask what it received before sending again; another copy may repeat actions.", missing: "No receipt yet. Retry uses this same message ID." };
       this.textState(message, reply.state, notes[reply.state]);
       if (reply.state === "accepted") this.unconfirmed.delete(message.id);
       if (reply.state === "pending") this.timer(() => { void this.deliverText(message, true); }, 2_000);
@@ -906,6 +907,11 @@ export class PhoneCall {
         return this.publish({});
       case "threads": return this.publish({ threads: { title: event.title, rows: event.threads, more: event.more === true } });
       case "open": {
+        if (!this.replaying && !this.platform.hidden() && this.place.owner === event.thread.owner
+          && this.place.thread?.backend === event.thread.backend && this.place.thread.threadId === event.thread.threadId) {
+          this.open(event.thread);
+          return;
+        }
         // Verify this exact still-pending command, even if its expiration is
         // in the next replay batch. Older gateways retain a tappable route.
         const pending = [...this.tools.entries()].findLast(([use, tool]) => tool.name === "open_thread" && !this.expiredOpens.has(use));

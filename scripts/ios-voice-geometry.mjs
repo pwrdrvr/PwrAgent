@@ -62,13 +62,17 @@ const tap = ask({ owner: id(2), computer: machines[1].name, key: "m1", title: na
 const scenes = {
   list: { idle: true },
   connecting: { events: [] },
-  listening: { events: [...live] },
+  listening: { fleet: { version: 29 }, events: [...live] },
   summary: { events: [...live, ...talk, threads], voice: .3 },
   working: { events: [...live, talk[0], { kind: "thinking", active: true }, { kind: "tool", use: 1, tool: "read_thread", target: names[4], computer: machines[1].name, state: "running" }] },
   approval: { events: [...live, ...talk, threads, ask()] },
   tap: { events: [...live, ...talk, threads, tap] },
+  edge: { events: [...live], edge: true },
   strip: { events: [...live, ...talk], hide: true },
   thread: { fleet: { version: 29 }, events: [...live, ...talk, { kind: "tool", use: 1, tool: "open_thread", state: "running" }, { kind: "open", thread: row(0, names[0]) }], hide: true },
+  unsupportedKeyboard: { fleet: { version: 28 }, events: [...live], typing: true, keyboard: true },
+  refusedKeyboard: { fleet: { version: 29 }, events: [...live], typing: true, keyboard: true, sendText: true, refuseText: true },
+  unconfirmedKeyboard: { fleet: { version: 29 }, events: [...live], typing: true, keyboard: true, sendText: true, dropTextReply: true },
   keyboard: { fleet: { version: 29 }, events: [...live, ...talk], typing: true, keyboard: true },
   typed: { fleet: { version: 29 }, events: [...live, ...talk], typing: true, sendText: true },
   approvalTyping: { fleet: { version: 29 }, events: [...live, ...talk], typing: true, later: ask() },
@@ -107,9 +111,17 @@ try {
         if (scene.cut) await page.evaluate(() => { globalThis.__fleet.line.refuse = new Error("Offline"); globalThis.__fleet.line.cut(); });
       } else await page.locator("#voice[data-state=ended]").waitFor();
     }
+    if (scene.edge) {
+      await page.mouse.move(8, 300);
+      await page.mouse.down();
+      await page.mouse.move(160, 300);
+      await page.mouse.up();
+      expect(!await page.locator("#voice").evaluate(node => node.open), "real edge hit did not minimize");
+    }
     if (scene.typing) {
       await page.locator("#voice-text").fill("Read https://example.invalid/review?plain=text and keep this draft.");
       await page.locator("#voice-text").focus();
+      if (scene.refuseText || scene.dropTextReply) await page.evaluate(({ refuseText, dropTextReply }) => Object.assign(globalThis.__fleet.line, { refuseText, dropTextReply }), scene);
       if (scene.sendText) await page.getByRole("button", { name: "Send to GPT Live" }).click();
       if (scene.later) {
         await page.evaluate(event => globalThis.__fleet.line.tell(event), scene.later);

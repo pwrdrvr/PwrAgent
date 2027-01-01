@@ -172,6 +172,38 @@ it("explains unsupported text without losing the local draft or using a coding t
   await page.press("End call");
 });
 
+it("retains an oversized paste and allows an explicit row tap while typing", async () => {
+  const page = await phone({ version: 29 });
+  await page.call();
+  const input = page.voice.querySelector("[data-part=text]");
+  expect(input.hasAttribute("maxlength")).toBe(false);
+  input.value = "x".repeat(9000);
+  input.dispatchEvent(new page.window.Event("input", { bubbles: true }));
+  expect(input.value.length).toBe(9000);
+  expect(page.voice.querySelector(".voice-compose [type=submit]").disabled).toBe(true);
+  expect(page.voice.textContent).toContain("8,000");
+  await page.tell({ kind: "threads", title: "Open", threads: [{ backend: "codex", threadId: "login", title: "Login page", computer: "Studio" }] });
+  page.voice.querySelector(".voice-thread").click();
+  await page.tick();
+  expect(page.voice.open).toBe(false);
+  expect(input.value.length).toBe(9000);
+  await page.press("End call", page.strip);
+});
+
+it("minimizes on a left edge swipe below the header", async () => {
+  const page = await phone({ version: 29 });
+  await page.call();
+  const feed = page.voice.querySelector(".voice-feed");
+  for (const [type, x] of [["pointerdown", 8], ["pointerup", 150]]) {
+    const event = new page.window.Event(type, { bubbles: true });
+    Object.assign(event, { pointerId: 2, isPrimary: true, button: 0, clientX: x, clientY: 300 });
+    feed.dispatchEvent(event);
+  }
+  expect(page.voice.open).toBe(false);
+  expect(page.sound.peers).toHaveLength(1);
+  await page.press("End call", page.strip);
+});
+
 it("keeps a deferred navigation destination through speech and tool updates", async () => {
   const page = await phone({ version: 29 });
   await page.call();

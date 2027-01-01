@@ -70,7 +70,7 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
         line.cut();
         return closed;
       }
-      return encodeVoiceReply(call.tag, { state: message ? "accepted" : "missing" });
+      return encodeVoiceReply(call.tag, { state: message ? line.pendingText ? "pending" : "accepted" : "missing" });
     }
     if (call.tag !== "pull" && call.tag !== "listen" && call.tag !== "listenLaunch") {
       if (call.tag === "push") line.pushes.push(Object.fromEntries(Object.entries(call).filter(([name, value]) => name !== "tag" && name !== "call" && name !== "line" && value !== undefined)));

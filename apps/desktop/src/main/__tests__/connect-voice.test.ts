@@ -169,7 +169,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
     await vi.waitFor(() => expect(line.state()).toBe("listening"));
     const message = randomUUID();
     await send(line.phone, { tag: "text", call: line.call, line: line.dials, message, text: "yes", viewing: {} });
-    await vi.waitFor(() => expect(line.state()).not.toBe("listening"));
+    await vi.waitFor(() => expect(line.state()).toBe("tap"));
     await person(gateway, line, "Yes.");
     expect(target.respond).not.toHaveBeenCalled();
     expect(await waitingKey(gateway, "approval")).toBe(key);

@@ -139,6 +139,8 @@ export class PhoneVoiceCall {
   private viewing?: Place;
   private viewConfirmed = false;
   private requestView?: { place?: Place; confirmed: boolean };
+  private speechView?: { place?: Place; confirmed: boolean };
+  private withdrawnQuestion = false;
   private openGeneration = 0;
   private opening?: { use: number; place: Place; generation: number };
   private spoken: boolean;
@@ -204,11 +206,13 @@ export class PhoneVoiceCall {
   // What was heard. Only these two reach consent as words.
   assistant(text: string) { this.finish(this.asked?.consent?.assistant(text, performance.now()) ?? []); }
   person(text: string, seq?: number) {
-    if (this.reconnected && !this.visibleConfirmed) {
+    if (this.withdrawnQuestion && /^(yes|no|approve|decline)[.!\s]*$/i.test(text.trim())) {
+      this.withdrawnQuestion = false;
       this.say("The phone connection changed. Your answer did not go through. Check the inbox before trying again.");
       return;
     }
-    this.requestView = { place: this.viewing, confirmed: this.viewConfirmed };
+    this.requestView = this.speechView ?? { place: this.viewing, confirmed: this.viewConfirmed };
+    this.speechView = undefined;
     this.interruptEnding();
     if (this.port.canEnd && seq && requestsCallEnd(text)) {
       // Keep only the fact that a spoken card decision was open. Its
@@ -233,7 +237,9 @@ export class PhoneVoiceCall {
   /** What the phone says about itself. */
   phone(change: Partial<PhoneSound>) {
     const before = { ...this.sound };
+    if (change.hearing === true && !before.hearing) this.speechView = { place: this.viewing, confirmed: this.viewConfirmed };
     Object.assign(this.sound, change);
+    if (change.visible === true) this.withdrawnQuestion = false;
     if (change.visible !== undefined) this.visibleConfirmed = change.visible;
     this.finish(this.asked?.consent?.changed(before, performance.now()) ?? []);
     if (change.visible === false) { this.launch?.resolve(false); this.startEpoch++; this.cancelMerge(); }
@@ -246,6 +252,7 @@ export class PhoneVoiceCall {
 
   /** New lines must report their own visibility and mic. No pending read or answer transfers. */
   reconnect() {
+    this.withdrawnQuestion ||= !!this.asked?.consent?.open;
     this.openGeneration++;
     this.viewing = undefined;
     this.viewConfirmed = false;
@@ -279,7 +286,7 @@ export class PhoneVoiceCall {
     this.cancelMerge();
     this.interruptEnding();
     if (this.asked?.consent && this.asked.consent.state !== "deciding") {
-      this.withdraw(this.asked, "Use the buttons to answer this request after typing.");
+      this.finish(this.asked.consent.requireTap("Use the buttons to answer this request after typing."));
     }
   }
 
@@ -1210,8 +1217,8 @@ export class PhoneVoiceCall {
       else if (effect.kind === "decide") void this.decide(asked, effect.choice);
       else if (effect.state === "closed" || effect.state === "allowed" || effect.state === "declined") this.close(asked, effect.state, effect.note);
       else if (effect.state === "tap") {
-        this.report(asked, "tap", PARKED);
-        this.say(PARKED);
+        this.report(asked, "tap", effect.note ?? PARKED);
+        this.say(effect.note ?? PARKED);
       } else this.report(asked, effect.state, effect.note);
     }
   }
