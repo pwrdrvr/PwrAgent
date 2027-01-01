@@ -70,6 +70,13 @@ export function createFactoryLaunchOwner(options: {
 }) {
   const { registry, evidenceDir, readSetup, authority } = options;
   const activity = launchActivity(evidenceDir, options.react);
+  const dispatchedUxModels = new Map<string, { model?: string; reasoningEffort?: string }>();
+  const takeDispatchedUxModel = (threadId: string, turnId: string) => {
+    const key = JSON.stringify([threadId, turnId]);
+    const observed = dispatchedUxModels.get(key);
+    dispatchedUxModels.delete(key);
+    return observed;
+  };
   const ux = factoryLaunchUx(evidenceDir, async ({ origin, threadId, turnId }) => {
     const cwd = origin.workspace.cwd;
     if (await registry.resolveThreadWorkspaceCwd("claude", threadId) !== cwd
@@ -95,6 +102,13 @@ export function createFactoryLaunchOwner(options: {
         || registry.stackThreadActive({ backend, threadId }) || registry.threadSettleBusy({ backend, threadId })
         || registry.resolvePausedThreadProject({ backend, threadId })) {
         throw new Error("Wait for the implementing thread to become idle and unlocked before running a Factory UX action.");
+      }
+      if (typeof registry.reviewsInProgress === "function") {
+        for (const liveReview of registry.reviewsInProgress()) {
+          if (liveReview.parentBackend === backend && liveReview.parentThreadId === threadId) {
+            throw new Error("Wait for the current review to finish before running a Factory UX action.");
+          }
+        }
       }
     },
     isChildTurnActive: (threadId) => registry.getActiveTurnForThread({ backend: "claude", threadId }) !== undefined,
@@ -139,7 +153,13 @@ export function createFactoryLaunchOwner(options: {
         reasoningEffort,
         executionMode: "default",
       }, "desktop");
-      return { threadId: started.threadId, turnId: turn.turnId };
+      const observed = takeDispatchedUxModel(started.threadId, turn.turnId);
+      return {
+        threadId: started.threadId,
+        turnId: turn.turnId,
+        model: observed?.model,
+        reasoningEffort: observed?.reasoningEffort,
+      };
     },
     async startReviewTurn({ childThreadId, model, reasoningEffort, prompt }) {
       const turn = await registry.startTurn({
@@ -150,7 +170,12 @@ export function createFactoryLaunchOwner(options: {
         reasoningEffort,
         executionMode: "default",
       }, "desktop");
-      return { turnId: turn.turnId };
+      const observed = takeDispatchedUxModel(childThreadId, turn.turnId);
+      return {
+        turnId: turn.turnId,
+        model: observed?.model,
+        reasoningEffort: observed?.reasoningEffort,
+      };
     },
     clearUxHoldOnRestart({ backend, threadId, oldHeadOid, baselineOid, preservedRef }) {
       const store = createFactoryWorkflowRunStorage();
@@ -196,8 +221,18 @@ export function createFactoryLaunchOwner(options: {
     // Missing or unreadable child proof leaves the parent on the UX hold.
     void ux.ended(event).catch(() => undefined);
   };
+  const uxAccepted: typeof ux.accepted = (child) => {
+    const key = JSON.stringify([child.threadId, child.turnId]);
+    if (dispatchedUxModels.has(key)) dispatchedUxModels.delete(key);
+    else if (dispatchedUxModels.size >= 64) {
+      const oldest = dispatchedUxModels.keys().next().value;
+      if (oldest !== undefined) dispatchedUxModels.delete(oldest);
+    }
+    dispatchedUxModels.set(key, { model: child.model, reasoningEffort: child.reasoningEffort });
+    return ux.accepted(child);
+  };
   return {
-    uxAccepted: ux.accepted,
+    uxAccepted,
     scheduler,
     verifyRecovery: (input: Parameters<typeof verify.verifyRecovery>[0]) => verify.verifyRecovery(input),
   };

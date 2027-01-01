@@ -199,7 +199,14 @@ export function factoryLaunchUx(
     const policy = resolveUxPolicy(item);
     // Claude designs its own UI work under "auto". Only an explicit "required" asks it for a design child.
     if (policy === "off" || (policy === "auto" && item.backend === "claude")) return undefined;
-    const record = state(item).read();
+    let record = state(item).read();
+    if (record?.pending) {
+      const active = handoffPorts?.isChildTurnActive?.(record.pending.threadId);
+      if (record.completed || active === false) {
+        await check(record.pending).catch(() => undefined);
+        record = state(item).read();
+      }
+    }
     const cacheKey = JSON.stringify([item.worktreePath, policy, item.headOid, item.git.baseTipCommit, record ?? null]);
     try {
       let evaluation = inspectCache.get(cacheKey);
@@ -299,18 +306,21 @@ export function factoryLaunchUx(
     if (policy === "auto" && input.headOid === design.designHeadOid && !hasUxChanges) return;
     const resume = "Resume Claude child " + design.childThreadId + " with opus[1m] high to check the implementation and fixes. End with FACTORY_UX_CLEAR " + input.headOid + ".";
     if (!review || refusal) throw new Error([refusal, resume].filter(Boolean).join(" "));
-    const reviewedFork = await localDeliveryGit(cwd, ["merge-base", review.reviewHeadOid, input.baseOid]);
-    if (allPriorTips.length) {
+    const reviewedFork = await localDeliveryGit(cwd, ["merge-base", review.reviewHeadOid, input.baseOid]).catch(() => "");
+    if (isGitObjectId(reviewedFork) && allPriorTips.length) {
       // Earlier backend work on the planning baseline is not restored implementation.
       const work = await localDeliveryGit(cwd, ["rev-list", reviewedFork + ".." + review.reviewHeadOid, "^" + design.designHeadOid]);
       const commits = new Set(work.split("\n"));
       if (allPriorTips.some(tip => commits.has(tip))) throw new Error(restart);
     }
     if (review.reviewHeadOid === input.headOid) return review;
+    if (!isGitObjectId(reviewedFork) || reviewedFork === review.reviewHeadOid) throw new Error(resume);
     const reviewed = await launchDelta(cwd, reviewedFork, review.reviewHeadOid);
     for (const path of new Set([...changes.keys(), ...reviewed.keys()])) {
       if ((policy === "required" || uxPath(path)) && changes.get(path) !== reviewed.get(path)) {
-        if (await equivalentLaunchChange(input, { headOid: review.reviewHeadOid, baseOid: input.baseOid })) return review;
+        if (await equivalentLaunchChange(input, { headOid: review.reviewHeadOid, baseOid: input.baseOid }).catch(() => false)) {
+          return review;
+        }
         throw new Error(resume);
       }
     }

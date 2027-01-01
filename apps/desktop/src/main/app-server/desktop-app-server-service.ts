@@ -5669,11 +5669,13 @@ class DesktopAppServerService {
           .filter(item => item.repositoryKey && request.repositoryKeys.includes(item.repositoryKey) && !item.peer)
       : await this.readLocalOnlyFactoryItems([...matched.keys()], { repoKeyByProjectKey: matched });
     const truncated = allItems.length > FACTORY_PEER_LOCAL_ITEMS_LIMIT;
-    // Only this machine can start the step. Peers get the reason in the row's text.
+    // Only this machine can start steps or UX actions. Peers get the reason in the row's text.
     const items = (truncated ? allItems.slice(0, FACTORY_PEER_LOCAL_ITEMS_LIMIT) : allItems).map((item) => {
-      if (!item.disposition.stoppedTurn) return item;
+      if (!item.disposition.stoppedTurn && !item.uxAction) return item;
+      const { uxAction: _ownerOnlyUx, ...withoutUx } = item;
+      if (!item.disposition.stoppedTurn) return withoutUx;
       const { stoppedTurn: _ownerOnly, ...disposition } = item.disposition;
-      return { ...item, disposition };
+      return { ...withoutUx, disposition };
     });
     return {
       items,

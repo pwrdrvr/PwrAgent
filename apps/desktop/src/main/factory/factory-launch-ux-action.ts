@@ -76,7 +76,7 @@ export interface FactoryLaunchUxHandoffPorts {
     reasoningEffort: typeof FACTORY_UX_REASONING_EFFORT;
     prompt: string;
     origin: ThreadHandoffOrigin;
-  }): Promise<{ threadId: string; turnId: string }>;
+  }): Promise<{ threadId: string; turnId: string; model?: string; reasoningEffort?: string }>;
   startReviewTurn(params: {
     childThreadId: string;
     worktreePath: string;
@@ -88,7 +88,7 @@ export interface FactoryLaunchUxHandoffPorts {
     model: typeof FACTORY_UX_MODEL;
     reasoningEffort: typeof FACTORY_UX_REASONING_EFFORT;
     prompt: string;
-  }): Promise<{ turnId: string }>;
+  }): Promise<{ turnId: string; model?: string; reasoningEffort?: string }>;
   clearUxHoldOnRestart?(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -248,7 +248,7 @@ export async function evaluateUxBaseline(params: {
       return { status: "clear", fork, review };
     }
     const reviewedFork = await safeMergeBase(cwd, review.reviewHeadOid, baseOid, git);
-    if (isGitObjectId(reviewedFork)) {
+    if (isGitObjectId(reviewedFork) && reviewedFork !== review.reviewHeadOid) {
       const reviewed = await launchDelta(cwd, reviewedFork, review.reviewHeadOid, git);
       let requiresNewReview = false;
       for (const filePath of new Set([...changes.keys(), ...reviewed.keys()])) {
@@ -260,7 +260,10 @@ export async function evaluateUxBaseline(params: {
       if (
         !requiresNewReview
         || (git === localDeliveryGit
-          && await equivalentLaunchChange({ worktreePath: cwd, headOid, baseOid }, { headOid: review.reviewHeadOid, baseOid }))
+          && await equivalentLaunchChange(
+            { worktreePath: cwd, headOid, baseOid },
+            { headOid: review.reviewHeadOid, baseOid },
+          ).catch(() => false))
       ) {
         return { status: "clear", fork, review };
       }
@@ -532,6 +535,9 @@ export async function executeFactoryLaunchUxAction(params: {
   if (item.agentRunning) {
     throw new Error("Wait for the implementing thread to finish before running a Factory UX action.");
   }
+  if (item.review.status === "running") {
+    throw new Error("Wait for the current review to finish before running a Factory UX action.");
+  }
   if (item.run?.running && !item.run.running.uxHold) {
     throw new Error("Wait for the active Factory step to finish before running a Factory UX action.");
   }
@@ -698,14 +704,21 @@ export async function executeFactoryLaunchUxAction(params: {
       prompt,
       origin,
     });
+    const actualModel = "model" in started ? started.model : FACTORY_UX_MODEL;
+    const actualEffort = "reasoningEffort" in started ? started.reasoningEffort : FACTORY_UX_REASONING_EFFORT;
     await recordAccepted({
       threadId: started.threadId,
       turnId: started.turnId,
       origin,
-      model: FACTORY_UX_MODEL,
-      reasoningEffort: FACTORY_UX_REASONING_EFFORT,
+      model: actualModel,
+      reasoningEffort: actualEffort,
     });
     ports.onUxUpdated?.();
+    if (actualModel !== FACTORY_UX_MODEL || actualEffort !== FACTORY_UX_REASONING_EFFORT) {
+      throw new Error(
+        `Factory UX requires Claude ${FACTORY_UX_MODEL} (${FACTORY_UX_REASONING_EFFORT}), but this turn ran with ${actualModel ?? "an unknown model"} (${actualEffort ?? "unknown effort"}).`,
+      );
+    }
     return {
       ok: true,
       action: "ux_design_started",
@@ -767,14 +780,21 @@ export async function executeFactoryLaunchUxAction(params: {
       reasoningEffort: FACTORY_UX_REASONING_EFFORT,
       prompt,
     });
+    const actualModel = "model" in started ? started.model : FACTORY_UX_MODEL;
+    const actualEffort = "reasoningEffort" in started ? started.reasoningEffort : FACTORY_UX_REASONING_EFFORT;
     await recordAccepted({
       threadId: design.childThreadId,
       turnId: started.turnId,
       origin,
-      model: FACTORY_UX_MODEL,
-      reasoningEffort: FACTORY_UX_REASONING_EFFORT,
+      model: actualModel,
+      reasoningEffort: actualEffort,
     });
     ports.onUxUpdated?.();
+    if (actualModel !== FACTORY_UX_MODEL || actualEffort !== FACTORY_UX_REASONING_EFFORT) {
+      throw new Error(
+        `Factory UX requires Claude ${FACTORY_UX_MODEL} (${FACTORY_UX_REASONING_EFFORT}), but this turn ran with ${actualModel ?? "an unknown model"} (${actualEffort ?? "unknown effort"}).`,
+      );
+    }
     return {
       ok: true,
       action: "ux_review_started",

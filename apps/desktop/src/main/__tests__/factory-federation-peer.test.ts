@@ -1104,6 +1104,75 @@ describe("factory-federation-peer", () => {
       expect(probes).toBe(6);
     });
 
+    it("strips owner-only uxAction and stoppedTurn payloads from readFactoryPeerLocalItemsForFederation while keeping disposition text", async () => {
+      resetAppServerServiceForTests();
+      const repo = "github.com/pwrdrvr/pwragent";
+      const local = appServerService as unknown as {
+        listLocalFactoryProjects(): Promise<FactoryProjectOption[]>;
+        readLocalOnlyFactoryItems(): Promise<FactoryLocalItem[]>;
+      };
+      vi.spyOn(local, "listLocalFactoryProjects").mockResolvedValue([
+        { key: "directory:/checkout/ux", label: "Repo", path: "/checkout/ux", tracked: true, repositoryKey: repo },
+      ]);
+      vi.spyOn(local, "readLocalOnlyFactoryItems").mockResolvedValue([
+        {
+          key: "thread:codex:ux-1",
+          projectKey: "directory:/checkout/ux",
+          projectLabel: "Repo",
+          ownerProjectKey: "directory:/checkout/ux",
+          backend: "codex",
+          threadId: "ux-1",
+          threadRef: "pwragent://thread/ux-1?backend=codex",
+          title: "UX branch",
+          worktreePath: "/checkout/ux",
+          branch: "feat/ux",
+          detached: false,
+          baseBranch: "main",
+          headOid: "a".repeat(40),
+          agentRunning: false,
+          lastActivityAt: 100,
+          git: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 1 },
+          review: { status: "none", open: 0, rounds: 0 },
+          workflowId: "pr-late",
+          workflowName: "PR Late",
+          policyKey: "policy-secret",
+          prMode: "late",
+          plan: [],
+          badges: [],
+          disposition: {
+            lane: "needs_you",
+            reasonRank: 1,
+            auto: false,
+            pill: "UX design",
+            pillKind: "decision",
+            reasonLine: "This branch needs a UX design.",
+            stoppedTurn: { turnId: "t-1", status: "interrupted" },
+          },
+          uxAction: {
+            kind: "review_implementation",
+            policy: "auto",
+            headOid: "a".repeat(40),
+            baseOid: "b".repeat(40),
+            policyKey: "policy-secret",
+            childThreadId: "owner-child-id",
+            childThreadRef: "pwragent://thread/owner-child-id?backend=claude",
+            designTurnId: "turn-1",
+            designHeadOid: "b".repeat(40),
+            preservedRef: "refs/pwragent/ux-preserved/local-ref",
+            refusal: "Owner-local refusal",
+            explanation: "Needs review.",
+          },
+        } as unknown as FactoryLocalItem,
+      ]);
+
+      const response = await appServerService.readFactoryPeerLocalItemsForFederation({ repositoryKeys: [repo] });
+      expect(response.items).toHaveLength(1);
+      expect(response.items[0]?.uxAction).toBeUndefined();
+      expect(response.items[0]?.disposition.stoppedTurn).toBeUndefined();
+      expect(response.items[0]?.disposition.pill).toBe("UX design");
+      expect(response.items[0]?.disposition.reasonLine).toBe("This branch needs a UX design.");
+    });
+
     it("resolves untracked sidebar peer repo origin and .pwragent/factory.toml workflows without local Factory tracking", async () => {
       resetAppServerServiceForTests();
       const untrackedKey = "directory:/Users/m2max/sidebar/PwrAgnt";

@@ -223,6 +223,7 @@ export function launchUxActionBlocker(item: FactoryLocalItem): string | undefine
   const ux = launchUxActionState(item);
   if (!ux || ux.kind === "pending") return undefined;
   if (item.agentRunning) return "Wait for the current turn in this thread to finish.";
+  if (item.review.status === "running") return "Wait for the current review to finish.";
   if (item.git.rebaseInProgress || item.git.conflictedFiles?.length) return "Finish or abort the rebase first.";
   const dirty = item.git.dirtyFiles + item.git.untrackedFiles;
   if (dirty > 0) return `Commit or remove ${dirty === 1 ? "the uncommitted file" : `the ${dirty} uncommitted files`} first.`;

@@ -490,63 +490,301 @@ describe("Factory UX DST state-machine audit", () => {
     expect(evidenceDir).toBeTruthy();
   });
 
-  it("preserves early completion for a UX child across 150 unrelated Claude completions and multi-turn orderings", async () => {
+  it("enforces the 128-entry FIFO early-completion cap and isolates distinct turnIds on the same thread", async () => {
     const repo = new SyntheticGitRepo("/synthetic/early-isolation");
     activeGitHandler = (cwd, args) => repo.run(cwd, args);
-    const dir = makeEvidenceDir();
-    const ux = factoryLaunchUx(dir, async (child) =>
+
+    // 1. Target survives MAX_EARLY_ENTRIES - 1 (127) unrelated completions.
+    const dirKeep = makeEvidenceDir();
+    const uxKeep = factoryLaunchUx(dirKeep, async (child) =>
       child.turnId === "turn-design" ? `Design\nFACTORY_UX_DESIGN ${repo.baseOid}` : undefined,
     );
-
-    // Early terminal arrives BEFORE accepted().
-    await ux.ended({
+    await uxKeep.ended({
       backend: "claude",
-      threadId: "ux-child-early",
+      threadId: "ux-child-keep",
       turnId: "turn-design",
       status: "completed",
     });
-
-    // 150 unrelated Claude turns complete before accepted() runs (exceeding the 128 buffer cap).
-    for (let i = 0; i < 150; i += 1) {
-      await ux.ended({
+    for (let i = 0; i < 127; i += 1) {
+      await uxKeep.ended({
         backend: "claude",
-        threadId: `unrelated-thread-${i}`,
+        threadId: `unrelated-keep-${i}`,
         turnId: `unrelated-turn-${i}`,
         status: "completed",
       });
     }
+    await uxKeep.accepted({
+      threadId: "ux-child-keep",
+      turnId: "turn-design",
+      origin: makeOrigin(repo.cwd, repo.branch),
+      model: FACTORY_UX_MODEL,
+      reasoningEffort: FACTORY_UX_REASONING_EFFORT,
+    });
+    expect(await uxKeep.inspect(makeLocalItem({ repo, policy: "required" }))).toBeUndefined();
 
-    // Wait: if unrelated turns exceed buffer size, FIFO eviction might evict index 0 after 128,
-    // so test both: (a) 100 unrelated turns (within cap) never lost, and (b) another turn on SAME threadId
-    // never clobbers the early turnId.
-    const dir2 = makeEvidenceDir();
-    const ux2 = factoryLaunchUx(dir2, async (child) =>
+    // 2. Overflow beyond 128 evicts the oldest entry (index 0) while keeping newer entries (index 1).
+    const dirEvict = makeEvidenceDir();
+    const uxEvict = factoryLaunchUx(dirEvict, async (child) =>
+      `Design\nFACTORY_UX_DESIGN ${repo.baseOid}`.replace("Design", child.turnId),
+    );
+    await uxEvict.ended({ backend: "claude", threadId: "ux-oldest", turnId: "t-oldest", status: "completed" });
+    await uxEvict.ended({ backend: "claude", threadId: "ux-second", turnId: "t-second", status: "completed" });
+    for (let i = 0; i < 127; i += 1) {
+      await uxEvict.ended({
+        backend: "claude",
+        threadId: `overflow-${i}`,
+        turnId: `overflow-turn-${i}`,
+        status: "completed",
+      });
+    }
+    // Oldest entry was evicted when total reached 129 -> accepted() remains pending (not reconciled).
+    await uxEvict.accepted({
+      threadId: "ux-oldest",
+      turnId: "t-oldest",
+      origin: makeOrigin(repo.cwd, repo.branch),
+      model: FACTORY_UX_MODEL,
+      reasoningEffort: FACTORY_UX_REASONING_EFFORT,
+    });
+    const afterOldest = await uxEvict.inspect(makeLocalItem({ repo, policy: "required" }));
+    expect(afterOldest?.kind).toBe("pending");
+
+    // Second entry (index 1) was NOT evicted -> accepted() on another branch reconciles immediately.
+    const repo2 = new SyntheticGitRepo("/synthetic/early-isolation-2");
+    activeGitHandler = (cwd, args) => repo2.run(cwd, args);
+    await uxEvict.accepted({
+      threadId: "ux-second",
+      turnId: "t-second",
+      origin: makeOrigin(repo2.cwd, repo2.branch),
+      model: FACTORY_UX_MODEL,
+      reasoningEffort: FACTORY_UX_REASONING_EFFORT,
+    });
+    expect(await uxEvict.inspect(makeLocalItem({ repo: repo2, policy: "required" }))).toBeUndefined();
+
+    // 3. Another turnId on the SAME threadId does not clobber the target turnId.
+    activeGitHandler = (cwd, args) => repo.run(cwd, args);
+    const dirSame = makeEvidenceDir();
+    const uxSame = factoryLaunchUx(dirSame, async (child) =>
       child.turnId === "turn-target" ? `Design\nFACTORY_UX_DESIGN ${repo.baseOid}` : undefined,
     );
-    await ux2.ended({
+    await uxSame.ended({
       backend: "claude",
       threadId: "ux-child-same",
       turnId: "turn-target",
       status: "completed",
     });
-    // Another unrelated/stale turnId on the SAME threadId arrives before accepted().
-    await ux2.ended({
+    await uxSame.ended({
       backend: "claude",
       threadId: "ux-child-same",
       turnId: "turn-other",
       status: "failed",
     });
-    await ux2.accepted({
+    await uxSame.accepted({
       threadId: "ux-child-same",
       turnId: "turn-target",
       origin: makeOrigin(repo.cwd, repo.branch),
       model: FACTORY_UX_MODEL,
       reasoningEffort: FACTORY_UX_REASONING_EFFORT,
     });
+    expect(await uxSame.inspect(makeLocalItem({ repo, policy: "required" }))).toBeUndefined();
+  });
 
-    // The early completion for turn-target MUST have reconciled cleanly, leaving no pending turn!
-    const inspected = await ux2.inspect(makeLocalItem({ repo, policy: "required" }));
-    expect(inspected).toBeUndefined();
+  it("refuses UX actions when startTurn resolves or routes off opus[1m]/high and preserves the refusal", async () => {
+    const repo = new SyntheticGitRepo("/synthetic/model-mismatch");
+    activeGitHandler = (cwd, args) => repo.run(cwd, args);
+    const dir = makeEvidenceDir();
+    const onUxUpdated = vi.fn();
+
+    const ux = factoryLaunchUx(dir, async () => `Design\nFACTORY_UX_DESIGN ${repo.baseOid}`, {
+      confirmParent: async () => {},
+      confirmChild: async () => makeOrigin(repo.cwd, repo.branch),
+      startDesignChild: async () => ({
+        threadId: "routed-child",
+        turnId: "routed-turn",
+        model: "sonnet",
+        reasoningEffort: "medium",
+      }),
+      startReviewTurn: async () => ({
+        turnId: "routed-review",
+        model: undefined,
+        reasoningEffort: undefined,
+      }),
+      onUxUpdated,
+    });
+
+    const item = makeLocalItem({ repo, policy: "required" });
+    await expect(ux.runAction(item, {
+      action: "start_design",
+      projectKey: item.projectKey,
+      backend: item.backend,
+      threadId: item.threadId,
+      approval: { headOid: repo.headOid, baseOid: repo.baseOid, policyKey: item.policyKey! },
+    })).rejects.toThrow(/opus\[1m\].*sonnet/i);
+
+    // Refusal is persisted and no pending receipt was written, so the routed turn cannot pass the gate.
+    const inspected = await ux.inspect(item);
+    expect(inspected?.kind).toBe("start_design");
+    expect(inspected?.refusal).toMatch(/opus\[1m\]/i);
+    expect(onUxUpdated).toHaveBeenCalled();
+
+    // Even if the routed turn completes with a valid-looking marker, it is never accepted.
+    await ux.ended({ backend: "claude", threadId: "routed-child", turnId: "routed-turn", status: "completed" });
+    const afterEnd = await ux.inspect(item);
+    expect(afterEnd?.kind).toBe("start_design");
+    expect(afterEnd?.refusal).toMatch(/opus\[1m\]/i);
+  });
+
+  it("reconciles finished pending UX turns in inspect() after replay lag or app restart instead of staying stalled", async () => {
+    const repo = new SyntheticGitRepo("/synthetic/inspect-reconcile");
+    activeGitHandler = (cwd, args) => repo.run(cwd, args);
+
+    // Path 1: Replay lag at clean baseline (0 commits ahead) after ended() pinned completed.
+    const dirLag = makeEvidenceDir();
+    let lagReply: string | undefined;
+    const uxLag = factoryLaunchUx(dirLag, async () => lagReply, {
+      confirmParent: async () => {},
+      confirmChild: async () => makeOrigin(repo.cwd, repo.branch),
+      isChildTurnActive: () => false,
+      startDesignChild: async () => ({ threadId: "c-lag", turnId: "t-lag" }),
+      startReviewTurn: async () => ({ turnId: "t-rev" }),
+    });
+    uxLag.accepted({
+      threadId: "c-lag",
+      turnId: "t-lag",
+      origin: makeOrigin(repo.cwd, repo.branch),
+      model: FACTORY_UX_MODEL,
+      reasoningEffort: FACTORY_UX_REASONING_EFFORT,
+    });
+    await uxLag.ended({ backend: "claude", threadId: "c-lag", turnId: "t-lag", status: "completed" });
+
+    // Before replay catches up, inspect() surfaces stalled pending state.
+    const baseItem = makeLocalItem({ repo, policy: "required" });
+    expect(await uxLag.inspect(baseItem)).toMatchObject({ kind: "pending", stalled: true });
+
+    // Once replay catches up, inspect() reconciles automatically and clears the stalled state.
+    lagReply = `Plan\nFACTORY_UX_DESIGN ${repo.baseOid}`;
+    expect(await uxLag.inspect(baseItem)).toBeUndefined();
+
+    // Path 2: App restart where pending review turn finished while app was down (no completed pinned).
+    const implHead = repo.commitFile("src/components/Toast.tsx", "export const Toast = () => null;");
+    uxLag.accepted({
+      threadId: "c-lag",
+      turnId: "t-rev",
+      origin: makeOrigin(repo.cwd, repo.branch),
+      model: FACTORY_UX_MODEL,
+      reasoningEffort: FACTORY_UX_REASONING_EFFORT,
+    });
+    // Simulate a fresh factoryLaunchUx instance after restart with reply already readable on disk.
+    const uxRestarted = factoryLaunchUx(dirLag, async () => `Clear\nFACTORY_UX_CLEAR ${implHead}`, {
+      confirmParent: async () => {},
+      confirmChild: async () => makeOrigin(repo.cwd, repo.branch),
+      isChildTurnActive: () => false,
+      startDesignChild: async () => ({ threadId: "unused", turnId: "unused" }),
+      startReviewTurn: async () => ({ turnId: "unused" }),
+    });
+    expect(await uxRestarted.inspect(makeLocalItem({ repo, policy: "required" }))).toBeUndefined();
+  });
+
+  it("blocks all Factory UX actions including restart_baseline while a live managed review is running", async () => {
+    const repo = new SyntheticGitRepo("/synthetic/live-review-block");
+    activeGitHandler = (cwd, args) => repo.run(cwd, args);
+    repo.commitFile("src/components/Sheet.tsx", "export const Sheet = () => null;");
+
+    const item = makeLocalItem({ repo, policy: "auto" });
+    item.review = { status: "running", open: 0, rounds: 1 };
+    item.uxAction = {
+      kind: "restart_design",
+      policy: "auto",
+      headOid: repo.headOid,
+      baseOid: repo.baseOid,
+      policyKey: item.policyKey!,
+      restartBaselineOid: repo.baseOid,
+      preservedCommitCount: 1,
+      lateDesign: false,
+      explanation: "Restart needed",
+    };
+
+    expect(launchUxActionBlocker(item)).toMatch(/current review/i);
+    expect(matchesLaunchUxRequest(item, {
+      action: "restart_baseline",
+      projectKey: item.projectKey,
+      backend: item.backend,
+      threadId: item.threadId,
+      restartConsent: {
+        headOid: repo.headOid,
+        baseOid: repo.baseOid,
+        policyKey: item.policyKey!,
+        baselineOid: repo.baseOid,
+      },
+    })).toBe(false);
+
+    const ports: FactoryLaunchUxHandoffPorts = {
+      confirmParent: async () => {},
+      confirmChild: async () => makeOrigin(repo.cwd, repo.branch),
+      startDesignChild: vi.fn(async () => ({ threadId: "never", turnId: "never" })),
+      startReviewTurn: vi.fn(async () => ({ turnId: "never" })),
+    };
+    await expect(executeFactoryLaunchUxAction({
+      item,
+      request: {
+        action: "restart_baseline",
+        projectKey: item.projectKey,
+        backend: item.backend,
+        threadId: item.threadId,
+        restartConsent: {
+          headOid: repo.headOid,
+          baseOid: repo.baseOid,
+          policyKey: item.policyKey!,
+          baselineOid: repo.baseOid,
+        },
+      },
+      readRecord: () => undefined,
+      writeRecord: () => {},
+      recordAccepted: () => {},
+      ports,
+      git: (cwd, args) => repo.run(cwd, args),
+    })).rejects.toThrow(/current review/i);
+    // Branch HEAD was NOT reset while review was running.
+    expect(repo.headOid).not.toBe(repo.baseOid);
+  });
+
+  it("falls through to review_implementation instead of throwing when reviewHeadOid is already in baseOid", async () => {
+    const repo = new SyntheticGitRepo("/synthetic/reviewed-in-base");
+    activeGitHandler = (cwd, args) => repo.run(cwd, args);
+    const dir = makeEvidenceDir();
+    const replies = new Map<string, string>();
+    const ux = factoryLaunchUx(dir, async (child) => replies.get(child.turnId));
+
+    // Step 1: Upfront design at initial base, then commit UI v1 and clear it.
+    const initialBase = repo.baseOid;
+    replies.set("t-design", `Plan\nFACTORY_UX_DESIGN ${initialBase}`);
+    ux.accepted({
+      threadId: "child-base-ff",
+      turnId: "t-design",
+      origin: makeOrigin(repo.cwd, repo.branch),
+      model: FACTORY_UX_MODEL,
+      reasoningEffort: FACTORY_UX_REASONING_EFFORT,
+    });
+    await ux.ended({ backend: "claude", threadId: "child-base-ff", turnId: "t-design", status: "completed" });
+
+    const reviewedV1 = repo.commitFile("src/components/Tab.tsx", "export const Tab = () => 1;");
+    replies.set("t-rev-1", `Clear\nFACTORY_UX_CLEAR ${reviewedV1}`);
+    ux.accepted({
+      threadId: "child-base-ff",
+      turnId: "t-rev-1",
+      origin: makeOrigin(repo.cwd, repo.branch),
+      model: FACTORY_UX_MODEL,
+      reasoningEffort: FACTORY_UX_REASONING_EFFORT,
+    });
+    await ux.ended({ backend: "claude", threadId: "child-base-ff", turnId: "t-rev-1", status: "completed" });
+
+    // Step 2: baseOid fast-forwards to include reviewedV1, and branch adds new UI commit v2.
+    repo.baseOid = reviewedV1;
+    repo.commitFile("src/components/Tab.tsx", "export const Tab = () => 2;");
+
+    const item = makeLocalItem({ repo, policy: "auto" });
+    const inspected = await ux.inspect(item);
+    expect(inspected?.kind).toBe("review_implementation");
+    await expect(ux.ux(makeLaunchInput(item, repo))).rejects.toThrow(/Resume Claude child child-base-ff/);
   });
 
   it("refuses start_design and review_implementation while a non-uxHold Factory step is running", async () => {
