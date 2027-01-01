@@ -16,6 +16,7 @@ import {
   type ReactNode,
 } from "react";
 import { type DesktopApi, getDesktopApi } from "../../lib/desktop-api";
+import { readRendererFederationTarget } from "../../lib/federation-window";
 import { usePullRequestLinks } from "../../lib/pull-request-links";
 
 export const EMPTY_PULL_REQUEST_POLLING_HEALTH: PullRequestPollingHealthSnapshot = Object.freeze({
@@ -153,14 +154,19 @@ export function usePullRequestPollingHealth(
     (listener: () => void) => links?.subscribe(pr, listener) ?? (() => {}),
     [links, pr],
   );
-  const readPeerAuthority = useCallback(
-    () => links?.hasPeerStatusAuthority(pr) ?? false,
+  const readAuthority = useCallback(
+    () => links?.resolveStatusAuthority(pr),
     [links, pr],
   );
-  const peerAuthorized = useSyncExternalStore(subscribeAuthority, readPeerAuthority, () => false);
-  const remote = options?.remote ?? (links
-    ? peerAuthorized
-    : options?.stackThread?.federation?.ref.target.scope === "remote");
+  const authority = useSyncExternalStore(subscribeAuthority, readAuthority, () => undefined);
+  const remoteWindow = readRendererFederationTarget()?.scope === "remote";
+  const remote = options?.remote ?? (remoteWindow
+    ? true
+    : authority === "peer"
+      ? true
+      : authority === "local"
+        ? false
+        : options?.stackThread?.federation?.ref.target.scope === "remote");
 
   const api = getDesktopApi();
   const store = useMemo(() => {

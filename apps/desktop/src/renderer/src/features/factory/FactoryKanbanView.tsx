@@ -8,7 +8,7 @@ import { BranchIcon } from "../../icons";
 import { ThreadIcon } from "../../icons/ThreadIcon";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { factoryPrSummary } from "./factory-pr-summary";
-import { FactoryPrChip, isFactoryCardControlClick } from "./FactoryPrChip";
+import { FactoryPrChip, isFactoryCardControlClick, isFactoryRowRemotePeer } from "./FactoryPrChip";
 import { FactoryTrackerLink } from "./FactoryTrackerLink";
 import { factoryExternalTrackerName } from "./factory-external-url";
 import { FactoryRepoPill } from "./FactoryQueueView";
@@ -457,7 +457,12 @@ function FactoryKanbanCard(props: {
         <span className="factory-card-badges">
           {projectLabel ? <><FactoryRepoPill label={projectLabel} />{" "}</> : null}
           {row.pr ? (
-            <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={prSummary} />
+            <FactoryPrChip
+              url={row.pr.url}
+              number={row.pr.number}
+              summary={prSummary}
+              remote={isFactoryRowRemotePeer(row)}
+            />
           ) : (
             <FactoryTrackerLink
               url={row.run?.source.kind === "issue" || row.run?.source.kind === "red_main" ? row.run.source.url : undefined}

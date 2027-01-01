@@ -1,8 +1,13 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PrSummary, PullRequestPollingHealthSnapshot } from "@pwragent/shared/contracts/navigation";
+import type {
+  NavigationThreadSummary,
+  PrSummary,
+  PullRequestPollingHealthSnapshot,
+} from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { PrChip } from "../PrChip";
 import { pullRequestCopyTargets } from "../PrChipContextMenu";
@@ -711,5 +716,60 @@ describe("PrChip", () => {
     } finally {
       (window as Window & { pwragent?: DesktopApi }).pwragent = originalApi;
     }
+  });
+
+  it("suppresses local outages for remote PRs outside PullRequestLinkProvider's indexed preview and for explicit remote chips", () => {
+    const now = Date.parse("2026-12-31T20:00:00Z");
+    vi.useFakeTimers({ now });
+    const localOutage: PullRequestPollingHealthSnapshot = {
+      outagesByHost: {
+        "github.com": { host: "github.com", reason: "unreachable", startedAt: now - 60_000 },
+      },
+      checkedAtByPrKey: {},
+    };
+    const remoteThread: NavigationThreadSummary = {
+      id: "remote-1",
+      title: "Remote thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+      prs: [], // Off-preview PR #901 is absent from PullRequestLinkProvider's sidebar index.
+      federation: {
+        instanceLabel: "Peer",
+        ref: { backend: "codex", threadId: "remote-1", target: { scope: "remote", instanceId: "peer_1" } },
+      },
+    };
+    const unindexedRemotePr = basePr({
+      number: 901,
+      title: "Remote PR beyond compact preview",
+      url: "https://github.com/pwrdrvr/PwrAgent/pull/901",
+    });
+
+    // 1. Inside PullRequestLinkProvider with empty sidebar index: falls back to stackThread's remote scope.
+    const { container } = render(
+      <PullRequestLinkProvider threads={[remoteThread]}>
+        <PullRequestPollingHealthProvider snapshot={localOutage}>
+          <PrChip pr={unindexedRemotePr} stackThread={remoteThread} showRepoPrefix={false} onOpen={vi.fn()} />
+        </PullRequestPollingHealthProvider>
+      </PullRequestLinkProvider>,
+    );
+    const chip = container.querySelector(".pr-chip") as HTMLElement;
+    fireEvent.focus(chip);
+    const cardId = chip.getAttribute("aria-describedby")!;
+    expect(document.getElementById(cardId)?.querySelector(".pr-status-card__notice")).toBeNull();
+    fireEvent.blur(chip);
+    cleanup();
+
+    // 2. Explicit remote prop (used by FactoryPrChip for peer-owned items) without PullRequestLinkProvider or stackThread.
+    const factoryRendered = render(
+      <PullRequestPollingHealthProvider snapshot={localOutage}>
+        <PrChip pr={unindexedRemotePr} remote showRepoPrefix={false} onOpen={vi.fn()} />
+      </PullRequestPollingHealthProvider>,
+    );
+    const factoryChip = factoryRendered.container.querySelector(".pr-chip") as HTMLElement;
+    fireEvent.focus(factoryChip);
+    const factoryCardId = factoryChip.getAttribute("aria-describedby")!;
+    expect(document.getElementById(factoryCardId)?.querySelector(".pr-status-card__notice")).toBeNull();
   });
 });

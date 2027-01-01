@@ -2029,14 +2029,11 @@ export class GithubGraphqlPrClient {
       state.outage = state.outage
         ? { ...state.outage, reason }
         : { reason, startedAt: now };
-    } else if (!transport) {
-      // Same outage, but GitHub's own requested wait still has to be honored.
+    } else if (!transport && state.outage) {
+      // Same outage, and GitHub's own requested wait still has to be honored.
+      // Never resurrect an outage that a newer request already cleared.
       state.failureBackoffUntil = now + Math.max(this.cooldownRemainingMs(state), retryDelay);
-      if (state.outage) {
-        state.outage = { ...state.outage, reason };
-      } else {
-        state.outage = { reason, startedAt: now };
-      }
+      state.outage = { ...state.outage, reason };
     }
     const backoffMs = this.cooldownRemainingMs(state);
     const consecutiveFailures = state.consecutiveRetryableFailures + state.consecutiveTransportFailures;

@@ -11813,7 +11813,7 @@ class DesktopAppServerService {
         const prFetchedAt = options.fetchedAtByKey?.get(key) ?? fetchedAt;
         if (
           prFetchedAt > 0
-          && prFetchedAt > (this.transcriptPrSubscriptions.getCachedStatus(key)?.fetchedAt ?? 0)
+          && prFetchedAt > (this.transcriptPrSubscriptions.getCachedCheckedAt(key) ?? 0)
           && this.prGraphqlClient?.getHostOutage(pr.provider)
         ) {
           outageCheckedAtAdvanced = true;
@@ -11821,7 +11821,9 @@ class DesktopAppServerService {
         }
       }
     }
-    this.transcriptPrSubscriptions.observe(transcriptPrs, fetchedAt, options.fetchedAtByKey);
+    this.transcriptPrSubscriptions.observe(transcriptPrs, fetchedAt, options.fetchedAtByKey, {
+      liveRead: options.liveRead,
+    });
     if (outageCheckedAtAdvanced) {
       // A poll that partially succeeded (for example batch 1 succeeded and batch 2
       // or a status-context follow-up failed) triggers onOutageStateChange before
@@ -12508,7 +12510,9 @@ class DesktopAppServerService {
     if (attachment) this.prPollBackendByKey.set(target.prKey, attachment.backend);
     const known = this.prStatusRegistry.get(target.prKey);
     if (known && known.fetchedAt > (target.fetchedAt ?? 0)) {
-      this.transcriptPrSubscriptions.observe([known.pr], known.fetchedAt);
+      this.transcriptPrSubscriptions.observe([known.pr], known.fetchedAt, undefined, {
+        checkedAt: known.checkedAt,
+      });
       return { ...target, pr: known.pr, fetchedAt: known.fetchedAt };
     }
     return target;
@@ -16998,7 +17002,23 @@ class DesktopAppServerService {
     fetchedAt: number,
     fetchedAtByKey?: ReadonlyMap<string, number>,
   ): void {
-    this.transcriptPrSubscriptions.observe(prs, fetchedAt, fetchedAtByKey);
+    let outageCheckedAtAdvanced = false;
+    for (const pr of prs) {
+      const key = getPrStatusKey(pr);
+      const prFetchedAt = fetchedAtByKey?.get(key) ?? fetchedAt;
+      if (
+        prFetchedAt > 0
+        && prFetchedAt > (this.transcriptPrSubscriptions.getCachedCheckedAt(key) ?? 0)
+        && this.prGraphqlClient?.getHostOutage(pr.provider)
+      ) {
+        outageCheckedAtAdvanced = true;
+        break;
+      }
+    }
+    this.transcriptPrSubscriptions.observe(prs, fetchedAt, fetchedAtByKey, { liveRead: true });
+    if (outageCheckedAtAdvanced) {
+      this.publishPullRequestPollingHealth();
+    }
     this.dismissTerminalPullRequestTodos(prs);
   }
 

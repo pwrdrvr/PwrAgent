@@ -83,7 +83,7 @@ import {
 } from "./factory-pr-next-action";
 import { factoryPrSummary } from "./factory-pr-summary";
 import { FactoryActionBarHost, FactoryActionBarScope } from "./FactoryActionBar";
-import { FactoryPrChip } from "./FactoryPrChip";
+import { FactoryPrChip, isFactoryRowRemotePeer } from "./FactoryPrChip";
 import { FactoryTrackerLink } from "./FactoryTrackerLink";
 import { FactoryDecisionCard } from "./FactoryDecisionCard";
 import { FactoryProofStrip } from "./FactoryProofStrip";
@@ -638,7 +638,12 @@ function FactoryDecisionDrawerSheet(props: {
       <header className="factory-drawer-v3__head">
         <div className="factory-drawer-v3__top">
           {contextInfo.prNumber !== undefined ? (
-            <FactoryPrChip url={contextInfo.prUrl} number={contextInfo.prNumber} summary={prSummary} />
+            <FactoryPrChip
+              url={contextInfo.prUrl}
+              number={contextInfo.prNumber}
+              summary={prSummary}
+              remote={isFactoryRowRemotePeer(row)}
+            />
           ) : (
             <FactoryChip tone={prStateChip.tone} icon={row.pr ? <PullRequestIcon size={12} /> : undefined}>
               {prStateChip.label}

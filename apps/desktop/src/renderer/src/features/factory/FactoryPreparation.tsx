@@ -565,7 +565,13 @@ export function FactoryPreparation(props: {
                         disabled={Boolean(reason || accepted)}
                         onChange={(event) => update(key, { selected: event.target.checked, error: undefined })}
                       />
-                      <FactoryPrChip url={pr.url} number={pr.number} title={pr.title} summary={prSummary} />
+                      <FactoryPrChip
+                        url={pr.url}
+                        number={pr.number}
+                        title={pr.title}
+                        summary={prSummary}
+                        remote={Boolean(resolvedHostLabel)}
+                      />
                       <label className="factory-preparation-title" htmlFor={`${rowIdPrefix}-${key}`}>{pr.title}</label>
                     </div>
                     <div className="factory-preparation-meta">

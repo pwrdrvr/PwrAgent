@@ -15,6 +15,7 @@ import {
 import type { PrAutoFixBlock } from "../../pr-watches/useThreadPrWatchIndicators";
 import type { PrBranchDrift } from "../pr-branch-drift";
 import { PrStatusCard } from "../PrStatusCard";
+import { PullRequestPollingHealthProvider } from "../pull-request-polling-health";
 
 afterEach(cleanup);
 
@@ -472,18 +473,52 @@ describe("PrStatusCard outage and unloaded notices", () => {
   });
 
   it("never applies a local host outage to a peer-owned remote PR", () => {
-    const { container } = render(
-      <div className="pr-status-card">
-        <PrStatusCard
-          pr={attachStub({ title: "Peer PR on older build" })}
-          now={NOW}
-          remote
-        />
-      </div>,
+    const activeLocalOutage = {
+      outagesByHost: {
+        "github.com": { host: "github.com", reason: "unreachable" as const, startedAt: NOW - MINUTE },
+      },
+      checkedAtByPrKey: {
+        "github.com/pwrdrvr/pwragent#1372": NOW - (12 * MINUTE),
+      },
+    };
+    // Sanity check: the same local outage DOES appear when the PR is local.
+    const localCard = render(
+      <PullRequestPollingHealthProvider snapshot={activeLocalOutage}>
+        <div className="pr-status-card">
+          <PrStatusCard pr={basePr()} now={NOW} />
+        </div>
+      </PullRequestPollingHealthProvider>,
     );
-    // Old-peer PR with title keeps loaded presentation and shows no notice.
-    expect(container.querySelector(".pr-status-card__notice")).toBeNull();
-    expect(text(container, ".pr-status-card__status")).toContain("ready for review");
+    expect(text(localCard.container, ".pr-status-card__notice--outage")).toBe(
+      "Can't reach GitHub. Last checked 12 minutes ago.",
+    );
+    cleanup();
+
+    // Loaded open remote PR suppresses the local outage completely.
+    const remoteLoaded = render(
+      <PullRequestPollingHealthProvider snapshot={activeLocalOutage}>
+        <div className="pr-status-card">
+          <PrStatusCard pr={basePr()} now={NOW} remote />
+        </div>
+      </PullRequestPollingHealthProvider>,
+    );
+    expect(remoteLoaded.container.querySelector(".pr-status-card__notice")).toBeNull();
+    cleanup();
+
+    // Old-peer titled attach stub also suppresses local outage and keeps loaded presentation.
+    const remoteStub = render(
+      <PullRequestPollingHealthProvider snapshot={activeLocalOutage}>
+        <div className="pr-status-card">
+          <PrStatusCard
+            pr={attachStub({ title: "Peer PR on older build" })}
+            now={NOW}
+            remote
+          />
+        </div>
+      </PullRequestPollingHealthProvider>,
+    );
+    expect(remoteStub.container.querySelector(".pr-status-card__notice")).toBeNull();
+    expect(text(remoteStub.container, ".pr-status-card__status")).toContain("ready for review");
   });
 });
 

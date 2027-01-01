@@ -185,10 +185,73 @@ describe("GithubGraphqlPrClient steady host outage state", () => {
     ]);
     expect(outageChanges).toEqual([["unreachable"]]);
   });
+
+  it("does not let a stale pre-recovery HTTP failure resurrect a cleared outage with zero consecutiveFailures", async () => {
+    let now = 1_000_000;
+    const staleGate = Promise.withResolvers<void>();
+    const outageChanges: Array<Array<string>> = [];
+    const slowModeEvents: Array<Extract<GithubPollingTelemetryEvent, { kind: "slow_mode" }>> = [];
+    let failInitial = true;
+
+    const client = new GithubGraphqlPrClient({
+      now: () => now,
+      sleep: async () => {},
+      getToken: async () => "token",
+      onOutageStateChange: (outages) => {
+        outageChanges.push(outages.map((o) => o.reason));
+      },
+      onTelemetry: (event) => {
+        if (event.kind === "slow_mode") slowModeEvents.push(event);
+      },
+      request: async (_query, variables) => {
+        // Initial poll fails all retry attempts to start the outage (epoch 0 -> 1).
+        if (failInitial) throw connectTimeoutError();
+        // Stale overlapping request (branch "stale") starts before recovery and hangs on retry.
+        if (variables.b0 === "stale") {
+          await staleGate.promise;
+          throw rateLimitError({ "retry-after": "60" });
+        }
+        // Recovery request succeeds (clears outage, epoch 1 -> 2).
+        return {};
+      },
+    });
+
+    // 1. Start an outage.
+    await client.fetchPullRequests([{ owner: "a", repo: "r", number: 1 }]);
+    expect(client.getHostOutage("github.com")?.reason).toBe("unreachable");
+    failInitial = false;
+
+    // 2. Advance past cooldown so a stale request and a recovery request can overlap.
+    now += 30_000;
+    const stalePromise = client.fetchPullRequestsForBranches([
+      { owner: "a", repo: "r", branch: "stale" },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 3. Recovery succeeds while the stale request is still in flight.
+    await client.fetchPullRequests([{ owner: "a", repo: "r", number: 1 }]);
+    expect(client.getHostOutage("github.com")).toBeUndefined();
+    expect(client.getCooldown("github.com")).toBeUndefined();
+
+    // 4. Stale pre-recovery HTTP 429 finishes AFTER recovery — must NOT resurrect outage or emit 0-failure slow_mode.
+    staleGate.resolve();
+    await stalePromise;
+    expect(client.getHostOutage("github.com")).toBeUndefined();
+    expect(client.getCooldown("github.com")).toBeUndefined();
+    expect(outageChanges).toEqual([["unreachable"], []]);
+    expect(slowModeEvents.map((e) => ({
+      transition: e.transition,
+      consecutiveFailures: e.consecutiveFailures,
+    }))).toEqual([
+      { transition: "entered", consecutiveFailures: 1 },
+      { transition: "exited", consecutiveFailures: undefined },
+    ]);
+  });
 });
 
 describe("TranscriptPrSubscriptions in-memory checkedAt", () => {
-  it("reports checkedAt only for subscribed PRs that received a live poll and filters by host", () => {
+  it("records checkedAt only on live reads, never on persisted cache hydration, and filters by host", () => {
     const subs = new TranscriptPrSubscriptions();
     const pr = prSummary();
     const key = "github.com/acme/dormer#172";
@@ -197,8 +260,17 @@ describe("TranscriptPrSubscriptions in-memory checkedAt", () => {
     // Never polled yet -> no checkedAt reported.
     expect(subs.getCheckedAtByPrKey(new Set(["github.com"]))).toEqual({});
 
-    // Live poll observe records fetchedAt in memory.
-    subs.observe([pr], 5_010_000);
+    // Non-live cache hydration updates fetchedAt for rendering, NOT checkedAt.
+    subs.observe([pr], 4_000_000);
+    expect(subs.getCachedStatus(key)?.fetchedAt).toBe(4_000_000);
+    expect(subs.getCheckedAtByPrKey(new Set(["github.com"]))).toEqual({});
+
+    // Explicit hydration with undefined checkedAt (from persisted pr_status_cache) still leaves checkedAt absent.
+    subs.observe([pr], 4_500_000, undefined, { checkedAt: undefined });
+    expect(subs.getCheckedAtByPrKey(new Set(["github.com"]))).toEqual({});
+
+    // Live poll observe records checkedAt in memory.
+    subs.observe([pr], 5_010_000, undefined, { liveRead: true });
     expect(subs.getCheckedAtByPrKey(new Set(["github.com"]))).toEqual({ [key]: 5_010_000 });
     expect(subs.getCheckedAtByPrKey(new Set(["github.corp.example"]))).toEqual({});
     subs.clearSender(1);
@@ -302,6 +374,45 @@ describe("DesktopAppServerService polling health checkedAt republish", () => {
     expect(published).toHaveLength(2);
     expect(published.at(-1)!.outagesByHost["github.com"]?.reason).toBe("unreachable");
     expect(published.at(-1)!.checkedAtByPrKey["github.com/acme/dormer#10"]).toBe(now);
+
+    // 3. Persisted cache load into prStatusRegistry + hydrateTranscriptPrTarget must NOT leak into checkedAtByPrKey.
+    const cachedPr = prSummary({ number: 77, url: "https://github.com/acme/dormer/pull/77" });
+    (service as unknown as {
+      transcriptPrSubscriptions: TranscriptPrSubscriptions;
+      hydrateTranscriptPrTarget: (target: { prKey: string; pr: PrSummary; threadKeys: string[] }) => unknown;
+      observeTranscriptPullRequests: (prs: PrSummary[], fetchedAt: number) => void;
+    }).transcriptPrSubscriptions.set(
+      42,
+      { updates: [{ url: cachedPr.url, visible: true }], removedUrls: [] },
+      () => {},
+    );
+    (service as unknown as {
+      rememberPrStatuses: (
+        prs: PrSummary[],
+        fetchedAt: number,
+        source: string,
+        opts: { liveRead?: boolean },
+      ) => void;
+    }).rememberPrStatuses([cachedPr], 1_000_000, "pr-status-cache", { liveRead: false });
+    (service as unknown as {
+      hydrateTranscriptPrTarget: (target: { prKey: string; pr: PrSummary; threadKeys: string[] }) => unknown;
+    }).hydrateTranscriptPrTarget({
+      prKey: "github.com/acme/dormer#77",
+      pr: cachedPr,
+      threadKeys: [],
+    });
+    expect(
+      service.getPullRequestPollingHealth().checkedAtByPrKey["github.com/acme/dormer#77"],
+    ).toBeUndefined();
+
+    // 4. Mention-only live poll via observeTranscriptPullRequests DOES record checkedAt and republishes during outage.
+    now += 30_000;
+    const countBeforeMention = published.length;
+    (service as unknown as {
+      observeTranscriptPullRequests: (prs: PrSummary[], fetchedAt: number) => void;
+    }).observeTranscriptPullRequests([cachedPr], now);
+    expect(published.length).toBe(countBeforeMention + 1);
+    expect(published.at(-1)!.checkedAtByPrKey["github.com/acme/dormer#77"]).toBe(now);
     vi.restoreAllMocks();
   });
 });

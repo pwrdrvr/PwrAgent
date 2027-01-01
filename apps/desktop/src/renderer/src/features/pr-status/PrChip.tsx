@@ -111,6 +111,8 @@ type PrChipProps = {
    */
   menuThread?: NavigationThreadSummary;
   showStackTag?: boolean;
+  /** Explicit peer-ownership override for surfaces without PullRequestLinkProvider (e.g. Factory). */
+  remote?: boolean;
   onVisibilityChange?: (visible: boolean) => void;
 };
 
@@ -154,7 +156,7 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
   bridgeCardRef.current.hide = hideTooltip;
   bridgeCardRef.current.getRect = () => elementRect(tooltipController.getElement());
   const updateTooltip = tooltipController.update;
-  const pollingHealth = usePullRequestPollingHealth(pr, { stackThread });
+  const pollingHealth = usePullRequestPollingHealth(pr, { stackThread, remote: props.remote });
   const unloadedOptions = {
     checkedAt: pollingHealth.checkedAt,
     remote: pollingHealth.remote,
@@ -195,6 +197,7 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
         watchStopHint={watchStopHint}
         stack={stack}
         stackThread={stackThread}
+        remote={props.remote}
         {...(cardActions ? { forgeAutomationLink } : {})}
       />
       {cardActions ? (

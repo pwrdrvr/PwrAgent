@@ -17,6 +17,7 @@ import {
 } from "../../pr-status/DetachPullRequestWarning";
 import { WorkflowNavigation } from "../../workflows/workflow-navigation";
 import { PrChip } from "../../pr-status/PrChip";
+import { usePullRequestPollingHealth } from "../../pr-status/pull-request-polling-health";
 import { PullRequestArtifactsSection } from "../../pr-status/PullRequestArtifactsSection";
 import { useThreadPullRequestMerge } from "../../pr-status/pull-request-merge-context";
 import { openExternalUrl } from "../../../lib/open-external-url";
@@ -230,9 +231,6 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
           {prs.map((pr) => {
             const lifecycle = resolveLifecycleState(pr);
             const isOpen = lifecycle === "open";
-            const checkState = resolveCheckState(pr, {
-              remote: props.thread.federation?.ref.target.scope === "remote",
-            });
             const statusKey = buildPullRequestStatusKey(pr);
             const prWatches = watches?.filter((watch) => watch.prKey === statusKey) ?? NO_WATCHES;
             const stackMember = stackIndex?.forPr(pr);
@@ -275,16 +273,7 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
                   ) : null}
                   {held ? <RailStatusChip tone="warning">{describeStackAutomationBlock(held, " · ")}</RailStatusChip> : null}
                   {isOpen && !held ? (
-                    <RailStatusChip
-                      tone={checkTone(checkState)}
-                      alert={checkState === "failing"}
-                      blink={
-                        checkState === "failing"
-                        && pr.checksStillRunning === true
-                      }
-                    >
-                      {checkLabel(checkState, pr.checksStillRunning)}
-                    </RailStatusChip>
+                    <PullRequestCheckStatusPill pr={pr} thread={props.thread} />
                   ) : null}
                 </p>
                 <p className="rail-card__title" title={prTitle(pr)}>
@@ -354,6 +343,25 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
     </section>
   );
 });
+
+function PullRequestCheckStatusPill(props: {
+  pr: PrSummary;
+  thread: NavigationThreadSummary;
+}) {
+  const { checkedAt, remote } = usePullRequestPollingHealth(props.pr, {
+    stackThread: props.thread,
+  });
+  const checkState = resolveCheckState(props.pr, { checkedAt, remote });
+  return (
+    <RailStatusChip
+      tone={checkTone(checkState)}
+      alert={checkState === "failing"}
+      blink={checkState === "failing" && props.pr.checksStillRunning === true}
+    >
+      {checkLabel(checkState, props.pr.checksStillRunning)}
+    </RailStatusChip>
+  );
+}
 
 function prKey(pr: PrSummary): string {
   return `${pr.provider}/${pr.org}/${pr.repo}#${pr.number}`;

@@ -26,7 +26,7 @@ import {
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { FactoryRow } from "./factory-board";
 import { factoryPrSummary } from "./factory-pr-summary";
-import { FactoryPrChip, isFactoryCardControlClick } from "./FactoryPrChip";
+import { FactoryPrChip, isFactoryCardControlClick, isFactoryRowRemotePeer } from "./FactoryPrChip";
 import {
   classifyTimelineGroup,
   createCiDurationTracker,
@@ -603,7 +603,7 @@ const ActiveAgentsStrip = memo(function ActiveAgentsStrip(props: {
                     <span className="factory-timeline__agent-title">{agent.title}</span>
                   </button>{" "}
                   {agent.prNumber !== undefined ? (
-                    <FactoryPrChip url={agent.prUrl} number={agent.prNumber} />
+                    <FactoryPrChip url={agent.prUrl} number={agent.prNumber} remote={agent.remote} />
                   ) : null}
                   <span className="factory-timeline__agent-meta">
                     <FactoryHostBadge
@@ -820,6 +820,7 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
             url={prUrl}
             number={prNumber}
             summary={prSummary}
+            remote={Boolean(item.ownerHost.instanceId) || isFactoryRowRemotePeer(item.row)}
             onHoverChange={(chipHovered) => onChipHover(item, chipHovered)}
           />
         ) : item.row.localItem ? (

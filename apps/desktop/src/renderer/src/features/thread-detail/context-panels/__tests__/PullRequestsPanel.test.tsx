@@ -8,6 +8,7 @@ import type {
 } from "@pwragent/shared/contracts/thread-pr-watches";
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import type { DesktopApi } from "../../../../lib/desktop-api";
+import { PullRequestLinkProvider } from "../../../../lib/pull-request-links";
 import {
   summarizeThreadPrWatches,
   ThreadPrWatchIndicatorsContext,
@@ -139,6 +140,46 @@ describe("PullRequestsPanel", () => {
     expect(chip).toHaveClass("pr-chip--unknown");
     expect(chip).not.toHaveClass("pr-chip--pending");
     expect(chip).toHaveAttribute("aria-label", expect.stringContaining("status unknown"));
+    expect(screen.getByText("Status unknown")).toBeInTheDocument();
+    expect(screen.queryByText("Checks pending")).toBeNull();
+  });
+
+  it("keeps the check-status pill aligned with PrChip when a local primary thread owns a PR also pinned on a remote thread", () => {
+    const titledAttachStub: PrSummary = {
+      provider: "github.com",
+      number: 512,
+      org: "acme",
+      repo: "storefront",
+      title: "Caller supplied title before live poll",
+      state: "pending",
+      checkState: "pending",
+      lifecycleState: "open",
+      reviewState: "ready_for_review",
+      mergeState: "unknown",
+      url: "https://github.com/acme/storefront/pull/512",
+    };
+    const localThread: NavigationThreadSummary = {
+      ...baseThread,
+      id: "local-owner",
+      primaryGitRepository: "github.com/acme/storefront",
+      prs: [titledAttachStub],
+    };
+    const remoteThread: NavigationThreadSummary = {
+      ...baseThread,
+      id: "remote-pinned",
+      prs: [titledAttachStub],
+      federation: {
+        instanceLabel: "Peer",
+        ref: { backend: "codex", threadId: "remote-pinned", target: { scope: "remote", instanceId: "peer_1" } },
+      },
+    };
+    const { container } = render(
+      <PullRequestLinkProvider threads={[localThread, remoteThread]} activeThread={remoteThread}>
+        <PullRequestsPanel thread={remoteThread} />
+      </PullRequestLinkProvider>,
+    );
+    const chip = container.querySelector(".pr-chip") as HTMLElement;
+    expect(chip).toHaveClass("pr-chip--unknown");
     expect(screen.getByText("Status unknown")).toBeInTheDocument();
     expect(screen.queryByText("Checks pending")).toBeNull();
   });

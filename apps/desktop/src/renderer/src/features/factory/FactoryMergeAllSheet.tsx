@@ -7,7 +7,7 @@ import type {
 import { InfoIcon, MergeIcon } from "../../icons";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { factoryPrSummary } from "./factory-pr-summary";
-import { FactoryPrChip } from "./FactoryPrChip";
+import { FactoryPrChip, isFactoryRowRemotePeer } from "./FactoryPrChip";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import type { FactoryQueueItem } from "./factory-queue-model";
 
@@ -245,7 +245,12 @@ export function FactoryMergeAllSheet(props: FactoryMergeAllSheetProps) {
                 />
                 <FactoryRepoPill label={item.projectLabel} />
                 {pr ? (
-                  <FactoryPrChip url={pr.url} number={pr.number} summary={prSummary} />
+                  <FactoryPrChip
+                    url={pr.url}
+                    number={pr.number}
+                    summary={prSummary}
+                    remote={isFactoryRowRemotePeer(item.row)}
+                  />
                 ) : (
                   <span className="factory-spec-chip">PR</span>
                 )}

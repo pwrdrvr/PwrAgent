@@ -25,6 +25,8 @@ type ShorthandPullRequest = { pr: PrSummary; threadKeys: Set<string> };
 
 export type PullRequestLinkContextValue = {
   hasPeerStatusAuthority: (pr: PrSummary) => boolean;
+  /** `"local"` when indexed with local authority, `"peer"` when indexed peer-only, `undefined` when absent. */
+  resolveStatusAuthority: (pr: PrSummary) => "local" | "peer" | undefined;
   getSnapshot: (fallback: PrSummary) => PrSummary;
   getNumberSnapshot: (number: number) => PrSummary | undefined;
   resolve: (href: string) => PrSummary | undefined;
@@ -150,6 +152,13 @@ class PullRequestLinkMetadataStore {
 
   hasPeerStatusAuthority(pr: PrSummary): boolean {
     return this.peerOwnedKeys.has(buildPullRequestStatusKey(pr));
+  }
+
+  resolveStatusAuthority(pr: PrSummary): "local" | "peer" | undefined {
+    const key = buildPullRequestStatusKey(pr);
+    if (this.peerOwnedKeys.has(key)) return "peer";
+    if (this.prs.has(key)) return "local";
+    return undefined;
   }
 
   getSnapshot(fallback: PrSummary): PrSummary {
@@ -518,6 +527,9 @@ export function PullRequestLinkProvider(props: {
     () => ({
       hasPeerStatusAuthority(pr) {
         return store.hasPeerStatusAuthority(pr);
+      },
+      resolveStatusAuthority(pr) {
+        return store.resolveStatusAuthority(pr);
       },
       getSnapshot(fallback) {
         return store.getSnapshot(fallback);
