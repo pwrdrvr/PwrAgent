@@ -78,6 +78,7 @@ import {
   explainProjectDispatch, projectSetupSnapshot, selectFactoryModels, setupRevision, type FactorySetupEnvironment, type FactorySetupOrigin,
 } from "./factory-project-setup";
 import { factorySettingsRevision, raisesProjectAutomation } from "../settings/factory-project-automation";
+import { factoryLaunchFailure } from "./factory-launch-failure";
 import { isFactoryProjectTracked } from "./factory-local-authority";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
@@ -1354,9 +1355,14 @@ export function createFactoryAgentToolsHandler(
         || item.review?.status === "running"
         || item.git?.rebaseInProgress === true
         || Boolean(item.run?.running?.manualActionId);
-      const hold = next && !activeExecution ? factoryLocalHold(item.run, now) : undefined;
+      // An operator asking for status can itself put Commit first. Keep the
+      // range-bound failure and any unexpired budget note visible independently.
+      const failure = factoryLaunchFailure(item);
+      const reason = failure && (item.agentRunning || next?.step.id === failure.stepId)
+        ? failure.reason : disposition.reasonLine;
+      const hold = next ? factoryLocalHold(item.run, now) : undefined;
       const budgetHold = hold && factoryItemBudgetHold(item, holdContext, now);
-      if (hold) queueHeldCount += 1;
+      if (hold && !activeExecution) queueHeldCount += 1;
       const rerun = next?.stale ? factoryReceiptStaleReason(item.run?.done.findLast((receipt) => receipt.stepId === next.step.id), {
         headOid: item.headOid, baseOid: item.git.baseTipCommit, policyKey: item.policyKey,
       }) : undefined;
@@ -1365,7 +1371,8 @@ export function createFactoryAgentToolsHandler(
         && (next.step.kind === "prompt" || next.step.kind === "review") ? budget?.nextReservationUsd : undefined;
       const summary = {
         key: item.key, threadRef: item.threadRef, title: item.title, branch: item.branch,
-        headSha: item.headOid, reason: disposition.reasonLine, agentRunning: item.agentRunning,
+        headSha: item.headOid, reason, agentRunning: item.agentRunning,
+        ...(failure ? { failure } : {}),
         // The step that starts next. A hold names the step it refused, which can be a later one.
         ...(next ? { nextStep: {
           id: next.step.id, label: next.step.label, status: next.status,

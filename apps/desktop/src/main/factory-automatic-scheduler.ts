@@ -14,6 +14,7 @@ import type {
   FactoryWorkflowLogEntry,
   FactoryWorkflowStep,
 } from "@pwragent/shared/factory-workflow";
+import { factoryLaunchFailureNotice } from "./factory/factory-launch-failure";
 import { FactoryLaunchHeld, quotaOnlyHold } from "./factory/factory-launch-hold";
 import type { FactoryLaunchSelection } from "./factory/factory-stopped-turns";
 
@@ -100,6 +101,7 @@ export interface FactoryAutomaticSchedulerPorts {
     get(backend: AppServerBackendKind, threadId: string): FactoryWorkflowRun | undefined;
     compareAndSet(expected: FactoryWorkflowRun | undefined, next: FactoryWorkflowRun): boolean;
   };
+  notifyFailure?(notice: NonNullable<ReturnType<typeof factoryLaunchFailureNotice>>): void;
   failed(error: unknown): void;
   now?: () => number;
 }
@@ -521,6 +523,15 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       }
       const next = settle(run, input, result, now());
       if (next && !store.compareAndSet(run, next)) return;
+      // Only the settlement winner can announce a failure. Delivery is a
+      // passive, claim-keyed reminder and never affects admission or retry.
+      if (next?.failed?.stepId === step.id && !next.running && ports.notifyFailure) {
+        const notice = factoryLaunchFailureNotice({ ...item, run: next }, claim.claimId);
+        if (notice) {
+          try { ports.notifyFailure(notice); }
+          catch (error) { ports.failed(error); }
+        }
+      }
       if (result.status === "completed" && !next?.failed && step.kind !== "open_pr") request();
       return next?.failed ? { status: "blocked" as const, reason: next.failed.reason } : result;
     } finally {

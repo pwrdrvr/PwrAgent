@@ -9,6 +9,7 @@ import { pathIsExecutable } from "../settings/command-discovery";
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { readFactoryDeliveryRemote } from "./factory-branch-evidence";
+import { factoryVerificationFailures } from "./factory-launch-failure";
 import {
   assertLaunchPaths, assertTrustedLaunchSigner, FactoryCheckError, hasIgnoredVerificationInput,
   insideDirectory, isVerificationInput, launchInputs, verificationInventory,
@@ -115,7 +116,7 @@ async function verifySignatures(target: FactoryCheckTarget) {
   const signatures = await localDeliveryGit(cwd, ["log", "--no-show-signature", "--format=%H %G?", `${baseOid}..${headOid}`, "--"]);
   const rows = signatures.split(/\r?\n/);
   if (!rows.includes(headOid + " G") || rows.some((line) => !line.endsWith(" G") || !isGitObjectId(line.slice(0, -2)))) {
-    throw new FactoryCheckError("Every local commit ahead of the base must have a trusted, valid signature.");
+    throw new FactoryCheckError(factoryVerificationFailures.signature);
   }
 }
 
@@ -150,7 +151,7 @@ async function checkWorkingConfiguration(cwd: string, manifest: string) {
   const file = path.join(cwd, "package.json");
   if (!(await lstat(file)).isFile() || (await readFile(file, "utf8")).trim() !== manifest
     || await hasIgnoredVerificationInput(cwd)) {
-    throw new FactoryCheckError("Restore the trusted manifest and move ignored verification configuration outside the checkout.");
+    throw new FactoryCheckError(factoryVerificationFailures.workingConfiguration);
   }
 }
 
@@ -177,7 +178,7 @@ async function prepare(target: FactoryCheckTarget) {
   await verifySignatures(target);
   const { changed, staleConfiguration } = await launchInputs(target);
   if (staleConfiguration) {
-    throw new FactoryCheckError("The checkout lacks the trusted base's verification configuration. Refresh the branch with a signed rebase and repeat Verify.");
+    throw new FactoryCheckError(factoryVerificationFailures.staleConfiguration + " Refresh the branch with a signed rebase and repeat Verify.");
   }
   const manifest = await git("show", baseOid + ":package.json");
   await checkWorkingConfiguration(cwd, manifest);

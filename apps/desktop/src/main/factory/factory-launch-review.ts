@@ -4,6 +4,7 @@ import { FactoryLaunchHeld, type FactoryLaunchInput, type FactoryLaunchResult } 
 import { FactoryDispatchRefused, factoryReasoningEffort } from "../app-server/factory-turn-pin";
 import { capableCodingModel } from "./factory-selection-policy";
 import { investigationPrompt, investigationProof } from "./factory-launch-investigation";
+import { FactoryReviewRefused } from "./factory-launch-failure";
 import { launchJournal } from "./factory-launch-review-journal";
 import type { LaunchAttempt, LaunchReviewPorts, LaunchRole } from "./factory-launch-review-ports";
 
@@ -157,6 +158,7 @@ async function dispatch(
       } else {
         await settle(0);
       }
+      if (role === "review" && cause instanceof FactoryReviewRefused) journal.refuse(input, cause);
       // A pause can offer the same claim again. A denial stays denied.
       if (cause instanceof FactoryLaunchHeld) {
         journal.release(input, round, true);
@@ -325,7 +327,10 @@ async function reconcileOnly(ports: LaunchReviewPorts, journal: Journal, input: 
       if (!repair) break;
       last = repair;
     }
-  } catch {
+  } catch (error) {
+    // A bound refusal proves the old review never started, even if the owner
+    // stopped before the scheduler could settle it.
+    if (error instanceof FactoryReviewRefused) return blocked(error.message);
     // The dispatch was claimed, but its turn was never recorded.
     return unconfirmed;
   }

@@ -17,6 +17,7 @@ import { errorMessageFromTerminalNotification, turnIdFromTerminalNotification } 
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
+import { FactoryReviewRefused } from "../factory/factory-launch-failure";
 import { assertFactoryTurnPin, authorizeFactoryStart, factoryReservation, type FactoryTurnPin } from "./factory-turn-pin";
 import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
 import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
@@ -1282,13 +1283,12 @@ export class ManagedReviewService {
         // base (baseCommit) can stay unchanged when that tip advances.
         const sameBase = reviews.filter((review) => review.context?.baseBranch === launch.baseOid);
         if (isTargetCoveredByRecordedReviews({ target: { type: "commit", sha: launch.headOid, title: null } }, sameBase)) {
-          throw new Error(ALREADY_REVIEWED_REFUSAL);
+          throw new FactoryReviewRefused("already_reviewed");
         }
         const refused = this.context.stores.reviews.claimAgentReview({
           ...thread, turnId: launch.investigationTurnId, diff: JSON.stringify([params.cwd, launch.baseOid, launch.headOid]),
         });
-        if (refused) throw new Error(refused === "after_repair" ? AFTER_REPAIR_REVIEW_REFUSAL
-          : `Factory review held (${refused}). Wait for the operator to request a review.`);
+        if (refused) throw new FactoryReviewRefused(refused);
         factoryPin = {
           worktreePath: params.cwd, model: params.model, reasoningEffort: params.reasoningEffort,
           authorize: async () => {
