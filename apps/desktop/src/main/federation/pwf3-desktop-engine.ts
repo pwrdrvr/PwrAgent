@@ -3836,7 +3836,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const before = point ? undefined : request.before?.slice(windowPrefix.length);
     if (request.before && !before && !at) throw new CommandError(E.ERR_CURSOR_EXPIRED);
     const pending = binding.windows.prepare(binding.identity, thread, "wide", before, binding.current, at, { summaries });
-    if (!request.before) countHistory(pending.request.coverage ? "viewer.warm" : "viewer.cold");
     const budget = 30000 - Math.floor(performance.now() - startedAt);
     if (budget <= 0) throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
     const signal = AbortSignal.timeout(budget);
@@ -3856,6 +3855,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       });
     };
     const verified = await open(pending);
+    if (!request.before) countHistory(pending.request.coverage ? "viewer.warm" : "viewer.cold");
     // A newest message that ends just past a piece also needs the piece
     // before it. Its handle is known only once the head is committed.
     const partial = !request.before && verified.page.entries[0]?.type === "message" && verified.page.entries[0].partial;

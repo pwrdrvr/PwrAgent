@@ -447,6 +447,7 @@ it.each([false, true])("falls back to PWF3 thread.history on ERR_PROFILE_UNSUPPO
     { type: "message", role: "assistant", id: "a-1", text: "Recovered via PWF3 thread.history.", turn: { id: "t-1", status: "completed" } },
   );
   vi.mocked(owner.desktop.registry.readHistoryTail).mockResolvedValue({ kind: "unavailable", reason: "unsupported" });
+  resetPwf3Telemetry();
 
   const full = await backend.readThread(view);
   expect(full.replay.entries.map((entry) => entry.type === "message" ? `${entry.role}:${entry.text}` : entry.type))
@@ -454,6 +455,9 @@ it.each([false, true])("falls back to PWF3 thread.history on ERR_PROFILE_UNSUPPO
   expect(graph.methods).toContain("thread.window");
   expect(graph.methods).toContain("thread.history");
   expect(legacy).not.toHaveBeenCalled();
+  const telemetry = snapshotPwf3Telemetry().history;
+  expect(telemetry["viewer.latest"]).toBe(1);
+  expect((telemetry["viewer.cold"] ?? 0) + (telemetry["viewer.warm"] ?? 0)).toBe(1);
 
   // Anchored window cursors never fall back to thread.history.
   await expect(backend.readThread({ ...view, before: "pwf3:window:stale" }))

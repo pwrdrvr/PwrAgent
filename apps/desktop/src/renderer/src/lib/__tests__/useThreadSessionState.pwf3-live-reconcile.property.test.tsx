@@ -361,3 +361,193 @@ it("scaling: n/2n/4n PWF3 live deltas on a hydrated assistant item keep readThre
     }
   }
 });
+
+// Rule: when a mid-turn readThread hydrates a strictly longer copy of the same
+// assistant itemId than pendingAssistantMessage (for example after a PWF3
+// SUB_RESET whose snapshot already advanced past pending deltas), turn/completed
+// without turn.output must preserve the fuller hydrated text instead of
+// truncating it back to the stale pendingAssistantMessage prefix.
+it("property: turn/completed keeps fuller hydrated response text when ahead of pendingAssistantMessage", async () => {
+  const chunk = fc.string({ minLength: 1, maxLength: 16 }).filter((value) => /\S/.test(value));
+  await fc.assert(
+    fc.asyncProperty(chunk, chunk, async (prefix, suffix) => {
+      const turnId = "turn-hydrated-ahead";
+      const itemId = "assistant-hydrated-ahead";
+      const runningTurn = { id: turnId, status: "in_progress" as const, startedAt: 1_000 };
+      let readCalls = 0;
+      const readThread = vi.fn(async () => {
+        readCalls += 1;
+        if (readCalls === 1) {
+          return makeResponse(
+            [{ type: "message", id: "user-0", role: "user", text: "Seeded", createdAt: 500 }],
+            false,
+          );
+        }
+        return makeResponse(
+          [
+            { type: "message", id: "user-0", role: "user", text: "Seeded", createdAt: 500 },
+            { type: "message", id: "user-1", role: "user", text: "Live prompt", createdAt: 1_000, turn: runningTurn },
+            {
+              type: "message",
+              id: itemId,
+              role: "assistant",
+              phase: "final",
+              text: prefix + suffix,
+              createdAt: 1_100,
+              turn: runningTurn,
+            },
+          ],
+          true,
+        );
+      });
+      let emit!: (event: AgentEvent) => void;
+      const desktopApi: DesktopApi = {
+        readThread,
+        onAgentEvent: (listener) => {
+          emit = listener;
+          return () => undefined;
+        },
+      };
+      const { result, unmount } = renderHook(() => useThreadSessionState({ desktopApi, thread: remoteThread() }));
+      try {
+        await waitFor(() => expect(readThread).toHaveBeenCalledTimes(1));
+
+        act(() => {
+          emit({
+            backend: "codex",
+            federationTarget: target,
+            notification: {
+              method: "turn/started",
+              params: { threadId, turnId, turn: { id: turnId, status: "inProgress" } },
+            },
+          } as AgentEvent);
+          emit({
+            backend: "codex",
+            federationTarget: target,
+            notification: {
+              method: "item/agentMessage/delta",
+              params: { threadId, turnId, itemId, delta: prefix },
+            },
+          } as AgentEvent);
+        });
+
+        expect(result.current.pendingAssistantMessage?.text).toBe(prefix);
+
+        // Trigger a mid-turn hydration whose snapshot is strictly ahead of pendingAssistantMessage.
+        act(() => {
+          emit({
+            backend: "codex",
+            federationTarget: target,
+            notification: {
+              method: "federation/eventStream/changed",
+              params: { instanceId: target.instanceId, epoch: "mid-turn-ahead", threadId },
+            },
+          } as AgentEvent);
+        });
+        await waitFor(() => expect(readThread).toHaveBeenCalledTimes(2));
+
+        // PWF3 turn/completed arrives without turn.output or item/completed.
+        act(() => {
+          emit({
+            backend: "codex",
+            federationTarget: target,
+            notification: {
+              method: "turn/completed",
+              params: { threadId, turnId, turn: { id: turnId, status: "completed" } },
+            },
+          } as AgentEvent);
+        });
+
+        const assistants = result.current.entries.filter(
+          (entry): entry is AppServerThreadMessageEntry =>
+            entry.type === "message" && entry.role === "assistant" && entry.turn?.id === turnId,
+        );
+        expect(assistants).toHaveLength(1);
+        expect(assistants[0]!.id).toBe(itemId);
+        expect(assistants[0]!.text).toBe(prefix + suffix);
+        expect(assistants[0]!.phase).toBe("final");
+      } finally {
+        unmount();
+      }
+    }),
+    { numRuns: 5 },
+  );
+});
+
+// Rule: streaming item/agentMessage/delta on a long thread must not linearly scan
+// response.replay.entries on every chunk (avoid O(N * M) renderer work).
+it("scaling: live item/agentMessage/delta avoids O(N * M) scans of response.replay.entries", async () => {
+  const historyCount = 64;
+  const rawEntries: AppServerThreadEntry[] = Array.from({ length: historyCount }, (_, index) => ({
+    type: "message" as const,
+    id: `hist-${index}`,
+    role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
+    text: `Historical entry ${index}`,
+    createdAt: 1_000 + index,
+    turn: { id: `turn-hist-${Math.floor(index / 2)}`, status: "completed" as const },
+  }));
+  let firstEntryAccesses = 0;
+  const proxiedEntries = new Proxy(rawEntries, {
+    get(entriesTarget, prop, receiver) {
+      if (prop === "0") {
+        firstEntryAccesses += 1;
+      }
+      return Reflect.get(entriesTarget, prop, receiver);
+    },
+  });
+  const response: AppServerReadThreadResponse = {
+    backend: "codex",
+    threadId,
+    fetchedAt: Date.now(),
+    threadStatus: "idle",
+    replay: {
+      entries: proxiedEntries,
+      messages: rawEntries
+        .filter((entry): entry is AppServerThreadMessageEntry => entry.type === "message")
+        .map(({ type: _type, ...message }) => message),
+      pagination: { supportsPagination: true, hasPreviousPage: false },
+      threadStatus: "idle",
+    },
+  };
+  const readThread = vi.fn(async () => response);
+  let emit!: (event: AgentEvent) => void;
+  const desktopApi: DesktopApi = {
+    readThread,
+    onAgentEvent: (listener) => {
+      emit = listener;
+      return () => undefined;
+    },
+  };
+  const { result, unmount } = renderHook(() => useThreadSessionState({ desktopApi, thread: remoteThread() }));
+  try {
+    await waitFor(() => expect(result.current.entries).toHaveLength(historyCount));
+    const deltaTurnId = "turn-live-scan";
+    const deltaItemId = "assistant-live-scan";
+    act(() => {
+      emit({
+        backend: "codex",
+        federationTarget: target,
+        notification: { method: "turn/started", params: { threadId, turn: { id: deltaTurnId } } },
+      } as AgentEvent);
+    });
+    const accessesBeforeDeltas = firstEntryAccesses;
+    const chunkCount = 40;
+    act(() => {
+      for (let index = 0; index < chunkCount; index += 1) {
+        emit({
+          backend: "codex",
+          federationTarget: target,
+          notification: {
+            method: "item/agentMessage/delta",
+            params: { threadId, turnId: deltaTurnId, itemId: deltaItemId, delta: "a" },
+          },
+        } as AgentEvent);
+      }
+    });
+    // Zero per-chunk linear scans of response.replay.entries during streaming.
+    expect(firstEntryAccesses - accessesBeforeDeltas).toBeLessThan(chunkCount);
+    expect(result.current.pendingAssistantMessage?.text).toBe("a".repeat(chunkCount));
+  } finally {
+    unmount();
+  }
+});
