@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
-import { historyPieceSize, historySummaryBytes, type WindowAddress } from "@pwragent/shared/contracts/pwf3-history-window";
+import {
+  historyPieceSize, historySummaryBytes, pickWindowMessageOrigin, type WindowAddress,
+} from "@pwragent/shared/contracts/pwf3-history-window";
 import type {
-  AppServerBackendKind, AppServerThreadEntry, AppServerThreadMessageOriginKind, AppServerThreadTurnStatus, AppServerTranscriptPhase,
+  AppServerBackendKind, AppServerThreadEntry, AppServerThreadMessageOrigin,
+  AppServerThreadMessageOriginKind, AppServerThreadTurnStatus, AppServerTranscriptPhase,
 } from "@pwragent/shared/contracts/normalized-app-server";
 
 // These positions belong to the provider. They never cross an owner boundary.
@@ -52,6 +55,8 @@ export type TailCandidate = Identity & ({
   readonly phase?: AppServerTranscriptPhase;
   readonly attachments?: "deferred" | "unknown";
   readonly origin?: AppServerThreadMessageOriginKind | "thinking";
+  /** Rich PwrAgent message origin metadata for v26+ bounded desktop viewports. */
+  readonly messageOrigin?: AppServerThreadMessageOrigin;
   /** Absolute UTF-8 offset for an attached writer whose visible tail is a suffix. */
   readonly liveEnd?: number;
 } | {
@@ -157,8 +162,9 @@ export function tailCandidate(row: AppServerThreadEntry): TailCandidate {
   }
   const attachments = row.parts && row.parts.length > tailMaxItems ? "unknown"
     : row.parts?.some(part => part.type !== "text") ? "deferred" : undefined;
+  const sanitizedOrigin = row.origin ? pickWindowMessageOrigin(row.origin) : undefined;
   return { ...id, type: "message", role: row.role, text: row.text, ...(row.phase && { phase: row.phase }),
-    ...(attachments && { attachments }), ...(row.origin?.kind && { origin: row.origin.kind }) };
+    ...(attachments && { attachments }), ...(sanitizedOrigin && { origin: sanitizedOrigin.kind, messageOrigin: sanitizedOrigin }) };
 }
 
 // Never encode or retain the parent of a small substring. Starting one

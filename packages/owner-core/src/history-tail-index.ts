@@ -190,8 +190,8 @@ export class OwnerTailIndex {
       const bodyDigest = sameBody ? prior.transcript.bodyDigest : tailDigest(row.text);
       if (!sameBody) this.hashedBytes += row.bytes;
       transcript = Object.freeze({ ...row, bodyDigest });
-      const { attachments: _attachments, ...display } = transcript;
-      text = row.attachments ? Object.freeze(display) : transcript;
+      const { attachments: _attachments, messageOrigin: _messageOrigin, ...display } = transcript;
+      text = row.attachments || row.messageOrigin ? Object.freeze(display) : transcript;
     }
     const cost = Buffer.byteLength(key) + Buffer.byteLength(metadata) + row.bytes;
     const piece = { metadata, cost, text, transcript, position };

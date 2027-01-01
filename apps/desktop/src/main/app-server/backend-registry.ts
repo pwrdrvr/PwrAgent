@@ -1,6 +1,7 @@
 import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadAttachments, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { checkTailBounds, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
+import { pickWindowMessageOrigin } from "@pwragent/shared/contracts/pwf3-history-window";
 import {
   latestRecordedFailure, latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
 } from "@pwragent/shared/turn-error";
@@ -10690,20 +10691,70 @@ export class DesktopBackendRegistry {
     const { backend, threadId } = request;
     this.assertOrdinaryThread(backend, threadId);
     checkTailBounds(request);
+    let result: TailResult;
     if (backend === "codex") {
       if (!this.codexClient.readHistoryTail) return { kind: "unavailable", reason: "unsupported" };
-      return withCodexRequestActivity({ countsAsActivity: false }, () => this.codexClient.readHistoryTail!(request));
-    }
-    if (backend === "acp:antigravity" && parseAntigravityTranscriptId(threadId)) {
+      result = await withCodexRequestActivity({ countsAsActivity: false }, () => this.codexClient.readHistoryTail!(request));
+    } else if (backend === "acp:antigravity" && parseAntigravityTranscriptId(threadId)) {
       return { kind: "unavailable", reason: "unsupported" };
-    }
-    if (isAcpBackendId(backend)) return this.acpBackend.readHistoryTail(backend, request);
-    // A subagent transcript may need a separate SDK reader process. It
-    // remains on its existing explicit read path.
-    if (backend !== "claude" || parseClaudeSubAgentTranscriptThreadId(threadId)) {
+    } else if (isAcpBackendId(backend)) {
+      result = await this.acpBackend.readHistoryTail(backend, request);
+    } else if (backend !== "claude" || parseClaudeSubAgentTranscriptThreadId(threadId)) {
+      // A subagent transcript may need a separate SDK reader process. It
+      // remains on its existing explicit read path.
       return { kind: "unavailable", reason: "unsupported" };
+    } else {
+      result = await this.claudeBackend.readHistoryTail(request);
     }
-    return this.claudeBackend.readHistoryTail(request);
+    return this.attachTailMessageOrigins(backend, threadId, result, request.signal);
+  }
+
+  private async attachTailMessageOrigins(
+    backend: AppServerBackendKind,
+    threadId: string,
+    result: TailResult,
+    signal: AbortSignal,
+  ): Promise<TailResult> {
+    if (
+      result.kind !== "page"
+      || typeof this.overlayStore.readThreadMessageOrigins !== "function"
+    ) {
+      return result;
+    }
+    const messageIds: string[] = [];
+    for (const entry of result.entries) {
+      if (entry.type !== "message" || entry.role !== "user") continue;
+      messageIds.push(entry.id);
+      if (entry.turnId) messageIds.push(buildTurnUserMessageOriginId(entry.turnId));
+    }
+    if (messageIds.length === 0) return result;
+    const origins = await this.overlayStore.readThreadMessageOrigins({
+      backend,
+      threadId,
+      messageIds,
+    });
+    signal.throwIfAborted();
+    if (Object.keys(origins).length === 0) return result;
+    const firstUserMessageByTurn = new Map<string, string>();
+    let changed = false;
+    const entries = result.entries.map((entry) => {
+      if (entry.type !== "message" || entry.role !== "user") return entry;
+      const firstId = entry.turnId ? firstUserMessageByTurn.get(entry.turnId) : undefined;
+      const isFirstForTurn = Boolean(entry.turnId && (firstId === undefined || firstId === entry.id));
+      if (entry.turnId && firstId === undefined) firstUserMessageByTurn.set(entry.turnId, entry.id);
+      const resolved =
+        origins[entry.id]
+        ?? (isFirstForTurn ? origins[buildTurnUserMessageOriginId(entry.turnId)] : undefined);
+      if (!resolved) return entry;
+      const sanitized = pickWindowMessageOrigin(resolved);
+      changed = true;
+      return Object.freeze({
+        ...entry,
+        origin: sanitized.kind,
+        messageOrigin: sanitized,
+      });
+    });
+    return changed ? Object.freeze({ ...result, entries: Object.freeze(entries) }) : result;
   }
 
   async readThread(request: RegistryReadThreadRequest): Promise<AppServerReadThreadResponse> {

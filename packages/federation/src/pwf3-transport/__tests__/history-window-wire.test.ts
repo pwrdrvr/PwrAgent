@@ -35,10 +35,16 @@ it("rejects oversized inventories, duplicate fragment claims and unknown screen 
     tuple(thread, "wide").set(4, [tuple(digest, digest, 16385)]),
     tuple(thread, "wide").set(4, Array.from({ length: 33 }, (_, i) => tuple(String(i).padStart(43, "a"), digest, 1))),
     tuple(thread, "wide").set(6, false), tuple(thread, "wide", "older").set(6, true), tuple(thread, "wide").set(7, true),
+    tuple(thread, "compact").set(9, true), tuple(thread, "wide").set(6, true).set(9, true),
   ];
   for (const wire of invalid) {
     expect(authorizePwf3Operation(PeerRole.client, support, 3n, method, wire)).toBe(E.ERR_INVALID_REQUEST);
   }
+  const withOrigins = tuple(thread, "wide").set(9, true);
+  expect(authorizePwf3Operation(PeerRole.client, { ...support, profiles: new Map([[ProfileId.THREADS_CORE, 25]]) }, 3n, method, withOrigins))
+    .toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(authorizePwf3Operation(PeerRole.client, { ...support, profiles: new Map([[ProfileId.THREADS_CORE, 26]]) }, 3n, method, withOrigins))
+    .toBeUndefined();
 });
 
 it("keeps the old dashboard page and stream closed until both endpoints negotiate coverage", () => {

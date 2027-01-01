@@ -19,6 +19,7 @@ import {
   PWF3_PIN_PAGE_VERSION,
   PWF3_USAGE_TIMELINE_VERSION,
   PWF3_REVIEW_CONTINUATION_VERSION,
+  PWF3_WINDOW_MESSAGE_ORIGIN_VERSION,
   PWF3_WINDOW_SUMMARY_VERSION,
   Pwf3CollectionId as Id,
 } from "@pwragent/shared/contracts/pwf3";
@@ -3186,7 +3187,8 @@ function displayViewport(page: VerifiedWindow) {
       // the provider ID for event reconciliation. Its earlier slices have
       // stable local keys and carry the original ID in the page descriptor.
       const displayId = trailingBytes ? "pwf3:piece:" + item.key : id;
-      const origin = item.origin && item.origin !== "thinking" ? { kind: item.origin } : undefined;
+      const origin = item.messageOrigin
+        ?? (item.origin && item.origin !== "thinking" ? { kind: item.origin } : undefined);
       const message = { id: displayId, role, text, ...times, ...(origin && { origin }) };
       entries.push({ type: "message", ...message, turn, ...(phase && { phase }) });
       messages.push(message);
@@ -3831,11 +3833,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const binding = client.viewport?.();
     if (!binding || !binding.current()) throw new CommandError(E.ERR_SCOPE_DENIED);
     const summaries = client.threadsVersion >= PWF3_WINDOW_SUMMARY_VERSION;
+    const messageOrigins = client.threadsVersion >= PWF3_WINDOW_MESSAGE_ORIGIN_VERSION;
+    const windowOptions = { summaries, messageOrigins };
     const point = request.before?.startsWith(pointPrefix);
-    const at = point ? binding.windows.focus(binding.identity, thread, "wide", request.before!.slice(pointPrefix.length), summaries) : undefined;
+    const at = point ? binding.windows.focus(binding.identity, thread, "wide", request.before!.slice(pointPrefix.length), windowOptions) : undefined;
     const before = point ? undefined : request.before?.slice(windowPrefix.length);
     if (request.before && !before && !at) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-    const pending = binding.windows.prepare(binding.identity, thread, "wide", before, binding.current, at, { summaries });
+    const pending = binding.windows.prepare(binding.identity, thread, "wide", before, binding.current, at, windowOptions);
     const budget = 30000 - Math.floor(performance.now() - startedAt);
     if (budget <= 0) throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
     const signal = AbortSignal.timeout(budget);
@@ -3865,7 +3869,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (filled && !verified.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
     const earlier = async (handle: string, deadline?: number) => {
       const part = await open(binding.windows.prepare(
-        binding.identity, thread, "wide", handle, binding.current, undefined, { summaries },
+        binding.identity, thread, "wide", handle, binding.current, undefined, windowOptions,
       ), deadline);
       if (!part.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
       countHistory(partial ? "viewer.screen" : "viewer.extend");

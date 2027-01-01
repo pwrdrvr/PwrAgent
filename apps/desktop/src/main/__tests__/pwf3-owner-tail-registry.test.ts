@@ -372,3 +372,70 @@ it("marks cold Antigravity rollouts with provider-owned history unsupported for 
     await registry.close();
   }
 });
+
+it("hydrates persisted overlay message origins in readHistoryTail for ACP and Codex with zero SQLite writes", async () => {
+  const { overlayStore, tempDir } = profile();
+  const store = new AcpRolloutStore(tempDir);
+  const session = { backendId: "acp:kimi" as const, sessionId: "origin-acp" };
+  const { registry: acpRegistry, acpClient } = createKimiAcpRegistry({
+    sessions: [{ ...session, status: "idle", executionMode: "default",
+      title: "ACP origins", titleSource: "explicit", createdAt: 1, updatedAt: 1 }],
+    acpRolloutStore: store,
+    overlayStore,
+  });
+  store.appendUpdate({ ...session, receivedAt: 1,
+    update: { kind: "pwragent_user_prompt", turnId: "turn-watch", prompt: "Watch complete" } });
+  store.appendUpdate({ ...session, receivedAt: 2,
+    update: { kind: "pwragent_user_prompt", turnId: "turn-compact", prompt: "Compacted" } });
+  const watchOrigin = {
+    kind: "pwragent" as const,
+    prAutomation: { kind: "watch" as const, prKey: "pwrdrvr/PwrAgent#50", prNumber: 50, headSha: "feedface", outcome: "success" as const },
+  };
+  const compactOrigin = {
+    kind: "pwragent" as const,
+    systemReason: "auto-compaction" as const,
+  };
+  await overlayStore.upsertThreadMessageOrigin({ backend: session.backendId, threadId: session.sessionId, messageId: "user:turn-watch", origin: watchOrigin });
+  await overlayStore.upsertThreadMessageOrigin({ backend: session.backendId, threadId: session.sessionId, messageId: "user:turn-compact", origin: compactOrigin });
+
+  const codexTail = vi.fn(async (request: TailRequest) => replayTail(request, [
+    { type: "message", id: "codex-u-direct", role: "user", text: "Direct message id", turn: { id: "codex-turn-1", status: "completed" } },
+    { type: "message", id: "codex-u-turn", role: "user", text: "Continue after dep", turn: { id: "codex-turn-2", status: "completed" } },
+  ]));
+  const codexClient = Object.assign(new MockBackendClient({ threads: [] }), { readHistoryTail: codexTail });
+  const codexRegistry = createTestDesktopBackendRegistry({ codexClient, overlayStore });
+  const depOrigin = { kind: "pwragent" as const, dependencyId: "dep-42", systemReason: "dependency-notice" as const };
+  await overlayStore.upsertThreadMessageOrigin({ backend: "codex", threadId: "origin-codex", messageId: "codex-u-direct", origin: watchOrigin });
+  await overlayStore.upsertThreadMessageOrigin({ backend: "codex", threadId: "origin-codex", messageId: "user:codex-turn-2", origin: depOrigin });
+
+  try {
+    const { writes } = await measureSqliteWrites(async () => {
+      const acpPage = await acpRegistry.readHistoryTail({
+        backend: session.backendId, threadId: session.sessionId, items: 8, bytes: 4096, signal: params.signal,
+      });
+      expect(acpPage.kind).toBe("page");
+      if (acpPage.kind === "page") {
+        expect(acpPage.entries).toMatchObject([
+          { id: "user:turn-watch", origin: "pwragent", messageOrigin: watchOrigin },
+          { id: "user:turn-compact", origin: "pwragent", messageOrigin: compactOrigin },
+        ]);
+      }
+
+      const codexPage = await codexRegistry.readHistoryTail({
+        backend: "codex", threadId: "origin-codex", items: 8, bytes: 4096, signal: params.signal,
+      });
+      expect(codexPage.kind).toBe("page");
+      if (codexPage.kind === "page") {
+        expect(codexPage.entries).toMatchObject([
+          { id: "codex-u-direct", origin: "pwragent", messageOrigin: watchOrigin },
+          { id: "codex-u-turn", origin: "pwragent", messageOrigin: depOrigin },
+        ]);
+      }
+    });
+    expect(writes.commits).toBe(0);
+    expect(acpClient.initialize).not.toHaveBeenCalled();
+  } finally {
+    await acpRegistry.close();
+    await codexRegistry.close();
+  }
+});
