@@ -1,3 +1,4 @@
+import { REVIEW_STEP_ON_OWNER } from "@pwragent/shared/contracts/review-continuation";
 import { buildThreadComposerScopeKey } from "../features/composer/useComposerDraftStore";
 import { observeLaunchpadScheduledAction } from "../features/composer/launchpad-composer-handoff";
 import { useEffect, useReducer } from "react";
@@ -434,7 +435,7 @@ function projectionFromAction(action: ScheduledThreadAction, target: FederationT
       ? {
           reviewCommand: {
             cwd: action.review.cwd,
-            displayText: action.displayText,
+            displayText: action.review.continuationTooLong ? `${action.displayText} · ${REVIEW_STEP_ON_OWNER}` : action.displayText,
             runMode: action.review.runMode,
             ...(action.review.afterReview ? { afterReview: action.review.afterReview } : {}),
             ...(action.review.continuation ? { continuation: action.review.continuation } : {}),

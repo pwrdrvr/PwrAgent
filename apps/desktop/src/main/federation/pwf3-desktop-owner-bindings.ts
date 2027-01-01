@@ -1,5 +1,6 @@
 import { readReviewPage } from "./pwf3-git-review";
-import { ownerWork } from "./pwf3-owner-work";
+import { reviewStepTooLong } from "@pwragent/shared/contracts/review-continuation";
+import { ownerWork, recoverHiddenReviewStep } from "./pwf3-owner-work";
 import { ownerAccess } from "./pwf3-full-access";
 import { forgeReply } from "@pwragent/shared/contracts/pwf3-forge-reads";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
@@ -629,8 +630,13 @@ function scheduledPayload(thread: ThreadKey, write: NonNullable<Infer<typeof com
 
 // An edit can fit in its RPC and still make the combined action impossible
 // to read. Reserve space for the collection header and owner status changes.
-function checkScheduleSize(action: Parameters<typeof scheduledRow>[0]) {
-  if (encodeCbor(scheduledRow(action, true)).length > 240 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+function checkScheduleSize(action: Parameters<typeof scheduledRow>[0], retainedStep?: string) {
+  // The scheduler preserves an omitted step on update, including when the
+  // viewer was too old to read it. Budget for the resulting row.
+  if (action.review && retainedStep && action.review.continuation === undefined) {
+    action = { ...action, review: { ...action.review, continuation: retainedStep } };
+  }
+  if (encodeCbor(scheduledRow(action, true, true)).length > 240 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
 }
 
 function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices["turns"] {
@@ -690,7 +696,7 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
         if (!existing || !prior || (turn && prior.kind !== "turn") || (review && prior.kind !== "review")) return;
         const { operation: _, review: _review, turn: _turn, reschedule, ...fields } = scheduleWrite;
         const update = { id: existing.actionId, ...fields, ...payload, ...(reschedule && { scheduledFor: Number(scheduledAt) }) };
-        checkScheduleSize({ ...prior, ...update });
+        checkScheduleSize({ ...prior, ...update }, prior.review?.continuation);
         const result = await requireFn(backend.updateScheduledThreadAction)(update);
         return result.action.id;
       }
@@ -703,7 +709,7 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       if (existing) {
         if (!prior || base.kind !== prior.kind) return;
         const { kind: _, ...payload } = base;
-        checkScheduleSize({ ...prior, scheduledFor, ...payload });
+        checkScheduleSize({ ...prior, scheduledFor, ...payload }, prior.review?.continuation);
         const updated = await requireFn(backend.updateScheduledThreadAction)({ id: existing.actionId, scheduledFor, ...payload });
         return updated.action?.id ?? existing.actionId;
       }
@@ -713,8 +719,17 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       return created.action?.id;
     },
     async cancel(input) {
-      if (!await current(input, input)) return false;
-      await requireFn(backend.cancelScheduledThreadAction)({ id: input.actionId });
+      const prior = await current(input, input);
+      if (!prior || reviewStepTooLong(prior.review?.continuation)) return false;
+      const { action } = await requireFn(backend.cancelScheduledThreadAction)({
+        id: input.actionId,
+        ...(!input.nextSteps && prior.review?.continuation && { recoverReviewStep: true as const }),
+      });
+      // Older viewers cancel for both Edit and Delete, with no way to say
+      // which. Keep the unseen instruction out of the replacement review.
+      if (action.status === "cancelled" && action.review?.recoverOnCancel && action.review.continuation) {
+        await recoverHiddenReviewStep(registry, local(input), action.review.continuation, action.id, prior.status === "cancelled");
+      }
       return true;
     },
     async run(input) {

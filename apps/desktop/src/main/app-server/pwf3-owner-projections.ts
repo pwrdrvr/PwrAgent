@@ -1,3 +1,4 @@
+import { reviewStepTooLong } from "@pwragent/shared/contracts/review-continuation";
 import { PWF3_SCHEDULED_RETURN_VERSION } from "@pwragent/shared/contracts/pwf3";
 import type { ThreadTurnError } from "@pwragent/shared/turn-error";
 import { dependency, dependencyMetadata, type dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
@@ -571,14 +572,17 @@ function scheduledOrigin(origin: AppServerThreadMessageOrigin, contacts: boolean
   return contacts ? { messagingOrigin: defined({ messaging: origin.messaging, fullAccess: fullAccessCleared }) } : {};
 }
 
-export function scheduledRow(action: ScheduledThreadAction, contacts = false) {
+export function scheduledRow(action: ScheduledThreadAction, contacts = false, nextSteps = false) {
   const { id, kind, status, scheduledFor, displayText, review, turn } = action;
   const { messageOrigin, ...settings } = turn ?? {};
   // Released viewers reject a review with a field they do not know.
-  const { cyberAccessProgram: _access, continuation: _continuation, ...sharedReview } = review ?? {};
+  const { cyberAccessProgram: _access, continuation, recoverOnCancel: _recover, continuationTooLong: _large, ...sharedReview } = review ?? {};
+  const step = !nextSteps || continuation === undefined ? {}
+    : reviewStepTooLong(continuation) ? { continuationTooLong: true as const } : { continuation };
   const target = review?.target;
   const projected = review
-    ? { ...action, review: { ...sharedReview, target: target?.type === "commit" ? { ...target, title: target.title ?? undefined } : target } }
+    ? { ...action, review: { ...sharedReview, ...step,
+      target: target?.type === "commit" ? { ...target, title: target.title ?? undefined } : target } }
     : messageOrigin ? { ...action, turn: { ...settings, ...scheduledOrigin(messageOrigin, contacts) } } : action;
   return projectReply("schedule.row", collections[Id.SCHEDULED_ACTIONS].item, defined({
     id, kind, status, scheduledTime: BigInt(scheduledFor), displayText: displayText.slice(0, 512), action: projected,
@@ -880,12 +884,12 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       return unavailable();
     }
     owner.authorizeDetail?.();
-    const { contacts, ...selection } = query.scheduleSelection;
+    const { contacts, nextSteps, ...selection } = query.scheduleSelection;
     const { actions, ...metadata } = await owner.schedules(selection, signal);
     signal.throwIfAborted();
     owner.authorizeDetail?.();
     function* rows() {
-      for (const action of actions) yield scheduledRow(action, contacts);
+      for (const action of actions) yield scheduledRow(action, contacts, nextSteps);
     }
     return projectCollection(rows(), seq, undefined, { scope, metadata: projectReply("schedule.metadata", scheduleMetadata, defined(metadata)).wire });
   }

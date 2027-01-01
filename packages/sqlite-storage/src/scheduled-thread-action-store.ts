@@ -826,8 +826,8 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     }
   }
 
-  cancel(id: string, now: number): ScheduledThreadAction | undefined {
-    return this.transition(id, ["held", "scheduled"], { status: "cancelled" }, now);
+  cancel(id: string, now: number, recoverReviewStep?: true): ScheduledThreadAction | undefined {
+    return this.transition(id, ["held", "scheduled"], { status: "cancelled" }, now, { recoverReviewStep });
   }
 
   /**
@@ -836,8 +836,8 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
    * projectable for the whole history retention, and every fresh projection
    * puts its row back in the queue.
    */
-  dismissFailed(id: string, now: number): ScheduledThreadAction | undefined {
-    return this.transition(id, ["failed"], { status: "cancelled" }, now);
+  dismissFailed(id: string, now: number, recoverReviewStep?: true): ScheduledThreadAction | undefined {
+    return this.transition(id, ["failed"], { status: "cancelled" }, now, { recoverReviewStep });
   }
 
   /**
@@ -1079,13 +1079,14 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     id: string,
     now: number,
     ownerId?: string,
+    recoverReviewStep?: true,
   ): ScheduledThreadAction | undefined {
     return this.transition(
       id,
       ["held", "dispatching", "queued"],
       { status: "cancelled" },
       now,
-      { clearClaim: true, expectedOwner: ownerId },
+      { clearClaim: true, expectedOwner: ownerId, recoverReviewStep },
     );
   }
 
@@ -1266,6 +1267,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
       holder?: string;
       expectedOwner?: string;
       requireExpiredAt?: number;
+      recoverReviewStep?: true;
       /** The caller deletes superseded files after its enclosing transaction commits. */
       payloadReplacements?: PayloadReplacement[];
     },
@@ -1282,7 +1284,11 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     const endsNotice = current.kind === "notification"
       && (current.status === "scheduled" || current.status === "dispatching")
       && (updated.status === "started" || updated.status === "cancelled" || updated.status === "failed");
-    const updatesPayload = patch.manualReleaseRequired !== undefined || endsNotice;
+    // Persist the reason in the same transition. A repeated cancellation
+    // cannot turn a deliberate discard into recovery after a restart.
+    const recover = claim?.recoverReviewStep && updated.status === "cancelled" && updated.review?.continuation;
+    if (recover && updated.review) updated.review = { ...updated.review, recoverOnCancel: true };
+    const updatesPayload = patch.manualReleaseRequired !== undefined || endsNotice || recover;
     const previousPayloadRef = updatesPayload ? this.readPayloadRef(id) : undefined;
     const nextPayloadRef = updatesPayload
       ? this.payloadStore.write(id, payloadFromAction(updated))

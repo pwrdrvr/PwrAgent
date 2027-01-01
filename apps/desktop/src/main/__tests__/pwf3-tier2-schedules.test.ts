@@ -58,13 +58,18 @@ it.each([false, true])("persists only owner-captured review commits and bounded 
     createScheduledThreadAction: service.create.bind(service), updateScheduledThreadAction: service.update.bind(service),
     listScheduledThreadActions: async (input: typeof thread) => service.list(input),
   });
-  const review = { target: { type: "pullRequest", url }, runMode: "codex-sub-agent" } as const;
+  const review = { target: { type: "pullRequest", url }, continuation: "Make a PR", runMode: "codex-sub-agent" } as const;
   const { action } = await backend.createScheduledThreadAction({
     ...thread, kind: "review", review, scheduledFor: 3000, displayText: "Review PR",
   });
   expect(action).toEqual(store.get(action.id));
   expect(action.review?.target).toEqual({ ...review.target, snapshot });
+  expect(action.review?.continuation).toBe(review.continuation);
   expect(prepare).toHaveBeenCalledOnce();
+  const changed = await backend.updateScheduledThreadAction({ id: action.id, review: { ...review, continuation: "Push" } });
+  expect(changed.action.review?.continuation).toBe("Push");
+  const preserved = await backend.updateScheduledThreadAction({ id: action.id, review: { target: review.target } });
+  expect(preserved.action.review?.continuation).toBe("Push");
   const file = { id: "file", label: "image.txt", path: "/fixture/image.txt",
     originalInput: { type: "localFile", path: "/fixture/image.txt", name: "image.txt" } } as const;
   const create = { ...thread, kind: "turn" as const, scheduledFor: 4000, displayText: "Next",

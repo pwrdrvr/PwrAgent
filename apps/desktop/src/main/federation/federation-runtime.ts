@@ -7371,7 +7371,7 @@ export class DesktopFederationRuntime {
                 };
               },
             },
-            routedThreadsVersion: peer => this.routedProfileVersion(peer, Pwf3ProfileId.THREADS_CORE),
+            routedThreadsVersion: (peer, via) => this.routedProfileVersion(peer, Pwf3ProfileId.THREADS_CORE, via),
             routedHistory: (peer, via) => {
               if (this.remotePeerRoutes.get(peer) !== via || this.remotePeerSources.get(peer) !== via) return;
               const row = this.remotePeerDirectoriesBySource.get(via)?.get(peer);
@@ -9992,15 +9992,19 @@ export class DesktopFederationRuntime {
       const advertised = source && this.remotePeerDirectoriesBySource.get(source)?.get(peer.id);
       const remote = advertised && peer.status === "connected" ? this.advertisedSupport.get(advertised) : undefined;
       const support = direct?.wireVersion === 3 ? this.application?.directorySupport(peer.id) : undefined;
-      // Never advertise a downstream TCP version through a relay that cannot carry it.
+      // A gateway validates routed requests too. Bound the advertised
+      // version at each relay, even when the owner is several hops away.
       let profiles = support?.profiles ?? remote?.domainProfiles ?? new Map<number, number>();
-      const tcp = Pwf3ProfileId.REALTIME_TCP;
-      if (remote && profiles.has(tcp)) {
-        const version = via && via === source ? this.application?.directorySupport(via)?.profiles?.get(tcp) : undefined;
-        if (!version || version < profiles.get(tcp)!) {
+      if (remote) {
+        const linkProfiles = via && via === source ? this.application?.directorySupport(via)?.profiles : undefined;
+        for (const profile of [Pwf3ProfileId.REALTIME_TCP, Pwf3ProfileId.THREADS_CORE]) {
+          const offered = profiles.get(profile);
+          if (!offered) continue;
+          const version = linkProfiles?.get(profile);
+          if (version && version >= offered) continue;
           const bounded = new Map(profiles);
-          if (version) bounded.set(tcp, version);
-          else bounded.delete(tcp);
+          if (version) bounded.set(profile, version);
+          else bounded.delete(profile);
           profiles = bounded;
         }
       }

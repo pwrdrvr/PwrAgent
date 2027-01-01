@@ -157,8 +157,7 @@ export type ReviewAutoFixStatus = {
   runs: Record<string, ReviewAutoFixRun>;
   /**
    * The next instruction waiting on each review, by the running review's turn
-   * id, then by its review id while it is fixed. Local owners only: Federation
-   * does not carry it.
+   * id, then by its review id while it is fixed. Federation requires THREADS_CORE 25.
    */
   nextSteps?: Record<string, string>;
 };
@@ -166,7 +165,11 @@ export type ReviewAutoFixStatus = {
 export type ReadReviewAutoFixRequest = ThreadReviewIdentity;
 
 /** Turns Auto-fix off for one running review, and drops its next step. */
-export type DisarmReviewAutoFixRequest = ThreadReviewIdentity & { turnId: string };
+export type DisarmReviewAutoFixRequest = ThreadReviewIdentity & {
+  turnId: string;
+  /** Only an exact match authorizes discarding the step without recovery. */
+  displayedStep?: string;
+};
 
 /** A finding status by its current name, or undefined when it names none. */
 export function normalizeThreadReviewItemStatus(value: unknown): ThreadReviewItemStatus | undefined {

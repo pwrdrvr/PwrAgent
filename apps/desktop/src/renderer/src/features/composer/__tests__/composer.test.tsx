@@ -11276,14 +11276,16 @@ describe("Composer", () => {
   const nextStepFixture = (options: {
     draftStore?: ReturnType<typeof createComposerDraftStore>;
     remote?: boolean;
+    negotiatedOwner?: string;
+    cancelScheduledThreadAction?: DesktopApi["cancelScheduledThreadAction"];
   } = {}) => {
     const startReview = vi.fn(async () => ({ backend: "codex" as const, threadId: "thread-1", reviewThreadId: "thread-1", turnId: "review" }));
     const backend = backendSummary("codex");
     backend.capabilities = { ...backend.capabilities, startReview: true, reviewRunMode: true, reviewRunner: true,
       reviewCodexSubAgent: true, reviewAutoFix: true };
-    render(<Composer
-      backends={[backend]}
-      desktopApi={{ onAgentEvent: () => () => undefined, startReview }}
+    const panel = (reviewContinuationOwner?: string) => <Composer
+      backends={[{ ...backend, capabilities: { ...backend.capabilities, reviewContinuationOwner } }]}
+      desktopApi={{ onAgentEvent: () => () => undefined, startReview, cancelScheduledThreadAction: options.cancelScheduledThreadAction }}
       disabled={false} skills={[]}
       draftStore={options.draftStore}
       thread={{
@@ -11294,9 +11296,23 @@ describe("Composer", () => {
           ref: { backend: "codex", threadId: "thread-1", target: { scope: "remote", instanceId: "peer" } },
         } } : {}),
       } as NavigationThreadSummary}
-    />);
-    return startReview;
+    />;
+    const { rerender } = render(panel(options.negotiatedOwner));
+    return Object.assign(startReview, { loseSupport: () => rerender(panel()) });
   };
+
+  it("focuses Cancel after clearing the next step when Start remains disabled", async () => {
+    const review = nextStepFixture({ remote: true, negotiatedOwner: "peer" });
+    await openReviewComposer();
+    fireEvent.click(within(screen.getByRole("group", { name: "Review target" })).getByRole("button", { name: /Commit/ }));
+    const field = screen.getByRole("textbox", { name: "Then, after the review" });
+    fireEvent.change(field, { target: { value: "Make a PR" } });
+    review.loseSupport();
+    field.focus();
+    fireEvent.change(field, { target: { value: "" } });
+    expect(screen.getByRole("button", { name: "Start review" })).toBeDisabled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus());
+  });
 
   it("sends the next step chosen in the review panel", async () => {
     const startReview = nextStepFixture();
@@ -11316,6 +11332,20 @@ describe("Composer", () => {
     }));
   });
 
+  it("keeps an oversized next step editable and blocks Start", async () => {
+    const start = nextStepFixture();
+    await openReviewComposer();
+    const field = screen.getByRole("textbox", { name: "Then, after the review" });
+    const limit = "😀".repeat(8192);
+    fireEvent.change(field, { target: { value: limit + "a" } });
+    expect(screen.getByRole("button", { name: "Start review" })).toBeDisabled();
+    expect(screen.getByText(/32,768 UTF-8 bytes/)).toBeInTheDocument();
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: limit } });
+    expect(screen.getByRole("button", { name: "Start review" })).toBeEnabled();
+  });
+
   it("omits a blank next step", async () => {
     const startReview = nextStepFixture();
     await openReviewComposer();
@@ -11325,10 +11355,59 @@ describe("Composer", () => {
     expect(startReview).not.toHaveBeenCalledWith(expect.objectContaining({ continuation: expect.anything() }));
   });
 
-  it("offers no next step on a thread another machine owns", async () => {
-    nextStepFixture({ remote: true });
+  it.each([undefined, "other"])("hides Then without a matching negotiated owner (%s)", async negotiatedOwner => {
+    nextStepFixture({ remote: true, negotiatedOwner });
     await openReviewComposer();
     expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();
+  });
+
+  it("edits a failed review when an older owner refuses dismissal", async () => {
+    const draftStore = createComposerDraftStore();
+    const key = buildThreadComposerScopeKey("codex", "thread-1", { scope: "remote", instanceId: "peer" });
+    draftStore.setQueuedTurn(key, {
+      id: "scheduled-projection:failed", failedScheduledActionId: "failed", errorMessage: "Failed",
+      text: "/review release", imageAttachments: [], fileAttachments: [],
+      reviewCommand: { displayText: "Review release", target: { type: "baseBranch", branch: "release" } },
+    });
+    const cancel = vi.fn(async () => { throw new Error("owner refused"); });
+    nextStepFixture({ draftStore, remote: true, cancelScheduledThreadAction: cancel });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(draftStore.getQueuedTurns(key)).toEqual([]);
+    expect(screen.queryByText("owner refused")).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])("edits a peer review with the displayed next step (supported=%s)", async supported => {
+    const draftStore = createComposerDraftStore();
+    const federationTarget = { scope: "remote", instanceId: "peer" } as const;
+    const key = buildThreadComposerScopeKey("codex", "thread-1", federationTarget);
+    draftStore.setQueuedTurns(key, [{
+      id: "queued-review", scheduledActionId: "scheduled", text: "/review release", imageAttachments: [], fileAttachments: [],
+      reviewCommand: {
+        displayText: "Review changes against release", runMode: "pwragent-sub-agent", afterReview: "wait",
+        ...(supported && { continuation: "Make a PR" }), target: { type: "baseBranch", branch: "release" },
+      },
+    }]);
+    const cancel = vi.fn<NonNullable<DesktopApi["cancelScheduledThreadAction"]>>().mockResolvedValue({
+      action: { id: "scheduled", backend: "codex", threadId: "thread-1", status: "cancelled", scheduledFor: 1,
+        origin: "desktop", kind: "review", createdAt: 1, updatedAt: 2, displayText: "Review" },
+    });
+    const startReview = nextStepFixture({ draftStore, remote: true, negotiatedOwner: supported ? "peer" : undefined,
+      cancelScheduledThreadAction: cancel });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+    expect(cancel).toHaveBeenCalledExactlyOnceWith({
+      id: "scheduled", federationTarget, expectedReviewContinuation: supported ? "Make a PR" : null,
+    });
+    if (!supported) {
+      expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();
+      return;
+    }
+    expect(screen.getByRole("textbox", { name: "Then, after the review" })).toHaveValue("Make a PR");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start review" })); });
+    expect(startReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      federationTarget, afterReview: "wait", continuation: "Make a PR",
+    }));
   });
 
   it("shows a queued review's next step and keeps its choices through Edit", async () => {

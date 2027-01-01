@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendCapabilities, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -120,7 +120,37 @@ describe("Star Map review setup Auto-fix", () => {
     expect(Boolean(screen.queryByRole("button", { name: "Use next step: Make a PR" }))).toBe(suggested);
   });
 
-  it("offers no next step on a thread another machine owns", () => {
+  it("blocks Enter with an oversized next step and keeps the field editable", () => {
+    const onSubmit = vi.fn();
+    render(<StarMapReviewSetup busy={false} backend={backend(true)} directories={[]} nextStepSupported
+      onCancel={vi.fn()} onSubmit={onSubmit} submitting={false} thread={thread} />);
+    const field = screen.getByRole("textbox", { name: "Then, after the review" });
+    fireEvent.change(field, { target: { value: "😀".repeat(8193) } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("32,768");
+    fireEvent.change(field, { target: { value: "Short" } });
+    expect(screen.getByRole("button", { name: "Start review" })).toBeEnabled();
+  });
+
+  it("keeps typed text and blocks Start if the route loses support", async () => {
+    const onSubmit = vi.fn();
+    const setup = (nextStepSupported: boolean) => <StarMapReviewSetup busy={false} backend={backend(true)} directories={[]}
+      nextStepSupported={nextStepSupported} onCancel={vi.fn()} onSubmit={onSubmit} submitting={false} thread={thread} />;
+    const { rerender } = render(setup(true));
+    const field = screen.getByRole("textbox", { name: "Then, after the review" });
+    fireEvent.change(field, { target: { value: "Make a PR" } });
+    rerender(setup(false));
+    expect(field.closest("footer")).toContainElement(screen.getByRole("alert"));
+    expect(field).toHaveValue("Make a PR");
+    expect(screen.getByRole("button", { name: "Start review" })).toBeDisabled();
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: "" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start review" })).toHaveFocus());
+  });
+
+  it("offers no next step on an older route", () => {
     renderSetup(true);
     expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();
   });

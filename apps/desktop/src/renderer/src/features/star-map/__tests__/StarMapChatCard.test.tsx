@@ -1556,6 +1556,25 @@ describe("StarMapChatCard slash commands", () => {
     },
   );
 
+  it("keeps the next step and review choices after an owner refusal", async () => {
+    const startReview = vi.fn(async () => { throw new Error("Route changed"); });
+    const desktopApi = reviewCapableApi("codex", { startReview });
+    renderCard({ desktopApi, thread: localThread() });
+    const input = await findReadyTextbox({ name: "Message Local work" });
+    fireEvent.change(input, { target: { value: "/review" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const dialog = await screen.findByRole("dialog", { name: "Start review for Local work" });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Current changes/ }));
+    const field = within(dialog).getByRole("textbox", { name: "Then, after the review" });
+    fireEvent.change(field, { target: { value: "Make a PR" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start review" }));
+    expect(field.closest("footer")?.contains(await within(dialog).findByText("Route changed"))).toBe(true);
+    expect((field as HTMLTextAreaElement).value).toBe("Make a PR");
+    expect(startReview).toHaveBeenCalledWith(expect.objectContaining({
+      continuation: "Make a PR", target: { type: "uncommittedChanges" },
+    }));
+  });
+
   it("locks only the chat card that owns the review setup", async () => {
     const firstApi = buildApi({ startReview: vi.fn() });
     const secondApi = buildApi();

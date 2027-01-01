@@ -1,5 +1,18 @@
+import { reviewStepTooLong, REVIEW_STEP_TOO_LONG } from "@pwragent/shared/contracts/review-continuation";
 import { useId, useRef } from "react";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+
+export function supportsReviewNextStep(target: FederationTarget | undefined, negotiatedOwner?: string): boolean {
+  return target?.scope !== "remote" || target.instanceId === negotiatedOwner;
+}
+
+export function reviewNextStepError(supported: boolean | undefined, value?: string): string | undefined {
+  const step = value?.trim();
+  if (!step) return;
+  if (!supported) return "This connection can't carry a next step right now. Clear it to start the review.";
+  return reviewStepTooLong(step) ? REVIEW_STEP_TOO_LONG : undefined;
+}
 
 const SUGGESTED_NEXT_STEP = "Make a PR";
 

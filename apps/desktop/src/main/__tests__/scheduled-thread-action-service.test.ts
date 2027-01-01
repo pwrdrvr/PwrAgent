@@ -145,6 +145,32 @@ describe("ScheduledThreadActionService", () => {
     expect(prepare).toHaveBeenCalledTimes(2);
   });
 
+  it.each([false, true])("preserves the first cancellation's recovery intent (hidden %s)", async hidden => {
+    const { service } = createHarness();
+    const { action } = await service.create({
+      backend: "codex", threadId: "thread-1", kind: "review", scheduledFor: 20_000, displayText: "Review",
+      review: { target: { type: "uncommittedChanges" }, continuation: "Make a PR" },
+    });
+    await service.cancel({ id: action.id, ...(hidden && { recoverReviewStep: true }) });
+    const again = await service.cancel({ id: action.id, recoverReviewStep: true });
+    expect(again.action.review?.recoverOnCancel).toBe(hidden ? true : undefined);
+  });
+
+  it("bounds new review steps in UTF-8 bytes without truncation", async () => {
+    const { service } = createHarness();
+    const target = { type: "uncommittedChanges" } as const;
+    const continuation = "😀".repeat(8192);
+    const request = {
+      backend: "codex", threadId: "thread-1", kind: "review", scheduledFor: 20_000, displayText: "Review",
+    } as const;
+    await expect(service.create({ ...request, review: { target, continuation: continuation + "a" } }))
+      .rejects.toThrow("32,768");
+    const { action } = await service.create({ ...request, review: { target, continuation } });
+    expect(action.review?.continuation).toBe(continuation);
+    await expect(service.update({ id: action.id, review: { target, continuation: continuation + "a" } }))
+      .rejects.toThrow("32,768");
+  });
+
   // A viewer on another machine never sees a review's Cyber access, so its edits omit it.
   it.each([
     ["keeps", "an edit that names none", { model: "blue" }, "daybreakBlue"],

@@ -120,7 +120,9 @@ it.each([false, true])("reads typed provider capabilities and observed limits wi
       agentCapabilities: { loadSession: true, raw: { ownerOnly: true } } } } },
   ] }));
   Object.assign(owner.desktop.backend, { listBackends: list });
-  expect(await backend.listBackends(request)).toEqual({ ...response, backends: [...response.backends, provider] });
+  expect(await backend.listBackends(request)).toEqual({ ...response, backends: [...response.backends, provider].map(item => ({
+    ...item, capabilities: { ...item.capabilities, reviewContinuationOwner: "owner" },
+  })) });
   expect(list.mock.calls[0]?.[0]).toEqual(request);
   expect(legacy).not.toHaveBeenCalled();
 });

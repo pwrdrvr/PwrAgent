@@ -88,10 +88,13 @@ export class ReviewAutoFixArming {
    * the review lands its fix is on the way, so only the step can be dropped.
    * False when there is nothing to stop.
    */
-  disarm(thread: ReviewAutoFixThread, turnId: string): boolean {
+  disarm(thread: ReviewAutoFixThread, turnId: string, beforeDiscard?: (step: string) => void): boolean {
     const start = (this.starts.get(threadKey(thread)) ?? [])
       .find((entry) => entry.turnId === turnId && ((entry.autoFix && !entry.landed) || entry.continuation));
     if (!start) return false;
+    // The owner must save any unseen instruction before changing either
+    // flag. If recovery fails, this exact turn remains armed for a retry.
+    if (start.continuation) beforeDiscard?.(start.continuation);
     if (!start.landed) start.autoFix = false;
     // Do not proceed past a repair the operator explicitly stopped.
     start.continuation = undefined;

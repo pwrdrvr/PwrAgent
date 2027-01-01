@@ -152,6 +152,79 @@ const usageReply = (item: Map<number, DetCbor>) => tuple([]).set(3, tuple([item]
 const usageWindow = (timeline: boolean) => tuple("usage.activity",
   tuple(tuple("x", "x")).set(4, timeline ? tuple(0, 0).set(4, true) : tuple(0, 0)));
 const timeline = { change: "usageTimeline", profile: 2, floor: 23, grant: 3n, method: "domain.read" };
+
+function reviewSteps(marked: boolean): Witness[] {
+  const gate = { change: "reviewContinuation", profile: 2, floor: 25, plain: !marked };
+  const target = tuple("x", "x");
+  const owner = tuple("x", marked ? true : undefined);
+  const step = "Make a PR";
+  const identity = tuple("codex", "thread");
+  const dispatch = (tag: string, input: DetCbor, grant = 4n, to = target) => ({
+    ...gate, method: "command.dispatch", grant,
+    request: tuple(tag, "x", "x", 0, new Uint8Array(32), to, input),
+    reply: receipt(tag, to).set(1, "x").set(2, "x"),
+  });
+  const options = (type: DetCbor) => {
+    const review = tuple(type).set(5, "auto-fix");
+    if (marked) review.set(11, step);
+    return review;
+  };
+  const review = tuple(tuple("uncommittedChanges"));
+  if (marked) review.set(14, step);
+  const write = tuple("create", "review").set(5, "Review").set(7, review);
+  const selection = tuple("x", undefined, marked ? true : undefined);
+  const read = tuple(10, tuple("project", "x", selection));
+  const action = tuple("x", "codex", "thread", "review", "desktop", "scheduled", 2, "Review")
+    .set(10, review).set(19, 1).set(20, 1);
+  const rows = [tuple("x", "review", "scheduled", "Review", 2, action)];
+  if (marked) {
+    const legacy = new Map(action).set(1, "large").set(10, tuple(tuple("uncommittedChanges")).set(15, true));
+    rows.push(tuple("large", "review", "scheduled", "Review", 2, legacy));
+  }
+  const page = tuple(3, new Uint8Array(32), tuple(1, 2), new Uint8Array(32), new Uint8Array(16), rows).set(10, tuple());
+  const status = tuple(["turn"], [], marked ? [["turn", step]] : undefined);
+  const autoFix = tuple("readReviewAutoFix", identity, marked ? true : undefined);
+  const disarm = dispatch("todo.change", tuple("disarmReviewAutoFix", tuple("codex", "thread", "other", marked ? step : undefined)), 8n, owner);
+  disarm.reply = tuple("x", "x", new Uint8Array(32), "completed", 1, 2, 10, undefined,
+    tuple("disarmReviewAutoFix", tuple(false, status)), "completed", "todo.change", owner, tuple(1, 2));
+  const lookup = tuple("todo.change", "x", "x", owner);
+  const subscribe = (topic: string, scope: DetCbor, event: DetCbor, grant: bigint) => ({
+    ...gate, method: "events.subscribe", grant, request: tuple(0, topic, scope, tuple(0, 0)),
+    reply: tuple(0, tuple(1, 2)), stream: tuple(0, 1, 2, [event], undefined, 1),
+  });
+  return [
+    dispatch("review.start", tuple("idle", "", options(tuple("uncommittedChanges")))),
+    dispatch("review.pr", tuple("idle", tuple("org/repo", 1), options(tuple("pullRequest", "https://github.com/org/repo/pull/1")))),
+    dispatch("review.extended", tuple("idle", "", "branch", options(tuple("branch", "main")))),
+    dispatch("review.messaging", tuple("idle", tuple("source", "req"), options(tuple("branch", "main")), tuple("source", "req")), 2052n),
+    dispatch("schedule.upsert", tuple(undefined, 2, undefined, tuple("thread", ""), write), 8n),
+    dispatch("schedule.cancel", tuple("x", new Uint8Array(16), marked ? true : undefined), 8n),
+    { ...gate, method: "collection.read", request: read, reply: page, grant: 3n },
+    subscribe("collection", read, page, 3n),
+    { ...gate, method: "domain.read", request: tuple("todo.cards", autoFix), reply: tuple("readReviewAutoFix", tuple(status)), grant: 3n },
+    disarm,
+    { ...gate, method: "command.receipt", request: lookup, reply: disarm.reply, grant: 8n },
+    subscribe("command", lookup, disarm.reply, 8n),
+  ];
+}
+
+// The single-field discovery walk also selects these floors with minimal
+// inputs. Pin those exact bytes as well as the correlated examples above.
+function reviewDiscovery(): Witness[] {
+  const gate = { change: "reviewContinuation", profile: 2, floor: 25 };
+  return [
+    ...["review.start", "review.pr", "review.extended", "review.messaging", "schedule.upsert", "todo.change"].map(tag => {
+      const request = decode(conditional["command.dispatch/" + tag][tag === "schedule.upsert" ? 6 : tag === "todo.change" ? 2 : 3]);
+      const target = tag === "todo.change" ? tuple("x", true) : tuple("x", "x");
+      return { ...gate, method: "command.dispatch", request,
+        grant: tag === "review.messaging" ? 2052n : tag.startsWith("review.") ? 4n : 8n,
+        reply: receipt(tag, target).set(1, "x").set(2, "x") };
+    }),
+    { ...gate, method: "domain.read", grant: 3n, request: decode(conditional["domain.read/todo.cards"][2]),
+      reply: tuple("readReviewAutoFix", tuple(tuple([], []))) },
+  ];
+}
+
 const witnesses: Witness[] = [
   { ...catalog, request: tuple("scan"), reply: tuple(scan, [], next) },
   { ...catalog, request: tuple("scan", scan, next), reply: tuple(scan, [tuple("owner", "Office", 7, 16, "ABCDEF12", false)]) },
@@ -173,6 +246,7 @@ const witnesses: Witness[] = [
   { ...mcpEventDiscovery, request: decode(conditional["domain.read/mcp.describe"][4]!), reply: tuple([]) },
   { ...mcpEventDiscovery, request: tuple("mcp.describe", tuple(thread).set(4, true).set(5, true).set(6, true)),
     reply: mcpReply(new Map(mcpConnection).set(9, tuple("late", "available"))) },
+  ...reviewSteps(false), ...reviewSteps(true), ...reviewDiscovery(),
   voiceMerge(false), voiceMerge(true),
   { change: "placement", profile: 13, floor: 24, grant: 15n, method: "connect.placement",
     features: Pwf3CoreFeature.CORE_PHONE_OPERATIONS, request: tuple(), reply: tuple(1, tuple(8, 3, 1), "draining", "wifi") },
@@ -263,7 +337,7 @@ function probe(w: Witness) {
   const ingress = !relay && !review && profile === 13 && method !== "events.subscribe" && !reverse && !(w.change === "voiceStart" && method === "command.dispatch");
   const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n,
     navigation = w.change === "factoryFeed" || w.change === "factoryBoard" ? 5 : 2) => {
-    const profiles = new Map([[1, navigation], [2, threads], [3, 1], [profile, v]]);
+    const profiles = new Map([[1, navigation], [2, threads], [3, 1], [6, 1], [7, 1], [profile, v]]);
     if (review) profiles.set(profile === 5 ? 13 : 5, profile === 5 ? 21 : 4);
     return authorizePwf3Operation(reverse ? PeerRole.owner : relay ? PeerRole.gateway : PeerRole.client, {
       profiles, coreFeatureBits: CORE_NATIVE | features, authenticatedConnectIngress: verified,
@@ -404,6 +478,23 @@ it("requires placement on the resolved desktop leg before forwarding", () => {
       }
     }
   }
+});
+
+it("rejects unrequested steps in scheduled and Auto-fix replies and streams", () => {
+  const ordinary = reviewSteps(false);
+  for (const [i, marked] of reviewSteps(true).entries()) {
+    const { method, request } = ordinary[i]!;
+    if (marked.stream) {
+      expect(() => validatePwf3StreamItem(method, request, marked.stream!, CORE_NATIVE)).toThrow(SchemaError);
+    } else if (method === "domain.read" || method === "collection.read" || method === "command.receipt") {
+      expect(() => validatePwf3Response(method, request, marked.reply)).toThrow(SchemaError);
+    }
+  }
+  const unmarked = tuple("todo.change", "x", "x", 0, new Uint8Array(32), tuple("x"),
+    tuple("disarmReviewAutoFix", tuple("codex", "thread", "turn", "Make a PR")));
+  expect(() => getPwf3Operation("command.dispatch")!.resolve(unmarked)).toThrow(SchemaError);
+  const invalid = tuple("todo.cards", tuple("readReviewAutoFix", tuple("codex", "thread"), false));
+  expect(() => validatePwf3Request("domain.read", invalid)).toThrow(SchemaError);
 });
 
 it("restricts the visualization selector to thread previews", () => {

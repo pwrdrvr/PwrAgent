@@ -37,7 +37,8 @@ it("pins every registered variant's declared and minimum-request admission at ap
     "connect.placement": "zmr/DX0MCPBphYBXQC4TCj5EYUW9NFODdnyvt1MbRew=",
     "connect.voice": "RB1yODYYdyxCqJp9jSFfV8g/t0zXdCNuasbuGlGRyfA=",
     "directory": "ICikzB7Vr9DpGCs/Gu5ST3o4PEqeCrU3J1g3xig6tcs=",
-    "domain.read": "cBZDNge9vmepe2//d65ctzIj3dn3HFUn7iOgImh/AtQ=",
+    // todo.cards selects its Auto-fix reply by the nextSteps offer.
+    "domain.read": "8uKDdRMN3e2OPicE6Oxl6ftmhxGSOa2KMUTf+0TyXGg=",
     // Dashboard batches now select their coverage schema using negotiated features.
     "events.subscribe": "S6eo2Gq+MVbod3uLuHE2siTKCr7eBwdLM2ERR5bnYJM=",
     "relay.pty": "TfBy3ErcO3N0jjBbtAqxOh+dXhHIYioemvbkxG4K8B8=",

@@ -9,7 +9,7 @@ import {
 } from "./federation-setup-proposals";
 import type { DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
 import { omitUndefinedFields as clean } from "./pwf3-desktop-domain-adapter";
-import { runWithTodoBeforeWrite } from "../thread-todos/thread-todo-runtime";
+import { addReviewNextStepCard, getThreadTodoService, readThreadTodoPlacement, runWithTodoBeforeWrite } from "../thread-todos/thread-todo-runtime";
 import { InboxRefusal } from "./connect-inbox";
 import type { ReviewAutoFixStatus } from "@pwragent/shared/contracts/thread-reviews";
 
@@ -17,8 +17,30 @@ const completed = { state: "completed", outcome: "completed" } as const;
 const failed = { state: "completed", outcome: "failed" } as const;
 class PreWriteRevokedError extends Error {}
 
+export async function recoverHiddenReviewStep(
+  registry: DesktopEngineServices["registry"], thread: Parameters<typeof readThreadTodoPlacement>[1],
+  step: string, actionId: string, retry = false,
+) {
+  const todos = getThreadTodoService();
+  const key = `review-step:${actionId}`;
+  // A cancel can commit before the card write fails. A retry repairs that
+  // gap, but must never reopen a card the operator has already settled.
+  const placement = await readThreadTodoPlacement(registry, thread);
+  const recorded = () => todos.list({ ...thread, status: "all" }).some(card => card.key === key);
+  if (retry && recorded()) return;
+  const save = () => addReviewNextStepCard(todos, thread, placement,
+    "This review was edited or removed on a computer that couldn't show its next step. The step wasn't sent.", step, key);
+  try {
+    save();
+  } catch {
+    // The cancelled row can disappear before the viewer can retry.
+    if (!recorded()) save();
+  }
+}
+
 /** Released viewers reject an Auto-fix status with a field they do not know. */
-function wireAutoFix<T extends { status: ReviewAutoFixStatus }>(result: T): T {
+function wireAutoFix<T extends { status: ReviewAutoFixStatus }>(result: T, nextSteps = false): T {
+  if (nextSteps) return result;
   const { nextSteps: _nextSteps, ...status } = result.status;
   return { ...result, status };
 }
@@ -78,7 +100,7 @@ function cardReader(desktop: Pick<DesktopEngineServices, "reviews">): OwnerQueri
         }
         case "listProjects": return { kind: input.kind, value: clean(await service.listProjects(input.value)) };
         case "listDispatchEnvironments": return { kind: input.kind, value: clean(await service.listDispatchEnvironments(input.value)) };
-        case "readReviewAutoFix": return { kind: input.kind, value: clean(wireAutoFix(service.readReviewAutoFix(input.value))) };
+        case "readReviewAutoFix": return { kind: input.kind, value: clean(wireAutoFix(service.readReviewAutoFix(input.value), input.nextSteps)) };
       }
       entry = { scope, pages: pages.reverse(), expires: Date.now() + 60_000, bytes };
     }
@@ -145,7 +167,7 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "rev
     },
   };
   const writes: Pick<OwnerCommands, "todoChange" | "operatorRespond" | "researchApply" | "notificationsChange" | "setupDecide"> = {
-    async todoChange(_, input, caller) {
+    async todoChange(target, input, caller) {
       caller.recheck?.();
       const beforeWrite = () => {
         try {
@@ -172,8 +194,21 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "rev
             return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.runAction(input.value)) } };
           case "raisePlan":
             return { ...completed, result: { kind: input.kind, value: clean(await runWithTodoBeforeWrite(beforeWrite, () => desktop.reviews.raisePlan(input.value))) } };
-          case "disarmReviewAutoFix":
-            return { ...completed, result: { kind: input.kind, value: clean(wireAutoFix(await desktop.reviews.disarmReviewAutoFix(input.value))) } };
+          case "disarmReviewAutoFix": {
+            const { backend, threadId, turnId } = input.value;
+            const thread = { backend, threadId };
+            const seen = input.value.displayedStep;
+            const current = desktop.reviews.readReviewAutoFix(thread).status.nextSteps?.[turnId];
+            const placement = current && current !== seen && await readThreadTodoPlacement(desktop.registry, thread);
+            beforeWrite();
+            const result = desktop.reviews.disarmReviewAutoFix({ ...thread, turnId }, step => {
+              if (step === seen) return;
+              if (!placement) throw new CommandError(E.ERR_CONFLICT);
+              addReviewNextStepCard(getThreadTodoService(), thread, placement,
+                "Auto-fix was stopped on a computer that couldn't show the review's next step. The step wasn't sent.", step);
+            });
+            return { ...completed, result: { kind: input.kind, value: clean(wireAutoFix(result, target.nextSteps)) } };
+          }
           case "reviewCiDeployment":
             return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.reviewCiDeployment(input.value)) } };
           case "viewerStart":

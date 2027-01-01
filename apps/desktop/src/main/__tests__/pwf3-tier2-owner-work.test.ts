@@ -117,7 +117,7 @@ it.each([false, true])("keeps approvals, question actions and notification bucke
 
 it.each([false, true])("preserves owner action options and partial results, routed=%s", async routed => {
   const { desktop, client } = await fixture(routed);
-  const status = { armedTurnIds: ["turn"], runs: { turn: { phase: "running", at: 19 } } };
+  const status = { armedTurnIds: ["turn"], nextSteps: { turn: "Make a PR" }, runs: { turn: { phase: "running", at: 19 } } };
   const project = { key: "p", label: "Project", path: "/project" };
   const input = { id: card.id };
   const cases = [
@@ -142,12 +142,11 @@ it.each([false, true])("preserves owner action options and partial results, rout
       headSha: "a".repeat(40), environments: ["Prod", "Dev"], environmentIds: [1, 2] }, { todo: card }],
   ] as const;
   for (const [name, request, response] of cases) {
-    // The owner's own window also sees next steps, which no released viewer can decode.
-    const perform = vi.fn(() => "status" in response
-      ? { ...response, status: { ...response.status, nextSteps: { turn: "Make a PR" } } } : response);
+    const perform = vi.fn(() => response);
     Object.assign(desktop.reviews, { [name]: perform });
     expect(await todo(client, name, request), name).toEqual(response);
-    expect(perform.mock.calls, name).toEqual([[request]]);
+    expect(perform.mock.calls, name).toEqual(name === "disarmReviewAutoFix"
+      ? [[request, expect.any(Function)]] : [[request]]);
   }
 });
 
