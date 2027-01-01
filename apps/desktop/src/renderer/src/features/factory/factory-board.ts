@@ -836,12 +836,13 @@ export function factoryCardStatus(row: FactoryRow): FactoryCardStatus {
     return { label: "Can't undo", tone: "danger" };
   }
   if (row.lane === "Needs you") {
+    const environmentHeld = run?.blockerKind === "verifier_failed" && run.policy.verify.environmentError;
     if (
       evidence?.ci === "failed"
       || evidence?.ci === "conflict"
       || (!evidence && pr?.activity?.checks === "failed")
       || run?.blockerKind === "checks_failed"
-      || run?.blockerKind === "verifier_failed"
+      || (run?.blockerKind === "verifier_failed" && !environmentHeld)
     ) {
       return { label: "CI failed", tone: "danger" };
     }
@@ -854,6 +855,7 @@ export function factoryCardStatus(row: FactoryRow): FactoryCardStatus {
     if (isMergeQueueBlocked(pr?.localState)) {
       return { label: "Queue failed", tone: "danger" };
     }
+    if (environmentHeld) return { label: "Verify held", tone: "warning" };
     if (!evidence && pr?.activity?.review === "changes_requested") {
       return { label: "Changes requested", tone: "warning" };
     }

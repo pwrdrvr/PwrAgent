@@ -471,6 +471,10 @@ export function parseFactoryPolicy(
   }
 
   const verify = asMapping(root.verify);
+  if (!verify && root.verify != null) {
+    base.verify.environmentError = "invalid";
+    warnings.push("Use a mapping for verify with environment and commands as named keys.");
+  }
   if (Object.hasOwn(root, "environment") || Object.hasOwn(root, "verify.environment")
     || Object.hasOwn(asMapping(root.autopilot) ?? {}, "environment")) {
     base.verify.environmentError = "invalid";

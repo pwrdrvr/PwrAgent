@@ -1350,3 +1350,29 @@ describe("FactoryAutopilotEngine model properties", () => {
     expect(policy.intake.trackersSource).toBe("repo");
   });
 });
+
+it.each([
+  ["missing", "verify:\n  environment: ci"],
+  ["duplicate", "verify:\n  environment: ci\n  environment: other"],
+  ["sequence", "verify:\n  - environment: ci"],
+  ["ambiguous", "verify:\n  environment: ci\n  enviroment: other"],
+])("holds %s setup in the builder and at Verify even with green checks and no explicit commands", (kind, yaml) => {
+  const { policy } = parseFactoryPolicy("---\n" + yaml + "\n---\n", SOURCE);
+  if (kind === "missing") policy.verify.environmentError = "missing";
+  policy.autopilot.mode = "enforce";
+  const run = createManualPrRun({
+    id: "invalid-environment", projectKey: "directory:/repo", repository: "org/repo", repositoryId: "R_1",
+    prNumber: 7, title: "Setup", url: "https://github.com/org/repo/pull/7",
+    policy, headOid: HEAD_A, baseOid: BASE_OID, now: 1000,
+  });
+  const result = reduceFactoryRun(run, {
+    kind: "pr_observed", prNumber: 7, prUrl: run.prUrl!, headOid: HEAD_A, baseOid: BASE_OID,
+    checksState: "passed", changedFiles: ["a.ts"], at: 1001,
+  }, BASE_GUARDS);
+  const brief = buildBuilderBrief(run);
+  expect({
+    held: Boolean(policy.verify.environmentError), instructions: brief.includes(".toml"), warning: brief.includes("Verification held"),
+    stage: result.run.stage, blocker: result.run.blockerKind,
+    launches: result.effects.filter(e => e.kind === "start_verifier" || e.kind === "start_review").length,
+  }).toEqual({ held: true, instructions: false, warning: true, stage: "verify", blocker: "verifier_failed", launches: 0 });
+});

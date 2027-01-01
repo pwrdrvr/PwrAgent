@@ -121,9 +121,9 @@ Factory publication authority for this turn: ${DISPATCH_PUBLICATION_RULE[input.o
   const operatorReplyBlock = issue.operatorReplyText?.trim()
     ? `\nOperator reply:\n${issue.operatorReplyText.trim()}`
     : "";
-  const environmentBlock = policy?.verify.environmentError ? "\n\nVerification held. Fix verify.environment on the default branch."
-    : policy?.verify.environment ? "\n\n" + factoryEnvironmentBrief(policy) : "";
-  const verifyCommandsBlock = environmentBlock + (policy?.verify.commands && policy.verify.commands.length > 0
+  const environmentBlock = policy?.verify.environmentError || policy?.verify.environment
+    ? "\n\n" + factoryEnvironmentBrief(policy) : "";
+  const verifyCommandsBlock = environmentBlock + (policy && !policy.verify.environmentError && policy.verify.commands.length > 0
     ? `\n\nRepository verification commands (from default-branch .pwragent/FACTORY.md):\n${policy.verify.commands.map((cmd) => `- \`${cmd}\``).join("\n")}`
     : "");
   const repoInstructionsBlock = policy?.instructionsMarkdown?.trim()

@@ -73,8 +73,8 @@ export function buildBuilderBrief(run: Pick<FactoryRun, "referenceLabel" | "titl
         : `Specification approved by ${run.spec.approvedBy ?? "operator"}.`,
     );
   }
-  if (run.policy.verify.environment) lines.push(factoryEnvironmentBrief(run.policy));
-  if (run.policy.verify.commands.length > 0) {
+  if (run.policy.verify.environment || run.policy.verify.environmentError) lines.push(factoryEnvironmentBrief(run.policy));
+  if (!run.policy.verify.environmentError && run.policy.verify.commands.length > 0) {
     lines.push(`Expected verification commands: ${run.policy.verify.commands.join(" && ")}.`);
   }
   if (run.policy.instructionsMarkdown?.trim()) {
@@ -100,6 +100,7 @@ export function buildVerifierBrief(input: {
     `Factory Autopilot Verifier (fresh context) — ${input.run.prNumber ? `PR #${input.run.prNumber}` : input.run.referenceLabel}: ${input.run.title}.`,
     `Verify exact commit ${input.headOid.slice(0, 12)} independently without relying on the builder's claims.`,
   ];
+  if (input.policy?.verify.environmentError) return [...lines, factoryEnvironmentBrief(input.policy)].join("\n");
   if (input.policy?.verify.environment) lines.push(factoryEnvironmentBrief(input.policy));
   if (input.commands.length > 0) {
     lines.push("Run these verification commands and attach logs:");
@@ -117,6 +118,7 @@ export function buildVerifierBrief(input: {
 }
 
 export function factoryEnvironmentBrief(policy: FactoryPolicy): string {
+  if (policy.verify.environmentError) return "Verification held. Fix verify.environment on the default branch before running checks.";
   return "For verification, use the platform setup from .codex/environments/" + policy.verify.environment
     + ".toml at the trusted base commit " + policy.source.commitOid
     + ". Use its tool paths for the checks. If setup fails, report the hold. Do not run actions or cleanup.";
