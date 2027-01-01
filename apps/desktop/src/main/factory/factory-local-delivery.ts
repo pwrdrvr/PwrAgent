@@ -119,7 +119,7 @@ export async function readLocalDeliveryTargetWarning(projectPath: string, baseRe
   }
 }
 
-export async function verifyFactoryLocalDelivery(input: {
+interface LocalVerificationInput {
   cwd: string;
   baseRef: string;
   commands: readonly string[];
@@ -127,7 +127,19 @@ export async function verifyFactoryLocalDelivery(input: {
   expectedBaseOid?: string;
   expectedHeadOid?: string;
   authorize?: () => void;
-}) {
+}
+
+export async function verifyFactoryLocalDelivery(input: LocalVerificationInput) {
+  try {
+    return await runLocalVerification(input);
+  } finally {
+    // The workflow records both success and failure. A lost grant must
+    // supersede either outcome, including a failure inside setup.
+    input.authorize?.();
+  }
+}
+
+async function runLocalVerification(input: LocalVerificationInput) {
   const { cwd, baseRef, commands } = input;
   if (commands.length === 0) throw new Error("Set verify.commands in .pwragent/FACTORY.md on the local base branch.");
   const proof = await readLocalDeliveryProof(localDeliveryGit, cwd, baseRef);
