@@ -414,7 +414,9 @@ export function projectSetupSnapshot(
     }
     return { stepId: step.id, automatic, reason };
   });
+  const { path, ref, commitOid, found } = policy.source;
   return { projectKey, owner, ownership, tracked, eligibleThreadRefs, localPolicy, effectiveMode, assignment,
+    verifyEnvironment: { source: { path, ref, commitOid, found }, verify: policy.verify },
     requestCeilings: FACTORY_LAUNCH_REQUEST_CEILINGS, codingBudget,
     ...(decisionCalls ? { decisionCalls } : {}),
     automation, dailyLimits, workflow, profileWorkflow, preview, plan, openPrAuthority, revision: setupRevision(projectKey, env, parsed) };

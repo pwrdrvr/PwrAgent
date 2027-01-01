@@ -293,6 +293,10 @@ export interface FactoryCodingBudgetState {
 }
 
 export interface FactoryProjectSetupSnapshot {
+  verifyEnvironment?: {
+    source: Omit<import("./factory-autopilot").FactoryPolicySource, "rawMarkdown">;
+    verify: import("./factory-autopilot").FactoryPolicy["verify"];
+  };
   requestCeilings?: typeof FACTORY_LAUNCH_REQUEST_CEILINGS;
   localPolicy?: import("./factory-autopilot").FactoryLocalProjectPolicy;
   effectiveMode: FactoryAutopilotMode;

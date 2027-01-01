@@ -1,3 +1,4 @@
+import { verifyEnvironmentLabel } from "./FactoryVerifyEnvironment";
 import { WorktreePoolSizeStepper } from "./FactoryWarmWorktreePool";
 import { FactoryAtlassianSetupScope, type AtlassianScopeSelection } from "./FactoryAtlassianScope";
 import type { FactoryAtlassianPrdScope } from "@pwragent/shared/factory-delivery-loop";
@@ -424,6 +425,7 @@ export interface FactorySetupStepPaneProps {
   openPrCeiling?: FactoryOpenPrAuthority;
   openPrRequest?: FactoryOpenPrAuthority;
   localBaseBranch?: string;
+  verifyPolicy?: import("@pwragent/shared/factory-autopilot").FactoryPolicy["verify"];
   verifyCommands?: readonly string[];
   resolveOpenPrAuthority?: (ceiling: FactoryOpenPrAuthority) => FactoryOpenPrAuthority;
   intakeSources: readonly FactorySetupIntakeOption[];
@@ -660,6 +662,8 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
             <p className="factory-field__help">
               This checkout has no GitHub remote, so finished work lands into {baseBranchLabel(props.localBaseBranch)} on
               this Mac, when you choose.{" "}
+              {props.verifyPolicy?.environmentError ? "Verify is on hold. Check the environment in Factory policy. "
+                : props.verifyPolicy?.environment ? "Verify first runs setup from " + verifyEnvironmentLabel(props.verifyPolicy) + ". " : null}
               {props.verifyCommands?.length ? (
                 <>Verify runs {props.verifyCommands.map((command, index) => (
                   <span key={`${index}:${command}`}>{index > 0 ? " then " : null}<code>{command}</code></span>
@@ -826,6 +830,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
           plan={plan}
           gates={gates}
           authority={props.authority}
+          verifyPolicy={props.verifyPolicy}
           verifyCommands={props.verifyCommands}
           localBaseBranch={baseBranchLabel(props.localBaseBranch)}
           variant="setup"
