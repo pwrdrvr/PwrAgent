@@ -4184,10 +4184,16 @@ export class ThreadArchiveCoordinator {
         else uniqueCandidates.splice(index, 1);
       }
       const ownerKey = buildThreadIdentityKey(params.backend, params.thread.id);
+      let releasedSiblings = false;
       for (const { row, canonicalPath } of requestedRows) {
         if (!row.snapshot && !matchedCanonicalPaths.has(canonicalPath)) {
-          await this.archiveWorktreeReferences.forget(ownerKey, row.worktreePath);
+          if (await this.archiveWorktreeReferences.forget(ownerKey, row.worktreePath, { releaseSiblings: true })) {
+            releasedSiblings = true;
+          }
         }
+      }
+      if (releasedSiblings) {
+        queueMicrotask(() => this.dispatchReleasedArchiveCleanups(this.archiveWorktreeReferences.readyIntents()));
       }
     }
 
@@ -4595,8 +4601,8 @@ export class ThreadArchiveCoordinator {
         if (error instanceof PrimaryCheckoutArchiveError && !removedSnapshot) {
           // A primary checkout never becomes a linked worktree on its own, so
           // retrying it at each launch fails the same way and reports it again.
-          // Leave it in place and stop retrying it.
-          await this.archiveWorktreeReferences.forget(buildThreadIdentityKey(params.backend, params.thread.id), candidate.worktreePath);
+          // Leave it in place and retire every owner's pending retry for it.
+          await this.archiveWorktreeReferences.forgetCheckout(candidate.worktreePath);
           backendRegistryLog.warn("archive thread worktree cleanup refused primary checkout", {
             backend: params.backend,
             threadId: params.thread.id,

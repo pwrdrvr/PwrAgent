@@ -88,6 +88,73 @@ describe("archive worktree references", () => {
     expect(refs.intents()).toEqual([]);
   });
 
+  // Rule: when a scheduled owner drops an unmatched checkout, any unblocked
+  // sibling that was marked "checking" on its behalf becomes ready again while
+  // still-blocked siblings stay waiting.
+  it("releases unblocked checking siblings when forgetting a scheduled owner's checkout", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.boolean(),
+      fc.boolean(),
+      fc.constantFrom("/model/c0", "/model/alias"),
+      async (siblingBlocked, secondSiblingBlocked, aliasPath) => {
+        fsModel.removed.clear();
+        const refs = new ArchiveWorktreeReferences();
+        await refs.retain(intent("codex:a"), { worktreePath: "/model/c0", blockers: [] });
+        await refs.retain(intent("codex:b"), { worktreePath: aliasPath, blockers: siblingBlocked ? ["codex:x"] : [] });
+        await refs.retain(intent("claude:c"), { worktreePath: "/model/c0", blockers: secondSiblingBlocked ? ["codex:y"] : [] });
+        const [selected] = refs.recoveryIntents();
+        expect(selected?.threadId).toBe("a");
+        refs.scheduled(selected!);
+        expect(refs.readyIntents()).toEqual([]);
+
+        const removed = await refs.forget("codex:a", "/model/c0", { releaseSiblings: true });
+        expect(removed).toBe(true);
+        const ready = refs.readyIntents();
+        if (!siblingBlocked) {
+          expect(ready.map((item) => item.threadId)).toEqual(["b"]);
+        } else if (!secondSiblingBlocked) {
+          expect(ready.map((item) => item.threadId)).toEqual(["c"]);
+        } else {
+          expect(ready).toEqual([]);
+        }
+      },
+    ), { numRuns: 20 });
+  });
+
+  // Rule: forgetting an unarchivable checkout (such as a primary checkout)
+  // drops every owner's row across canonical/alias spellings in one pass,
+  // bumps additions for checkpointing, keeps unrelated checkouts, and uses
+  // O(1) realpath probes regardless of owner count.
+  it("forgets all owners of an unarchivable checkout in O(1) path probes while preserving unrelated checkouts", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom(4, 16, 32),
+      fc.boolean(),
+      async (ownerCount, useAlias) => {
+        fsModel.removed.clear();
+        const refs = new ArchiveWorktreeReferences();
+        for (let index = 0; index < ownerCount; index += 1) {
+          const checkout = index % 2 === 0 ? "/model/c0" : "/model/alias";
+          await refs.retain(intent(`codex:o-${index}`), { worktreePath: checkout, blockers: [] });
+        }
+        await refs.retain(intent("codex:unrelated"), { worktreePath: "/model/c1", blockers: ["codex:x"] });
+        const beforeAdditions = refs.additions;
+        vi.mocked(realpath).mockClear();
+
+        const removed = await refs.forgetCheckout(useAlias ? "/model/alias" : "/model/c0");
+
+        expect(removed).toBe(true);
+        expect(refs.additions).toBe(beforeAdditions + 1);
+        expect(vi.mocked(realpath).mock.calls.length).toBeLessThanOrEqual(1);
+        expect(refs.intents().map((item) => item.threadId)).toEqual(["unrelated"]);
+
+        // Calling again when no owner references that checkout is a no-op.
+        const afterAdditions = refs.additions;
+        expect(await refs.forgetCheckout("/model/c0")).toBe(false);
+        expect(refs.additions).toBe(afterAdditions);
+      },
+    ), { numRuns: 15 });
+  });
+
   it("answers exactly as the rebuild-every-write implementation", async () => {
     await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 30 }), async (steps) => {
       fsModel.removed.clear();

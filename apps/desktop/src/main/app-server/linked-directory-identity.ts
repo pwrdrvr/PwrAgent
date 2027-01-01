@@ -277,7 +277,7 @@ export function isLikelyToolManagedWorktreeRootPath(projectKey: string | undefin
     return true;
   }
 
-  const slashed = normalized.replace(/\\/g, "/").replace(/\/+$/, "");
+  const slashed = path.resolve(normalized).replace(/\\/g, "/").replace(/\/+$/, "");
   const inRepo = /\/\.worktrees\/[^/]+(?:\/[^/]+)?/.exec(slashed);
   return Boolean(inRepo && inRepo.index + inRepo[0].length === slashed.length);
 }

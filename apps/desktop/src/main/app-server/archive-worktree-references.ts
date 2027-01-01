@@ -97,17 +97,37 @@ export class ArchiveWorktreeReferences {
 
   /** Drop one owner's row for a checkout that no retry can clean. Counted as
    * an addition so the next checkpoint rewrites the backlog without it. */
-  async forget(ownerKey: string, worktreePath: string): Promise<void> {
-    if (!this.owners.has(ownerKey)) return;
+  async forget(ownerKey: string, worktreePath: string, options?: { releaseSiblings?: boolean }): Promise<boolean> {
+    if (!this.owners.has(ownerKey)) return false;
     const checkouts = this.retainedKeys(worktreePath);
     checkouts.add(await canonicalWorktreePaths()(worktreePath).catch(() => referencePath(worktreePath)));
     let removed = false;
     for (const checkout of checkouts) {
       if (!this.owners.get(ownerKey)?.worktrees.has(checkout)) continue;
       this.deleteRow(ownerKey, checkout);
+      if (options?.releaseSiblings) this.releaseCheckingSiblings(checkout);
       removed = true;
     }
     if (removed) this.additions += 1;
+    return removed;
+  }
+
+  /** Drop every owner's row for a checkout that can never be archived (e.g. a
+   * primary checkout). Counted as an addition so the next checkpoint rewrites
+   * the backlog without it even when unrelated checkouts remain pending. */
+  async forgetCheckout(worktreePath: string): Promise<boolean> {
+    if (!this.owners.size) return false;
+    const checkouts = this.retainedKeys(worktreePath);
+    checkouts.add(await canonicalWorktreePaths()(worktreePath).catch(() => referencePath(worktreePath)));
+    let removed = false;
+    for (const checkout of checkouts) {
+      for (const key of [...this.checkoutOwners.get(checkout) ?? []]) {
+        this.deleteRow(key, checkout);
+        removed = true;
+      }
+    }
+    if (removed) this.additions += 1;
+    return removed;
   }
 
   forgetOwner(key: string, scheduledWorktrees: readonly DeferredArchiveWorktree[] = []): void {
@@ -119,12 +139,16 @@ export class ArchiveWorktreeReferences {
       if (!scheduledPaths.has(row.worktreePath)) continue;
       // Scheduling chose this owner to check the checkout on behalf of its
       // siblings. When that owner is gone, another released owner can try.
-      for (const siblingKey of [...this.checkoutOwners.get(checkout) ?? []]) {
-        const sibling = this.owners.get(siblingKey)!;
-        const retained = sibling.worktrees.get(checkout)!;
-        if (retained.phase === "checking" && !retained.blockers.length) {
-          this.setRow(siblingKey, sibling, checkout, { ...retained, phase: "ready" });
-        }
+      this.releaseCheckingSiblings(checkout);
+    }
+  }
+
+  private releaseCheckingSiblings(checkout: string): void {
+    for (const siblingKey of [...this.checkoutOwners.get(checkout) ?? []]) {
+      const sibling = this.owners.get(siblingKey)!;
+      const retained = sibling.worktrees.get(checkout)!;
+      if (retained.phase === "checking" && !retained.blockers.length) {
+        this.setRow(siblingKey, sibling, checkout, { ...retained, phase: "ready" });
       }
     }
   }
