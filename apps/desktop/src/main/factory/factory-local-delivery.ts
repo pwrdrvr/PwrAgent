@@ -3,7 +3,7 @@ import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { FactoryLocalGitSummary, FactoryLocalLandingMethod } from "@pwragent/shared/factory-workflow";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
-import { runGitCommand } from "../app-server/git-executable";
+import { runGitCommand, streamGitCommand } from "../app-server/git-executable";
 import type { ThreadGitRunner } from "../app-server/thread-git-actions";
 
 const execCommand = promisify(exec);
@@ -18,6 +18,22 @@ export const rawDeliveryGit: ThreadGitRunner = async (cwd, args, options) => (
 
 export const localDeliveryGit: ThreadGitRunner = async (cwd, args, options) =>
   (await rawDeliveryGit(cwd, args, options)).trim();
+
+export async function streamDeliveryGit(cwd: string, args: string[], acceptChunk: (chunk: string) => boolean) {
+  let consumerStopped = false;
+  const result = await streamGitCommand(cwd, args, {
+    env: gitEnv(), timeout: 10_000,
+    onStdout(chunk) {
+      const accepted = acceptChunk(chunk);
+      if (!accepted) consumerStopped = true;
+      return accepted;
+    },
+  });
+  // Git and launcher deadlines also stop the stream. Propagate them so
+  // the scheduler retains paid receipts until it can compare the evidence.
+  if (result.stopped && !consumerStopped) throw new Error("Git timed out while comparing Factory evidence.");
+  return result;
+}
 
 export async function readFactoryLocalBaseRef(git: ThreadGitRunner, projectPath: string): Promise<string | undefined> {
   const exists = (ref: string) => git(projectPath, ["show-ref", "--verify", "--quiet", ref]).then(() => true, () => false);
