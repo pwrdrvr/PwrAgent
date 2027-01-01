@@ -17,7 +17,9 @@ const socketPath = path.join(home, "rpc");
 let codex;
 const server = createServer(socket => {
   server.close();
-  codex = spawn(binary, ["app-server", "-c", "features.apps=false", "-c", "features.goals=false", "-c", "features.multi_agent=false"], {
+  // Plugin sync clones a repository into CODEX_HOME. Its git processes outlive
+  // app-server and would still be writing while the cleanup below deletes home.
+  codex = spawn(binary, ["app-server", "-c", "features.apps=false", "-c", "features.goals=false", "-c", "features.multi_agent=false", "-c", "features.plugins=false"], {
     cwd: home,
     env: { HOME: home, CODEX_HOME: home, PATH: process.env.PATH },
     stdio: ["pipe", "pipe", "inherit"],
