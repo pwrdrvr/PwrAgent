@@ -5,9 +5,9 @@ import type {
   MessagingInboundEvent,
 } from "@pwragent/messaging-interface";
 import { PERMISSIVE_CAPABILITY_PROFILE } from "@pwragent/messaging-interface/testing";
-import type {
-  DesktopMessagingAdapter,
+import {
   DesktopMessagingRuntime,
+  type DesktopMessagingAdapter,
 } from "../messaging/messaging-runtime";
 import {
   cleanupMessagingRuntimeStores,
@@ -179,10 +179,7 @@ async function runScenario(
   const oracle: Oracle = { adapters: [], starts: 0, violations: [] };
   const firstStart = Promise.withResolvers<void>();
   let debounce = 0;
-  const { DesktopMessagingRuntime: Runtime } = await import(
-    "../messaging/messaging-runtime"
-  );
-  const runtime: DesktopMessagingRuntime = new Runtime({
+  const runtime = new DesktopMessagingRuntime({
     adapterFactory: () => {
       const generation = oracle.adapters.length;
       const adapter = createFakeAdapter(
