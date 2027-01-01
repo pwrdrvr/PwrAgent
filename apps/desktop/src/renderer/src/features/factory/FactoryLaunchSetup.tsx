@@ -360,7 +360,7 @@ function RoleModels({ role, draft, choices, edit, disabled }: {
     change(rows);
   };
   return <div className="factory-role-models" ref={container}>
-    <span className="sr-only" role="status">{announcement}</span>
+    <span className="factory-role-models__announcement" role="status">{announcement}</span>
     <strong>{label}</strong>
     {rows.map((row, index) => {
       const choice = offered.find(option => option.model === row.model && option.accountRef === row.accountRef);
@@ -391,7 +391,7 @@ function RoleModels({ role, draft, choices, edit, disabled }: {
               change(next);
               announce(row.model + " moved to position " + index);
               requestAnimationFrame(() => container.current?.querySelectorAll(".factory-launch-grid")[index - 1]
-                ?.querySelector<HTMLButtonElement>(".factory-launch-actions button")?.focus());
+                ?.querySelector<HTMLButtonElement>('[role="combobox"]')?.focus());
             }}>Move up</button>}
           {row.model && <button className="factory-link-btn" type="button" disabled={disabled}
             aria-label={"Remove " + label + " model " + (index + 1) + " " + row.model}

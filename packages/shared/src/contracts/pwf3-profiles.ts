@@ -97,7 +97,7 @@ export const pwf3ProfileHistory = {
   ],
   SCHEDULED_ACTIONS: [[1, "desktop", "schedules"]],
   MESSAGING: [[1, "desktop", "messaging"], [2, "desktop", "destinationLookup"], [3, "desktop", "unbind"]],
-  FACTORY: [[1, "desktop", "factory"]],
+  FACTORY: [[1, "desktop", "factory"], [2, "desktop", "factoryRecovery"]],
   RESEARCH: [[1, "desktop", "research"]],
   REALTIME_PTY: [[1, "services", "pty"]],
   REALTIME_TCP: [
@@ -167,7 +167,7 @@ export const pwf3Implementations: Record<Leg, readonly string[]> = {
     "reviewContinuation",
     "windowMessageOrigin",
     "threadTodos", "dependencies", "git", "selectedWorkspace", "mergeProposal", "voiceMergeCard", "attachedReview",
-    "schedules", "messaging", "destinationLookup", "unbind", "factory",
+    "schedules", "messaging", "destinationLookup", "unbind", "factory", "factoryRecovery",
     "research", "pty", "tcp", "declareLink", "threadServices", "servers", "stopServer", "linkRefusal", "checkouts",
   ],
 };

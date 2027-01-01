@@ -1,3 +1,5 @@
+import { factoryPeerLocalItemsResponse } from "@pwragent/shared/contracts/pwf3-factory-reads";
+import { projectValue, decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
@@ -136,6 +138,13 @@ describe("PWF3 Factory gateway grants and two-peer ownership reads", () => {
       { deadlineAt: Date.now() + 8_000 },
     );
     expect(response.items).toEqual([local]);
+    const previous = factoryPeerLocalItemsResponse(false);
+    const legacyItem = decodeValue(previous, projectValue(previous, response).wire).items[0]!;
+    expect(legacyItem.canSkipPrompt).toBeUndefined();
+    expect(legacyItem.run?.log?.[0]?.attempt).toEqual({ role: "review", model: "gpt-6.3-astra",
+      turnId: "review-1", reasoningEffort: "high", reservedUsd: 0 });
+    expect(legacyItem.plan[0]?.currentFailure).toBeUndefined();
+    expect(legacyItem.run?.resumedGates[0]?.skipped).toBeUndefined();
     expect(checkedPeerInventory(response, REPO, "M2 Max")).toEqual([ownershipRow]);
 
     const peerPolicies = await gatewayToPeer.readFactoryPeerPolicies(

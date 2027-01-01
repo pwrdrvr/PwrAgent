@@ -10,7 +10,7 @@ import {
   type ForgeAgentToolPolicy,
 } from "@pwragent/shared/contracts/forge-agent-tools";
 import { permissionForDynamicTool } from "@pwragent/shared/contracts/rbac";
-import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
+import { ForgeCreateRefused, ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import type { GhRunner } from "../pr-status/github-pr-tool-client";
 import { readValidatedArtifactBodyFile, validateForgeAttachments } from "../pr-status/forge-pr-tool-shared";
 import { FORGE_PR_WRITE_OPERATIONS, forgePrToolGroup, validateForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
@@ -539,6 +539,9 @@ describe("GitHub attachments", () => {
     const { client } = harness(() => json({ number: 9 }), runGh);
     await expect(client.execute("create_issue", { title: "Bug", attachments: [{ path: image }] }, ctx({ directories: [root] })))
       .rejects.toMatchObject({ code: "unavailable", message: expect.stringContaining("2.99") });
+    await expect(client.execute("create_pull_request", {
+      title: "Fix", head: "topic", base: "main", attachments: [{ path: image }],
+    }, ctx({ directories: [root] }))).rejects.toBeInstanceOf(ForgeCreateRefused);
   });
 
   it("reports a partial attachment failure without losing the new item", async () => {

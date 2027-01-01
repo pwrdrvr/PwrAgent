@@ -121,6 +121,8 @@ export async function publishOperatorPullRequest(input: OperatorPublication, pre
         await writeFile(pending, receipts.identity, { flag: "wx", mode: 0o600, flush: true });
         indexed = true;
         return () => {
+          // Attachment creation rechecks after CLI discovery and immediately before spawn.
+          dispatched = false;
           check();
           dispatched = true;
         };

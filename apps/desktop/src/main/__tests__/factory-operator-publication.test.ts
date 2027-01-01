@@ -96,6 +96,7 @@ it.each(["lease", "forbidden", "rejected"])("frees only the unsent or refused cr
     const authorize = async () => () => { if (!held) throw new Error("Lost lease"); };
     await expect(publishOperatorPullRequest({ ...f.ports, authorize, execute: async prepare => {
       const dispatch = await prepare({ ...f.ports.origin, provider: "github" }, "topic");
+      if (code === "lease") dispatch(); // attachment staging succeeds before the final check fails
       held = code !== "lease";
       dispatch();
       throw new ForgeCreateRefused(code, "GitHub denied this create");

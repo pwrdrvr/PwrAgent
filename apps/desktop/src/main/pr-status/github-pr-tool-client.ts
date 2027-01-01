@@ -147,9 +147,12 @@ async function defaultGhRunner(args: string[], options: Parameters<GhRunner>[1])
     discovery = await discoverGhCommands({ configuredCommand: getDesktopSettingsService().resolveGhCommandPreference() });
   } catch (error) {
     if (!creating) throw error;
-    throw new ForgeReadError("unavailable", "PR creation stopped before dispatch. Check the GitHub CLI selection in Settings → Git.");
+    throw new ForgeCreateRefused("unavailable", "PR creation stopped before dispatch. Check the GitHub CLI selection in Settings → Git.");
   }
-  if (!discovery.selectedCommand) throw new ForgeReadError("unavailable", "Install GitHub CLI or select its path in Settings → Git.");
+  if (!discovery.selectedCommand) {
+    const ErrorType = creating ? ForgeCreateRefused : ForgeReadError;
+    throw new ErrorType("unavailable", "Install GitHub CLI or select its path in Settings → Git.");
+  }
   options.beforeDispatch?.();
   try {
     // A configured relative path was probed from the app's cwd, not the staging directory.
@@ -608,7 +611,8 @@ export class GithubPrToolClient {
         });
         const url = createHead ? createdPullUrl(result.stdout, r) : lastUrl(result.stdout, r.host);
         if (!url && /unknown flag:? --attach/i.test(result.stderr)) {
-          throw new ForgeReadError("unavailable", "Attaching files needs GitHub CLI 2.99 or later. Update gh (Settings → Git shows its version), or call again without attachments.");
+          const ErrorType = createHead ? ForgeCreateRefused : ForgeReadError;
+          throw new ErrorType("unavailable", "Attaching files needs GitHub CLI 2.99 or later. Update gh (Settings → Git shows its version), or call again without attachments.");
         }
         if (createHead) {
           if (!url) {

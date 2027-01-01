@@ -9825,8 +9825,10 @@ class DesktopAppServerService {
       if (!current || handbackIdentity(item) !== handbackIdentity(current)) throw changed();
       const setup = await owner.readSetup(projectKey);
       if (setup.automation.paused) throw new ForgeReadError("forbidden", "Automation is paused. Check the project grant in Factory.");
+      if (!["semi_auto", "enforce"].includes(setup.effectiveMode)) {
+        throw new ForgeReadError("forbidden", "Factory policy is " + setup.effectiveMode + ". Check project grants in Factory.");
+      }
       if (!setup.ownership.complete || !setup.tracked || !setup.eligibleThreadRefs.includes(item.threadRef)
-        || !["semi_auto", "enforce"].includes(setup.effectiveMode)
         || (setup.openPrAuthority === "auto_draft" && !args.draft)) throw changed();
       await this.confirmFactoryLaunch(current, { step, resume: false, reconcileOnly: false, gate: false, operator: true }, reservation);
       const checkForge = await registry.prepareOperatorPullRequestPolicy(threadId, repository, backend);

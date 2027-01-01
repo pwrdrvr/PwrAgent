@@ -529,7 +529,7 @@ function FactoryLocalDrawerSheet(props: {
             </p>
           )}
           {protectedLate && !item.disposition.auto && item.disposition.pillKind === "blocked"
-            && !nextStep?.blockedReason && <p role="status">{item.disposition.reasonLine}</p>}
+            && !nextStep?.blockedReason && <p className="factory-field__help" role="status">{item.disposition.reasonLine}</p>}
           {issue && <div className="factory-stage-trace">
             <strong>{issue.step.label} failed · {item.headOid?.slice(0, 10)}</strong>
             <p role="status">{issue.currentFailure}</p>
