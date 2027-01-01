@@ -64,7 +64,11 @@ export const MAX_FACTORY_PROMPT_TEXT_LENGTH = 16_000;
 export const DEFAULT_FACTORY_REVIEW_FIX_ROUNDS = 2;
 
 export interface FactoryWorkflowStep {
-  /** PR Late investigation policy. "off" is an explicit operator exemption, never UX evidence. */
+  /**
+   * PR Late investigation policy. "auto", the default, needs a Claude design child for UI changes,
+   * except on Claude threads, which design their own. "required" needs one for every change on every
+   * backend. "off" is an explicit operator exemption, never UX evidence.
+   */
   uxReview?: "auto" | "required" | "off";
   /** Operator-selected catalog names, in model, simulation, scaling order. */
   auditSkills?: [string, string, string];
@@ -753,7 +757,7 @@ export function factoryAuditSkills(available: readonly string[], override?: Fact
 }
 
 export const FACTORY_UX_TITLE = "Factory UX design";
-export const FACTORY_UX_PLANNING = 'Before UI or workflow work, request operator authority for a Claude handoff_task titled "Factory UX design" (model opus[1m], high, same_workspace, subthread, environment none). Ask for design ending with FACTORY_UX_DESIGN <full HEAD>. Wait for completion before editing. Resume that child after implementation to review and confirm all fixes, ending with FACTORY_UX_CLEAR <full HEAD> only when clear.';
+export const FACTORY_UX_PLANNING = 'Claude threads design and implement UI or workflow work themselves unless uxReview is required. In other threads, or when it is required, request operator authority before that work for a Claude handoff_task titled "Factory UX design" (model opus[1m], high, same_workspace, subthread, environment none). Ask for design ending with FACTORY_UX_DESIGN <full HEAD>. Wait for completion before editing. Resume that child after implementation to review and confirm all fixes, ending with FACTORY_UX_CLEAR <full HEAD> only when clear.';
 
 export const FACTORY_PR_LATE_INVESTIGATION_PROMPT = "Use the three selected project audits on this branch’s changes. Find and fix problems before publication. Test the rules against an independent model, replay credible async failures, and measure growing work at matched sizes where applicable. Record why any technique does not apply. Reproduce failures before fixing them, keep small named regressions, and commit signed fixes locally. Do not push or open a PR.";
 
