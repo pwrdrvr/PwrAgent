@@ -439,8 +439,8 @@ not start reviews, attach PRs, create subscriptions, change repository settings,
 post comments, or create repair turns. Existing explicit `start_review` and
 Auto-fix controls remain separate. Operators can turn off the thread’s **Auto-fix PR** choice or disable
 **Settings → Git → Pull request automation → Allow Auto-fix PR** globally
-without losing read access; existing review tools still require an
-explicit operator request. This implementation does not install a GitHub App
+without losing read access; `start_review` still needs a request from the
+operator or a [standing instruction](thread-reviews.md#when-an-agent-may-start-a-review). This implementation does not install a GitHub App
 or enable third-party automatic review services.
 
 ## Boundaries and costs

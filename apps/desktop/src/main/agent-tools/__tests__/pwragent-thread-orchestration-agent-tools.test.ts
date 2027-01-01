@@ -244,6 +244,24 @@ describe("pwragent thread orchestration agent tools", () => {
     ]);
   });
 
+  it("lets a standing instruction request a review, and nothing else but the operator", () => {
+    const router = buildPwrAgentThreadOrchestrationToolRouter(undefined);
+    const descriptions = [
+      ...router.buildDynamicToolSpecs().flatMap((spec) => spec.type === "namespace" ? spec.tools : []),
+      ...router.buildMcpTools(),
+    ].filter((tool) => tool.name === "start_review").map((tool) => tool.description);
+
+    expect(descriptions).toHaveLength(2);
+    for (const description of descriptions) {
+      // "Only after an explicit operator request" made agents stop and ask
+      // for a review that AGENTS.md already requires.
+      expect(description).not.toMatch(/only (after|when|on)[^.]*operator/i);
+      expect(description).toContain("Project instructions, a skill or this thread's task can also request one");
+      expect(description).toContain("without asking again");
+      expect(description).toContain("Otherwise do not start a review.");
+    }
+  });
+
   it("keeps handoff_task metadata identical across dynamic and MCP exposure", () => {
     const router = buildPwrAgentThreadOrchestrationToolRouter(undefined);
     const dynamicTool = router.buildDynamicToolSpecs()

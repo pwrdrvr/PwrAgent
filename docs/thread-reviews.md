@@ -117,6 +117,23 @@ The trusted calling context supplies backend and thread identity. An agent
 cannot inspect or mutate another thread's review by passing its id. Reusing a
 source key returns the existing record and never reopens settled findings.
 
+### When an agent may start a review
+
+An agent starts a review when the operator asks for one, or when project
+instructions, a skill or the thread's task make review a step of the work. Such
+a standing instruction is the operator's request, so the agent does not stop to
+ask again. Without either, it leaves the review to the operator: a review costs
+a full reviewer run, and the admission limits below bound repeats, not the
+first one. The tool description carries this rule. The owner cannot tell why an
+agent called the tool, so it enforces the limits whatever the reason.
+
+To have reviews start by themselves in a project, say so as an instruction, for
+example "Once the PR is open, start its review with auto-fix." A line that only
+mentions a review, such as "mark the thread once review has run", does not ask
+for one.
+
+### Admission limits
+
 The `start_review` tool admits one review request per turn. It refuses calls
 from a merge-conflict repair or a turn fixing review findings. A review-fix
 turn can start from Auto-fix or Fix, or become a repair when the agent records

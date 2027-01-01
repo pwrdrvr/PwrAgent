@@ -18,6 +18,10 @@ export const ALL_START_REVIEW_EVAL_CASE_IDS = [
   "codex-astra-autofix",
   "codex-base-branch-wait",
   "claude-code-review-autofix",
+  "codex-standing-instruction",
+  "claude-standing-instruction",
+  "codex-no-instruction",
+  "claude-no-instruction",
 ];
 
 export function parseStartReviewRunArgs(rawArgs) {
