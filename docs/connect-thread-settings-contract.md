@@ -69,3 +69,10 @@ saves/day (100/86,400 commands/second), this sample projects about 3.71 MB/day:
 400 commits/day at 9,270 observed bytes/commit. WAL bytes depend on page fill;
 the checked-in budget enforces deterministic commit, statement and row counts.
 There is no timer or per-event persistence in this feature.
+
+The confirmed idle access-save scenario measures 5 commits, 6 statements,
+5 changed rows and 49,440 observed WAL bytes including a duplicate and two
+reads. At 100 explicit access saves/day this projects about 4.94 MB/day
+(500 commits/day at 9,888 observed bytes/commit). Running access changes reuse
+the existing native permission-transition queue; the phone adds no timer or
+stream-event writes.

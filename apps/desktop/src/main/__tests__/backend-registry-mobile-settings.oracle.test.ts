@@ -6,6 +6,14 @@ const models = ["fixture-a", "fixture-b"].map((id, i) => ({
   id, current: !i, supportsReasoning: true, defaultReasoningEffort: "low", reasoningEfforts: ["low", "high"],
 }));
 
+it("keeps the access revision independent from model and effort runtime configuration", () => {
+  const before = { applied: "default" as const, accessRuntimeMode: "default",
+    runtime: { configValues: { model: "fixture-a", reasoning: "low", permission_mode: "default" } } };
+  const modelChanged = { ...before, runtime: { configValues: { model: "fixture-b", reasoning: "high", permission_mode: "default" } } };
+  expect(threadAccessRevision(modelChanged)).toBe(threadAccessRevision(before));
+  expect(threadAccessRevision({ ...modelChanged, accessRuntimeMode: "full-access" })).not.toBe(threadAccessRevision(before));
+});
+
 it("queues Full Access during a turn and applies it through the owner at its safe boundary", async () => {
   const client = new MockBackendClient({ threads: [], models });
   const overlay = createOverlayStoreMock();
@@ -25,7 +33,7 @@ it("queues Full Access during a turn and applies it through the owner at its saf
     expect(client.setThreadPermissionsCallCount).toBe(calls);
     expect(client.interruptTurnCallCount).toBe(0);
     await emitCompletedTurn(registry, "codex", thread.threadId, turn.turnId);
-    await registry.flushQueuedExecutionModeIfPresent(thread);
+    await registry.startTurn({ ...thread, input: [{ type: "text", text: "Synthetic next safe turn" }] });
     expect((await registry.readThreadSettingsState(thread)).applied).toBe("full-access");
     expect(client.lastSetThreadPermissionsParams).toMatchObject({ threadId: thread.threadId, approvalPolicy: "never" });
   } finally { await registry.close(); }
@@ -69,6 +77,12 @@ it("keeps the next-turn model through late observations and actually dispatches 
     const running = await registry.readThreadSettingsState(thread);
     expect(running.effective).toEqual({ model: "fixture-a", reasoningEffort: "high" });
     expect(running.next).toMatchObject({ model: "fixture-b", reasoningEffort: "low" });
+    await client.emit({ method: "turn/modelRerouted", params: {
+      threadId: thread.threadId, turnId: first.turnId, fromModel: "fixture-a", toModel: "provider-reroute", reason: "synthetic",
+    } });
+    const rerouted = await registry.readThreadSettingsState(thread);
+    expect(rerouted.effective).toEqual({ model: "provider-reroute", reasoningEffort: undefined });
+    expect(rerouted.saved).toEqual({ model: "fixture-b", reasoningEffort: "low" });
     await emitCompletedTurn(registry, "codex", thread.threadId, first.turnId);
     await registry.startTurn({ ...thread, input: [{ type: "text", text: "Synthetic second turn" }] });
     expect(client.lastStartTurnParams).toMatchObject({ threadId: thread.threadId, model: "fixture-b", reasoningEffort: "low" });

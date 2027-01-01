@@ -10,11 +10,15 @@ const engine = process.argv.includes("--webkit") ? "webkit" : "chromium";
 const out = resolve(".local/ios-thread-settings", engine);
 const url = await buildPage(out, resolve("scripts/ios-thread-settings-scene.mjs"));
 const browser = await playwright[engine].launch();
+const surface = { async newPage(options) {
+  const context = await browser.newContext(options);
+  return context.newPage();
+} };
 const sizes = [[320, 568, 1], [390, 844, 1], [768, 1024, 1], [390, 510, 1.6]];
 let measured = 0;
 try {
   for (const [width, height, scale] of sizes) for (const theme of ["light", "dark"]) {
-    const page = await openPage(browser, url, "running", { width, height, colorScheme: theme, reducedMotion: "reduce" });
+    const page = await openPage(surface, url, "running", { width, height, colorScheme: theme, reducedMotion: "reduce" });
     try {
       await page.locator("#main .thread").first().click();
       const draft = page.locator("#composer textarea");
@@ -62,27 +66,43 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement.id), "thread-settings");
       if (await draft.count()) assert.equal(await draft.inputValue(), "Unsent synthetic draft");
       assert.deepEqual(page.errors, []);
-    } finally { await page.close(); }
+    } finally { await page.context().close(); }
   }
-  for (const kind of ["idle", "pending", "readonly", "removed", "older", "uncertain"]) {
-    const page = await openPage(browser, url, kind, { width: 390, height: 844, reducedMotion: "reduce" });
+  for (const width of [320, 390]) for (const kind of ["idle", "pending", "readonly", "missing", "removed", "older", "oldOwner", "secondGateway", "conflict", "uncertain", "offline"]) {
+    const page = await openPage(surface, url, kind, { width, height: 844, reducedMotion: "reduce" });
     try {
       await page.locator("#main .thread").first().click();
       await page.locator("#thread-settings").click();
       const sheet = page.locator(".thread-settings-sheet");
       await page.waitForFunction(() => !document.querySelector(".settings-status").textContent.includes("Checking"));
-      if (kind === "uncertain") {
+      if (["uncertain", "offline"].includes(kind)) {
         await page.getByRole("button", { name: "Full Access", exact: true }).click();
         await page.getByRole("button", { name: "Save access", exact: true }).click();
         await page.getByRole("button", { name: "Allow Full Access", exact: true }).click();
         await page.getByText("Check again", { exact: true }).waitFor();
       }
+      if (kind === "offline") {
+        await page.evaluate(() => fleet.disconnect());
+        await page.getByText("Last known", { exact: false }).waitFor();
+        assert.equal(await page.getByRole("button", { name: "Check again", exact: true }).isDisabled(), true);
+      }
+      if (kind === "conflict") {
+        await sheet.locator(".model-pill").click();
+        await page.locator(".model-sheet [data-model]").filter({ hasText: "Fixture B" }).click();
+        await page.locator(".model-sheet").getByRole("button", { name: "Done", exact: true }).click();
+        await page.evaluate(() => {
+          const machine = fleet.machines[0]; machine.settings.model.revision = "desktop-change";
+          fleet.touch(machine, machine.threads[0]);
+        });
+        await page.getByRole("button", { name: "Keep mine", exact: true }).waitFor();
+      }
+      if (["oldOwner", "secondGateway"].includes(kind)) assert.match(await sheet.innerText(), /route.*does not support thread settings/);
       if (kind === "older") assert.match(await sheet.innerText(), /Update PwrAgent/);
       if (kind === "pending") assert.match(await sheet.innerText(), /When this turn ends: Full Access/);
       if (kind === "readonly") assert.equal(await sheet.locator(".settings-access-options button").count(), 0);
-      await page.screenshot({ path: resolve(out, engine + "-" + kind + ".png") });
+      await page.screenshot({ path: resolve(out, engine + "-" + width + "-" + kind + ".png") });
       assert.deepEqual(page.errors, []);
-    } finally { await page.close(); }
+    } finally { await page.context().close(); }
   }
   console.log(JSON.stringify({ engine, measuredControls: measured, nativeIOS: false, synthetic: true }));
 } finally { await browser.close(); }

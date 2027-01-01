@@ -16,7 +16,7 @@ async function phone(options = {}) {
   window.HTMLDialogElement.prototype.showModal = function() { this.open = true; };
   window.HTMLDialogElement.prototype.close = function() { this.open = false; this.dispatchEvent(new window.Event("close")); };
   lifetime = new window.AbortController();
-  let snapshot = settingsFixture(options), unanswered = false, last;
+  let snapshot = settingsFixture(options), unanswered = false, ended = false, online = true, last;
   const writes = [], reads = [];
   const receipt = input => ({ ...input, state: "completed", outcome: "completed", payloadHash: new Uint8Array(32), snapshot: {} });
   const client = {
@@ -29,7 +29,7 @@ async function phone(options = {}) {
       if (unanswered) throw { uncertain: true };
       return receipt(input);
     },
-    async receipt() { return receipt(last); },
+    async receipt() { return ended ? { ...receipt(last), state: "uncertain", acceptedAtMs: 1n, updatedAtMs: 2n } : receipt(last); },
   };
   const viewer = {
     connect: options.connect ?? 29, scopes: 15, operations: () => client,
@@ -41,7 +41,7 @@ async function phone(options = {}) {
   };
   const { threadSettings } = await import("../apps/ios/thread-settings");
   const controls = threadSettings({ id: "fixture", backend: "codex", title: "Synthetic task" }, () => "Studio", lifetime.signal,
-    () => ({ session: viewer, denied: false }));
+    () => ({ session: online ? viewer : undefined, denied: false }));
   controls.update();
   const trigger = document.getElementById("thread-settings");
   trigger.click();
@@ -52,7 +52,10 @@ async function phone(options = {}) {
   };
   return { controls, writes, reads, trigger, click, viewer,
     replace(value) { snapshot = value; controls.changed(); }, get snapshot() { return snapshot; },
-    lose() { unanswered = true; },
+    lose(value = true) { unanswered = value; },
+    finishUncertain() { ended = true; },
+    disconnect() { online = false; controls.update(); },
+    reconnect() { online = true; controls.update(); },
     async pick() {
       document.querySelector(".thread-settings-sheet .model-pill").click();
       click("Fixture B", document.querySelector(".model-sheet"));
@@ -128,4 +131,64 @@ it.each([{ writable: false }, { connect: 28 }])("shows a read-only or update exp
   expect(document.querySelector(".settings-access-options")).toBeNull();
   expect(p.writes).toEqual([]);
   if (options.connect === 28) expect(p.reads).toEqual([]);
+});
+
+it("keeps the unconfirmed group and its lookup visible while offline", async () => {
+  const p = await phone({ running: true });
+  await p.pick(); p.lose(); p.click("Save for next turn");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("didn’t confirm"));
+  p.disconnect();
+  expect(document.querySelector(".thread-settings-sheet").textContent).toContain("didn’t confirm");
+  expect(p.click("Check again").disabled).toBe(true);
+  expect(p.writes).toHaveLength(1);
+});
+
+it("keeps an unconfirmed model message separate from a successful access save", async () => {
+  const p = await phone();
+  await p.pick(); p.lose(); p.click("Save model");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("didn’t confirm"));
+  p.lose(false); p.click("Auto"); p.click("Save access");
+  await vi.waitFor(() => expect(document.querySelector(".settings-status").textContent).toContain("Saved on Studio"));
+  expect(document.querySelector(".thread-settings-sheet section").textContent).toContain("didn’t confirm");
+  expect(document.querySelector(".thread-settings-sheet section").textContent).not.toContain("Saved on Studio");
+});
+
+it("reconciles a final uncertain receipt with the owner's current saved settings", async () => {
+  const p = await phone();
+  await p.pick(); p.lose(); p.click("Save model");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("didn’t confirm"));
+  p.finishUncertain(); p.click("Check again");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("previous request ended"));
+  expect(document.querySelector(".thread-settings-sheet").textContent).toContain("Saved: Fixture B");
+  expect([...document.querySelectorAll(".thread-settings-sheet button")].some(item => item.textContent === "Check again")).toBe(false);
+  expect(p.writes).toHaveLength(1);
+});
+
+it("preserves a focused control on refresh and focuses the Full Access confirmation", async () => {
+  const p = await phone();
+  p.click("Auto"); document.querySelector('.settings-access-options [aria-pressed="true"]').focus();
+  p.replace({ ...p.snapshot, queuedMessages: true });
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("Messages already queued"));
+  expect(document.activeElement.textContent).toBe("Auto");
+  p.click("Full Access"); p.click("Save access");
+  expect(document.activeElement.dataset.confirmation).toBe("");
+  p.replace({ ...p.snapshot, queuedMessages: false });
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).not.toContain("Messages already queued"));
+  expect(document.activeElement.dataset.confirmation).toBe("");
+});
+
+it.each([100, 200, 400])("coalesces %i settings invalidations during an owner read to one follow-up", async count => {
+  const p = await phone();
+  const original = p.viewer.read.bind(p.viewer), held = Promise.withResolvers();
+  let reads = 0;
+  p.viewer.read = async (...args) => {
+    if (++reads === 1) await held.promise;
+    return original(...args);
+  };
+  p.controls.changed();
+  for (let index = 0; index < count; index++) p.controls.changed();
+  expect(reads).toBe(1);
+  held.resolve();
+  await vi.waitFor(() => expect(reads).toBe(2));
+  expect(p.writes).toHaveLength(0);
 });

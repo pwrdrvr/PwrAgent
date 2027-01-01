@@ -1,5 +1,5 @@
 import { fields, type openViewer } from "../../packages/federation/relay/viewer";
-import { type Dispatch, type Lookup, type Receipt } from "../../packages/shared/src/contracts/pwf3-registry";
+import { endedUncertain, type Dispatch, type Lookup, type Receipt } from "../../packages/shared/src/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "../../packages/shared/src/contracts/pwf3-schema";
 import { threadSettingsRequest, threadSettingsSnapshot } from "../../packages/shared/src/contracts/pwf3-thread-settings";
 import type { Thread } from "./dashboard";
@@ -8,10 +8,11 @@ import { effortLabel, launchState, pickModel, pickSetting, type LaunchPicks } fr
 import { bindSheetDismiss, openModalDialog } from "./list-controls";
 import { ModelPicker } from "./model-picker";
 import { ThreadSettingsDraft, type SettingsGroup } from "./thread-settings-state";
+import { refusalText } from "./todos";
 import { toast } from "./toast";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
-type Pending = { input: Dispatch; group: SettingsGroup; owner: string; checking: boolean };
+type Pending = { input: Dispatch; group: SettingsGroup; owner: string; checking: boolean; ended?: boolean };
 const VERSION = 29;
 const node = <K extends keyof HTMLElementTagNameMap>(tag: K, text = "", style = "") => {
   const item = document.createElement(tag); item.textContent = text; item.className = style; return item;
@@ -35,7 +36,9 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
   const subtitle = node("p", thread.title, "settings-subtitle"), status = node("p", "", "settings-status");
   status.setAttribute("role", "status");
   const model = node("section"), access = node("section");
-  dialog.append(top, subtitle, status, model, access);
+  const grabber = node("div", "", "sheet-grabber"); grabber.setAttribute("aria-hidden", "true");
+  model.tabIndex = access.tabIndex = -1;
+  dialog.append(grabber, top, subtitle, status, model, access);
   document.body.append(dialog);
   const local = new window.AbortController();
   const picker = new ModelPicker({
@@ -56,6 +59,8 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
   let session: Viewer | undefined, draft: ThreadSettingsDraft | undefined;
   let sequence = 0, reading = false, dirty = false, hidden = document.hidden;
   let picks: LaunchPicks = {}, confirmation: string | undefined, message = "", fresh = false;
+  const messages: Partial<Record<SettingsGroup, string>> = {};
+  let lastGroup: SettingsGroup | undefined, renderKey = "";
   const requests = new Map<SettingsGroup, Pending>();
   const available = () => {
     const value = read(), viewer = value.session;
@@ -89,35 +94,57 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
   }
   function pending(group: SettingsGroup, parent: HTMLElement) {
     if (!requests.has(group)) return false;
-    parent.append(node("p", message || "Waiting for " + name() + "…"), button("Check again", () => void check(group)));
+    const again = button("Check again", () => void check(group));
+    again.disabled = !available() || requests.get(group)?.checking === true;
+    parent.append(node("p", messages[group] || "Waiting for " + name() + "…"), again);
     return true;
   }
   function draw() {
+    const before = document.activeElement;
+    const region = model.contains(before) ? model : access.contains(before) ? access : undefined;
+    const question = before instanceof window.HTMLElement && before.hasAttribute("data-confirmation");
+    const label = before instanceof window.HTMLButtonElement && dialog.contains(before) ? before.textContent : undefined;
+    render();
+    if (label && before !== document.activeElement) {
+      const replacement = [...dialog.querySelectorAll("button")].find(item => item.textContent === label);
+      (replacement ?? region)?.focus({ preventScroll: true });
+    }
+    if (question) dialog.querySelector<HTMLElement>("[data-confirmation]")?.focus({ preventScroll: true });
+  }
+  function focusConfirmation() {
+    draw();
+    dialog.querySelector<HTMLElement>("[data-confirmation]")?.focus({ preventScroll: false });
+  }
+  function render() {
     const snapshot = draft?.snapshot;
     const current = available();
     trigger.hidden = read().denied || signal.aborted;
-    trigger.textContent = snapshot ? labelModel(snapshot.model.saved) : "Thread settings";
-    if (snapshot?.access?.options.find(option => option.value === snapshot.access?.applied)?.fullAccess) trigger.append(" · Full Access");
-    const differs = snapshot?.model.pending || !!snapshot?.model.effective && !!snapshot?.turnId
-      && (snapshot.model.saved.model !== snapshot.model.effective.model || snapshot.model.saved.effort !== snapshot.model.effective.effort);
-    if (snapshot?.access?.queued || differs) trigger.append(" · Pending");
-    trigger.setAttribute("aria-label", "Thread settings: " + trigger.textContent);
+    if (!current || !snapshot?.writable) picker.dismiss();
+    // Keep this discoverable while closed without advertising stale settings.
+    trigger.textContent = "Thread settings";
+    trigger.setAttribute("aria-label", "Thread settings");
     if (!dialog.open) return;
     subtitle.textContent = thread.title + (snapshot ? " · " + snapshot.backendLabel : "") + " on " + name();
     status.textContent = !current ? "Last known · Reconnect to " + name() + " to change settings."
-      : !compatible(current) ? "Update PwrAgent on " + name() + " to use thread settings."
-      : message || snapshot?.reason || (reading ? "Checking settings…" : "");
+      : current.connect < VERSION ? "Update PwrAgent on the paired computer to use thread settings."
+      : !compatible(current) ? "This route to " + name() + " does not support thread settings. Update PwrAgent on that computer. If it is behind another gateway, pair this iPhone directly with it."
+      : snapshot?.reason || message || (lastGroup && messages[lastGroup]) || (reading ? "Checking settings…" : "");
+    const key = JSON.stringify([snapshot, draft?.model, draft?.access, picks, confirmation,
+      [...requests].map(([group, value]) => [group, value.checking]), messages, !!current, fresh]);
+    if (key === renderKey) return;
+    renderKey = key;
     model.replaceChildren(node("h2", "Model and reasoning"));
     access.replaceChildren(node("h2", "Access"));
     access.hidden = !snapshot?.access;
     if (!snapshot) return;
     if (snapshot.turnId) model.append(node("p", "This turn: " + (snapshot.model.effective
       ? labelModel(snapshot.model.effective) : "not reported by " + name())));
-    model.append(node("p", (snapshot.turnId ? "Next turn: " : "Saved: ") + labelModel(snapshot.model.saved)));
+    model.append(node("p", (snapshot.model.saved.model ? snapshot.turnId ? "Next turn: " : "Saved: " : "Default for the next turn: ") + labelModel(snapshot.model.saved.model ? snapshot.model.saved : snapshot.model.next)));
     if (snapshot.model.unavailable) model.append(node("p", name() + " no longer lists this model. "
       + (thread.backend === "codex" ? "The next turn will use " + labelModel(snapshot.model.next) + "." : "The computer will still try it.")));
     if (snapshot.queuedMessages) model.append(node("p", "Messages already queued on " + name() + " may keep their own settings."));
-    if (writable()) {
+    const modelPending = pending("model", model);
+    if (snapshot.writable) {
       const options = optionsNow()!;
       const state = launchState(options, picks);
       // Speed is outside this edit. The owner preserves it and refuses an
@@ -125,17 +152,20 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
       picker.show({ backends: [{ id: thread.backend, label: snapshot.backendLabel, launch: {
         ...options, models: options.models.map(row => ({ ...row, speeds: ["standard"] })),
       } }], backend: thread.backend, recents: [], computer: name(),
+        text: !state.model && snapshot.model.unavailable ? snapshot.model.saved.model : undefined,
         state: { ...state, model: state.model && { ...state.model, speeds: ["standard"] }, speed: "standard" } });
-      picker.node.disabled = requests.has("model");
+      picker.node.disabled = !writable() || requests.has("model");
       model.append(picker.node);
       const conflict = conflicts("model", model);
-      if (!pending("model", model) && draft?.model) {
+      if (!modelPending && draft?.model) {
         model.append(node("p", "Not saved: " + labelModel(draft.model.value)));
         const save = button(snapshot.turnId ? "Save for next turn" : "Save model", () => void saveModel());
         const chosen = options.models.find(row => row.id === draft!.model?.value.model);
         const speedMissing = snapshot.model.speed !== "standard" && !chosen?.speeds.includes(snapshot.model.speed);
         if (speedMissing) model.append(node("p", "This model doesn’t offer the thread’s saved speed. Change speed on " + name() + " first."));
-        save.disabled = conflict || !!speedMissing || !chosen || !!state.gone.length;
+        const effortMissing = !!chosen?.efforts.length && !draft.model.value.effort;
+        if (effortMissing) model.append(node("p", "Choose a reasoning level before saving."));
+        save.disabled = !writable() || conflict || !!speedMissing || !chosen || !!state.gone.length || effortMissing;
         model.append(save);
       }
     }
@@ -145,35 +175,40 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
     access.append(node("p", (snapshot.turnId || settings.queued ? "Now: " : "Saved: ") + label(settings.applied)));
     if (settings.queued) access.append(node("p", "When this turn ends: " + label(settings.queued)));
     if (!settings.editable) { access.append(node("p", "Change this access mode on " + name() + ".")); return; }
-    if (!writable()) return;
+    const accessPending = pending("access", access);
+    if (!snapshot.writable) return;
     const choices = node("div", "", "settings-access-options");
     choices.setAttribute("role", "group"); choices.setAttribute("aria-label", "Access mode");
     for (const option of settings.options) {
       const select = button(option.label, () => { draft?.stageAccess(option.value); confirmation = undefined; draw(); });
-      select.disabled = !option.available || requests.has("access");
+      select.disabled = !writable() || !option.available || requests.has("access");
       select.setAttribute("aria-pressed", String((draft?.access?.value ?? settings.queued ?? settings.applied) === option.value));
       choices.append(select);
     }
     access.append(choices);
     const conflict = conflicts("access", access);
-    if (pending("access", access)) return;
+    if (accessPending) return;
     if (settings.queued && !draft?.access) access.append(button("Cancel change", () => {
       draft?.stageAccess(settings.applied);
       if (settings.options.find(option => option.value === settings.applied)?.fullAccess) {
-        confirmation = settings.revision; draw();
+        confirmation = settings.revision; focusConfirmation();
       } else void saveAccess();
     }));
     const option = settings.options.find(row => row.value === draft?.access?.value);
     if (!option || conflict) return;
-    access.append(node("p", "Not saved: " + option.label));
+    access.append(node("p", "Not saved: " + option.label), node("p", snapshot.turnId
+      ? option.timing === "now" ? "Can apply to this turn now." : "Applies when this turn ends."
+      : "Applies to the next turn."));
     if (confirmation === settings.revision && option.fullAccess) {
-      access.append(node("strong", "Allow Full Access for “" + thread.title + "” on " + name() + "?"),
+      const question = node("strong", "Allow Full Access for “" + thread.title + "” on " + name() + "?");
+      question.tabIndex = -1; question.dataset.confirmation = "";
+      access.append(question,
         node("p", "It can use the network and change almost any file on " + name() + " without asking."),
-        node("p", option.timing === "now" ? "This turn can receive it now." : "It starts when this turn ends."),
+        node("p", option.timing === "now" ? snapshot.turnId ? "This turn can receive it now." : "The next turn will use it." : "It starts when this turn ends."),
         button("Allow Full Access", () => void saveAccess(true)),
         button("Keep current access", () => { draft?.resolve("access", false); confirmation = undefined; draw(); }));
     } else access.append(button("Save access", () => {
-      if (option.fullAccess) { confirmation = settings.revision; draw(); }
+      if (option.fullAccess) { confirmation = settings.revision; focusConfirmation(); }
       else void saveAccess();
     }));
   }
@@ -191,13 +226,20 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
       if (ticket !== sequence || viewer !== available()) return;
       const accessRevision = draft.snapshot?.access?.revision;
       draft.apply(value, ticket);
+      for (const [group, request] of requests) {
+        if (!request.ended) continue;
+        draft.settle(group, request.input.requestId, false);
+        draft.resolve(group, false); requests.delete(group);
+        if (group === "model") picks = {};
+        messages[group] = "The previous request ended without a confirmed outcome. These are the computer’s current saved settings. Review them before saving another change.";
+      }
       if (accessRevision !== value.access?.revision) confirmation = undefined;
-      fresh = true;
-      if (!value.writable) { picks = {}; confirmation = undefined; }
+      fresh = true; message = "";
+      if (!value.writable) { picks = {}; confirmation = undefined; lastGroup = undefined; }
     } catch (error) {
       if (ticket === sequence && !signal.aborted) {
         fresh = false;
-        message = error instanceof Error ? error.message : "Settings unavailable on this route. Pair this iPhone directly with " + name() + ".";
+        message = refusalText(error, name()) ?? "Settings are unavailable on this route. Check that the paired computer and " + name() + " support thread settings, or pair this iPhone directly with " + name() + ".";
       }
     } finally {
       reading = false; draw();
@@ -230,12 +272,12 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
       requestId, createdAtMs: BigInt(Date.now()), typedInput } as Dispatch;
     // The native client computes the payload hash and owns dispatch/lookup.
     requests.set(group, { input, group, owner: client.peer, checking: true });
-    message = "Saving…"; confirmation = undefined; fresh = false; draw();
+    messages[group] = "Saving…"; lastGroup = group; confirmation = undefined; fresh = false; draw();
     try { settle(group, await client.command(input, signal)); }
     catch (error) {
       const uncertain = !!error && typeof error === "object" && "uncertain" in error && error.uncertain;
       if (!uncertain) { draft.settle(group, requestId, false); requests.delete(group); }
-      message = uncertain ? name() + " didn’t confirm this. Check again before saving another change."
+      messages[group] = uncertain ? name() + " didn’t confirm this. Check again before saving another change."
         : error instanceof Error ? error.message : "The computer refused this change.";
     } finally {
       const request = requests.get(group); if (request) request.checking = false;
@@ -248,12 +290,17 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
     if (receipt.tag !== "thread.model" && receipt.tag !== "execution.set") return;
     if (!request || receipt.owner !== request.owner || receipt.requestId !== request.input.requestId
       || receipt.target.threadId !== thread.id || receipt.target.backend !== thread.backend) return;
-    if (receipt.state !== "completed") { message = name() + " hasn’t confirmed this change yet."; return; }
+    if (endedUncertain(receipt)) {
+      request.ended = true;
+      messages[group] = "The request ended without a confirmed outcome. Checking the computer’s saved settings…";
+      void refresh(); return;
+    }
+    if (receipt.state !== "completed") { messages[group] = name() + " hasn’t confirmed this change yet."; return; }
     const success = receipt.outcome === "completed";
     draft?.settle(group, receipt.requestId, success); requests.delete(group);
-    message = success ? "Saved on " + name() + "." : "The computer refused this change. Review its current settings.";
+    messages[group] = success ? "Saved on " + name() + "." : "The computer refused this change. Review its current settings.";
     if (success && group === "model") picks = {};
-    if (!dialog.open) toast(message + " · " + thread.title, { warn: !success });
+    if (!dialog.open) toast(messages[group] + " · " + thread.title, { warn: !success });
   }
   async function check(group: SettingsGroup) {
     const viewer = available(), request = requests.get(group);
@@ -263,7 +310,7 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
     request.checking = true;
     try { settle(group, await client.receipt({ tag: request.input.tag, owner: request.owner,
       requestId: request.input.requestId, target: request.input.target } as Lookup, signal)); }
-    catch { message = name() + " didn’t confirm this. Check again when connected."; }
+    catch { messages[group] = name() + " did not find a final confirmation. Current saved settings are shown below; keep checking this original request before submitting another change."; }
     finally { request.checking = false; draw(); void refresh(); }
   }
   trigger.hidden = false;

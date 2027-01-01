@@ -53,7 +53,7 @@ import type { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
 import type { HeadlessAutomationTurns } from "./headless-automation-turns";
 import type { TurnEventDelivery, TurnEventObservers } from "./turn-event-observer";
 import { codexModelProviderPickerValue, providerPickerValue } from "@pwragent/shared/provider-picker";
-import { acpRuntimeModeSelector } from "@pwragent/shared/acp-permission-mode";
+import { acpRuntimeModeSelector, acpRuntimeModeValue } from "@pwragent/shared/acp-permission-mode";
 import {
   applyProviderAccessAcpOptionToRuntime,
   formatAntigravityAccessStateLabel,
@@ -21992,18 +21992,22 @@ export class DesktopBackendRegistry {
     const applied = await this.readAppliedExecutionMode(ref.backend, ref.threadId);
     const queued = this.getQueuedExecutionModeForThread(ref);
     const turn = this.getActiveTurnForThread(ref);
+    const runtime = isAcpBackendId(ref.backend) ? this.acpBackend.getSession(ref.backend, ref.threadId)?.acpRuntime : undefined;
+    const selector = isAcpBackendId(ref.backend)
+      ? acpRuntimeModeSelector(this.acpBackend.getInstalledAgent(ref.backend)?.runtimeCapabilities) : undefined;
     return {
       overlay, saved, next, applied,
+      accessRuntimeMode: selector ? acpRuntimeModeValue(selector, runtime) : undefined,
       accessEditable: ref.backend === "claude" || this.backendUsesQueuedExecutionModes(ref.backend),
       accessTiming: Object.fromEntries((["default", "auto", "full-access"] as const).map(executionMode => [executionMode,
-        !turn || ref.backend === "claude" || executionMode === applied
+        !turn || ref.backend === "claude" || (ref.backend !== "acp:antigravity" && executionMode === applied)
           || (ref.backend === "codex" && this.liveCodexAccessChange({ ...ref, executionMode }, applied)) ? "now" : "boundary",
       ])) as ThreadSettingsState["accessTiming"],
       turnId: turn?.turnId,
       pendingModel: this.threadModelSettings.hasPendingManualSettings(ref),
       effective: turn && this.context.turnState.dispatchedModel(turn),
       queuedMessages: this.getQueuedTurnsForThread(ref).length > 0,
-      runtime: isAcpBackendId(ref.backend) ? this.acpBackend.getSession(ref.backend, ref.threadId)?.acpRuntime : undefined,
+      runtime,
       queued: queued && { mode: queued.mode, nativeMode: queued.nativeMode,
         queuedAt: queued.queuedAt },
     };
@@ -31715,6 +31719,16 @@ export class DesktopBackendRegistry {
   }
 
   private async emit(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
+    if (event.backend === "codex" && event.federationTarget?.scope !== "remote"
+      && event.notification.method === "turn/modelRerouted") {
+      const { threadId, turnId, toModel } = event.notification.params;
+      const active = this.getActiveTurnForThread({ backend: "codex", threadId });
+      if (active && active.turnId === turnId && typeof toModel === "string" && toModel.length > 0) {
+        // Rerouting describes this turn only. Do not rewrite its successor's
+        // saved preferences or carry an unreported effort to another model.
+        this.context.turnState.recordDispatchedModel(active, { model: toModel });
+      }
+    }
     const notification = event.notification;
     if (event.federationTarget?.scope !== "remote" && (
       notification.method === "thread/turnQueue/updated" || notification.method === "thread/turnQueue/reordered"

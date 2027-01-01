@@ -27,6 +27,7 @@ import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { projectCodexEnvironmentRuntimeForWire } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { ClaudeTurnActiveError } from "../claude/claude-backend";
 import { ThreadSettingsConflict } from "../app-server/thread-settings-state";
 import type { OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
@@ -1194,7 +1195,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
           });
           return { ...completed, result: { revision: revision(modeResult), modeResult } };
         } catch (error) {
-          return error instanceof ThreadSettingsConflict || error instanceof CommandError ? failed : { state: "uncertain" as const };
+          return error instanceof ThreadSettingsConflict || error instanceof CommandError || error instanceof ClaudeTurnActiveError ? failed : { state: "uncertain" as const };
         }
       }
       if (!isThreadExecutionMode(mode)) reject(E.ERR_SCOPE_DENIED);

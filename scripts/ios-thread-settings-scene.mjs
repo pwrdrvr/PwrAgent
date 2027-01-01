@@ -9,7 +9,8 @@ function settings(kit, kind) {
   const thread = machine.threads[0];
   thread.title = "Review the synthetic checkout task";
   thread.working = kind !== "idle";
-  const snapshot = machine.settings = settingsFixture({ running: thread.working, writable: kind !== "readonly" });
+  const snapshot = machine.settings = settingsFixture({ running: thread.working, writable: !["readonly", "missing"].includes(kind) });
+  if (kind === "readonly") snapshot.reason = "This iPhone is paired as read only.";
   snapshot.owner = machine.id;
   snapshot.thread.threadId = thread.id;
   if (kind === "pending") {
@@ -23,7 +24,7 @@ function settings(kit, kind) {
   machine.tools = { operations() {
     return { peer: machine.id, async command(input) {
       machine.commands.push(input);
-      if (kind === "uncertain") throw { uncertain: true };
+      if (["uncertain", "offline"].includes(kind)) throw { uncertain: true };
       return { ...input, state: "completed", outcome: "completed", payloadHash: new Uint8Array(32) };
     } };
   } };
@@ -36,3 +37,16 @@ export const readonly = kit => settings(kit, "readonly");
 export const removed = kit => settings(kit, "removed");
 export const older = kit => settings(kit, "older");
 export const uncertain = kit => settings(kit, "uncertain");
+
+export const conflict = kit => settings(kit, "conflict");
+export const offline = kit => settings(kit, "offline");
+export const missing = kit => settings(kit, "missing");
+function remote(kit, version) {
+  const [gateway] = settings(kit, "running"), [owner] = settings(kit, "running");
+  gateway.threads = [];
+  owner.id = "00000000-0000-4000-8000-000000000002";
+  owner.name = "Mini"; owner.version = version; owner.settings.owner = owner.id;
+  return [gateway, owner];
+}
+export const oldOwner = kit => remote(kit, 28);
+export const secondGateway = kit => remote(kit, 20);

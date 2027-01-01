@@ -18,6 +18,7 @@ export type ThreadSettingsState = {
   pendingModel: boolean;
   applied: ThreadExecutionMode;
   accessEditable: boolean;
+  accessRuntimeMode?: string;
   accessTiming: Record<ThreadExecutionMode, "now" | "boundary">;
   queued?: { mode: ThreadExecutionMode; nativeMode?: string; queueId?: string; queuedAt: number };
   runtime?: BackendAcpSessionRuntimeState;
@@ -33,8 +34,8 @@ export function threadModelRevision(state: Pick<ThreadSettingsState, "overlay" |
     overlay?.serviceTier, overlay?.fastMode, overlay?.cyberAccessProgram]);
 }
 
-export function threadAccessRevision(state: Pick<ThreadSettingsState, "overlay" | "applied" | "queued" | "runtime">): string {
-  return revision([state.applied, state.queued, state.runtime?.currentModeId, state.runtime?.configValues,
+export function threadAccessRevision(state: Pick<ThreadSettingsState, "overlay" | "applied" | "queued" | "accessRuntimeMode">): string {
+  return revision([state.applied, state.queued, state.accessRuntimeMode,
     state.overlay?.permissionTransitionLog?.at(-1)]);
 }
 
