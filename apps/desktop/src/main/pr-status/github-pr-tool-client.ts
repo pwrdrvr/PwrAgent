@@ -179,7 +179,7 @@ async function defaultGhRunner(args: string[], options: Parameters<GhRunner>[1])
       throw new ForgeReadError("cancelled", "GitHub request cancelled.");
     }
     if (creating && (failure.code === "ENOENT" || failure.code === "EACCES" || failure.code === "ENOTDIR")) {
-      throw new ForgeReadError("unavailable", "GitHub CLI could not start. Check its executable path and permissions in Settings → Git.");
+      throw new ForgeCreateRefused("unavailable", "GitHub CLI could not start. Check its executable path and permissions in Settings → Git.");
     }
     return { stdout: failure.stdout ?? "", stderr: failure.stderr ?? "", exitCode: typeof failure.code === "number" ? failure.code : 1 };
   }
