@@ -243,6 +243,7 @@ jobs:
               "packages/shared/src/contracts/pwf3-schema.ts",
               "packages/shared/src/contracts/pwf3-selected-detail.ts",
               "packages/shared/src/contracts/pwf3.ts",
+              "packages/shared/src/contracts/review-continuation.ts",
               "packages/shared/src/contracts/thread-link.ts",
               "packages/shared/src/contracts/thread-search.ts",
               "packages/shared/src/effort-levels.ts",
