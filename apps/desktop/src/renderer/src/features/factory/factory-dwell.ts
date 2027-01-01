@@ -18,6 +18,7 @@ import {
   resolveDrawerThreads,
   resolveFactoryDrawerContext,
 } from "./factory-drawer-model";
+import { stalledLaunchStep } from "./factory-launch-policy";
 import { formatFactoryHostLabel } from "./FactoryPrimitives";
 
 const HOUR_MS = 3_600_000;
@@ -1161,6 +1162,12 @@ function buildRowStatusDisplay(
     if (!local) return { label: `local ${dur}`, tone: "neutral" };
     if (local.disposition.pillKind === "blocked") {
       return { label: local.disposition.pill, tone: "danger" };
+    }
+    const failure = local.plan.find(entry => entry.currentFailure);
+    if (failure) return { label: failure.step.label + " failed", tone: "danger" };
+    const running = stalledLaunchStep(local, Date.now());
+    if (running) {
+      return { label: "Check " + (local.plan.find(entry => entry.step.id === running.stepId)?.step.label ?? "step"), tone: "warning" };
     }
     if (local.agentRunning) {
       const stepLabel = local.disposition.nextStep?.step.label ?? "running";

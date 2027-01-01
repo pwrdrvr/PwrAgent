@@ -11,6 +11,7 @@ const label = text(32768);
 export const factoryPeerLocalItemsRequest = row({
   repositoryKeys: array(label, 1024),
   deliveryOwnership: opt(lit(true)),
+  recovery: opt(lit(true)),
 });
 
 const peerFields = row({
@@ -81,7 +82,7 @@ const badgeAppliedFields = row({
   headOid: label,
 });
 
-const factoryPlannedStep = row({
+const factoryPlannedStep = (recovery: boolean) => row({
   pauseScope: opt(pauseScopeFields),
   step: factoryWorkflowStep,
   phase: one("pre_pr", "post_pr"),
@@ -90,17 +91,18 @@ const factoryPlannedStep = row({
   blockedReason: opt(label),
   stale: opt(bool),
   badgeApplied: opt(badgeAppliedFields),
+  ...(recovery && { currentFailure: opt(label) }),
 });
 
-const factoryLocalDisposition = row({
+const factoryLocalDisposition = (recovery: boolean) => row({
   lane: one("pre_pr", "needs_you"),
   reasonRank: union(lit(1), lit(2)),
   pill: label,
   pillKind: one("running", "blocked", "decision", "paused"),
   reasonLine: label,
   auto: bool,
-  nextStep: opt(factoryPlannedStep),
-  pausedAfter: opt(factoryPlannedStep),
+  nextStep: opt(factoryPlannedStep(recovery)),
+  pausedAfter: opt(factoryPlannedStep(recovery)),
 });
 
 const factoryLocalBadge = row({
@@ -156,12 +158,13 @@ const claimFields = row({
   approved: opt(bool),
 });
 
-const factoryWorkflowRunningStep = row({
+const factoryWorkflowRunningStep = (recovery: boolean) => row({
   stepId: label,
   startedAt: u53,
   turnId: opt(label),
   manualActionId: opt(label),
   claim: opt(claimFields),
+  ...(recovery && { uxHold: opt(label), quotaHold: opt(label) }),
 });
 
 const failedFields = row({
@@ -173,24 +176,27 @@ const failedFields = row({
   at: u53,
 });
 
-const factoryWorkflowResumedGate = row({
+const factoryWorkflowResumedGate = (recovery: boolean) => row({
   baseOid: opt(label),
   policyKey: opt(label),
   stepId: label,
   headOid: label,
   at: u53,
+  ...(recovery && { skipped: opt(bool) }),
 });
 
-const attemptFields = row({
+const attemptFields = (recovery: boolean) => row({
   role: one("review", "investigation", "repair"),
   turnId: label,
   model: label,
   reasoningEffort: opt(label),
   reservedUsd: decimal,
+  ...(recovery && { provider: opt(label) }),
+  ...(recovery && { unlimitedCoding: opt(bool) }),
 });
 
-const factoryWorkflowLogEntry = row({
-  attempt: opt(attemptFields),
+const factoryWorkflowLogEntry = (recovery: boolean) => row({
+  attempt: opt(attemptFields(recovery)),
   at: u53,
   stepId: label,
   stepLabel: label,
@@ -200,16 +206,16 @@ const factoryWorkflowLogEntry = row({
   detail: opt(label),
 });
 
-const factoryWorkflowRun = row({
+const factoryWorkflowRun = (recovery: boolean) => row({
   threadId: label,
   backend,
   workflowId: label,
   done: array(factoryWorkflowCompletedStep, 1024),
-  running: opt(factoryWorkflowRunningStep),
+  running: opt(factoryWorkflowRunningStep(recovery)),
   failed: opt(failedFields),
-  resumedGates: array(factoryWorkflowResumedGate, 1024),
+  resumedGates: array(factoryWorkflowResumedGate(recovery), 1024),
   heldUntil: opt(u53),
-  log: opt(array(factoryWorkflowLogEntry, 1024)),
+  log: opt(array(factoryWorkflowLogEntry(recovery), 1024)),
   updatedAt: u53,
 });
 
@@ -247,7 +253,7 @@ const factoryPostMergeContinuationProjection = row({
 });
 
 const itemKey = refine(label, "local thread", v => v.startsWith("thread:")) as Schema<`thread:${string}`>;
-const factoryLocalItem = row({
+const factoryLocalItem = (recovery: boolean) => row({
   key: itemKey,
   projectKey: label,
   projectLabel: label,
@@ -277,12 +283,13 @@ const factoryLocalItem = row({
   policyKey: opt(label),
   prMode: one("early", "late", "local"),
   localLandingWarning: opt(label),
-  plan: array(factoryPlannedStep, 1024),
-  disposition: factoryLocalDisposition,
+  plan: array(factoryPlannedStep(recovery), 1024),
+  disposition: factoryLocalDisposition(recovery),
   badges: array(factoryLocalBadge, 1024),
-  run: opt(factoryWorkflowRun),
+  run: opt(factoryWorkflowRun(recovery)),
   continuation: opt(factoryPostMergeContinuationProjection),
   continuationLoopEnabled: opt(bool),
+  ...(recovery && { canSkipPrompt: opt(bool) }),
 });
 
 const factoryRepoPullRequest = row({
@@ -306,8 +313,8 @@ const factoryRepoThread = row({
   pullRequests: array(factoryRepoPullRequest, 1024),
 });
 
-export const factoryPeerLocalItemsResponse: Schema<FactoryPeerLocalItemsResponse> = row({
-  items: array(factoryLocalItem, 4096),
+export const factoryPeerLocalItemsResponse = (recovery: boolean): Schema<FactoryPeerLocalItemsResponse> => row({
+  items: array(factoryLocalItem(recovery), 4096),
   truncated: opt(bool),
   deliveryOwnership: opt(keyed(array(factoryRepoThread, 1024))),
 });

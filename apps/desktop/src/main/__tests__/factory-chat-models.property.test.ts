@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { setupPreferences } from "../agent-tools/factory-project-setup-validation";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { factoryModelChoices, factoryModelPlan, factorySetupModelCatalog, projectSetupSnapshot } from "../factory/factory-project-setup";
 import { projectAutomationFields, readProjectAutomation, setupDigest } from "../settings/factory-project-automation";
@@ -95,3 +96,41 @@ it.each(["gpt-5-mini", "nano", "claude-haiku-4", "gemini-flash", "jev-latest", "
     expect(factoryModelPlan({ ...models, investigation: id }, backends, decision).holds.join()).toContain("investigation");
   },
 );
+
+it("keeps startup parsing of saved alternatives in step with the first-use tool validator", () => {
+  const choice = { backend: " codex ", model: " coder ", accountRef };
+  const full = { ...choice, reasoningEffort: " high ", contextWindow: 200000 };
+  const row = projectAutomationFields({ workflowId: "pr-late", automation: { ...resolveFactoryProjectAutomation(), models } });
+  for (const alternatives of [
+    [choice], [choice, full], [choice, full, choice], [choice, full, choice, full], [], null, [null],
+    ...[{ extra: true }, { backend: " " }, { model: "x".repeat(129) }, { accountRef: "bad" },
+      { reasoningEffort: "x".repeat(65) }, { contextWindow: 0 }, { contextWindow: 1.5 },
+      { contextWindow: Number.MAX_SAFE_INTEGER + 1 }].map(patch => [choice, { ...full, ...patch }]),
+  ]) {
+    const result = setupPreferences.safeParse({ modelOptions: { investigation: { alternatives } } });
+    const saved = readProjectAutomation({ ...row, investigation_alternatives: JSON.stringify(alternatives) });
+    if (result.success) expect(saved.automation?.modelOptions).toEqual(result.data.modelOptions);
+    else expect(saved.automation).toMatchObject({ mode: "observe", paused: true, models: {} });
+  }
+});
+
+it("binds the ordered role list to the plan across storage and rejects a partial account", () => {
+  const backend = "codex";
+  const backends = [{ ...catalog[0]!, launchpadOptions: { models: ["coder", "one", "two"].map(id => ({
+    ...catalog[0]!.launchpadOptions.models[0]!, id,
+  })) } }];
+  const alternatives = ["one", "two"].map(model => ({ model, backend, ...options }));
+  const selection = { investigation: { ...options, alternatives } };
+  const plan = factoryModelPlan(models, backends, decision, selection);
+  expect(plan.holds).toEqual([]);
+  const row = projectAutomationFields({ workflowId: "pr-late", automation: {
+    ...resolveFactoryProjectAutomation(), models, modelOptions: selection,
+  } });
+  const saved = readProjectAutomation(row).automation!;
+  expect(saved.modelOptions).toEqual(selection);
+  expect(factoryModelPlan(models, backends, decision, saved.modelOptions).digest).toBe(plan.digest);
+  alternatives.reverse();
+  expect(factoryModelPlan(models, backends, decision, selection).digest).not.toBe(plan.digest);
+  row.investigation_alternatives = JSON.stringify([{ ...alternatives[0], accountRef: "abc" }]);
+  expect(readProjectAutomation(row).automation).toMatchObject({ paused: true, mode: "observe", models: {} });
+});

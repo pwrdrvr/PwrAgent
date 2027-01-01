@@ -7,6 +7,12 @@ import { createOwnerFactoryLaunchReview } from "./factory/factory-launch-review-
 import { createFactoryLaunchVerify } from "./factory/factory-launch-verify";
 import type { factoryLaunchAuthority } from "./factory/factory-launch-authority";
 
+export function approvedTurnCost(automation: FactoryLaunchInput["automation"], role: "investigation" | "review" | "repair", model: string) {
+  const approved = automation.models[role] === model || automation.models.fallback === model
+    || automation.modelOptions?.[role]?.alternatives?.some(row => row.model === model);
+  return model && approved ? automation.turnMaxUsd : undefined;
+}
+
 type Stage = Pick<FactoryLaunchOwner, "advance">;
 
 export function factoryLaunchStages(
@@ -74,8 +80,7 @@ export function createFactoryLaunchOwner(options: {
   });
   const review = createOwnerFactoryLaunchReview(registry, evidenceDir, {
     reserveSpend: authority.reserveSpend,
-    maxTurnUsd: (input, role, model) => model && (input.automation.models[role] === model || input.automation.models.fallback === model)
-      ? input.automation.turnMaxUsd : undefined,
+    maxTurnUsd: (input, role, model) => approvedTurnCost(input.automation, role, model),
   }, { ...activity, ux: ux.ux });
   const verify = createFactoryLaunchVerify({ evidenceDir });
   const publish = createFactoryLaunchPublisher({

@@ -2565,8 +2565,11 @@ function FactoryWorkspace(props: {
       const current = allQueueItemsRef.current.find((item) =>
         item.projectKey === localItem.projectKey && item.localItem?.threadRef === localItem.threadRef)?.localItem;
       const request = current && launchApproval(current)?.request;
+      const skip = params.override === "skip" && current?.disposition.nextStep?.step.kind === "prompt"
+        && current.disposition.nextStep.status === "blocked" && params.stepId !== "investigate"
+        && !current.disposition.pausedAfter && !current.disposition.stoppedTurn;
       if (existingReceipt || localItem.peer || params.draft || prePrReadState.loading || prePrReadState.error
-        || !request || request.stepId !== params.stepId || request.override !== params.override
+        || !request || request.stepId !== params.stepId || (!skip && request.override !== params.override)
         || request.approval.headOid !== params.approval.headOid || request.approval.baseOid !== params.approval.baseOid
         || request.approval.policyKey !== params.approval.policyKey) {
         showToast("Refresh Factory and review the current evidence before approving.");
@@ -3909,6 +3912,8 @@ function FactoryWorkspace(props: {
           titleRef={titleRef}
           onClose={closeBoardDrawer}
           onOpenThread={(ref) => void props.openThread(ref)}
+          onForgeSettings={api?.openFactorySettings ? () => void api.openFactorySettings?.({ destination: "forge-tools" })
+            .catch(() => showToast("Could not open Agent forge tools.")) : undefined}
           onEditWorkflow={() => {
             if (!isPublicationWorkflow(localItem)) props.openPolicyOverlay(item.projectKey);
             else if (localItem.peer) showToast("Configure PR Late on " + localItem.peer.instanceLabel);

@@ -308,6 +308,22 @@ it.each(["ok", "retarget", "revoke", "lost", "denied"])(
   },
 );
 
+it("admits an attested alternative on the repair role under a finite cost cap", async () => {
+  const f = fixture();
+  f.set("regression");
+  Object.assign(f.automation, { modelOptions: { repair: { alternatives: [
+    { model: "alternative", backend: "codex", accountRef: "approved", reasoningEffort: "high" },
+  ] } } });
+  f.deps.selectRepair = async () => ({
+    source: "rule", diagnostics: [], skipped: [],
+    effective: { model: "alternative", slot: "repair", backend: "codex", reasoningEffort: "high",
+      planDigest: "plan", accountRef: "approved" },
+  });
+  const result = await createFactoryLaunchRecovery(f.deps).handle(f.event);
+  expect(result?.phase).toBe("published");
+  expect(f.effects.some(effect => effect.endsWith("/alternative"))).toBe(true);
+});
+
 it.each([false, true])("revalidates the approved recovery fallback after reservation (changed=%s)", async changed => {
   const f = fixture();
   f.set("regression");

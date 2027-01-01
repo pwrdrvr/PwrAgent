@@ -18,6 +18,7 @@ export type FactoryRecoveryAutomation = {
   jevMaxUsd?: number;
   codingBudgetMode?: FactoryCodingBudgetMode;
   unlimitedCoding?: boolean;
+  modelOptions?: import("@pwragent/shared/factory-workflow").FactoryModelOptions;
   models: { investigation?: string; review?: string; decision?: string; repair?: string; fallback?: string };
 };
 
@@ -289,12 +290,14 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
         return { ...result, usage: result.estimatedUsd === undefined ? undefined
           : { estimatedCostUsd: result.estimatedUsd, priceStatus: "estimated" } };
       };
-      const admitTurn = async (model: string, backend: AppServerBackendKind, fallback = false) => {
+      const admitTurn = async (model: string, backend: AppServerBackendKind, fallback = false, repair = false) => {
         const unlimitedCoding = automation.unlimitedCoding === true;
         const maxUsd = unlimitedCoding ? 0 : automation.turnMaxUsd;
         if (!model || !(automation.spendUsd > 0)
           || (!unlimitedCoding && (maxUsd === undefined || !Number.isFinite(maxUsd) || maxUsd < 0))
-          || !Object.values(automation.models).includes(model)) throw new Hold("Confirm the exact repair model and turn cost in Factory setup.");
+          || !(repair ? automation.models[fallback ? "fallback" : "repair"] === model
+            || (!fallback && automation.modelOptions?.repair?.alternatives?.some(row => row.model === model && row.backend === backend))
+            : Object.values(automation.models).includes(model))) throw new Hold("Confirm the exact repair model and turn cost in Factory setup.");
         await deps.validateModel(model, backend);
         await deps.check(event, cwd!);
         await authorize();
@@ -389,7 +392,7 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
             if (admitted) throw new Hold(repeat);
             admitted = true;
             update({ phase: "repair" });
-            await admitTurn(model, event.backend, pinned?.slot === "fallback");
+            await admitTurn(model, event.backend, pinned?.slot === "fallback", true);
             if (pinned) {
               const latest = (await deps.selectRepair!(event, automation)).effective;
               if (!latest || digest(latest) !== digest(pinned)) throw new Hold("Repair selection changed before admission.");

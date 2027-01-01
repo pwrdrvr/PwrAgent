@@ -381,3 +381,61 @@ it("enables and reverses subscription unlimited coding without an invented turnM
   expect(screen.queryByText("Save PR Late")).toBeNull();
   expect(screen.getByText("Preview again")).toBeVisible();
 });
+
+function orderedSetup(offline = false) {
+  const current = snapshot({ projectKey });
+  const accountRef = "a".repeat(64);
+  const roles = ["investigation" as const];
+  current.codingChoices = [
+    { model: "opus", backend: "claude", accountRef, roles, reasoningEfforts: ["high"] },
+    ...offline ? [] : [{ model: "gpt-6.3-astra", backend: "codex" as const, accountRef, roles, reasoningEfforts: ["high"] }],
+  ];
+  current.automation = {
+    ...current.automation, models: { investigation: "gpt-6.3-astra" }, turnMaxUsd: 3, jevMaxUsd: 1,
+    modelOptions: offline ? undefined : { investigation: { accountRef,
+      alternatives: [{ model: "opus", backend: "claude", accountRef }] } },
+  };
+  current.assignment = { workflowId: "pr-late", automation: current.automation, attestedPlanDigest: "prior" };
+  current.profileWorkflow = resolveEffectiveProjectWorkflow(projectKey, {
+    assignments: { [projectKey]: current.assignment }, snippets: [], workflows: [],
+  });
+  return vi.fn(async (request: FactoryProjectSetupRequest) => "action" in request ? snapshot(request) : current);
+}
+
+it("reordering roles clears the old guarantees and binds newly entered costs to the preview on save", async () => {
+  const setup = orderedSetup();
+  mount(setup);
+  fireEvent.click(await screen.findByText("Edit PR Late"));
+  const turn = screen.getByLabelText("Coding turn maximum (USD)");
+  const jev = screen.getByLabelText("Jev call maximum (USD)");
+  expect(turn).toHaveDisplayValue("3");
+  expect(jev).toHaveDisplayValue("1");
+  fireEvent.click(screen.getByRole("button", { name: /Move up Investigation/ }));
+  expect(turn).toHaveDisplayValue("");
+  expect(jev).toHaveDisplayValue("");
+  fireEvent.change(turn, { target: { value: "2" } });
+  fireEvent.change(jev, { target: { value: "0.5" } });
+  fireEvent.click(screen.getByText("Preview changes"));
+  fireEvent.click(await screen.findByText("Save PR Late"));
+  await screen.findByText("Saved on Test owner");
+  expect(setup.mock.calls.at(-1)?.[0]).toMatchObject({
+    action: "save", expectedPlanDigest: "plan", reattestCosts: true, assignment: { automation: {
+      turnMaxUsd: 2, jevMaxUsd: 0.5, models: { investigation: "opus" },
+      modelOptions: { investigation: { alternatives: [{ model: "gpt-6.3-astra" }] } },
+    } },
+  });
+});
+
+it("offers replacement before adding to a legacy primary without a verified account", async () => {
+  const setup = orderedSetup(true);
+  mount(setup);
+  fireEvent.click(await screen.findByText("Edit PR Late"));
+  expect(screen.queryByLabelText("Add investigation model")).toBeNull();
+  expect(screen.getByText(/Verify or replace the first model/)).toBeVisible();
+  chooseSelectOption(screen.getByLabelText("Investigation · 1"), "Claude / opus");
+  fireEvent.click(screen.getByText("Preview changes"));
+  await screen.findByText("Owner preview");
+  expect(setup.mock.calls.at(-1)?.[0]).toMatchObject({ assignment: { automation: {
+    models: { investigation: "opus" }, modelOptions: { investigation: { accountRef: "a".repeat(64) } },
+  } } });
+});

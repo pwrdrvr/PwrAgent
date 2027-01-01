@@ -94,10 +94,10 @@ async function fetchBase(input: FactoryLaunchTarget, git: ThreadGitRunner) {
   return base;
 }
 
-export async function readFactoryLaunchRemote(input: FactoryLaunchTarget, git: ThreadGitRunner) {
+export async function readFactoryLaunchRemote(input: FactoryLaunchTarget, git: ThreadGitRunner, operator = false) {
   await checkRemote(input, git);
   const { head, base } = await remoteHeads(input, git, input.baseBranch);
-  if (base !== input.baseOid) {
+  if (!base || (!operator && base !== input.baseOid)) {
     if (base) await fetchBase(input, git);
     throw new Error("The delivery base changed. Recheck evidence and verify the new range.");
   }

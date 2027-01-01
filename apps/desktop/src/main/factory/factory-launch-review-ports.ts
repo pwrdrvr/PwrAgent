@@ -30,6 +30,7 @@ export interface LaunchAttempt {
   round: number;
   turnId: string;
   reviewThreadId?: string;
+  provider?: FactoryLaunchInput["backend"];
   reviewBackend?: FactoryLaunchInput["backend"];
   reviewId?: string;
   maxUsd: number;

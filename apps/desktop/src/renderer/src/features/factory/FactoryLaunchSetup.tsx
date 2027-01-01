@@ -1,3 +1,4 @@
+import { reviewFloor } from "@pwragent/shared/factory-workflow";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatFactoryBackendName, type FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
@@ -5,6 +6,7 @@ import {
   FACTORY_LAUNCH_REQUEST_CEILINGS,
   factoryLaunchTurnsPerBranch,
   type FactoryLocalItem,
+  type FactoryRoleAlternative,
   type FactoryProjectSetupRequest,
   type FactoryProjectSetupSnapshot,
   type FactoryPromptSnippet,
@@ -314,6 +316,97 @@ function usd(value?: number) {
   return value === undefined ? "Unconfirmed" : formatSpendUsd(value);
 }
 
+function RoleModels({ role, draft, choices, edit, disabled }: {
+  role: "investigation" | "review" | "repair";
+  draft: LaunchDraft;
+  choices: NonNullable<Snapshot["codingChoices"]>;
+  edit: (draft: LaunchDraft) => void;
+  disabled: boolean;
+}) {
+  const label = launchRoles[role];
+  const options = draft.automation.modelOptions?.[role];
+  const id = draft.automation.models[role] ?? "";
+  const primary = choices.find(row => row.model === id);
+  const rows: FactoryRoleAlternative[] = [{
+    model: id, backend: primary?.backend ?? "", accountRef: options?.accountRef ?? primary?.accountRef ?? "",
+    reasoningEffort: options?.reasoningEffort, contextWindow: options?.contextWindow,
+  }, ...options?.alternatives ?? []];
+  const [announcement, announce] = useState("");
+  const container = useRef<HTMLDivElement>(null);
+  const offered = choices.filter(row => row.roles.includes(role)
+    && (role !== "review" || !reviewFloor(row.backend, row.model, "high")));
+  function change([first, ...alternatives]: FactoryRoleAlternative[]) {
+    const next = changeLaunchModel(draft, role, first?.model ?? "");
+    const modelOptions = { ...next.automation.modelOptions };
+    if (first) {
+      modelOptions[role] = {
+        accountRef: first.accountRef, reasoningEffort: first.reasoningEffort, contextWindow: first.contextWindow,
+        ...(alternatives.length ? { alternatives } : {}),
+      };
+    } else delete modelOptions[role];
+    edit({ ...next,
+      codingBudgetMode: draft.codingBudgetMode, automation: { ...next.automation, modelOptions } });
+  }
+  const available = offered.filter(choice => !rows.some(row => row.model === choice.model));
+  const pick = (model: string, index: number) => {
+    const choice = offered.find(row => row.model === model);
+    if (!choice) return;
+    const { backend, accountRef, contextWindow, reasoningEfforts } = choice;
+    rows[index] = { model, backend, accountRef, contextWindow,
+      reasoningEffort: role === "review" && reasoningEfforts.includes("high") ? "high" : undefined };
+    change(rows);
+  };
+  return <div className="factory-role-models" ref={container}>
+    <span className="factory-role-models__announcement" role="status">{announcement}</span>
+    <strong>{label}</strong>
+    {rows.map((row, index) => {
+      const choice = offered.find(option => option.model === row.model && option.accountRef === row.accountRef);
+      const efforts = choice?.reasoningEfforts.filter(value => role !== "review"
+        || !reviewFloor(choice.backend, row.model, value)) ?? [];
+      return <div key={index} className="factory-launch-grid">
+        <label>{label} · {index + 1}
+          <Select value={row.model} disabled={disabled} options={[
+            ...(!choice ? [{ value: row.model, label: row.model ? row.model + " · verify account, plan and role" : "Choose model" }] : []),
+            ...[...choice ? [choice] : [], ...available].map(option => ({
+              value: option.model, label: formatFactoryBackendName(option.backend) + " / " + option.model,
+            })),
+          ]} onChange={model => pick(model, index)} />
+        </label>
+        {!!efforts.length && <label>Effort
+          <Select value={row.reasoningEffort ?? ""} disabled={disabled} options={[
+            { value: "", label: role === "review" && choice?.backend === "codex" ? "High minimum" : "Model default" },
+            ...efforts.map(value => ({ value, label: value })),
+          ]} onChange={value => { rows[index] = { ...row, reasoningEffort: value || undefined }; change(rows); }} />
+        </label>}
+        <div className="factory-launch-actions">
+          {index > 0 && <button className="factory-link-btn" type="button" disabled={disabled}
+            aria-label={"Move up " + label + " model " + (index + 1) + " " + row.model}
+            onClick={() => {
+              const next = rows.slice();
+              next.splice(index, 1);
+              next.splice(index - 1, 0, row);
+              change(next);
+              announce(row.model + " moved to position " + index);
+              requestAnimationFrame(() => container.current?.querySelectorAll(".factory-launch-grid")[index - 1]
+                ?.querySelector<HTMLButtonElement>('[role="combobox"]')?.focus());
+            }}>Move up</button>}
+          {row.model && <button className="factory-link-btn" type="button" disabled={disabled}
+            aria-label={"Remove " + label + " model " + (index + 1) + " " + row.model}
+            onClick={() => change(rows.filter(other => other !== row))}>Remove</button>}
+        </div>
+        {choice?.sessionRequirement && <p>{choice.sessionRequirement}</p>}
+      </div>;
+    })}
+    {id && !rows[0]?.accountRef && <p>Verify or replace the first model before adding an alternative. Its account is unavailable.</p>}
+    {id && rows[0]?.accountRef && rows.length < 4 && !!available.length && <label>Add {label.toLowerCase()} model
+      <Select value="" disabled={disabled} options={[{ value: "", label: "Choose alternative" },
+        ...available.map(row => ({ value: row.model, label: formatFactoryBackendName(row.backend) + " / " + row.model }))]}
+        onChange={model => pick(model, rows.length)} />
+    </label>}
+    {role === "review" && <p>Codex requires GPT-6.2-Sol or higher at High or above. Low effort is unavailable for reviews.</p>}
+  </div>;
+}
+
 function LaunchControls({ saved, draft, edit, items, snippets, disabled }: {
   saved: Snapshot;
   draft: LaunchDraft;
@@ -364,10 +457,14 @@ function LaunchControls({ saved, draft, edit, items, snippets, disabled }: {
         snippets={snippets} projectKey={saved.projectKey} disabled={disabled} />
       <section>
         <h3>Models and spend</h3>
-        <p>Enter exact model IDs available on {saved.owner.label}. Preview checks the execution plan. A model change clears both cost guarantees.</p>
+        <p>Factory tries each role’s models in order before starting a turn. Investigation and repair stay on the thread’s provider.
+          Each choice uses the same turn limit. Model changes clear both cost guarantees.</p>
         <div className="factory-launch-grid">
           {Object.entries(launchRoles).map(([key, label]) => {
             const role = key as keyof typeof launchRoles;
+            if (saved.codingChoices?.length && role !== "fallback" && role !== "decision") {
+              return <RoleModels key={role} role={role} draft={draft} choices={saved.codingChoices} edit={edit} disabled={disabled} />;
+            }
             return <label key={role}>{label}
               <input value={automation.models[role] ?? ""} spellCheck={false}
                 onChange={(event) => edit(changeLaunchModel(draft, role, event.target.value))} />

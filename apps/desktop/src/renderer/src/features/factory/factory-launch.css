@@ -88,6 +88,19 @@
   gap: 8px;
 }
 
+.factory-role-models {
+  display: grid;
+  grid-column: 1 / -1;
+  min-width: 0;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.factory-role-models > label,
+.factory-role-models .factory-launch-grid > label {
+  min-width: 0;
+}
+
 .factory-launch-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
@@ -131,4 +144,13 @@
 
 .factory-stage-trace p {
   margin: 4px 0;
+}
+
+.factory-role-models__announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

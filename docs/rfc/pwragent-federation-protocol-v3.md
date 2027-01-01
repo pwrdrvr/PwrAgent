@@ -554,7 +554,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x7ded` | `{1:2,2:26,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:30}` | 8191 |
+| Current desktop | `0x7ded` | `{1:2,2:26,3:1,4:1,5:4,6:1,7:3,8:2,9:1,10:1,11:4,12:1,13:30}` | 8191 |
 | Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:30}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
@@ -650,7 +650,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 5 WORKSPACE_GIT v4 | 14 on phone routes | 19 (23 on phone routes) | Q | R→O via optional G | attached review pages with CONNECT 21 |
 | 6 SCHEDULED_ACTIONS | — | 1 / 8 | `collection.read` / D | R→O | actions / upsert, cancel, run |
 | 7 MESSAGING | — | 2048 | Q, D | R→O | destinations and bindings / delivery |
-| 8 FACTORY | — | 1024 | Q, D | R→O | projects, runs and policies / steps and fencing |
+| 8 FACTORY | — | 1024 | Q, D | R→O | projects, runs and policies / steps and fencing. Version 2 adds optional `peerQuery.recovery` on `factory.items` for attempt provider and budget, UX and quota holds, current failure and skipped prompts. Omit the flag to receive the version 1 reply. |
 | 9 RESEARCH | — | 3 / 1028 | Q / D | R→O | runs and items / work and harness |
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |

@@ -18,14 +18,14 @@ const roles: LaunchRole[] = ["investigation", "review", "repair"];
 /** Reads the same checks dispatch uses. It opens no session, selects nothing and reserves nothing. */
 function dispatchInspector(setup: Setup, owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
   const { automation, plan, assignment } = setup;
-  const { models, resolve } = codingResolver(owner, backends, now);
+  const { models, resolve, ordered } = codingResolver(owner, backends, now);
   const confirmed = !plan.holds.length && plan.digest === assignment.attestedPlanDigest;
   return (thread: Thread, role: LaunchRole): FactoryDispatchHold | undefined => {
     const model = automation.models[role];
     if (!model) return;
     // Alternatives for a held subscription must also qualify before they can be offered.
     const request = { ...thread, role, automation, planDigest: plan.digest, unlimitedCoding: setup.codingBudget?.mode === "unlimited" };
-    const selected = resolve(request, role);
+    const { selected } = ordered(request);
     if (typeof selected !== "string") return;
     const eligible: FactoryDispatchAlternative[] = [];
     for (const id of models) {

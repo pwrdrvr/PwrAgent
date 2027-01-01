@@ -39,7 +39,9 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(203);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(699);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(700);
+  expect(fingerprint("domain.read/factory.items", baseline["domain.read/factory.items"].slice(1, -1)))
+    .toBe("WWk7uXf/z7lONWIS+mPdAtaNA9xpu5Kkhv4NtudzdWk=");
   // The usage timeline appends one decision. A plain usage window keeps its admission and reply.
   expect(fingerprint("domain.read/usage.activity", baseline["domain.read/usage.activity"].slice(1, -1)))
     .toBe("A8VXdkT9Aolpy1e5ugqQbB5/J+Gk5w8oTKNanbOmjbs=");
@@ -214,7 +216,8 @@ it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional w
   // Review steps add 15 more cases.
   // CONNECT 29 adds text, receipt and pending-open selectors.
   // CONNECT 30 adds six marked dispatch candidates and two receipt candidates.
-  expect(nonMinimal).toBe(4416);
+  // Factory 2 adds one peer read with recovery details.
+  expect(nonMinimal).toBe(4417);
   expect(result).toEqual(baseline);
 });
 

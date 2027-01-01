@@ -263,13 +263,20 @@ export async function selectFactoryCoding(
   }
   if (!result.effective) {
     const target = resolve();
+    if (request.automation.modelOptions?.[request.role]?.alternatives?.length) {
+      for (const [index, row] of resolve.failed.entries()) {
+        result.skipped.push({ id: request.role, index, reason: String(row.target) });
+      }
+      if (resolve.index >= 0) result.chosenIndex = resolve.index;
+    }
     if (typeof target === "string") {
       result.diagnostics.push(target);
       if (resolve.quotaOnly) result.quotaOnly = true;
     } else {
       result.effective = target;
       result.source = "default";
-      result.reason = "No active preference supplied an eligible target. Using the approved role default.";
+      result.reason = resolve.index > 0 ? "First eligible approved model for this role."
+        : "No active preference supplied an eligible target. Using the approved role default.";
     }
   }
   return result;

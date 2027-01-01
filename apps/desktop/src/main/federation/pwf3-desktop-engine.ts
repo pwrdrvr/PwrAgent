@@ -1770,7 +1770,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         const current = ingress(peer);
         return !!current && !current.signal.aborted && (current.peerReceiveScopes & scope) === scope;
       };
-      return desktopClient(app, peer, owner, digests, threadsVersion, tcpVersion, gitVersion, hasScope, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
+      // Only a direct session proves the destination's Factory revision.
+      const factoryVersion = session?.peer === peer ? session.profiles?.get(Pwf3ProfileId.FACTORY) ?? 1 : 1;
+      return desktopClient(app, peer, owner, digests, threadsVersion, tcpVersion, gitVersion, factoryVersion, hasScope, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
         ? (phase = "staging") => {
           const current = ingress(peer);
           if (!current || current.signal.aborted || (phase === "staging" && current !== session)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
@@ -2051,7 +2053,7 @@ async function acrossRoutes<R, T>(first: R, route: () => R | undefined, signal: 
   return result;
 }
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, tcpVersion: () => number, gitVersion: () => number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, reads: HistoryReads, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, tcpVersion: () => number, gitVersion: () => number, factoryVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, reads: HistoryReads, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
   const domains = () => app.domain(peer);
   const histories = () => app.history(peer);
   const readers = () => app.navigation(peer) ?? app.reader(peer);
@@ -2102,7 +2104,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     }
   }
   return {
-    assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, tcpVersion, gitVersion, hasScope, navigation, transfers, shareRead: reads.shareRead, viewport: reads.viewport, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, tcpVersion, gitVersion, factoryVersion, hasScope, navigation, transfers, shareRead: reads.shareRead, viewport: reads.viewport, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     watchContactQueue(receipt: Extract<Receipt, { tag: "turn.start" }>) {
       watchContactQueue?.(receipt, this);
     },
@@ -6088,9 +6090,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.readFactoryPeerLocalItems(...args);
     const res = await client.read({ tag: "factory.items", selector: {
-      projectKey: "fleet", peerQuery: omitUndefinedFields(args[0]),
+      projectKey: "fleet", peerQuery: {
+        ...omitUndefinedFields(args[0]), ...(client.factoryVersion >= 2 && { recovery: true as const }),
+      },
     } }, args[1]?.signal, fleetBudget(args[1], 15000));
-    return res.peerResult ?? unsupported();
+    const result = res.peerResult ?? unsupported();
+    if (client.factoryVersion < 2) return result;
+    return { ...result, items: result.items.map(item => item.run?.running ? { ...item, peerReportsHolds: true as const } : item) };
   }
 
   override async readFactoryPeerPrStates(...args: Parameters<Backend["readFactoryPeerPrStates"]>) {

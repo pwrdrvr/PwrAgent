@@ -84,12 +84,17 @@ it("uses a live full-access Factory Agent over MCP without granting profile or c
     const accountId = "c".repeat(64);
     const claudeThread = "pwragent://thread/implementer?backend=claude";
     setup.eligibleThreadRefs.push(claudeThread);
-    setup.automation.models = { investigation: "opus", review: "opus", fallback: "backup" };
+    setup.automation.models = { investigation: "opus", review: "opus", fallback: "gpt-6.2-sol" };
     const { backends } = await registry.listBackends();
     const claude = { kind: "claude", available: true, capabilities: { startTurn: true }, account: { accountId, planType: "max" },
       launchpadOptions: { models: [{ id: "opus" }] } };
     vi.mocked(registry.listBackends).mockResolvedValue({ ...providers, backends: [
-      { ...backends[0]!, capabilities: { ...backends[0]!.capabilities, reviewRunner: true } }, claude as never,
+      {
+        ...backends[0]!, capabilities: { ...backends[0]!.capabilities, reviewRunner: true },
+        launchpadOptions: { models: ["gpt-6.1-terra", "gpt-6.3-astra", "gpt-6.2-sol"].map(id => ({
+          id, supportsReasoning: true, reasoningEfforts: ["high"],
+        })) },
+      }, claude as never,
     ] });
     const session = vi.spyOn(registry, "factoryClaudeAccount").mockReturnValue(accountId);
     const active = vi.spyOn(registry, "stackThreadActive").mockReturnValue(false);
@@ -101,8 +106,8 @@ it("uses a live full-access Factory Agent over MCP without granting profile or c
     const review = await testClaude("review", "review");
     expect(review).toMatchObject({ structuredContent: { dispatchHold: {
       model: "opus", reason: expect.stringMatching(/independent managed review/),
-      alternatives: [{ backend: "codex", model: "backup", approval: "approved_fallback" },
-        { backend: "codex", model: "primary", approval: "operator" }],
+      alternatives: [{ backend: "codex", model: "gpt-6.2-sol", approval: "approved_fallback" },
+        { backend: "codex", model: "gpt-6.3-astra", approval: "operator" }],
     } } });
     expect(review).not.toHaveProperty("structuredContent.effective.model");
     active.mockReturnValue(true);
@@ -117,7 +122,7 @@ it("uses a live full-access Factory Agent over MCP without granting profile or c
     expect(closed).not.toHaveProperty("structuredContent.effective.model");
     expect(JSON.stringify([review, closed])).not.toContain(accountId);
     expect(startTurn).not.toHaveBeenCalled();
-    expect(setup.automation.models).toEqual({ investigation: "opus", review: "opus", fallback: "backup" });
+    expect(setup.automation.models).toEqual({ investigation: "opus", review: "opus", fallback: "gpt-6.2-sol" });
     registryModules(registry).turnState.unregisterTurn("codex:manager:live");
     expect(await test()).toMatchObject({ isError: true });
   } finally {
