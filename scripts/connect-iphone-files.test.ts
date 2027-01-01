@@ -1,6 +1,6 @@
 // Standalone macOS proof that a file a reply links opens in the iPhone's own
-// viewer. The app, its bridge, WebKit, Quick Look and the computer's file
-// reader are real. Only the socket is local. See apps/ios/README.md.
+// viewer, and source code at its line. The app, its bridge, WebKit, Quick Look
+// and the computer's file reader are real. Only the socket is local. See apps/ios/README.md.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -45,6 +45,24 @@ function pdf(title: string) {
     + `trailer<</Size ${at.length + 1}/Root 1 0 R>>\nstartxref\n${start}\n%%EOF`, "latin1");
 }
 
+/** The line that the reply links, far below the first screen. */
+const LINE = 152;
+function rust() {
+  const steps = ["cart", "address", "shipping", "coupon", "tax", "payment", "receipt"];
+  const lines = ["//! Retries for the checkout playtest.", "", "use std::time::Duration;", ""];
+  for (let i = 0; lines.length < LINE - 3; i++) {
+    const step = steps[i % steps.length]!, n = Math.floor(i / steps.length) + 1;
+    lines.push(`/// How often to try ${step} again in round ${n}.`, `pub const ${step.toUpperCase()}_TRIES_${n}: u32 = ${2 + i % 4};`, "");
+  }
+  lines.length = LINE - 3;
+  lines.push("/// Waits longer after each failure.", "pub fn delay(attempt: u32) -> Duration {", "    Duration::from_millis(250 << attempt.min(6))", "}", "");
+  for (const step of steps) {
+    lines.push(`/// Whether ${step} may run again after this many failures.`, `pub fn retry_${step}(attempt: u32) -> bool {`,
+      `    attempt < ${step.toUpperCase()}_TRIES_1`, "}", "");
+  }
+  return lines.join("\n");
+}
+
 test("a linked file opens in the iPhone's viewer and is gone when it closes", { timeout: 600000 }, async t => {
   mkdirSync(resolve(".local"), { recursive: true });
   const dir = realpathSync(mkdtempSync(resolve(".local/iphone-files-")));
@@ -58,17 +76,18 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
 
   const out = join(dir, "out"), work = join(dir, "work");
   for (const folder of [out, work]) mkdirSync(folder);
-  const report = join(out, "checkout playtest.pdf"), source = join(work, "retry.rs"), script = join(work, "client.ts"), gone = join(out, "old notes.md");
+  const report = join(out, "checkout playtest.pdf"), source = join(work, "retry.rs"), script = join(work, "client.ts"), page = join(work, "receipt.html"), gone = join(out, "old notes.md");
   writeFileSync(report, pdf("Checkout playtest"));
-  writeFileSync(source, "/// Waits longer after each failure.\npub fn delay(attempt: u32) -> u64 {\n    250 << attempt.min(6)\n}\n");
+  writeFileSync(source, rust());
   writeFileSync(script, "// Uses the longer wait.\nexport const wait = (attempt: number) => 250 << Math.min(attempt, 6);\n");
+  writeFileSync(page, "<!doctype html>\n<p>" + "Thank you for your order. ".repeat(900) + "</p>\n");
   const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
   const id = randomUUID(), identity = Pwf3IdentityKeyStore.fromPem(id, generateFederationIdentityKeyPair().privateKeyPem);
   const messages = [
     { id: "ask", role: "user", text: "Play through checkout and write up what you find. Start from `[plan](/plan.md)` and [plan.md](/plan.md)." },
     { id: "answer", role: "assistant", text: "I played through checkout and wrote the report. One retry waited too long, so I changed "
-      + `[retry.rs](<${source}:2>). The two before it are [first.rs](/gone/first.rs) and\n[second.rs](/gone/second.rs)\n[third.rs](/gone/third.rs).\n\n:codex-file-citation{path="${report}" purpose="output"}\n\n[client.ts](<${script}>) uses it. The earlier notes were in [old notes.md](<${gone}>).` },
+      + `[retry.rs](<${source}:${LINE}>). The two before it are [first.rs](/gone/first.rs) and\n[second.rs](/gone/second.rs)\n[third.rs](/gone/third.rs).\n\n:codex-file-citation{path="${report}" purpose="output"}\n\n[client.ts](<${script}>) uses it, and [receipt.html](<${page}:2>) says so. The earlier notes were in [old notes.md](<${gone}>).` },
   ];
   const opened: string[] = [];
   const reads = new ConnectReads({
@@ -103,6 +122,7 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
     const [, kind, name = ""] = request.url!.split("/");
     if (kind === "test") {
       if (name === "key") key = Buffer.from(request.url!.split("/")[3]!, "base64url");
+      else if (name.startsWith("size-")) sim("ui", device, "content_size", name.slice(5));
       else if (name.startsWith("shot-")) sim("io", device, "screenshot", join(shots, name.slice(5) + ".png"));
       else step.resolve(decodeURIComponent(name));
       return socket.close(1000);
@@ -134,20 +154,68 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
   }
   edit("Web/index.html", "connect-src 'none'", "connect-src " + endpoint);
   // What the viewer shows, and a person's Done. No test can tap inside Quick Look.
+  // In the text page the buttons are the app's own, so press those.
   edit("Files.swift", "  private func discard() {", `
-  func shown(close: Bool) -> String {
+  func shown(_ action: String) -> String {
     guard let viewer, viewer.viewIfLoaded?.window != nil, !viewer.isBeingPresented, !viewer.isBeingDismissed, let file,
-      let bytes = try? Data(contentsOf: file) else {
+      let bytes = try? Data(contentsOf: file), let window = viewer.view.window else {
       return (try? FileManager.default.subpathsOfDirectory(atPath: Self.folder.path).isEmpty) ?? true ? "closed" : ""
     }
-    if close { viewer.dismiss(animated: true) { self.previewControllerDidDismiss(viewer) } }
-    return file.lastPathComponent + " " + SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    var facts: [String: Any] = ["name": file.lastPathComponent, "digest": SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
+      "covers": viewer.view.convert(viewer.view.bounds, to: window).minY <= 0]
+    if action == "leave" { NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil) }
+    facts["hidden"] = viewer.view.subviews.last?.backgroundColor == .black
+    if action == "return" { NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil) }
+    if let page = (viewer as? UINavigationController)?.topViewController as? TextPage {
+      facts.merge(page.facts) { $1 }
+      if action == "close" { TextPage.press(page.navigationItem.rightBarButtonItem) }
+      if action == "share" { TextPage.press(page.navigationItem.leftBarButtonItem) }
+      if action == "find" { TextPage.press(page.navigationItem.leftBarButtonItems?.last) }
+      if action == "unshare" { page.presentedViewController?.dismiss(animated: false) }
+    } else if action == "close" { viewer.dismiss(animated: true) { self.previewControllerDidDismiss(viewer as! QLPreviewController) } }
+    return String(data: try! JSONSerialization.data(withJSONObject: facts), encoding: .utf8)!
   }
 
   private func discard() {`);
   edit("Files.swift", "import QuickLook", "import CryptoKit\nimport QuickLook");
+  // Read the lines on screen from the text view, and count them here without the app's own code.
+  writeFileSync(join(app, "Files.swift"), readFileSync(join(app, "Files.swift"), "utf8") + `
+extension TextPage {
+  static func press(_ item: UIBarButtonItem?) { item!.primaryAction!.performWithSender(nil, target: nil) }
+  static func split(_ text: String) -> [String] {
+    text.replacingOccurrences(of: "\\r\\n", with: "\\n").replacingOccurrences(of: "\\r", with: "\\n").components(separatedBy: "\\n")
+  }
+  /// Every line of odd texts, against a plain split.
+  static let linesAgree: Bool = (0..<400).allSatisfy { _ in
+    let text = (0..<Int.random(in: 0...12)).map { _ in ["a", "\\n", "\\r", "\\r\\n", "é", "😀", "\\u{2028}", "b "].randomElement()! }.joined()
+    let lines = split(text)
+    return (0...lines.count + 1).allSatisfy { n in
+      range(ofLine: n, in: text).map { (text as NSString).substring(with: $0) } == (lines.indices.contains(n - 1) ? lines[n - 1] : nil)
+    }
+  }
+  var facts: [String: Any] {
+    let text = view as! UITextView, all = text.text as NSString
+    func line(_ y: CGFloat) -> Int {
+      let at = text.closestPosition(to: CGPoint(x: text.textContainerInset.left + 6, y: text.contentOffset.y + y))!
+      return Self.split(all.substring(to: text.offset(from: text.beginningOfDocument, to: at))).count
+    }
+    var marked: [String] = [], height = -1.0
+    text.textStorage.enumerateAttribute(.backgroundColor, in: NSRange(location: 0, length: all.length)) { value, range, _ in
+      guard value != nil else { return }
+      marked.append(all.substring(with: range))
+      // How far down the sheet the mark starts, from 0 to 1.
+      height = (text.caretRect(for: text.position(from: text.beginningOfDocument, offset: range.location)!).minY - text.contentOffset.y) / text.bounds.height
+    }
+    let font = text.font!, wide = { (s: String) in (s as NSString).size(withAttributes: [.font: font]).width }
+    return ["text": true, "first": line(text.safeAreaInsets.top + 4), "last": line(text.bounds.height - 8), "marked": marked, "height": height, "size": font.pointSize,
+      "fixed": abs(wide("iiii") - wide("WWWW")) < 0.01, "title": title ?? "", "sharing": presentedViewController is UIActivityViewController,
+      "finding": text.findInteraction?.isFindNavigatorVisible ?? false,
+      "linesAgree": Self.linesAgree]
+  }
+}
+`);
   edit("PwrAgent.swift", '    if let action = input["file"], let window', `
-    if let close = input["testViewer"] { return replyHandler(replyFile.shown(close: close == "close"), nil) }
+    if let action = input["testViewer"] { return replyHandler(replyFile.shown(action), nil) }
     if let action = input["file"], let window`);
 
   buildSync({ entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser", target: "safari17", outfile: join(app, "Web/client.js"),
@@ -199,15 +267,29 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
         throw Error("Waited for " + what + ". " + document.body.innerText.slice(0, 300));
       }
       const link = name => [...document.querySelectorAll("button[data-file]")].find(node => node.textContent === name);
-      const shown = (close = "") => native({ testViewer: close });
-      async function open(name, as, digest) {
+      const shown = (action = "") => native({ testViewer: action });
+      const facts = async () => { const value = await shown(); return value !== "closed" && value && JSON.parse(value); };
+      function check(what, holds, file) { if (!holds) throw Error(what + ": " + JSON.stringify(file)); }
+      async function open(name, digest, look) {
         (await until(name, () => link(name))).click();
-        const file = await until("the viewer", async () => { const value = await shown(); return value !== "closed" && value; });
-        if (file !== as + " " + digest) throw Error("Shows " + file);
+        let file = await until("the viewer", facts);
+        check("Shows another file", file.name === name && file.digest === digest, file);
+        check("Covers the whole screen", !file.covers, file);
+        check("Is in the other viewer", !!file.text === !!look, file);
+        // The app switcher takes its picture when the person leaves.
+        check("Stays in view for the app switcher", JSON.parse(await shown("leave")).hidden, file);
+        await shown("return");
+        check("Stays covered", !(await facts()).hidden, file);
         // A file that has been handed over is no longer loading.
         if (link(name).hasAttribute("data-opening")) throw Error("Still loading " + name);
         await sleep(1200);
-        await tell("shot-" + as.replaceAll(" ", "-"));
+        await tell("shot-" + name.replaceAll(" ", "-"));
+        if (look) {
+          file = await facts();
+          check("Is not fixed-width under its own name", file.fixed && file.title === name, file);
+          check("Counts lines its own way", file.linesAgree, file);
+          await look(file);
+        }
         await shown("close");
         await until("the file to be gone", async () => await shown() === "closed");
         await sleep(600);
@@ -232,11 +314,34 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
         link("checkout playtest.pdf").style.setProperty("--share", "54%");
         await tell("shot-loading");
         link("checkout playtest.pdf").removeAttribute("data-opening");
-        await open("checkout playtest.pdf", "checkout playtest.pdf", "${digest(readFileSync(report))}");
-        // Quick Look has no type for Rust, so it gets plain text.
-        await open("retry.rs", "retry.rs.txt", "${digest(readFileSync(source))}");
-        // iOS takes this extension for a video.
-        await open("client.ts", "client.ts.txt", "${digest(readFileSync(script))}");
+        await open("checkout playtest.pdf", "${digest(readFileSync(report))}");
+        // Quick Look has no type for Rust.
+        await open("retry.rs", "${digest(readFileSync(source))}", async file => {
+          check("Marks another line", JSON.stringify(file.marked) === ${JSON.stringify(JSON.stringify([rust().split("\n")[LINE - 1] + "\n"]))}, file);
+          check("Is not at line ${LINE}", file.first < ${LINE - 3} && file.last > ${LINE + 3} && Math.abs(file.height - 1 / 3) < 0.05, file);
+          await shown("share");
+          await until("the share sheet", async () => (await facts()).sharing);
+          await sleep(1500);
+          await tell("shot-share");
+          await shown("unshare");
+          await until("the file again", async () => !(await facts()).sharing);
+          await tell("size-accessibility-large");
+          const larger = await until("larger text", async () => { const now = await facts(); return now.size > file.size * 1.3 && now; });
+          check("Lost its font", larger.fixed, larger);
+          await sleep(600);
+          await tell("shot-retry.rs-larger");
+          await tell("size-large");
+          await until("the usual text", async () => (await facts()).size === file.size);
+          await shown("find");
+          await until("the find bar", async () => (await facts()).finding);
+          await sleep(1000);
+          await tell("shot-find");
+        });
+        // iOS takes this extension for a video. Without a line it opens at the top.
+        await open("client.ts", "${digest(readFileSync(script))}", file => check("Is not at the top", file.first === 1 && !file.marked.length, file));
+        // Quick Look draws a page, but a link to its line means the source. This line is longer than the screen.
+        await open("receipt.html", "${digest(readFileSync(page))}", file =>
+          check("Is not at the start of line 2", file.first === 1 && file.last === 2 && file.marked[0].startsWith("<p>"), file));
         link("old notes.md").click();
         await until("the reason", () => document.body.innerText.includes("Couldn’t open old notes.md. It may have moved"));
         await tell("shot-missing");
@@ -252,12 +357,12 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
   const bundle = tool("plutil", "-extract", "CFBundleIdentifier", "raw", join(product, "Info.plist"));
   sim("install", device, product);
   sim("launch", device, bundle);
-  const timer = setTimeout(() => step.resolve("error Simulator did not finish"), 90000);
+  const timer = setTimeout(() => step.resolve("error Simulator did not finish"), 120000);
   const result = await step.promise;
   clearTimeout(timer);
   if (result !== "done") sim("io", device, "screenshot", join(shots, "failure.png"));
   assert.equal(result, "done");
-  assert.deepEqual([...new Set(opened)], [report, source, script, gone]);
+  assert.deepEqual([...new Set(opened)], [report, source, script, page, gone]);
   const left = join(sim("get_app_container", device, bundle, "data"), "tmp/ReplyFiles");
   assert.deepEqual(existsSync(left) ? readdirSync(left) : [], []);
 });

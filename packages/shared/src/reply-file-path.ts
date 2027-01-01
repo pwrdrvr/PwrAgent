@@ -1,4 +1,4 @@
-import { splitFileLineSuffix } from "./transcript-file-reference";
+import { splitFileLineSuffix, type FileLocationSuffix } from "./transcript-file-reference";
 
 const WINDOWS_DRIVE = /^[a-z]:[\\/]/i;
 
@@ -9,6 +9,15 @@ const WINDOWS_DRIVE = /^[a-z]:[\\/]/i;
  * both read a link here.
  */
 export function replyFilePath(target: string): string | undefined {
+  return linked(target)?.path;
+}
+
+/** The line that the same link names, or the first of several. Only the phone uses it. */
+export function replyFileLine(target: string): number | undefined {
+  return linked(target)?.line;
+}
+
+function linked(target: string): FileLocationSuffix | undefined {
   let path = target.trim();
   if (/^file:\/\//i.test(path)) {
     path = path.slice("file://".length).replace(/^localhost(?=\/)/i, "");
@@ -16,12 +25,13 @@ export function replyFilePath(target: string): string | undefined {
     if (!/^(?:\/|[a-z](?::|%3a))/i.test(path)) return;
   }
   else if (/^[#?]/.test(path)) return;
-  path = splitFileLineSuffix(decoded(path)).path;
+  const location = splitFileLineSuffix(decoded(path));
+  path = location.path;
   if (/^\/[a-z]:[\\/]/i.test(path)) path = path.slice(1);
   // Another computer's share, a folder, or a scheme such as `https:`.
   if (!path || /^[\\/]{2}/.test(path) || /[\\/]$/.test(path) || /\p{Cc}/u.test(path)
     || (/^[a-z][a-z\d+.-]*:/i.test(path) && !WINDOWS_DRIVE.test(path))) return;
-  return path.length <= 4096 ? path : undefined;
+  return path.length <= 4096 ? { path, line: location.line } : undefined;
 }
 
 /** What a person calls the file, on either kind of computer. */
