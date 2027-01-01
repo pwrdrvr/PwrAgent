@@ -39727,12 +39727,6 @@ button.inbox-entry__thread:focus-visible {
   flex: 1 1 12px;
   min-width: 12px;
   border-top: 1px solid var(--border-subtle);
-  transition: border-color 140ms ease;
-}
-
-.transcript-list__gaps[data-bump-armed="true"]::before,
-.transcript-list__gaps[data-bump-armed="true"]::after {
-  border-top-color: var(--accent-border);
 }
 
 .transcript-list__gap-action {
@@ -39762,10 +39756,6 @@ button.inbox-entry__thread:focus-visible {
 .transcript-list__gap-action:disabled {
   opacity: 0.55;
   cursor: default;
-}
-
-.transcript-list__gap-action--armed {
-  color: var(--accent-bright);
 }
 
 .transcript-list__gap-separator {
