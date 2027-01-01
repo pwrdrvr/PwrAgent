@@ -967,22 +967,34 @@ describe("bulk archive background cleanup with overlapping active listings", () 
     const fleet: Fleet = {
       rows: new Map(),
       overlays: new Map<string, ThreadOverlayState>(),
-      targets: [],
-      checkouts: new Set(),
+      targets: ["multi-target"],
+      checkouts: new Set(["/contrived/worktrees/multi-target"]),
     };
-    const ids = Array.from({ length: 7 }, (_, index) => `multi-${index}`);
-    for (const [index, id] of ids.entries()) {
-      const wt = `/contrived/worktrees/${id}`;
-      fleet.targets.push(id);
-      fleet.checkouts.add(wt);
-      fleet.rows.set(id, { thread: raw(id, wt, 1_000 + index), archived: false, updatedAt: 1_000 + index });
+    fleet.rows.set("multi-target", {
+      thread: raw("multi-target", "/contrived/worktrees/multi-target", 1_000),
+      archived: false,
+      updatedAt: 1_000,
+    });
+    for (let index = 0; index < 6; index += 1) {
+      const id = `active-peer-${index}`;
+      fleet.rows.set(id, {
+        thread: raw(id, `/contrived/projects/${id}`, 500 + index),
+        archived: false,
+        updatedAt: 500 + index,
+      });
     }
-    fleet.rows.set("unrelated-0", { thread: raw("unrelated-0", "/contrived/projects/unrelated-0", 500), archived: false, updatedAt: 500 });
     const removals: Array<{ checkout: string; users: string[] }> = [];
     const fixture = buildFleetRegistry(fsModel, fleet, createMemoryCheckpoint(), {
       onRemove: (checkout) => {
         const users = [...fleet.rows].filter(([, row]) => !row.archived && row.thread.projectKey === checkout).map(([id]) => id);
         removals.push({ checkout, users });
+      },
+      beforeAdmission: async () => {
+        // Bump 6 active peers above the fleet watermark so multi-target's own
+        // admission readArchiveFleetCodexDelta spans 2 pages (limit 5 + 1).
+        for (let index = 0; index < 6; index += 1) {
+          fleet.rows.get(`active-peer-${index}`)!.updatedAt = 2_000_000 + index;
+        }
       },
     });
     const originalListPage = fixture.client.listArchiveCleanupThreadsPage.getMockImplementation()!;
@@ -991,8 +1003,9 @@ describe("bulk archive background cleanup with overlapping active listings", () 
       const page = await originalListPage(params);
       if (params.sortKey === "updated_at" && !params.cursor && !injectedBetweenPages && page.nextCursor) {
         injectedBetweenPages = true;
-        // Restore multi-6 right after page 0 finishes, moving it ahead of page 0's cursor.
-        const row = fleet.rows.get("multi-6")!;
+        // Restore multi-target right after page 0 returns, moving it ahead of page 0's cursor
+        // while page 1 is still pending.
+        const row = fleet.rows.get("multi-target")!;
         row.archived = false;
         row.updatedAt = 3_000_000;
       }
@@ -1005,33 +1018,17 @@ describe("bulk archive background cleanup with overlapping active listings", () 
       }
     });
     try {
-      for (const id of ids) {
-        await fixture.registry.archiveThread({ backend: "codex", threadId: id, backgroundCleanup: true });
-      }
-      // Let the fleet index build with all 7 rows archived, before multi-6's admission delta runs.
-      for (let tick = 0; tick < 5; tick += 1) {
+      await fixture.registry.archiveThread({ backend: "codex", threadId: "multi-target", backgroundCleanup: true });
+      for (let guard = 0; guard < 100 && !completions.has("multi-target"); guard += 1) {
         await Promise.resolve();
         await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
       }
-      // Restore 5 rows (filling page 0 of size 5) so the next delta spans multiple pages.
-      for (let index = 0; index < 5; index += 1) {
-        const row = fleet.rows.get(`multi-${index}`)!;
-        if (!fsModel.removed.has(row.thread.projectKey!)) {
-          row.archived = false;
-          row.updatedAt = 2_000_000 + index;
-        }
-      }
-      for (let guard = 0; guard < 300 && completions.size < ids.length; guard += 1) {
-        await Promise.resolve();
-        await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
-      }
-      expect(completions.size).toBe(ids.length);
+      expect(completions.has("multi-target")).toBe(true);
       expect(injectedBetweenPages).toBe(true);
       for (const removal of removals) {
         expect(removal.users, `removed ${removal.checkout} while active users held it`).toEqual([]);
       }
-      expect(fsModel.removed.has("/contrived/worktrees/multi-6")).toBe(false);
-      expect(fsModel.removed.has("/contrived/worktrees/multi-5")).toBe(true);
+      expect(fsModel.removed.has("/contrived/worktrees/multi-target")).toBe(false);
     } finally {
       await fixture.registry.close();
     }

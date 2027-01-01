@@ -46,10 +46,14 @@ function fleetRowOwnershipChanged(prior: FleetRow, next: FleetRow): boolean {
   for (let index = 0; index < prior.externalPaths.length; index += 1) {
     if (prior.externalPaths[index] !== next.externalPaths[index]) return true;
   }
-  if (JSON.stringify(prior.base.linkedDirectories) !== JSON.stringify(next.base.linkedDirectories)) {
+  if (
+    prior.base.linkedDirectories !== next.base.linkedDirectories
+    && JSON.stringify(prior.base.linkedDirectories) !== JSON.stringify(next.base.linkedDirectories)
+  ) {
     return true;
   }
-  return JSON.stringify(prior.overlay) !== JSON.stringify(next.overlay);
+  return prior.overlay !== next.overlay
+    && JSON.stringify(prior.overlay) !== JSON.stringify(next.overlay);
 }
 
 export interface ArchiveCleanupInventoryHost extends Pick<RegistryHostPorts, "listThreads" | "invalidateThreadListCache"> {
@@ -1036,9 +1040,7 @@ export class ArchiveCleanupInventory {
         const overlayChanged = this.readOverlayArchiveCleanupChangeToken() !== index.overlayToken;
         const claudeChanged = await this.readClaudeArchiveCleanupChangeToken() !== index.claudeToken;
         const pathWriteChanged = await index.pathWriteRelates(scope);
-        const ownerObservedActive = index.dirtyEntries().some(
-          (entry) => entry.key === key && entry.changes.has("observed-active"),
-        );
+        const ownerObservedActive = index.hasDirtyChange(key, "observed-active");
         if (!index.needsRebuild && !overlayChanged && !claudeChanged && !pathWriteChanged && !ownerObservedActive) {
           return lists;
         }
@@ -1064,9 +1066,7 @@ export class ArchiveCleanupInventory {
       const overlayChanged = this.readOverlayArchiveCleanupChangeToken() !== index.overlayToken;
       const claudeChanged = await this.readClaudeArchiveCleanupChangeToken() !== index.claudeToken;
       const pathWriteChanged = await index.pathWriteRelates(scope);
-      const ownerObservedActive = index.dirtyEntries().some(
-        (entry) => entry.key === key && entry.changes.has("observed-active"),
-      );
+      const ownerObservedActive = index.hasDirtyChange(key, "observed-active");
       let relatedChanged = false;
       if (delta.changedKeys.size > 0) {
         for (const changedKey of delta.changedKeys) {
