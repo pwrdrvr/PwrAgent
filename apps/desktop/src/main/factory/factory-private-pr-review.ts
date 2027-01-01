@@ -3,6 +3,7 @@ import {
   evaluatePrivatePrReviewCoverage,
   factoryPrivatePrReviewId,
   normalizePrivatePrRepository,
+  verifyPrivatePrReviewExecution,
 } from "@pwragent/owner-core/factory-private-pr-review";
 import { isFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import type {
@@ -359,7 +360,16 @@ function readCommand(input: Record<string, unknown>) {
  * - Persists settled coverage evidence only for valid, complete managed verdicts.
  */
 export class FactoryPrivatePrReview {
+  private readonly inFlightIds = new Set<string>();
+
   constructor(private readonly ports: FactoryPrivatePrReviewPorts) {}
+
+  private activeStatusFor(record: FactoryPrivatePrReviewRecord): "already_running" | "uncertain" {
+    if (record.runtimeId === this.ports.runtimeId && (Boolean(record.turnId) || this.inFlightIds.has(record.id))) {
+      return "already_running";
+    }
+    return "uncertain";
+  }
 
   private now(): number {
     return this.ports.now?.() ?? Date.now();
@@ -456,7 +466,7 @@ export class FactoryPrivatePrReview {
       }
       if (existing.result === undefined) {
         return {
-          status: existing.runtimeId === ports.runtimeId ? "already_running" : "uncertain",
+          status: this.activeStatusFor(existing),
           record: existing,
         };
       }
@@ -464,7 +474,7 @@ export class FactoryPrivatePrReview {
     const activeForPr = ports.store.readActiveForPr(normalizedRepo, request.prNumber);
     if (activeForPr) {
       return {
-        status: activeForPr.runtimeId === ports.runtimeId ? "already_running" : "uncertain",
+        status: this.activeStatusFor(activeForPr),
         record: activeForPr,
       };
     }
@@ -529,7 +539,7 @@ export class FactoryPrivatePrReview {
         }
         if (winner.result === undefined) {
           return {
-            status: winner.runtimeId === ports.runtimeId ? "already_running" : "uncertain",
+            status: this.activeStatusFor(winner),
             record: winner,
           };
         }
@@ -539,6 +549,7 @@ export class FactoryPrivatePrReview {
 
     const [org = "", repo = ""] = request.repository.split("/");
     let readyToDispatch = false;
+    this.inFlightIds.add(id);
     try {
       await ports.startReview({
         id,
@@ -569,9 +580,6 @@ export class FactoryPrivatePrReview {
           if (!ports.leaseHeld()) {
             throw new Error("The local Factory owner lease is no longer held.");
           }
-          if (await ports.hasOwningThread({ repository: request.repository, prNumber: request.prNumber })) {
-            throw new Error(`PR #${request.prNumber} gained an owning thread before the private review started.`);
-          }
           if (!await ports.originMatches(prepared.repositoryPath, request.repository)) {
             throw new Error("The local project origin changed before the private review started.");
           }
@@ -591,6 +599,14 @@ export class FactoryPrivatePrReview {
               selectionReason: driftReason,
             });
           }
+          const verifiedMergeBase = await (ports.verifyMergeBase ?? verifyPrivatePrMergeBase)({
+            projectPath: prepared.repositoryPath,
+            baseOid,
+            headOid,
+          });
+          if (verifiedMergeBase !== prepared.mergeBaseOid) {
+            throw new Error(`Pull request #${request.prNumber} merge base changed before the private review started.`);
+          }
           const latest = await ports.readLivePrSnapshot({
             repository: request.repository,
             prNumber: request.prNumber,
@@ -606,13 +622,13 @@ export class FactoryPrivatePrReview {
           if (latestBase !== baseOid) {
             throw new Error(`Pull request #${request.prNumber} base moved before the private review started.`);
           }
-          const verifiedMergeBase = await (ports.verifyMergeBase ?? verifyPrivatePrMergeBase)({
-            projectPath: prepared.repositoryPath,
-            baseOid,
-            headOid,
-          });
-          if (verifiedMergeBase !== prepared.mergeBaseOid) {
-            throw new Error(`Pull request #${request.prNumber} merge base changed before the private review started.`);
+          // Re-verify ownership and lease immediately before crossing the provider
+          // dispatch boundary so neither can change during Git/GitHub rechecks.
+          if (await ports.hasOwningThread({ repository: request.repository, prNumber: request.prNumber })) {
+            throw new Error(`PR #${request.prNumber} gained an owning thread before the private review started.`);
+          }
+          if (!ports.leaseHeld()) {
+            throw new Error("The local Factory owner lease is no longer held.");
           }
           readyToDispatch = true;
         },
@@ -632,13 +648,28 @@ export class FactoryPrivatePrReview {
             ...(outcome.actualModel ? { actualModel: outcome.actualModel } : {}),
             ...(outcome.actualEffort ? { actualEffort: outcome.actualEffort } : {}),
           };
+          const executionCheck = outcome.result === "clear" || outcome.result === "findings"
+            ? verifyPrivatePrReviewExecution({
+                requestedBackend: selection.target.backend,
+                requestedModel: selection.target.model,
+                requestedEffort: selection.target.reasoningEffort,
+                actualBackend: outcome.actualBackend,
+                actualModel: outcome.actualModel,
+                actualEffort: outcome.actualEffort,
+              })
+            : { ok: true as const };
+          const persistedResult = executionCheck.ok ? outcome.result : "inconclusive";
           ports.store.observeSettled({
             id,
             reviewerThreadId: outcome.reviewerThreadId,
             turnId: outcome.turnId,
-            result: outcome.result,
-            ...(outcome.result === "clear" || outcome.result === "findings" ? { summary: outcome.summary } : {}),
-            ...(outcome.result === "findings" ? { findings: outcome.findings } : {}),
+            result: persistedResult,
+            ...(persistedResult === "clear" || persistedResult === "findings"
+              ? { summary: (outcome as Extract<typeof outcome, { result: "clear" | "findings" }>).summary }
+              : {}),
+            ...(persistedResult === "findings"
+              ? { findings: (outcome as Extract<typeof outcome, { result: "findings" }>).findings }
+              : {}),
             modelEvidence: settledEvidence,
             now: this.now(),
           });
@@ -684,6 +715,8 @@ export class FactoryPrivatePrReview {
         }
       }
       throw error;
+    } finally {
+      this.inFlightIds.delete(id);
     }
 
     const recorded = ports.store.read(id);

@@ -14616,7 +14616,7 @@ export class CodexAppServerClient {
     /** The thread's Agent instructions, sent as Codex developer instructions. */
     developerInstructions?: string;
     includeStartScope?: boolean;
-  }): Promise<{ threadId: string; codexHome?: string }> {
+  }): Promise<{ threadId: string; codexHome?: string; model?: string; reasoningEffort?: string }> {
     params = this.withAgentEnvironmentPolicy(params);
     await this.ensureInitialized();
     const codexHome = params.includeStartScope ? extractStringProperty(this.initializeResult, "codexHome", "codex_home") : undefined;
@@ -14653,9 +14653,17 @@ export class CodexAppServerClient {
     );
     await this.recordThreadNameWithCodex(result);
 
+    const resultThread = asRecord(asRecord(result)?.thread);
+    const reportedModel = extractStringProperty(result, "model")
+      ?? extractStringProperty(resultThread, "model");
+    const reportedReasoningEffort = extractStringProperty(result, "reasoningEffort", "reasoning_effort", "effort")
+      ?? extractStringProperty(resultThread, "reasoningEffort", "reasoning_effort", "effort");
+
     return {
       threadId,
       ...(codexHome ? { codexHome } : {}),
+      ...(reportedModel ? { model: reportedModel } : {}),
+      ...(reportedReasoningEffort ? { reasoningEffort: reportedReasoningEffort } : {}),
     };
   }
 
@@ -14814,7 +14822,17 @@ export class CodexAppServerClient {
           now: this.now(),
         });
       }
-      return { threadId, turnId };
+      const reportedModel = extractStringProperty(turn, "model")
+      ?? extractStringProperty(result, "model");
+    const reportedReasoningEffort = extractStringProperty(turn, "reasoningEffort", "reasoning_effort", "effort")
+      ?? extractStringProperty(result, "reasoningEffort", "reasoning_effort", "effort");
+
+    return {
+      threadId,
+      turnId,
+      ...(reportedModel ? { model: reportedModel } : {}),
+      ...(reportedReasoningEffort ? { reasoningEffort: reportedReasoningEffort } : {}),
+    };
     });
   }
 
@@ -14917,12 +14935,19 @@ export class CodexAppServerClient {
   }): Promise<{
     threadId: string;
     turnId: string;
+    model?: string;
+    reasoningEffort?: string;
   }> {
     if (this.startingTurns.has(params.threadId)) throw new Error("This Codex thread already has a turn starting.");
     return await this.withTurnStart(params.threadId, () => this.startOrdinaryTurn(params));
   }
 
-  private async startOrdinaryTurn(params: Parameters<CodexAppServerClient["startTurn"]>[0]): Promise<{ threadId: string; turnId: string }> {
+  private async startOrdinaryTurn(params: Parameters<CodexAppServerClient["startTurn"]>[0]): Promise<{
+    threadId: string;
+    turnId: string;
+    model?: string;
+    reasoningEffort?: string;
+  }> {
     params = this.withAgentEnvironmentPolicy(params);
     await this.ensureInitialized();
     const restoreFactoryConfig = this.factoryConfiguredThreads.has(params.threadId);
@@ -15152,7 +15177,17 @@ export class CodexAppServerClient {
       input: params.input,
     });
 
-    return { threadId, turnId };
+    const reportedModel = extractStringProperty(turn, "model")
+      ?? extractStringProperty(result, "model");
+    const reportedReasoningEffort = extractStringProperty(turn, "reasoningEffort", "reasoning_effort", "effort")
+      ?? extractStringProperty(result, "reasoningEffort", "reasoning_effort", "effort");
+
+    return {
+      threadId,
+      turnId,
+      ...(reportedModel ? { model: reportedModel } : {}),
+      ...(reportedReasoningEffort ? { reasoningEffort: reportedReasoningEffort } : {}),
+    };
   }
 
   async generateTitle(params: ThreadTitleAdapterParams): Promise<ThreadTitleAdapterResult> {

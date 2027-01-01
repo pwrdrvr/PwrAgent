@@ -1047,6 +1047,10 @@ export type ReviewTerminal = {
   errorMessage?: string;
   method: "turn/completed" | "turn/failed" | "turn/cancelled";
   output?: Extract<AppServerNotification, { method: "turn/completed" }>["params"]["turn"]["output"];
+  /** Observed model named by the provider on the terminal notification, independent of the request. */
+  reportedModel?: string;
+  /** Observed reasoning effort named by the provider on the terminal notification, independent of the request. */
+  reportedReasoningEffort?: string;
   submittedOutput?: AppServerReviewOutput;
   /** The reviewer's own report that it could not review. */
   submittedCouldNotRun?: AppServerReviewCouldNotRun;

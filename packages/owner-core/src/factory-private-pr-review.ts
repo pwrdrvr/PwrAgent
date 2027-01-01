@@ -91,6 +91,68 @@ export function validatePrivatePrReviewModelFloor(params: {
   return { ok: true };
 }
 
+/**
+ * Verifies observed provider execution metadata against both the general review
+ * floor and the exact authorized dispatch target.
+ *
+ * Keeps requested vs observed metadata strictly distinct:
+ * - Missing or partial observed model/effort fails closed (never inferred from
+ *   the requested pin).
+ * - Observed backend, model, or effort that differs from the authorized
+ *   dispatch target fails closed even when the observed model meets the general
+ *   floor (prevents silent unauthorized substitution).
+ */
+export function verifyPrivatePrReviewExecution(params: {
+  requestedBackend?: AppServerBackendKind;
+  requestedModel?: string;
+  requestedEffort?: string;
+  actualBackend?: AppServerBackendKind;
+  actualModel?: string;
+  actualEffort?: string;
+}): PrivatePrReviewFloorResult {
+  const actualModel = params.actualModel?.trim();
+  const actualEffort = params.actualEffort?.trim();
+  if (!actualModel || !actualEffort) {
+    return {
+      ok: false,
+      reason: "Actual review execution model or reasoning effort was not verified by the provider (missing or partial observed metadata).",
+    };
+  }
+  const actualBackend = params.actualBackend ?? params.requestedBackend ?? "codex";
+  const floor = validatePrivatePrReviewModelFloor({
+    backend: actualBackend,
+    model: actualModel,
+    reasoningEffort: actualEffort,
+  });
+  if (!floor.ok) {
+    return {
+      ok: false,
+      reason: `Actual review execution failed floor check: ${floor.reason}`,
+    };
+  }
+  if (params.requestedBackend && actualBackend !== params.requestedBackend) {
+    return {
+      ok: false,
+      reason: `Actual review backend "${actualBackend}" differed from authorized dispatch target "${params.requestedBackend}".`,
+    };
+  }
+  const requestedModel = params.requestedModel?.trim();
+  if (requestedModel && actualModel.toLowerCase() !== requestedModel.toLowerCase()) {
+    return {
+      ok: false,
+      reason: `Actual review model "${actualModel}" differed from authorized dispatch target "${requestedModel}".`,
+    };
+  }
+  const requestedEffort = params.requestedEffort?.trim();
+  if (requestedEffort && actualEffort.toLowerCase() !== requestedEffort.toLowerCase()) {
+    return {
+      ok: false,
+      reason: `Actual review reasoning effort "${actualEffort}" differed from authorized dispatch target "${requestedEffort}".`,
+    };
+  }
+  return { ok: true };
+}
+
 export type PrivatePrReviewTerminalEvaluation =
   | {
     result: "clear";
@@ -161,6 +223,9 @@ export function evaluatePrivatePrReviewTerminal(params: {
   rawOutput?: string;
   ledgerCounts?: PrivatePrReviewLedgerCounts;
   errorMessage?: string;
+  requestedBackend?: AppServerBackendKind;
+  requestedModel?: string;
+  requestedEffort?: string;
   actualBackend?: AppServerBackendKind;
   actualModel?: string;
   actualEffort?: string;
@@ -181,20 +246,21 @@ export function evaluatePrivatePrReviewTerminal(params: {
       reason: params.errorMessage?.trim() || "Private review failed.",
     };
   }
-  if (params.actualBackend !== undefined || params.actualModel !== undefined || params.actualEffort !== undefined) {
-    const floor = validatePrivatePrReviewModelFloor({
-      backend: params.actualBackend ?? "codex",
-      model: params.actualModel,
-      reasoningEffort: params.actualEffort,
-    });
-    if (!floor.ok) {
-      return {
-        result: "inconclusive",
-        validEvidence: false,
-        settled: false,
-        reason: `Actual review execution failed floor check: ${floor.reason}`,
-      };
-    }
+  const verifiedExecution = verifyPrivatePrReviewExecution({
+    requestedBackend: params.requestedBackend,
+    requestedModel: params.requestedModel,
+    requestedEffort: params.requestedEffort,
+    actualBackend: params.actualBackend,
+    actualModel: params.actualModel,
+    actualEffort: params.actualEffort,
+  });
+  if (!verifiedExecution.ok) {
+    return {
+      result: "inconclusive",
+      validEvidence: false,
+      settled: false,
+      reason: verifiedExecution.reason,
+    };
   }
   const couldNotRun = params.submittedCouldNotRun ?? parseReviewCouldNotRunText(params.rawOutput);
   if (couldNotRun) {
@@ -330,7 +396,12 @@ export function evaluatePrivatePrReviewCoverage(
   const head = currentHeadOid?.trim().toLowerCase();
   const valid = records
     .filter((record) => isValidManagedPrivatePrReview(record))
-    .sort((left, right) => right.updatedAt - left.updatedAt);
+    .sort((left, right) =>
+      right.updatedAt - left.updatedAt
+      || (left.result === "findings" && right.result !== "findings" ? -1
+        : right.result === "findings" && left.result !== "findings" ? 1 : 0)
+      || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+    );
   if (!head || valid.length === 0) {
     return { coversExactHead: false, openFindings: 0 };
   }

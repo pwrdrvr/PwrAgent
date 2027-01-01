@@ -434,6 +434,13 @@ async function createSyntheticForkFixture(options?: {
     method: "turn/completed" | "turn/failed" | "turn/cancelled" = "turn/completed",
     reported?: { model?: string; effort?: string },
   ) => {
+    const lastTurnCall = runtime.client.lastStartTurnParams;
+    const observed = reported === undefined
+      ? {
+          ...(lastTurnCall?.model ? { model: lastTurnCall.model } : {}),
+          ...(lastTurnCall?.reasoningEffort ? { effort: lastTurnCall.reasoningEffort } : {}),
+        }
+      : reported;
     if (output !== undefined) {
       await runtime.client.emit({
         method: "item/completed",
@@ -472,8 +479,8 @@ async function createSyntheticForkFixture(options?: {
             id: turnId,
             status: "completed",
             output: [],
-            ...(reported?.model ? { model: reported.model } : {}),
-            ...(reported?.effort ? { effort: reported.effort } : {}),
+            ...(observed.model ? { model: observed.model } : {}),
+            ...(observed.effort ? { effort: observed.effort } : {}),
           },
         },
       });
@@ -1125,12 +1132,24 @@ describe("operator-requested private PR review-only path", () => {
       method: "turn/completed",
       rawOutput: CLEAR_OUTPUT,
       ledgerCounts: { keep: 0, drop: 0, pending: 1 },
+      requestedBackend: "codex",
+      requestedModel: "gpt-6.3-astra",
+      requestedEffort: "high",
+      actualBackend: "codex",
+      actualModel: "gpt-6.3-astra",
+      actualEffort: "high",
     })).toMatchObject({ result: "inconclusive", validEvidence: false, settled: false });
 
     expect(evaluatePrivatePrReviewTerminal({
       method: "turn/completed",
       rawOutput: CLEAR_OUTPUT,
       ledgerCounts: { keep: 1, drop: 0, pending: 0 },
+      requestedBackend: "codex",
+      requestedModel: "gpt-6.3-astra",
+      requestedEffort: "high",
+      actualBackend: "codex",
+      actualModel: "gpt-6.3-astra",
+      actualEffort: "high",
     })).toMatchObject({ result: "inconclusive", validEvidence: false, settled: false });
 
     // After non-evidence failures, the operator can retry the same head and settle cleanly.
@@ -1629,6 +1648,260 @@ describe("operator-requested private PR review-only path", () => {
       expectedHeadSha: nextHead,
     });
     expect(driftHeld.status).toBe("held");
+  });
+
+  it("holds managed coverage as inconclusive when provider actual metadata is missing, partial, or substituted above floor", async () => {
+    const h = await createSyntheticForkFixture();
+
+    const unverifiedCases: Array<{
+      name: string;
+      reported: { model?: string; effort?: string };
+      rerouteToModel?: string;
+      expectedActualModel?: string;
+      expectedActualEffort?: string;
+    }> = [
+      {
+        name: "missing both model and effort (must never backfill from requested pin)",
+        reported: {},
+        expectedActualModel: undefined,
+        expectedActualEffort: undefined,
+      },
+      {
+        name: "partial metadata: model only without observed effort",
+        reported: { model: "gpt-6.3-astra" },
+        expectedActualModel: "gpt-6.3-astra",
+        expectedActualEffort: undefined,
+      },
+      {
+        name: "partial metadata: effort only without observed model",
+        reported: { effort: "high" },
+        expectedActualModel: undefined,
+        expectedActualEffort: "high",
+      },
+      {
+        name: "unauthorized substitution above general floor (gpt-6.2-sol high when gpt-6.3-astra high authorized)",
+        reported: { model: "gpt-6.2-sol", effort: "high" },
+        expectedActualModel: "gpt-6.2-sol",
+        expectedActualEffort: "high",
+      },
+      {
+        name: "mid-turn turn/modelRerouted substitution above general floor",
+        reported: { effort: "high" },
+        rerouteToModel: "gpt-6.2-sol",
+        expectedActualModel: "gpt-6.2-sol",
+        expectedActualEffort: "high",
+      },
+      {
+        name: "unauthorized effort drift above general floor (xhigh when high authorized)",
+        reported: { model: "gpt-6.3-astra", effort: "xhigh" },
+        expectedActualModel: "gpt-6.3-astra",
+        expectedActualEffort: "xhigh",
+      },
+    ];
+
+    for (const testCase of unverifiedCases) {
+      const started = await h.service.start({
+        projectKey: h.projectKey,
+        repository: REPO,
+        prNumber: PR_NUMBER,
+        expectedHeadSha: h.headOid,
+      });
+      expect(started.status, testCase.name).toBe("started");
+      if (started.status !== "started") continue;
+
+      if (testCase.rerouteToModel) {
+        await h.client.emit({
+          method: "turn/modelRerouted",
+          params: {
+            threadId: REVIEWER_THREAD_ID,
+            turnId: started.record.turnId!,
+            fromModel: "gpt-6.3-astra",
+            toModel: testCase.rerouteToModel,
+            reason: "capacity_fallback",
+          },
+        });
+      }
+
+      await h.finishTurn(started.record.turnId!, CLEAR_OUTPUT, "turn/completed", testCase.reported);
+
+      const recorded = h.store.read(started.record.id);
+      expect(recorded?.result, testCase.name).toBe("inconclusive");
+      expect(recorded?.summary, testCase.name).toBeUndefined();
+      expect(recorded?.modelEvidence?.requestedModel, testCase.name).toBe("gpt-6.3-astra");
+      expect(recorded?.modelEvidence?.requestedEffort, testCase.name).toBe("high");
+      expect(recorded?.modelEvidence?.actualModel, testCase.name).toBe(testCase.expectedActualModel);
+      expect(recorded?.modelEvidence?.actualEffort, testCase.name).toBe(testCase.expectedActualEffort);
+
+      const coverage = await resolveFactoryPrReviewCoverage({
+        repository: REPO,
+        prNumber: PR_NUMBER,
+        currentHeadSha: h.headOid,
+        reviews: [],
+        privateReviews: h.service.listForPr(REPO, PR_NUMBER),
+      });
+      expect(coverage.coversCurrentHead, testCase.name).toBe(false);
+      expect(coverage.settledReviews, testCase.name).toEqual([]);
+      expect(coverage.partialReviews, testCase.name).toHaveLength(1);
+    }
+
+    // Once the provider reports observed model + effort matching the authorized
+    // dispatch target, the exact same head settles cleanly as managed coverage.
+    const verified = await h.service.start({
+      projectKey: h.projectKey,
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      expectedHeadSha: h.headOid,
+    });
+    expect(verified.status).toBe("started");
+    if (verified.status !== "started") return;
+
+    await h.finishTurn(verified.record.turnId!, CLEAR_OUTPUT, "turn/completed", {
+      model: "gpt-6.3-astra",
+      effort: "high",
+    });
+
+    const settled = h.store.read(verified.record.id);
+    expect(settled?.result).toBe("clear");
+    expect(settled?.modelEvidence).toMatchObject({
+      requestedModel: "gpt-6.3-astra",
+      requestedEffort: "high",
+      actualModel: "gpt-6.3-astra",
+      actualEffort: "high",
+    });
+    const finalCoverage = await resolveFactoryPrReviewCoverage({
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      currentHeadSha: h.headOid,
+      reviews: [],
+      privateReviews: h.service.listForPr(REPO, PR_NUMBER),
+    });
+    expect(finalCoverage.coversCurrentHead).toBe(true);
+  });
+
+  it("supports explicit privateReviewOnly and ownerless fork lookup when projection.pr is absent or stale", async () => {
+    const h = await createSyntheticForkFixture();
+    const project: FactoryProjectOption = {
+      key: h.projectKey,
+      label: "Fixture",
+      path: h.localProject,
+      origin: { owner: "northwind-labs", repository: "fixture" },
+      repositoryKey: `github.com/${REPO}`,
+    };
+
+    const makeHandler = (projection: FactoryProjectProjection) => createFactoryAgentToolsHandler({
+      listProjects: async () => [project],
+      readProject: async () => projection,
+      readFocus: () => undefined,
+      sendUiCommand: async () => undefined,
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: h.baseOid, found: true }),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      resolveDecisionAuthority: async () => undefined,
+      invokeFactoryAssessment: async () => ({}),
+      dispatchFollowUp: vi.fn(),
+      mergePullRequest: vi.fn(),
+      startPrivatePrReview: (params) => h.service.start(params),
+      readPrivatePrReviewsForPr: ({ repository, prNumber }) => h.service.listForPr(repository, prNumber),
+      readThreadReviewsForPr: () => [],
+      readLivePrSnapshot: () => h.readLivePrSnapshot(),
+    });
+
+    // Case 1: projection.pr is completely absent (no Factory checks, zero linked threads),
+    // while live GitHub verifies an external contributor fork PR.
+    const absentProjection: FactoryProjectProjection = {
+      projectKey: project.key,
+      repository: { host: "github.com", id: "repo-1", owner: "northwind-labs", name: "fixture" },
+      authority: { source: "local_owner_github", observedAt: 1_790_000_000_000 },
+      inventory: "observed",
+      pullRequests: [],
+      truncated: false,
+    };
+    const absentHandler = makeHandler(absentProjection);
+
+    const inspected = await absentHandler({
+      operation: "read_factory_pr_evidence",
+      context: { caller: { backend: "codex", threadId: "operator-director" } },
+      args: { repository: REPO, prNumber: PR_NUMBER },
+    });
+    expect(inspected.ok).toBe(true);
+    if (inspected.ok) {
+      expect((inspected.data as { pullRequest: { firstParty?: boolean; headSha?: string } }).pullRequest).toMatchObject({
+        firstParty: false,
+        headSha: h.headOid,
+      });
+    }
+
+    const explicitReview = await absentHandler({
+      operation: "review_factory_pr",
+      context: { caller: { backend: "codex", threadId: "operator-director" } },
+      args: {
+        repository: REPO,
+        prNumber: PR_NUMBER,
+        expectedHeadSha: h.headOid,
+        privateReviewOnly: true,
+      },
+    });
+    expect(explicitReview.ok).toBe(true);
+    if (!explicitReview.ok) return;
+    expect(explicitReview.data).toMatchObject({
+      intent: "private_pr_review",
+      role: "review",
+      reviewMode: "private_review_only",
+      privateOnly: true,
+      isFork: true,
+      firstParty: false,
+      headSha: h.headOid,
+      baseSha: h.baseOid,
+      reviewStarted: true,
+    });
+    const firstTurnId = (explicitReview.data as { turnId: string }).turnId;
+    await h.finishTurn(firstTurnId, CLEAR_OUTPUT, "turn/completed", {
+      model: "gpt-6.3-astra",
+      effort: "high",
+    });
+
+    // Case 2: projection.pr has stale firstParty: true, zero linked threads, no Factory checks,
+    // on a newly pushed fork head -> explicit privateReviewOnly still uses verified live fork data.
+    const nextHead = await h.pushNewForkCommit("export const value = 99;\n", "fork head v2");
+    h.setLiveHead(nextHead);
+    const staleProjection: FactoryProjectProjection = {
+      ...absentProjection,
+      pullRequests: [
+        {
+          number: PR_NUMBER,
+          title: "External contributor fix",
+          url: PR_URL,
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+        },
+      ],
+    };
+    const staleHandler = makeHandler(staleProjection);
+    const staleReview = await staleHandler({
+      operation: "review_factory_pr",
+      context: { caller: { backend: "codex", threadId: "operator-director" } },
+      args: {
+        repository: REPO,
+        prNumber: PR_NUMBER,
+        expectedHeadSha: nextHead,
+        privateReviewOnly: true,
+      },
+    });
+    expect(staleReview.ok).toBe(true);
+    if (!staleReview.ok) return;
+    expect(staleReview.data).toMatchObject({
+      intent: "private_pr_review",
+      role: "review",
+      reviewMode: "private_review_only",
+      isFork: true,
+      firstParty: false,
+      headSha: nextHead,
+      reviewStarted: true,
+    });
+    await h.finishTurn((staleReview.data as { turnId: string }).turnId, CLEAR_OUTPUT, "turn/completed", {
+      model: "gpt-6.3-astra",
+      effort: "high",
+    });
   });
 
   it("never attaches review attribution or coverage to generic prepare_factory_pr follow-ups", async () => {

@@ -1639,7 +1639,9 @@ export function createFactoryAgentToolsHandler(
           url: pr?.url ?? `https://github.com/${built.repository}/pull/${prNumber}`,
           lifecycle: liveSnapshot?.lifecycle ?? pr?.lifecycle ?? "open",
           draft: liveSnapshot?.draft ?? pr?.draft ?? false,
-          firstParty: liveSnapshot?.firstParty ?? pr?.firstParty ?? true,
+          ...((liveSnapshot?.firstParty ?? pr?.firstParty) !== undefined
+            ? { firstParty: liveSnapshot?.firstParty ?? pr?.firstParty }
+            : {}),
           headSha: built.headSha,
           baseSha: built.baseSha,
           mergeableState: liveSnapshot?.mergeableState ?? pr?.localState?.mergeable ?? built.run?.mergeableState,
@@ -1909,7 +1911,18 @@ export function createFactoryAgentToolsHandler(
       };
     }
     if (selection.kind === "none") {
-      const isExternalContributorPr = pr !== undefined && pr.firstParty === false;
+      let isExternalContributorPr = pr !== undefined && pr.firstParty === false;
+      if (
+        !isExternalContributorPr
+        && args.privateReviewOnly !== true
+        && args.privateReviewOnly !== false
+        && Boolean(deps.startPrivatePrReview)
+        && deps.readLivePrSnapshot
+        && (pr === undefined || pr.revision === undefined)
+      ) {
+        const live = await deps.readLivePrSnapshot({ repository, prNumber }).catch(() => undefined);
+        isExternalContributorPr = live?.isCrossRepository === true || live?.firstParty === false;
+      }
       const shouldUsePrivateReviewOnly = args.privateReviewOnly === true
         || (args.privateReviewOnly !== false && isExternalContributorPr && Boolean(deps.startPrivatePrReview));
       if (!shouldUsePrivateReviewOnly) {
@@ -1974,6 +1987,7 @@ export function createFactoryAgentToolsHandler(
           repairsEnabled: false,
           githubMutation: "none",
           isFork: record.isFork,
+          firstParty: !record.isFork,
           reviewAttemptId: record.id,
           status: privateResult.status,
           reviewStarted: started,

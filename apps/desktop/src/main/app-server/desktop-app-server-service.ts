@@ -143,6 +143,7 @@ import {
   type ReviewCoverageThreadRef,
 } from "../factory/factory-review-coverage-runtime";
 import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
+import type { FactoryPrivatePrReviewRecord } from "@pwragent/shared/factory-private-pr-review";
 import {
   createFactoryAutopilotStorage,
   createFactoryPrivatePrReviewStorage,
@@ -7436,7 +7437,18 @@ class DesktopAppServerService {
     } catch {
       registry = undefined;
     }
-    let privateReviewsStore: ReturnType<typeof createFactoryPrivatePrReviewStorage> | undefined;
+    let privateReviewsByPr: Map<number, FactoryPrivatePrReviewRecord[]> | undefined;
+    const readRepoPrivateReviews = (repository: { owner: string; name: string }) => {
+      if (privateReviewsByPr) return privateReviewsByPr;
+      try {
+        privateReviewsByPr = createFactoryPrivatePrReviewStorage().listForRepository(
+          `${repository.owner}/${repository.name}`,
+        );
+      } catch {
+        privateReviewsByPr = new Map();
+      }
+      return privateReviewsByPr;
+    };
     return collectFactoryLocalPrStates(params.repository, params.pullRequests, params.now, {
       linkedThreadKeys: (prKey) =>
         this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)),
@@ -7481,14 +7493,8 @@ class DesktopAppServerService {
           return [];
         }
       },
-      readPrivatePrReviews: (repository, prNumber) => {
-        try {
-          privateReviewsStore ??= createFactoryPrivatePrReviewStorage();
-          return privateReviewsStore.listForPr(`${repository.owner}/${repository.name}`, prNumber);
-        } catch {
-          return [];
-        }
-      },
+      readPrivatePrReviews: (repository, prNumber) =>
+        readRepoPrivateReviews(repository).get(prNumber) ?? [],
       ...(params.includeFederatedThreads
         ? { federatedThreads: () => (params.readFederatedThreads ? params.readFederatedThreads() : this.readFactoryFederatedThreads()) }
         : {}),

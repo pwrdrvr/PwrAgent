@@ -199,6 +199,52 @@ export class SqliteFactoryPrivatePrReviewStore {
     return rows.map((row) => hydrateRow(row)!).filter(Boolean);
   }
 
+  /**
+   * Batched read for a repository's Factory board page: one indexed query
+   * instead of O(N) per-PR queries, grouping bounded recent records by PR.
+   */
+  listForRepository(repository: string, limit = 256): Map<number, FactoryPrivatePrReviewRecord[]> {
+    const normalized = normalizePrivatePrRepository(repository);
+    const capped = Math.max(1, Math.min(512, Math.trunc(limit)));
+    const rows = this.state.raw.prepare(`
+      SELECT
+        id,
+        project_key AS projectKey,
+        repository,
+        pr_number AS prNumber,
+        pr_url AS prUrl,
+        head_oid AS headOid,
+        base_oid AS baseOid,
+        merge_base_oid AS mergeBaseOid,
+        is_fork AS isFork,
+        runtime_id AS runtimeId,
+        reviewer_thread_id AS reviewerThreadId,
+        turn_id AS turnId,
+        result,
+        summary,
+        findings_json AS findingsJson,
+        model_evidence_json AS modelEvidenceJson,
+        created_at AS createdAt,
+        updated_at AS updatedAt
+      FROM factory_private_pr_reviews
+      WHERE repository = ?
+      ORDER BY updated_at DESC, id ASC
+      LIMIT ?
+    `).all(normalized, capped) as RawPrivatePrReviewRow[];
+    const byPr = new Map<number, FactoryPrivatePrReviewRecord[]>();
+    for (const raw of rows) {
+      const record = hydrateRow(raw);
+      if (!record) continue;
+      let list = byPr.get(record.prNumber);
+      if (!list) {
+        list = [];
+        byPr.set(record.prNumber, list);
+      }
+      if (list.length < 16) list.push(record);
+    }
+    return byPr;
+  }
+
   claim(attempt: ClaimPrivatePrReviewInput): boolean {
     const normalizedRepo = normalizePrivatePrRepository(attempt.repository);
     const headOid = attempt.headOid.trim().toLowerCase();
