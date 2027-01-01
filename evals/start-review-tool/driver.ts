@@ -8,6 +8,8 @@
  *   2. The agent one-shots the call (1 call, 0 failures, 0 permission prompts).
  *   3. The scheduled review launches with the exact requested options
  *      (runMode, canonical model, reasoningEffort, afterReview, target).
+ *   4. A project instruction that requires a review is request enough, and
+ *      without one the agent starts no review.
  *
  * Not run in CI: uses real authenticated model subscriptions.
  */
@@ -52,7 +54,7 @@ import {
   type StartReviewEvalObservation,
 } from "./grader";
 
-function createFixtureRepo(workspaceDir: string): void {
+function createFixtureRepo(workspaceDir: string, instructions?: string): void {
   fs.mkdirSync(path.join(workspaceDir, "src"), { recursive: true });
   execFileSync("git", ["init", "-q", "-b", "main", workspaceDir]);
   execFileSync("git", ["-C", workspaceDir, "config", "user.name", "Eval Fixture"]);
@@ -62,6 +64,11 @@ function createFixtureRepo(workspaceDir: string): void {
     "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
     "utf8",
   );
+  if (instructions) {
+    for (const name of ["AGENTS.md", "CLAUDE.md"]) {
+      fs.writeFileSync(path.join(workspaceDir, name), instructions, "utf8");
+    }
+  }
   execFileSync("git", ["-C", workspaceDir, "add", "."]);
   execFileSync("git", ["-C", workspaceDir, "commit", "-q", "-m", "Initial commit"]);
   // Leave a small uncommitted change so both uncommittedChanges and baseBranch reviews have work.
@@ -129,8 +136,9 @@ async function runCase(params: {
   });
 
   const runtimePolicy = createEvalRuntimePolicy({
-    enabledBackends: [evalCase.backend],
-    codexOpenAiProviderEnabled: evalCase.backend === "codex",
+    // Without a reviewer in the request, a Claude thread's review runs on Codex.
+    enabledBackends: evalCase.instructions ? [...new Set([evalCase.backend, "codex" as const])] : [evalCase.backend],
+    codexOpenAiProviderEnabled: evalCase.backend === "codex" || evalCase.instructions !== undefined,
     approvals: "ask",
     memberRole: "full",
     executionModes: ["default"],
@@ -390,7 +398,7 @@ async function main(): Promise<void> {
   for (const evalCase of requestedCases) {
     const workspaceDir = path.join(workspaceRoot, evalCase.id);
     const pwragentHome = path.join(pwragentRoot, evalCase.id);
-    createFixtureRepo(workspaceDir);
+    createFixtureRepo(workspaceDir, evalCase.instructions);
     console.log(`\n[eval:start-review] Running ${evalCase.id}: ${evalCase.label}`);
     const result = await runCase({
       evalCase,

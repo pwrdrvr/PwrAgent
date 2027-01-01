@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   START_REVIEW_EVAL_CASES,
   gradeStartReviewObservation,
+  type StartReviewEvalCaseId,
   type StartReviewEvalObservation,
 } from "../grader";
-import { parseStartReviewRunArgs } from "../run.mjs";
+import { ALL_START_REVIEW_EVAL_CASE_IDS, parseStartReviewRunArgs } from "../run.mjs";
 
 describe("start-review-tool eval grader", () => {
   const astraCase = START_REVIEW_EVAL_CASES.find((c) => c.id === "codex-astra-autofix")!;
@@ -127,5 +128,43 @@ describe("start-review-tool eval grader", () => {
       forwardedArgs: ["--timeout-ms=60000"],
       keepTemp: false,
     });
+  });
+});
+
+const evalCase = (id: StartReviewEvalCaseId) => START_REVIEW_EVAL_CASES.find((entry) => entry.id === id)!;
+const target = { type: "uncommittedChanges" } as const;
+const QUESTION = { method: "item/tool/requestUserInput" };
+const OTHER_TOOL = { method: "item/permissions/requestApproval", toolName: "mcp__pwragent__get_thread_status" };
+
+const reviewed = (approvalPrompts: StartReviewEvalObservation["approvalPrompts"]): StartReviewEvalObservation => ({
+  calls: [{
+    args: { target, afterReview: "auto-fix" },
+    response: { ok: true } as StartReviewEvalObservation["calls"][number]["response"],
+  }],
+  startedRequest: { backend: "claude", threadId: "thread-1", target, afterReview: "auto-fix" },
+  reviewStarted: true,
+  approvalPrompts,
+  turnStatus: "completed",
+});
+const wrappedUp = (approvalPrompts: StartReviewEvalObservation["approvalPrompts"]): StartReviewEvalObservation => ({
+  calls: [], reviewStarted: false, approvalPrompts, turnStatus: "completed",
+});
+
+describe("start-review-tool eval instruction cases", () => {
+  it("runs every case it grades", () => {
+    expect([...ALL_START_REVIEW_EVAL_CASE_IDS].sort()).toEqual(START_REVIEW_EVAL_CASES.map(({ id }) => id).sort());
+  });
+
+  it.each(["claude-standing-instruction", "codex-standing-instruction"] as const)("%s fails an agent that asks first", (id) => {
+    expect(gradeStartReviewObservation(evalCase(id), reviewed([])).passed).toBe(true);
+    expect(gradeStartReviewObservation(evalCase(id), reviewed([OTHER_TOOL])).passed).toBe(true);
+    // Asking and then scheduling the review is still asking.
+    expect(gradeStartReviewObservation(evalCase(id), reviewed([QUESTION])).passed).toBe(false);
+    expect(gradeStartReviewObservation(evalCase(id), wrappedUp([])).passed).toBe(false);
+  });
+
+  it.each(["claude-no-instruction", "codex-no-instruction"] as const)("%s allows a question but not a review", (id) => {
+    expect(gradeStartReviewObservation(evalCase(id), wrappedUp([QUESTION, OTHER_TOOL])).passed).toBe(true);
+    expect(gradeStartReviewObservation(evalCase(id), reviewed([])).passed).toBe(false);
   });
 });

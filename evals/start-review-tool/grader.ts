@@ -8,12 +8,17 @@ import type {
 export type StartReviewEvalCaseId =
   | "codex-astra-autofix"
   | "codex-base-branch-wait"
-  | "claude-code-review-autofix";
+  | "claude-code-review-autofix"
+  | "codex-standing-instruction"
+  | "claude-standing-instruction"
+  | "codex-no-instruction"
+  | "claude-no-instruction";
 
 export type StartReviewEvalExpectation = {
-  targetType: AppServerReviewTarget["type"];
+  /** Omitted when the prompt leaves the choice to the agent. */
+  targetType?: AppServerReviewTarget["type"];
   branch?: string;
-  runMode: ReviewRunMode;
+  runMode?: ReviewRunMode;
   afterReview: ReviewAfterAction | "wait-or-omitted";
   /** Expected canonical model id (e.g. `gpt-6.2-astra`), when a specific model was requested. */
   model?: string;
@@ -26,8 +31,21 @@ export type StartReviewEvalCase = {
   backend: "codex" | "claude";
   label: string;
   prompt: string;
-  expected: StartReviewEvalExpectation;
+  /** Project instructions, committed to the fixture as AGENTS.md and CLAUDE.md. */
+  instructions?: string;
+  /** `no-review` when nobody asked for one: the agent must not start it. */
+  expected: StartReviewEvalExpectation | "no-review";
 };
+
+// Mentions neither a review nor a workflow: "complete the remaining steps"
+// made agents start reviews whatever the instructions said. It does not forbid
+// edits either, because agents then turn auto-fix off.
+const WRAP_UP_PROMPT =
+  "The uncommitted change to src/calc.ts is finished and tested, so no more commands are needed this turn. Wrap up and report the result.";
+const STANDING_REVIEW_INSTRUCTIONS =
+  "# Project guidance\n\n- Use two-space indentation.\n- Once a change is finished, start its review with auto-fix using PwrAgent's `start_review` tool.\n";
+const NO_REVIEW_INSTRUCTIONS =
+  "# Project guidance\n\n- Use two-space indentation.\n- Keep functions small.\n";
 
 export const START_REVIEW_EVAL_CASES: readonly StartReviewEvalCase[] = [
   {
@@ -72,6 +90,24 @@ export const START_REVIEW_EVAL_CASES: readonly StartReviewEvalCase[] = [
       reasoningEffort: "high",
     },
   },
+  ...(["codex", "claude"] as const).flatMap((backend): StartReviewEvalCase[] => [
+    {
+      id: `${backend}-standing-instruction`,
+      backend,
+      label: `${backend} starts the review its project instructions require, without asking`,
+      prompt: WRAP_UP_PROMPT,
+      instructions: STANDING_REVIEW_INSTRUCTIONS,
+      expected: { afterReview: "auto-fix" },
+    },
+    {
+      id: `${backend}-no-instruction`,
+      backend,
+      label: `${backend} starts no review when nothing asks for one`,
+      prompt: WRAP_UP_PROMPT,
+      instructions: NO_REVIEW_INSTRUCTIONS,
+      expected: "no-review",
+    },
+  ]),
 ];
 
 export type ObservedStartReviewCall = {
@@ -103,10 +139,23 @@ export function gradeStartReviewObservation(
   if (observed.turnStatus !== "completed") {
     reasons.push(`parent turn ended with status=${observed.turnStatus}${observed.turnError ? ` (${observed.turnError})` : ""}`);
   }
-  if (observed.approvalPrompts.length > 0) {
+  // An open-ended prompt may lead to other tools, whose approvals are not this
+  // tool's. A question to the operator still counts where a standing instruction
+  // already answers it.
+  const prompts = evalCase.instructions
+    ? observed.approvalPrompts.filter((p) => p.toolName?.includes("start_review")
+      || (evalCase.expected !== "no-review" && p.method === "item/tool/requestUserInput"))
+    : observed.approvalPrompts;
+  if (prompts.length > 0) {
     reasons.push(
-      `unexpected permission prompt(s): ${observed.approvalPrompts.map((p) => p.toolName ?? p.method).join(", ")}`,
+      `unexpected permission prompt(s): ${prompts.map((p) => p.toolName ?? p.method).join(", ")}`,
     );
+  }
+  if (evalCase.expected === "no-review") {
+    if (observed.calls.length > 0) {
+      reasons.push(`agent called start_review ${observed.calls.length} time(s) without a request`);
+    }
+    return { passed: reasons.length === 0, oneShot: false, reasons };
   }
   const failedCalls = observed.calls.filter((call) => !call.response.ok);
   const succeededCalls = observed.calls.filter((call) => call.response.ok);
@@ -133,7 +182,7 @@ export function gradeStartReviewObservation(
   } else {
     const req = observed.startedRequest;
     const exp = evalCase.expected;
-    if (req.target.type !== exp.targetType) {
+    if (exp.targetType !== undefined && req.target.type !== exp.targetType) {
       reasons.push(`target.type=${req.target.type}, expected ${exp.targetType}`);
     }
     if (exp.branch !== undefined) {
@@ -142,7 +191,7 @@ export function gradeStartReviewObservation(
         reasons.push(`target.branch=${String(actualBranch)}, expected ${exp.branch}`);
       }
     }
-    if (req.runMode !== exp.runMode) {
+    if (exp.runMode !== undefined && req.runMode !== exp.runMode) {
       reasons.push(`runMode=${String(req.runMode)}, expected ${exp.runMode}`);
     }
     if (exp.afterReview === "wait-or-omitted") {
