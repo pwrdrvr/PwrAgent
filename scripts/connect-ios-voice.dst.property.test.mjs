@@ -51,6 +51,15 @@ const said = (text, role = "assistant", done = true) => ({ kind: "said", role, t
 /** What the computer believes, from every change it was sent, in order. */
 const believed = ({ pushes }) => Object.assign({}, ...pushes);
 
+it.each([40, 80, 160])("bounds a voice-only transcript after %i finished sentences", async size => {
+  const it = await running();
+  it.line.tell(...Array.from({ length: size }, (_, index) => said("Sentence " + index, "user")));
+  await tick();
+  expect(it.call.view.words.map(word => word.text)).toEqual(Array.from({ length: 40 }, (_, index) => "Sentence " + (size - 40 + index)));
+  it.call.end();
+  await gone(it);
+});
+
 it("does not apply an expired open from the prefix of a completed tool batch", async () => {
   const it = await running();
   it.line.tell({ kind: "tool", use: 1, tool: "open_thread", state: "running" },

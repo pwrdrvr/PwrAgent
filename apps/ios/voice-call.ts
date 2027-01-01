@@ -289,6 +289,11 @@ export class PhoneCall {
     this.push({ viewing: place });
   }
 
+  /** A suppressed automatic open stays available through later call updates. */
+  deferOpen(thread: VoiceThread) {
+    this.publish({ threads: { title: "Open thread", rows: [thread], more: false } });
+  }
+
   /** Typing keeps a muted call alive, without changing the microphone. */
   typing() { if (!this.over) this.quietSince = this.platform.now(); }
 
@@ -931,7 +936,8 @@ export class PhoneCall {
     if (open < 0) words.push({ role, text, done: done === true });
     // A finished sentence repeats all of its pieces.
     else words[open] = { role, text: done ? text : words[open]!.text + text, done: done === true };
-    const unresolved = words.filter(word => word.message === this.view.message?.id && this.view.message?.state !== "accepted");
+    const message = this.view.message;
+    const unresolved = message && message.state !== "accepted" ? words.filter(word => word.message === message.id) : [];
     const recent = words.slice(-MAX_WORDS);
     this.publish({ words: [...unresolved.filter(word => !recent.includes(word)), ...recent] });
   }

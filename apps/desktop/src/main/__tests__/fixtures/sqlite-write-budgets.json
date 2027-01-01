@@ -2090,5 +2090,6 @@
   "research-harness-idle-and-duplicates": {"commits": 0, "note": "Fifty repeated service pages add no writes and cannot replace local review records.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "research-harness-page": {"commits": 1, "note": "Six structured source records and the durable cursor share one commit; no per-token writes.", "observedWalBytes": 70040, "rowsChanged": 13, "statements": 13},
   "research-harness-redelivery": {"commits": 0, "note": "An ambiguous execution intent is read back without replay or writes.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
-  "research-harness-import": {"commits": 4, "note": "One intent, bridge admission, atomic source page/cursor and execution boundary; source verdict never creates a local review.", "observedWalBytes": 156592, "rowsChanged": 36, "statements": 36}
+  "research-harness-import": {"commits": 4, "note": "One intent, bridge admission, atomic source page/cursor and execution boundary; source verdict never creates a local review.", "observedWalBytes": 156592, "rowsChanged": 36, "statements": 36},
+  "phone-live-text-and-receipts": {"commits": 0, "note": "One same-session typed message, accepted check, duplicate submit and missing check: memory-only receipts, zero commits and 0 MB/day.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0}
 }

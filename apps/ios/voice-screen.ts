@@ -314,6 +314,10 @@ export class VoiceScreen {
   private paintText() {
     const { call, view } = this;
     const message = view?.message;
+    if (message?.state === "refused" && this.restored !== message.id) {
+      this.restored = message.id;
+      this.input.value = message.text + (this.input.value ? "\n" + this.input.value : "");
+    }
     const busy = !!message && ["sending", "pending", "unknown", "missing"].includes(message.state);
     const send = this.composer.querySelector<HTMLButtonElement>("[type=submit]")!;
     const tooLong = new TextEncoder().encode(this.input.value).length > 8000;
@@ -326,10 +330,6 @@ export class VoiceScreen {
     this.textCheck.hidden = !message || !["unknown", "missing"].includes(message.state);
     this.textCheck.disabled = !call?.textReady;
     this.textCheck.textContent = message?.state === "missing" ? "Retry this message" : "Check delivery";
-    if (message?.state === "refused" && this.restored !== message.id) {
-      this.restored = message.id;
-      this.input.value = message.text + (this.input.value ? "\n" + this.input.value : "");
-    }
   }
 
   private open(thread: VoiceThread) {
@@ -337,7 +337,7 @@ export class VoiceScreen {
     if (!host) return;
     if (this.platform.hidden() || this.platform.now() - this.typingAt < 2_000
       || [...document.querySelectorAll("dialog[open]")].some(dialog => dialog !== this.page)) {
-      this.paintThreads({ title: "Open thread", rows: [thread], more: false });
+      this.call?.deferOpen(thread);
       return;
     }
     const current = this.placeNow();

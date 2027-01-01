@@ -172,6 +172,41 @@ it("explains unsupported text without losing the local draft or using a coding t
   await page.press("End call");
 });
 
+it("keeps a deferred navigation destination through speech and tool updates", async () => {
+  const page = await phone({ version: 29 });
+  await page.call();
+  const input = page.voice.querySelector("[data-part=text]");
+  input.value = "Keep this draft";
+  input.dispatchEvent(new page.window.Event("input", { bubbles: true }));
+  await page.tell({ kind: "tool", use: 12, tool: "open_thread", state: "running" },
+    { kind: "open", thread: { owner: mini, backend: "codex", threadId: "billing", title: "Billing", computer: "Mini" } });
+  expect(page.voice.querySelector(".voice-thread")?.textContent).toContain("Billing");
+  await page.tell({ kind: "said", role: "assistant", text: "It is ready to open.", done: true },
+    { kind: "tool", use: 12, tool: "open_thread", state: "failed" });
+  expect(page.voice.querySelector(".voice-thread")?.textContent).toContain("Billing");
+  expect(input.value).toBe("Keep this draft");
+  await page.tick(2_001);
+  page.voice.querySelector(".voice-thread").click();
+  await page.tick();
+  expect(page.at("detail-title").textContent).toBe("Billing");
+  expect(input.value).toBe("Keep this draft");
+  await page.press("End call", page.strip);
+});
+
+it("makes a refused draft immediately sendable without another edit or repaint", async () => {
+  const page = await phone({ version: 29 });
+  await page.call();
+  page.line.refuseText = true;
+  const input = page.voice.querySelector("[data-part=text]"), send = page.voice.querySelector(".voice-compose [type=submit]");
+  input.value = "Refused plain text";
+  input.dispatchEvent(new page.window.Event("input", { bubbles: true }));
+  await page.press("Send to GPT Live");
+  expect(input.value).toBe("Refused plain text");
+  expect(page.line.messages).toEqual([]);
+  expect(send.disabled).toBe(false);
+  await page.press("End call");
+});
+
 it("minimizes from the header and Back without replacing the audio peer or stealing a draft", async () => {
   const page = await phone({ version: 29 });
   await page.call();

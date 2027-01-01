@@ -59,6 +59,7 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
       return encodeVoiceReply(call.tag, { current: tool?.state === "running" && !line.expireOpen });
     }
     if (call.tag === "text" || call.tag === "textStatus") {
+      if (call.tag === "text" && line.refuseText) throw new ReadError(WireErrorCode.ERR_CONFLICT, "Synthetic pre-admission refusal");
       let message = line.messages.find(message => message.id === call.message);
       if (call.tag === "text" && !message) {
         message = { id: call.message, text: call.text, viewing: call.viewing };
