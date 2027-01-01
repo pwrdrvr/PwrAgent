@@ -1,32 +1,36 @@
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
-import type { ThreadHandoffOrigin } from "@pwragent/shared/contracts/thread-orchestration-tools";
-import { FACTORY_UX_PLANNING, FACTORY_UX_TITLE, type FactoryLaunchUxEvidence, type FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import {
+  BUILTIN_PR_LATE_WORKFLOW_ID,
+  FACTORY_UX_MODEL,
+  FACTORY_UX_PLANNING,
+  FACTORY_UX_REASONING_EFFORT,
+  FACTORY_UX_TITLE,
+  type FactoryLaunchUxActionRequestPayload,
+  type FactoryLaunchUxActionResultPayload,
+  type FactoryLaunchUxActionState,
+  type FactoryLocalItem,
+} from "@pwragent/shared/factory-workflow";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { launchState } from "./factory-launch-activity";
 import { equivalentLaunchChange, launchDelta, launchFork, uxPath } from "./factory-launch-change";
 import type { LaunchTerminal } from "./factory-launch-review-ports";
+import {
+  evaluateUxBaseline,
+  executeFactoryLaunchUxAction,
+  projectUxActionState,
+  resolveUxPolicy,
+  type FactoryLaunchUxHandoffPorts,
+  type UxChild,
+  type UxRecord,
+  type UxWorkspace,
+} from "./factory-launch-ux-action";
 import { localDeliveryGit } from "./factory-local-delivery";
 
-type Child = {
-  threadId: string;
-  turnId: string;
-  origin: ThreadHandoffOrigin;
-  model?: string;
-  reasoningEffort?: string;
-};
-
-type Workspace = Pick<FactoryLocalItem, "backend" | "threadId" | "branch" | "worktreePath">;
-type Design = Pick<FactoryLaunchUxEvidence, "childThreadId" | "designTurnId" | "designHeadOid">;
-type Record = {
-  design?: Design;
-  priorTips?: string[];
-  review?: FactoryLaunchUxEvidence;
-  pending?: Child;
-  completed?: { head: string; clean: boolean; tips: string };
-  refusal?: string;
-};
+type Child = UxChild;
+type Workspace = UxWorkspace;
+type Record = UxRecord;
 
 function workspace({ origin }: Child): Workspace {
   return {
@@ -41,12 +45,17 @@ function matches(left: Child | undefined, right: Pick<Child, "threadId" | "turnI
 
 // Observe only explicitly requested, normally authorized handoffs. A Factory
 // grant does not delegate authority to start (or pay for) a Claude child.
-export function factoryLaunchUx(directory: string, readCompleted: (child: Child) => Promise<string | undefined>) {
+export function factoryLaunchUx(
+  directory: string,
+  readCompleted: (child: Child) => Promise<string | undefined>,
+  handoffPorts?: FactoryLaunchUxHandoffPorts,
+) {
   const state = ({ backend, threadId, branch, worktreePath }: Workspace) =>
     launchState<Record>(directory, ["ux", backend, threadId, branch, worktreePath]);
   const receipt = (threadId: string) => launchState<Child>(directory, ["ux-child", threadId]);
   const early = new Map<string, LaunchTerminal>();
   const checking = new Map<string, Promise<void>>();
+  const inFlight = new Set<string>();
 
   async function observe(parent: Workspace) {
     const cwd = parent.worktreePath!;
@@ -81,15 +90,20 @@ export function factoryLaunchUx(directory: string, readCompleted: (child: Child)
     if (clean && designReply && tips && tips.split("\n").every(isGitObjectId)) {
       file.write({
         design: { childThreadId: threadId, designTurnId: turnId, designHeadOid: head },
-        priorTips: [...new Set(tips.split("\n").filter(oid => oid !== head))],
+        priorTips: [...new Set([...tips.split("\n").filter(oid => oid !== head), ...(current.preservedTips ?? [])])],
+        ...(current.preservedTips?.length ? { preservedTips: current.preservedTips } : {}),
+        ...(current.preserved ? { preserved: current.preserved } : {}),
       });
+      handoffPorts?.onUxUpdated?.();
     } else if (clean && design && line === "FACTORY_UX_CLEAR " + head && design.childThreadId === threadId
       && design.designTurnId !== turnId && design.designHeadOid !== head) {
       file.write({ ...current, pending: undefined, completed: undefined, refusal: undefined,
         review: { ...design, reviewTurnId: turnId, reviewHeadOid: head } });
+      handoffPorts?.onUxUpdated?.();
     } else {
       file.write({ ...current, pending: undefined, completed: undefined, review: undefined,
         refusal: "Confirm the clean planning branch, full HEAD, same child and final FACTORY_UX_DESIGN or FACTORY_UX_CLEAR line." });
+      handoffPorts?.onUxUpdated?.();
     }
   }
 
@@ -110,7 +124,7 @@ export function factoryLaunchUx(directory: string, readCompleted: (child: Child)
     const file = state(workspace(child));
     const current = file.read();
     if (matches(receipt(threadId).read(), child)) return;
-    if (child.model !== "opus[1m]" || child.reasoningEffort !== "high") {
+    if (child.model !== FACTORY_UX_MODEL || child.reasoningEffort !== FACTORY_UX_REASONING_EFFORT) {
       file.write({ ...current, refusal: "Use the Claude provider with opus[1m] and high reasoning." });
       return;
     }
@@ -135,7 +149,10 @@ export function factoryLaunchUx(directory: string, readCompleted: (child: Child)
     else {
       const file = state(workspace(child));
       const current = file.read();
-      if (matches(current?.pending, child)) file.write({ ...current, pending: undefined, completed: undefined, refusal: "Retry the interrupted UX turn." });
+      if (matches(current?.pending, child)) {
+        file.write({ ...current, pending: undefined, completed: undefined, refusal: "Retry the interrupted UX turn." });
+        handoffPorts?.onUxUpdated?.();
+      }
     }
   }
 
@@ -143,6 +160,69 @@ export function factoryLaunchUx(directory: string, readCompleted: (child: Child)
     const current = state(item).read();
     const threadId = current?.design?.childThreadId ?? current?.pending?.threadId;
     return threadId ? buildThreadUrl({ backend: "claude", threadId }) : undefined;
+  }
+
+  function hasState(item: Workspace): boolean {
+    if (!item.branch || !item.worktreePath) return false;
+    const current = state(item).read();
+    return Boolean(current?.pending || current?.preserved || current?.design || current?.refusal);
+  }
+
+  async function inspect(item: FactoryLocalItem): Promise<FactoryLaunchUxActionState | undefined> {
+    if (item.peer || item.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || item.prMode !== "late"
+      || item.detached || !item.branch || item.branch === item.baseBranch || !item.worktreePath
+      || !item.headOid || !item.git.baseTipCommit || !item.policyKey || item.continuation) return undefined;
+    const policy = resolveUxPolicy(item);
+    if (policy === "off") return undefined;
+    const record = state(item).read();
+    try {
+      const evaluation = await evaluateUxBaseline({
+        cwd: item.worktreePath,
+        policy,
+        headOid: item.headOid,
+        baseOid: item.git.baseTipCommit,
+        record,
+      });
+      return projectUxActionState({
+        policy,
+        headOid: item.headOid,
+        baseOid: item.git.baseTipCommit,
+        policyKey: item.policyKey,
+        record,
+        evaluation,
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function runAction(
+    item: FactoryLocalItem,
+    request: FactoryLaunchUxActionRequestPayload,
+  ): Promise<FactoryLaunchUxActionResultPayload> {
+    if (!handoffPorts) {
+      throw new Error("Factory UX actions are unavailable until the local owner finishes starting.");
+    }
+    const workspaceKey = JSON.stringify([item.backend, item.threadId, item.branch, item.worktreePath]);
+    if (inFlight.has(workspaceKey)) {
+      throw new Error("A Factory UX action is already in progress for this branch.");
+    }
+    inFlight.add(workspaceKey);
+    try {
+      const file = state(item);
+      const pending = file.read()?.pending;
+      if (pending) await check(pending);
+      return await executeFactoryLaunchUxAction({
+        item,
+        request,
+        readRecord: () => file.read(),
+        writeRecord: (next) => file.write(next),
+        recordAccepted: (child) => accepted(child),
+        ports: handoffPorts,
+      });
+    } finally {
+      inFlight.delete(workspaceKey);
+    }
   }
 
   async function ux(input: FactoryLaunchInput) {
@@ -155,7 +235,7 @@ export function factoryLaunchUx(directory: string, readCompleted: (child: Child)
     const file = state(input);
     const pending = file.read()?.pending;
     if (pending) await check(pending);
-    const { design, review, priorTips, refusal } = file.read() ?? {};
+    const { design, review, priorTips, preservedTips, refusal } = file.read() ?? {};
     if (policy === "auto" && !design && !Array.from(changes.keys()).some(uxPath)) return;
     if (!design || !priorTips) throw new Error((refusal ?? "Missing upfront UX design.") + " " + FACTORY_UX_PLANNING
       + " For an explicit operator exemption, set uxReview to off on the project Investigate step.");
@@ -163,14 +243,20 @@ export function factoryLaunchUx(directory: string, readCompleted: (child: Child)
     const designFork = await localDeliveryGit(cwd, ["merge-base", design.designHeadOid, fork]);
     const before = await launchDelta(cwd, designFork, design.designHeadOid);
     if (Array.from(before.keys()).some(uxPath) || (policy === "required" && before.size)) throw new Error(restart);
+    const allPriorTips = [...new Set([...priorTips, ...(preservedTips ?? [])])];
+    if (allPriorTips.length) {
+      const currentWork = await localDeliveryGit(cwd, ["rev-list", fork + ".." + input.headOid, "^" + design.designHeadOid]);
+      const currentCommits = new Set(currentWork.split("\n"));
+      if (allPriorTips.some(tip => currentCommits.has(tip))) throw new Error(restart);
+    }
     const resume = "Resume Claude child " + design.childThreadId + " with opus[1m] high to check the implementation and fixes. End with FACTORY_UX_CLEAR " + input.headOid + ".";
     if (!review || refusal) throw new Error([refusal, resume].filter(Boolean).join(" "));
     const reviewedFork = await localDeliveryGit(cwd, ["merge-base", review.reviewHeadOid, input.baseOid]);
-    if (priorTips.length) {
+    if (allPriorTips.length) {
       // Earlier backend work on the planning baseline is not restored implementation.
       const work = await localDeliveryGit(cwd, ["rev-list", reviewedFork + ".." + review.reviewHeadOid, "^" + design.designHeadOid]);
       const commits = new Set(work.split("\n"));
-      if (priorTips.some(tip => commits.has(tip))) throw new Error(restart);
+      if (allPriorTips.some(tip => commits.has(tip))) throw new Error(restart);
     }
     if (review.reviewHeadOid === input.headOid) return review;
     const reviewed = await launchDelta(cwd, reviewedFork, review.reviewHeadOid);
@@ -182,5 +268,5 @@ export function factoryLaunchUx(directory: string, readCompleted: (child: Child)
     }
     return review;
   }
-  return { accepted, ended, childRef, ux };
+  return { accepted, ended, childRef, hasState, inspect, runAction, ux };
 }

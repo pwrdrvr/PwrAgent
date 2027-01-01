@@ -7,6 +7,7 @@ import {
   resolveFactoryProjectAutomation,
   withFactoryOpenPrAuthority,
   type FactoryCodingBudgetMode,
+  type FactoryLaunchUxActionRequestPayload,
   type FactoryLocalItem,
   type FactoryProjectAutomation,
   type FactoryProjectModelRole,
@@ -207,4 +208,40 @@ export function launchApproval(item: FactoryLocalItem) {
     label: (retry ? "Retry Open PR at " : "Approve ready PR at ") + short,
     request: { stepId, approval },
   };
+}
+
+export function matchesLaunchUxRequest(
+  item: FactoryLocalItem | undefined,
+  request: FactoryLaunchUxActionRequestPayload,
+): boolean {
+  const ux = item?.uxAction;
+  if (!item || !ux || item.peer || !isPublicationWorkflow(item) || item.prMode !== "late"
+    || item.agentRunning || request.instanceId
+    || item.projectKey !== request.projectKey || item.backend !== request.backend || item.threadId !== request.threadId
+    || item.git.dirtyFiles + item.git.untrackedFiles > 0
+    || item.git.rebaseInProgress || Boolean(item.git.conflictedFiles?.length)) return false;
+  if (request.action === "restart_baseline") {
+    const consent = request.restartConsent;
+    return ux.kind === "restart_design"
+      && consent.headOid === ux.headOid
+      && consent.baseOid === ux.baseOid
+      && consent.policyKey === ux.policyKey
+      && Boolean(ux.restartBaselineOid)
+      && consent.baselineOid === ux.restartBaselineOid;
+  }
+  const approval = request.approval;
+  if (request.action === "start_design") {
+    return ux.kind === "start_design"
+      && approval.headOid === ux.headOid
+      && approval.baseOid === ux.baseOid
+      && approval.policyKey === ux.policyKey;
+  }
+  return ux.kind === "review_implementation"
+    && approval.headOid === ux.headOid
+    && approval.baseOid === ux.baseOid
+    && approval.policyKey === ux.policyKey
+    && Boolean(ux.childThreadId && ux.designTurnId && ux.designHeadOid)
+    && approval.childThreadId === ux.childThreadId
+    && approval.designTurnId === ux.designTurnId
+    && approval.designHeadOid === ux.designHeadOid;
 }

@@ -68,6 +68,7 @@ import {
   withProjectOpenPrAuthority,
   type FactoryOpenPrAuthority,
   type FactoryAdvanceLocalStepRequestPayload,
+  type FactoryLaunchUxActionRequestPayload,
   isStepEnabled,
   partitionWorkflowStepsByPhase,
   resolveEffectiveProjectWorkflow,
@@ -231,7 +232,7 @@ import { useFactoryFederationTodos } from "./useFactoryFederationTodos";
 import { useFactoryFleetReads, type FactoryProjectFleetEntry } from "./useFactoryFleetReads";
 import { useFactoryKeyboard } from "./useFactoryKeyboard";
 import { FactoryVerifyBacklog } from "./FactoryVerifyRecovery";
-import { isPublicationWorkflow, launchApproval } from "./factory-launch-policy";
+import { isPublicationWorkflow, launchApproval, matchesLaunchUxRequest } from "./factory-launch-policy";
 import { FactoryLaunchSetup } from "./FactoryLaunchSetup";
 import { FactoryMachinesPanel, type FactoryMachinesProject } from "./FactoryMachinesPanel";
 import "./factory.css";
@@ -2791,6 +2792,76 @@ function FactoryWorkspace(props: {
     }
   }, [actionReceipts, api?.advanceFactoryLocalStep, fleet, guided.localHost.label, online, prePrReadState.error, prePrReadState.loading, projectByKey, showToast]);
 
+  const handleRunLaunchUxAction = useCallback(async (
+    localItem: FactoryLocalItem,
+    request: FactoryLaunchUxActionRequestPayload,
+  ) => {
+    const current = allQueueItemsRef.current.find((item) => (
+      item.projectKey === localItem.projectKey && item.localItem?.threadRef === localItem.threadRef
+    ))?.localItem;
+    if (localItem.peer || prePrReadState.loading || prePrReadState.error || !matchesLaunchUxRequest(current, request)) {
+      showToast("Refresh Factory and review the current UX evidence before approving.");
+      return;
+    }
+    const runUx = api?.runFactoryLaunchUxAction;
+    if (!runUx) return;
+    setLocalStepBusy(true);
+    setLocalStepError(undefined);
+    const canonicalItemId = factoryLocalQueueItemId(localItem);
+    const verb = request.action === "restart_baseline"
+      ? "Clean restart for UX design"
+      : request.action === "start_design"
+        ? "Approve Factory UX design"
+        : "Approve UX review";
+    const ownerLabel = guided.localHost.label;
+    const actionKey = `workflow-ux:${canonicalItemId}:${request.action}`;
+    const receipt = actionReceipts.begin({
+      actionKey,
+      verb,
+      retryPolicy: "review_evidence",
+      itemTitle: localItem.title,
+      itemId: canonicalItemId,
+    });
+    receiptMetaByIdRef.current.set(receipt.id, {
+      projectKey: localItem.projectKey,
+      threadRef: localItem.threadRef,
+    });
+    setSelectedSetupStep(undefined);
+    setSelectedProblemKey(undefined);
+    setSelectedReceiptId(receipt.id);
+    try {
+      const result = await runUx(request);
+      const label = result.action === "restarted_baseline"
+        ? `Reset to ${result.headOid.slice(0, 7)} · commits preserved at ${result.preservedRef ?? "local ref"}`
+        : result.action === "ux_design_started"
+          ? `Started Factory UX design (${result.childThreadId ?? "Claude"})`
+          : `Started same-child UX review (${result.childThreadId ?? "Claude"})`;
+      actionReceipts.ack(receipt.id, ownerLabel);
+      actionReceipts.materialize(receipt.id, { label, itemId: canonicalItemId });
+      showToast(label);
+      setLocalRefreshNonce((n) => n + 1);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "Could not complete Factory UX action.";
+      actionReceipts.fail({
+        id: receipt.id,
+        failedAt: 1,
+        code: /timed? ?out/i.test(message) ? "timeout" : "transient",
+        reason: message,
+        createdNothing: false,
+        diagnostics: {
+          code: /timed? ?out/i.test(message) ? "timeout" : "transient",
+          lines: [
+            `request ux:${request.action} receipt=${receipt.id} item=${canonicalItemId}`,
+            `result failed error=${message}`,
+          ],
+        },
+      });
+      setLocalStepError(message);
+    } finally {
+      setLocalStepBusy(false);
+    }
+  }, [actionReceipts, api?.runFactoryLaunchUxAction, guided.localHost.label, prePrReadState.error, prePrReadState.loading, showToast]);
+
   const handleControlContinuation = useCallback(async (
     localItem: FactoryLocalItem,
     params: {
@@ -3954,6 +4025,11 @@ function FactoryWorkspace(props: {
           }}
           onSetupSemiAuto={props.autopilot ? () => props.openPolicyOverlay(item.projectKey) : undefined}
           onAdvanceStep={(stepParams) => handleAdvanceLocalStep(localItem, stepParams)}
+          onRunUxAction={
+            api?.runFactoryLaunchUxAction
+              ? (uxRequest) => handleRunLaunchUxAction(localItem, uxRequest)
+              : undefined
+          }
           onControlContinuation={
             api?.controlFactoryThreadContinuation
               ? (continuationParams) => handleControlContinuation(localItem, continuationParams)

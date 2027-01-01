@@ -6,6 +6,9 @@ import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryOpenPrAuthority, hasFactoryTurnRece
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
+  FactoryLaunchUxActionRequestPayload,
+  FactoryLaunchUxActionResultPayload,
+  FactoryLaunchUxActionState,
   FactoryLocalItem,
   FactoryOpenPrAuthority,
   FactoryProjectAutomation,
@@ -80,6 +83,12 @@ export interface FactoryLaunchOwner {
   /** Compare receipts without dispatching, repairing, resuming a gate or authorizing publication. */
   reuse?(input: FactoryLaunchInput, source: { headOid: string; baseOid: string }): Promise<boolean>;
   uxChildRef?(item: FactoryLocalItem): string | undefined;
+  uxHasState?(item: Pick<FactoryLocalItem, "backend" | "threadId" | "branch" | "worktreePath">): boolean;
+  uxInspect?(item: FactoryLocalItem): Promise<FactoryLaunchUxActionState | undefined>;
+  runUxAction?(
+    item: FactoryLocalItem,
+    request: FactoryLaunchUxActionRequestPayload,
+  ): Promise<FactoryLaunchUxActionResultPayload>;
   readSetup(projectKey: string): Promise<FactoryProjectSetupSnapshot>;
   onTerminal(event: { backend: AppServerBackendKind; threadId: string; turnId: string; status: string }): void;
 }

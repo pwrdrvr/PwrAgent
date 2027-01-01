@@ -657,6 +657,91 @@ export interface FactoryLocalItem {
   continuation?: FactoryPostMergeContinuationProjection;
   /** True when the thread has opted into the multi-PR post-merge continuation loop. */
   continuationLoopEnabled?: boolean;
+  /** Local owner-only projection when PR Late upfront UX evidence is missing, pending, or awaiting same-child review. */
+  uxAction?: FactoryLaunchUxActionState;
+}
+
+export type FactoryLaunchUxActionKind =
+  | "start_design"
+  | "restart_design"
+  | "review_implementation"
+  | "pending";
+
+export interface FactoryLaunchUxActionState {
+  kind: FactoryLaunchUxActionKind;
+  /** Effective `investigate.uxReview` policy (`"auto"` or `"required"`). Never mutated by UX actions. */
+  policy: "auto" | "required";
+  headOid: string;
+  baseOid: string;
+  policyKey: string;
+  /** Clean planning baseline commit OID (merge-base with `baseOid`) when a clean restart is required. */
+  restartBaselineOid?: string;
+  /** Number of commits ahead of `restartBaselineOid` that will be preserved before resetting. */
+  preservedCommitCount?: number;
+  /** True when an existing UX design ran after implementation commits or after a rollback. */
+  lateDesign?: boolean;
+  childThreadId?: string;
+  childThreadRef?: string;
+  designHeadOid?: string;
+  designTurnId?: string;
+  /** Durable local Git ref where existing commits were preserved during a clean restart. */
+  preservedRef?: string;
+  /** Commit OID preserved at `preservedRef` during a clean restart. */
+  preservedHeadOid?: string;
+  /** Clear explanation of what is missing and why a clean restart is or is not required. */
+  explanation: string;
+  refusal?: string;
+}
+
+export interface FactoryLaunchUxApproval {
+  headOid: string;
+  baseOid: string;
+  policyKey: string;
+  /** Required for `review_implementation` to bind the exact upfront design child and turn. */
+  childThreadId?: string;
+  designTurnId?: string;
+  designHeadOid?: string;
+}
+
+export interface FactoryLaunchUxRestartConsent {
+  headOid: string;
+  baseOid: string;
+  policyKey: string;
+  baselineOid: string;
+}
+
+export type FactoryLaunchUxActionRequestPayload =
+  | {
+    action: "restart_baseline";
+    projectKey: string;
+    backend: AppServerBackendKind;
+    threadId: string;
+    /** Separate explicit operator consent for preserving commits and resetting the branch to `baselineOid`. */
+    restartConsent: FactoryLaunchUxRestartConsent;
+    /** Always refused when targeting a remote peer. */
+    instanceId?: string;
+  }
+  | {
+    action: "start_design" | "review_implementation";
+    projectKey: string;
+    backend: AppServerBackendKind;
+    threadId: string;
+    /** Explicit operator approval for launching a paid Claude opus[1m] high child turn. */
+    approval: FactoryLaunchUxApproval;
+    /** Always refused when targeting a remote peer. */
+    instanceId?: string;
+  };
+
+export interface FactoryLaunchUxActionResultPayload {
+  ok: true;
+  action: "restarted_baseline" | "ux_design_started" | "ux_review_started";
+  headOid: string;
+  baselineOid?: string;
+  preservedRef?: string;
+  preservedHeadOid?: string;
+  childThreadId?: string;
+  childThreadRef?: string;
+  turnId?: string;
 }
 
 export type FactorySkillOriginKind = "repo" | "user" | "builtin";
@@ -804,6 +889,9 @@ export const FACTORY_UX_TITLE = "Factory UX design";
 export const FACTORY_UX_PLANNING = 'Claude threads design and implement UI or workflow work themselves unless uxReview is required. In other threads, or when it is required, request operator authority before that work for a Claude handoff_task titled "Factory UX design" (model opus[1m], high, same_workspace, subthread, environment none). Ask for design ending with FACTORY_UX_DESIGN <full HEAD>. Wait for completion before editing. Resume that child after implementation to review and confirm all fixes, ending with FACTORY_UX_CLEAR <full HEAD> only when clear.';
 
 export const FACTORY_PR_LATE_INVESTIGATION_PROMPT = "Use the three selected project audits on this branch’s changes. Find and fix problems before publication. Test the rules against an independent model, replay credible async failures, and measure growing work at matched sizes where applicable. Record why any technique does not apply. Reproduce failures before fixing them, keep small named regressions, and commit signed fixes locally. Do not push or open a PR.";
+
+export const FACTORY_UX_MODEL = "opus[1m]";
+export const FACTORY_UX_REASONING_EFFORT = "high";
 
 export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
   {
@@ -1836,8 +1924,10 @@ export function disposeLocalThread(params: {
   continuation?: FactoryPostMergeContinuationProjection;
   /** Only for a workflow whose steps wait for the thread's last turn to complete. */
   stoppedTurn?: FactoryStoppedTurn;
+  /** Local owner UX action projection when upfront UX design or same-child review is missing or in flight. */
+  uxAction?: FactoryLaunchUxActionState;
 }): FactoryLocalDisposition {
-  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation, stoppedTurn } = params;
+  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation, stoppedTurn, uxAction } = params;
   const now = params.now ?? Date.now();
   const nextStep = plan.find((entry) => entry.status === "current" || entry.status === "running" || entry.status === "blocked");
 
@@ -1920,6 +2010,19 @@ export function disposeLocalThread(params: {
     };
   }
 
+  // An explicitly approved Factory UX child turn is currently running in this worktree.
+  if (uxAction?.kind === "pending" && !agentRunning && !isHeld) {
+    return {
+      lane: "pre_pr",
+      reasonRank: 2,
+      pill: uxAction.designHeadOid ? "UX review" : "UX design",
+      pillKind: "running",
+      reasonLine: uxAction.explanation,
+      auto: false,
+      nextStep,
+    };
+  }
+
   // A finished paid turn waiting on the design child is not still coding.
   if (run?.running?.uxHold && !agentRunning && !isHeld) {
     return {
@@ -1933,6 +2036,19 @@ export function disposeLocalThread(params: {
     if (issue) return {
       lane: "pre_pr", reasonRank: 2, pill: issue.step.label + " failed · turn running", pillKind: "running",
       reasonLine: issue.currentFailure!, auto: false, nextStep,
+    };
+  }
+
+  // A cleanly restarted PR Late branch at 0 commits ahead stays actionable for upfront UX design approval.
+  if (uxAction?.kind === "start_design" && nextStep.step.kind === "commit" && nextStep.status === "blocked" && !agentRunning && !isHeld) {
+    return {
+      lane: "needs_you",
+      reasonRank: 2,
+      pill: "UX design",
+      pillKind: "decision",
+      reasonLine: uxAction.explanation,
+      auto: false,
+      nextStep,
     };
   }
 

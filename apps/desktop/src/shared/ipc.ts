@@ -1304,6 +1304,7 @@ export const FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL = "factory:linear-scope-option
 export const FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL = "factory:atlassian-scope-options";
 export const FACTORY_READ_LOCAL_ITEMS_CHANNEL = "factory:readLocalItems";
 export const FACTORY_ADVANCE_LOCAL_STEP_CHANNEL = "factory:advanceLocalStep";
+export const FACTORY_LAUNCH_UX_ACTION_CHANNEL = "factory:launchUxAction";
 export const FACTORY_OPEN_LOCAL_PR_CHANNEL = "factory:openLocalPullRequest";
 export const FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL = "factory:controlThreadContinuation";
 export const FACTORY_LIST_PROJECT_SKILLS_CHANNEL = "factory:listProjectSkills";

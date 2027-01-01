@@ -42,6 +42,7 @@ import {
   type FactoryLocalLandingMethod,
   type FactoryLocalItem,
   type FactoryLocalReviewState,
+  type FactoryLaunchUxActionState,
   type FactoryProjectSkillCatalogEntry,
   type FactoryProjectSkillsResponse,
   type FactorySkillOriginKind,
@@ -254,6 +255,10 @@ export interface FactoryLocalItemsPorts {
   /** Synchronous owner cache read after Git and base inspection have yielded. */
   currentPullRequests?: (thread: NavigationThreadSummary) => readonly PrSummary[];
   reconcilePublication?: (thread: NavigationThreadSummary) => boolean;
+  /** Synchronous check for persisted local PR Late UX state (restarted baseline or active UX child). */
+  hasUxState?: (workspace: Pick<FactoryLocalItem, "backend" | "threadId" | "branch" | "worktreePath">) => boolean;
+  /** Read-only local PR Late UX evidence inspection for the owner UI. Never mutates state or launches work. */
+  inspectUx?: (item: FactoryLocalItem) => Promise<FactoryLaunchUxActionState | undefined>;
   /** Resolves real git HEAD OID for a local checkout (defaults to `git rev-parse HEAD`). */
   readHeadOid?: (cwd: string) => Promise<string | undefined> | string | undefined;
   git?: ThreadGitRunner;
@@ -915,6 +920,12 @@ export async function collectFactoryLocalItems(
       && !thread.gitWorkingState?.baseAheadCommitCount && !thread.gitWorkingState?.unpushedCommits
       && !thread.gitWorkingState?.dirtyFiles && !thread.gitWorkingState?.untrackedFiles
       ? ports.readWorkflowRun(thread.source, thread.id) : undefined;
+    const hasUxState = !isRemote && Boolean(ports.hasUxState?.({
+      backend: thread.source,
+      threadId: thread.id,
+      branch: prelimBranch,
+      worktreePath: primaryDir.worktreePath ?? primaryDir.path,
+    }));
     const eligible = isFactoryLocalThread(
       {
         projectKey,
@@ -924,8 +935,10 @@ export async function collectFactoryLocalItems(
         agentRunning,
         hasGitDirectory: Boolean(primaryDir),
         hasOpenPr,
-        hasPendingContinuation: Boolean(pendingVerify?.failed?.stepId === "verify" || pendingVerify?.running?.stepId === "verify"
-          || prelimContinuation || checkDeliveryBase || (!isRemote && ports.isLocalOnly?.(projectKey))),
+        hasPendingContinuation: Boolean(
+          pendingVerify?.failed?.stepId === "verify" || pendingVerify?.running?.stepId === "verify"
+          || prelimContinuation || checkDeliveryBase || hasUxState || (!isRemote && ports.isLocalOnly?.(projectKey)),
+        ),
         gitWorkingState: effectiveGitWorkingState,
       },
       trackedSet,
@@ -1115,8 +1128,6 @@ export async function collectFactoryLocalItems(
 
     if (landedMergedPr && !agentRunning && !run?.running && !continuation
       && gitSummary.dirtyFiles + gitSummary.untrackedFiles === 0) continue;
-    if (late && !isRemote && !agentRunning && !run?.running && !continuation
-      && gitSummary.dirtyFiles + gitSummary.untrackedFiles === 0 && gitSummary.baseAheadCommitCount === 0) continue;
     const { plan, badges } = deriveLocalPrePrPlan(
       {
         workflowId: effectiveWorkflow.workflowId,
@@ -1137,18 +1148,6 @@ export async function collectFactoryLocalItems(
       nextLanding.blockedReason = localLandingWarning;
       nextLanding.subLabel = "Checkout dirty";
     }
-    const disposition = disposeLocalThread({
-      plan,
-      autopilotMode,
-      headOid,
-      agentRunning,
-      idleSinceAt: thread.updatedAt,
-      now,
-      run,
-      continuation,
-      ...(late && !isRemote && review.status !== "running" ? { stoppedTurn: ports.stoppedTurn?.(identity) } : {}),
-    });
-
     const threadRef = buildThreadUrl({
       backend: thread.source,
       threadId: thread.id,
@@ -1158,9 +1157,8 @@ export async function collectFactoryLocalItems(
     const key: `thread:${string}` = remoteInstanceId
       ? `thread:${remoteInstanceId}:${thread.source}:${thread.id}`
       : `thread:${thread.source}:${thread.id}`;
-
     const repoKey = ports.repositoryKey?.(projectKey);
-    const item: FactoryLocalItem = {
+    const prelimItem: FactoryLocalItem = {
       key,
       projectKey,
       projectLabel: ports.projectLabel(projectKey),
@@ -1199,12 +1197,43 @@ export async function collectFactoryLocalItems(
       prMode: effectiveWorkflow.prMode,
       ...(localLandingWarning ? { localLandingWarning } : {}),
       plan,
-      disposition,
+      disposition: disposeLocalThread({
+        plan,
+        autopilotMode,
+        headOid,
+        agentRunning,
+        idleSinceAt: thread.updatedAt,
+        now,
+        run,
+        continuation,
+        ...(late && !isRemote && review.status !== "running" ? { stoppedTurn: ports.stoppedTurn?.(identity) } : {}),
+      }),
       badges,
       ...(run ? { run } : {}),
       ...(continuation ? { continuation } : {}),
       ...(continuationRecord?.loopEnabled ? { continuationLoopEnabled: true } : {}),
     };
+    const uxAction = late && !isRemote && ports.inspectUx ? await ports.inspectUx(prelimItem) : undefined;
+    if (late && !isRemote && !agentRunning && !run?.running && !continuation && !uxAction
+      && gitSummary.dirtyFiles + gitSummary.untrackedFiles === 0 && gitSummary.baseAheadCommitCount === 0) continue;
+    const item: FactoryLocalItem = uxAction
+      ? {
+          ...prelimItem,
+          uxAction,
+          disposition: disposeLocalThread({
+            plan,
+            autopilotMode,
+            headOid,
+            agentRunning,
+            idleSinceAt: thread.updatedAt,
+            now,
+            run,
+            continuation,
+            uxAction,
+            ...(late && !isRemote && review.status !== "running" ? { stoppedTurn: ports.stoppedTurn?.(identity) } : {}),
+          }),
+        }
+      : prelimItem;
     items.push({ item, thread, repository });
   }
 

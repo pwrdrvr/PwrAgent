@@ -8,6 +8,7 @@ import {
   resolveStepPromptText,
   type FactoryAdvanceLocalStepOverrideKind,
   type FactoryAdvanceLocalStepRequestPayload,
+  type FactoryLaunchUxActionRequestPayload,
   type FactoryLocalLandingMethod,
   type FactoryLocalItem,
   type FactoryProjectSkill,
@@ -21,6 +22,7 @@ import { FactoryActionBarHost, FactoryActionBarScope, FactoryActionBarSlot } fro
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
 import { isPublicationWorkflow, launchApproval, stalledLaunchStep } from "./factory-launch-policy";
 import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
+import { FactoryLaunchUxActionCard } from "./FactoryLaunchUxActionCard";
 import { FactoryStageTrace } from "./FactoryStageTrace";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
@@ -72,6 +74,7 @@ function FactoryLocalDrawerSheet(props: {
     verifyRetry?: FactoryAdvanceLocalStepRequestPayload["verifyRetry"];
     landing?: FactoryAdvanceLocalStepRequestPayload["landing"];
   }) => Promise<void> | void;
+  onRunUxAction?: (request: FactoryLaunchUxActionRequestPayload) => Promise<void> | void;
   onControlContinuation?: (params: {
     action: FactoryContinuationControlAction;
     prKey?: string;
@@ -96,6 +99,7 @@ function FactoryLocalDrawerSheet(props: {
     onEditWorkflow,
     onSetupSemiAuto,
     onAdvanceStep,
+    onRunUxAction,
     onControlContinuation,
   } = props;
 
@@ -524,6 +528,13 @@ function FactoryLocalDrawerSheet(props: {
           <FactoryStageTrace key={item.threadRef} reference={item.threadRef} run={item.run} peerInstanceId={item.peer?.instanceId}
             head={item.headOid} base={item.git.baseTipCommit} policyKey={item.policyKey} />
         )}
+        <FactoryLaunchUxActionCard
+          item={item}
+          busy={busy}
+          canApprove={props.canApprove}
+          onOpenThread={onOpenThread}
+          onRunUxAction={onRunUxAction}
+        />
         <section className="factory-decision-card" data-testid="factory-decision-card">
           {recovery && <p role="status" ref={recoveryStatus} tabIndex={-1}>
             {recovery.explanation === "Verification failed." ? "" : recovery.explanation + " "}{recovery.detail}
