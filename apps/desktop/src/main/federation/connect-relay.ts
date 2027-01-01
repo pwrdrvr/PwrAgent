@@ -176,7 +176,7 @@ export class ConnectRelay {
       // The link checked this against the same contract. Check it again as
       // this phone negotiated it before passing it on unchanged.
       const checked = decodeNativeResponse(call.value, value, false);
-      return checked.ok ? reply : checked;
+      return checked.ok ? { ok: true, value } : checked;
     } finally {
       const left = this.active.get(destination)! - 1;
       if (left) this.active.set(destination, left);

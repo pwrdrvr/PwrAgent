@@ -98,6 +98,18 @@ it("retains an unconfirmed request for lookup and never resubmits it", async () 
   expect(p.writes).toHaveLength(1);
 });
 
+it("keeps the staged model in its picker after an independent access save", async () => {
+  const p = await phone();
+  await p.pick();
+  p.click("Auto"); p.click("Save access");
+  await vi.waitFor(() => expect(document.querySelector(".settings-status").textContent).toContain("Saved on Studio"));
+  expect(document.querySelector(".thread-settings-sheet .model-pill").textContent).toContain("Fixture B");
+  expect(document.querySelector(".thread-settings-sheet").textContent).toContain("Not saved: Fixture B");
+  p.click("Save model");
+  await vi.waitFor(() => expect(p.writes).toHaveLength(2));
+  expect(p.writes[1].typedInput.model).toBe("b");
+});
+
 it("requires a decision on a concurrent desktop edit, keeping the phone's pick until then", async () => {
   const p = await phone();
   await p.pick();

@@ -129,7 +129,7 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
       picker.node.disabled = requests.has("model");
       model.append(picker.node);
       const conflict = conflicts("model", model);
-      if (!pending("model", model) && draft.model) {
+      if (!pending("model", model) && draft?.model) {
         model.append(node("p", "Not saved: " + labelModel(draft.model.value)));
         const save = button(snapshot.turnId ? "Save for next turn" : "Save model", () => void saveModel());
         const chosen = options.models.find(row => row.id === draft!.model?.value.model);
@@ -151,13 +151,13 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
     for (const option of settings.options) {
       const select = button(option.label, () => { draft?.stageAccess(option.value); confirmation = undefined; draw(); });
       select.disabled = !option.available || requests.has("access");
-      select.setAttribute("aria-pressed", String((draft.access?.value ?? settings.queued ?? settings.applied) === option.value));
+      select.setAttribute("aria-pressed", String((draft?.access?.value ?? settings.queued ?? settings.applied) === option.value));
       choices.append(select);
     }
     access.append(choices);
     const conflict = conflicts("access", access);
     if (pending("access", access)) return;
-    if (settings.queued && !draft.access) access.append(button("Cancel change", () => {
+    if (settings.queued && !draft?.access) access.append(button("Cancel change", () => {
       draft?.stageAccess(settings.applied);
       if (settings.options.find(option => option.value === settings.applied)?.fullAccess) {
         confirmation = settings.revision; draw();
@@ -214,7 +214,7 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
   }
   async function saveAccess(confirmed = false) {
     const edit = draft?.access;
-    if (!edit || (confirmed && confirmation !== draft.snapshot?.access?.revision)) return;
+    if (!edit || (confirmed && confirmation !== draft?.snapshot?.access?.revision)) return;
     const option = draft?.snapshot?.access?.options.find(option => option.value === edit.value);
     if (!option) return;
     await save("access", "execution.set", { mode: option.mode, modeDetails: true,
@@ -252,7 +252,7 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
     const success = receipt.outcome === "completed";
     draft?.settle(group, receipt.requestId, success); requests.delete(group);
     message = success ? "Saved on " + name() + "." : "The computer refused this change. Review its current settings.";
-    if (success) picks = {};
+    if (success && group === "model") picks = {};
     if (!dialog.open) toast(message + " · " + thread.title, { warn: !success });
   }
   async function check(group: SettingsGroup) {

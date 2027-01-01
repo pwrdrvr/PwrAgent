@@ -59,3 +59,13 @@ messages. Playwright Chromium and WebKit checks exercise the real mobile
 bundle with synthetic computers; neither establishes native iOS or VoiceOver
 behavior. Native simulator evidence requires an installed runtime compatible
 with the application's deployment target.
+
+## Model-save write budget
+
+The synthetic encrypted owner test measures the feature after setup: one
+model save, its duplicate submission and two settings reads cost 4 commits,
+5 statements, 4 changed rows and 37,080 observed WAL bytes. At 100 explicit
+saves/day (100/86,400 commands/second), this sample projects about 3.71 MB/day:
+400 commits/day at 9,270 observed bytes/commit. WAL bytes depend on page fill;
+the checked-in budget enforces deterministic commit, statement and row counts.
+There is no timer or per-event persistence in this feature.
