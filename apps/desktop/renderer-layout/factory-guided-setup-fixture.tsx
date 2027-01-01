@@ -25,7 +25,6 @@ import { FactoryActionReceipt, FactoryReceiptStack } from "../src/renderer/src/f
 import { FactoryAttemptHistory } from "../src/renderer/src/features/factory/FactoryAuthoritySummary";
 import { FactoryBacklogView } from "../src/renderer/src/features/factory/FactoryBacklogView";
 import { FactoryFleetHealthStrip } from "../src/renderer/src/features/factory/FactoryFleetHealthStrip";
-import { FactoryVerifyEnvironment } from "../src/renderer/src/features/factory/FactoryVerifyEnvironment";
 import { FactoryLocalAutopilotPanel } from "../src/renderer/src/features/factory/FactoryPolicyPanel";
 import { FactoryLocalDrawer } from "../src/renderer/src/features/factory/FactoryLocalDrawer";
 import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
@@ -606,17 +605,6 @@ function GuidedSetupSceneApp() {
               onOpenThread={() => undefined}
               onDeliveryLoopCommand={async () => ({ ok: true as const, snapshot: snap })}
             />
-          ) : scene === "verify-environment" ? (
-            <div style={{ padding: 24, width: "100%", maxWidth: 568 }}>
-              <FactoryVerifyEnvironment policy={{
-                source: { ref: "refs/remotes/origin/trunk", path: ".pwragent/FACTORY.md", found: true, commitOid: "a".repeat(40) },
-                verify: {
-                  commands: ["pnpm test"], uiPaths: [], availableEnvironments: ["ci", "linux"],
-                  ...(params.get("ready") ? { hasVerifyBlock: true, environment: "ci", environmentName: "PwrAgent" } : {}),
-                  ...(params.get("missing") ? { environment: "stale-" + "x".repeat(120), environmentError: "missing" } : {}),
-                },
-              }} />
-            </div>
           ) : scene === "policy-warm-worktrees" || scene === "policy-before-worktrees" || scene === "policy-authority" ? (
             <div style={{ padding: "16px 24px", overflow: "auto", minHeight: 0, maxWidth: 568, width: "100%" }}>
               <FactoryLocalAutopilotPanel

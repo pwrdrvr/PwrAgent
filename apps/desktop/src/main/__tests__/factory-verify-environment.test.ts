@@ -105,6 +105,8 @@ it.skipIf(process.platform === "win32")("uses the immutable base setup for both 
     expect(prepared.PATH!.split(":")).not.toContain(cwd);
     const check = await factoryLaunchChecks.run(cwd, ["test"], undefined, source.commitOid, undefined, prepared);
     expect(check.stdout).toBe(bin + "---test");
+    const revoked = new Error("Factory authority changed");
+    await expect(setup(() => { throw revoked; })).rejects.toBe(revoked);
     await writeFile(path.join(cwd, ".nvmrc"), "v1.2.3");
     await expect(setup(() => {})).rejects.toThrow(/configuration/);
     expect(await readFile(path.join(home, "count"), "utf8")).toBe("setup\nsetup\n");

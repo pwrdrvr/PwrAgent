@@ -340,9 +340,14 @@ export async function prepareVerifySetup(
   const { signal } = target;
   const env = await verificationEnv(root, await checkedSetupPath(root, initial, signal), signal);
   return async (authorize?: () => void) => {
+    // Local Delivery does not have PR Late's per-command confirm() checks.
+    // Keep the authority exception out of setup failure handling. Capture
+    // and spawn are synchronous until the runner starts the child.
+    if (authorize) {
+      await confirmSetupInputs(cwd, base);
+      authorize();
+    }
     try {
-      // Local Delivery does not have PR Late's per-command confirm() checks.
-      if (authorize) await confirmSetupInputs(cwd, base);
       // Setup may populate the owner cache on a fresh machine. The checks
       // themselves retain verificationEnv's offline Corepack policy.
       const setupEnv = { ...env };
@@ -352,7 +357,6 @@ export async function prepareVerifySetup(
           ...launch, cwd, keepDrainEvidenceOnStop: true, compiledLauncher: windowsJobLauncherPath(),
         }) : undefined;
         try {
-          authorize?.();
           target.assertClaim?.();
           await runOwnedTextCommand({
             jobName: "Factory environment setup", launch: job ?? launch, windowsJob: job,

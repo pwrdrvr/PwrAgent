@@ -200,7 +200,7 @@ function buildSnapshots() {
     policy: {
       source: {
         path: ".pwragent/FACTORY.md",
-        ref: "origin/main",
+        ref: params.has("verify") ? "refs/remotes/origin/trunk" : "origin/main",
         commitOid: "a".repeat(40),
         found: variant === "fail-closed",
       },
@@ -231,7 +231,13 @@ function buildSnapshots() {
         : {}),
       triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },
       intake: { label: "factory", redMain: false },
-      verify: { commands: ["pnpm test"], uiPaths: [] },
+      verify: {
+        commands: ["pnpm test"], uiPaths: [], availableEnvironments: ["ci", "linux"],
+        ...(params.get("verify") === "ready" ? { hasVerifyBlock: true, environment: "ci", environmentName: "PwrAgent" } : {}),
+        ...(params.get("verify") === "missing" ? {
+          hasVerifyBlock: true, environment: "stale-" + "x".repeat(120), environmentError: "missing" as const,
+        } : {}),
+      },
       review: { maxRounds: 2, laterRounds: "new_diff", coverage: "exact_head" },
       seats: { byBand: { low: 1, medium: 1, high: 2 }, alwaysHuman: [], agentApprovalCounts: false },
     },

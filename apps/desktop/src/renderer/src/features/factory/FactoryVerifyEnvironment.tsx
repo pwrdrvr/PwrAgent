@@ -15,7 +15,7 @@ export function verifyEnvironmentLabel(verify?: Verify) {
 
 function description(verify: Verify, branch: string, commit: string) {
   switch (verify.environmentError) {
-    case "invalid": return "Use a file name without .toml for verify.environment.";
+    case "invalid": return "Set environment once, under verify, to a file name without .toml.";
     case "missing": return verify.environment + ".toml is missing on " + branch + ".";
     case "unreadable": return "Choose a regular TOML file up to 128 KiB on " + branch + ".";
     case "no_setup": return verify.environment + ".toml has no setup script for this machine.";
@@ -37,7 +37,7 @@ function EnvironmentSnippet({ verify, branch, found }: { verify: Verify; branch:
   const block = "verify:\n" + line;
   const yaml = !found ? "---\n" + block + "\n---\n" : verify.hasVerifyBlock ? line : block;
   const instruction = !found ? "Create .pwragent/FACTORY.md with this frontmatter"
-    : verify.environment || verify.environmentError ? "Replace the environment line under verify in .pwragent/FACTORY.md"
+    : verify.hasVerifyBlock && (verify.environment || verify.environmentError) ? "Replace the environment line under verify in .pwragent/FACTORY.md"
       : verify.hasVerifyBlock ? "Add this line under verify in .pwragent/FACTORY.md"
         : "Add this block to the frontmatter in .pwragent/FACTORY.md";
   return (

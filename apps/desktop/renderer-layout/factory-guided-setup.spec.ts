@@ -529,7 +529,8 @@ test("Verify environment keeps repository setup distinct from the suggested YAML
   await page.setViewportSize({ width: 650, height: 800 });
   for (const theme of ["light", "dark"]) {
     for (const state of ["default", "ready", "missing"]) {
-      await page.goto("/factory-guided-setup.html?scene=verify-environment&theme=" + theme + "&" + state + "=1");
+      await page.goto("/factory-placement.html?surface=policy&variant=fail-closed&theme=" + theme + "&verify=" + state);
+      await page.getByRole("navigation", { name: "Autopilot sections" }).getByRole("button", { name: "Verify" }).click();
       const section = page.getByRole("region", { name: "Verify environment" });
       await expect(section).toContainText(state === "missing" ? "Verify is on hold"
         : state === "ready" ? "PwrAgent · ci.toml" : "Owner tools");
@@ -541,6 +542,7 @@ test("Verify environment keeps repository setup distinct from the suggested YAML
         await expect(section).toContainText("Owner tools");
       }
       await expect(section).toContainText("trunk");
+      await section.evaluate(element => element.scrollIntoView({ block: "center" }));
       await page.evaluate(() => document.fonts.ready);
       expect(await section.evaluate(el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1)).toBe(true);
       if (CAPTURE_SHOTS) {

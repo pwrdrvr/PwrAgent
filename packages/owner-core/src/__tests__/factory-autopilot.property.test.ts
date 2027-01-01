@@ -74,6 +74,7 @@ triage:
   spec_needed_threshold: 0.70
   sensitive_forces_human: true
 verify:
+  environment: ci
   commands:
     - pnpm typecheck
     - pnpm lint:oxlint
@@ -101,6 +102,7 @@ Always run focused unit tests before opening a PR.
     expect(policy.intake).toEqual({ linearTeam: "PWR", label: "autopilot", redMain: true, redMainSource: "repo" });
     expect(policy.triage).toEqual({ specNeededThreshold: 0.7, sensitiveForcesHuman: true });
     expect(policy.verify).toEqual({
+      hasVerifyBlock: true, environment: "ci",
       commands: ["pnpm typecheck", "pnpm lint:oxlint"],
       uiPaths: ["apps/desktop/src/renderer/**"],
     });
