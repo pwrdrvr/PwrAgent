@@ -3918,6 +3918,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     let rawTurns: { turnId: string; items: HistorySegment[]; bytes: number }[] = [];
     let reusedTurns: DecodedNativeTurn[] | undefined;
     let reusedPage: CachedNativeLatestPage | undefined;
+    let missedProbeCache: CachedNativeLatestPage | undefined;
     let before: string | undefined;
     // An owner on v16 reports when anything before the running turn last
     // changed. An older one cannot, so every read fetches its full page.
@@ -3933,6 +3934,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       const cached = cache?.get(cacheKey);
       const canProbeLatestTurn = Boolean(
         cached
+        && cached !== missedProbeCache
         && confirmsEarlier
         && limit > 1
         && cached.trailingActive
@@ -3952,10 +3954,17 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           const probedLatest = firstPage && canProbeLatestTurn;
           const requestLimit = probedLatest ? 1 : limit - rawTurns.length;
           firstPage = false;
-          const page = unwrap(await readPage({
+          const pageResult = await readPage({
             thread, limit: requestLimit, desktop: true,
             ...(before ? { beforeTurnId: before } : confirmsEarlier && { earlierRevision: true as const }),
-          }));
+          });
+          // A continuation page anchors on a turn returned by an earlier page
+          // of this read. If a rewind removes that turn mid-read, treat it like
+          // any other expired multi-page snapshot and restart from the caller's start.
+          if (!pageResult.ok && snapshot && pageResult.error.code === E.ERR_ANCHOR_NOT_FOUND) {
+            throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          }
+          const page = unwrap(pageResult);
           assertLive?.();
           if (snapshot && (snapshot.epoch !== page.snapshot.epoch || snapshot.seq !== page.snapshot.seq)) {
             throw new CommandError(E.ERR_CURSOR_EXPIRED);
@@ -4024,6 +4033,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
             // On a probe miss where earlier turns still exist, restart cleanly
             // from scratch so the full `limit` page is fetched under a single
             // snapshot instead of failing with ERR_CURSOR_EXPIRED across RTTs.
+            // Do not re-probe this same stale cache entry on later retries.
+            missedProbeCache = cached;
             if (before && rawTurns.length < limit) {
               rawTurns.length = 0;
               seen.clear();

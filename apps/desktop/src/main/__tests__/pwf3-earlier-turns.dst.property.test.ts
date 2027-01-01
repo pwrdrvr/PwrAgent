@@ -135,9 +135,13 @@ async function replay(ops: Op[], scheduler: fc.Scheduler) {
     return changes = changes.then(() => owner.change(op));
   });
   let done = false;
-  const all = Promise.all(work).then(() => { done = true; });
+  const all = Promise.all(work).then(
+    () => ({ ok: true as const }),
+    error => ({ ok: false as const, error }),
+  ).finally(() => { done = true; });
   await drainSchedulerUntil(scheduler, () => done, 4_000);
-  await all;
+  const settled = await all;
+  if (!settled.ok) throw settled.error;
   live = false;
   for (const limit of [2, 20]) {
     const fresh = await owner.viewer(PWF3_EARLIER_TURNS_VERSION - 1).readThread({ ...THREAD, limit });
@@ -155,4 +159,26 @@ it("never keeps a stale earlier turn, whenever an edit lands during a read", asy
   await fc.assert(fc.asyncProperty(fc.array(op, { minLength: 2, maxLength: 12, size: "max" }), fc.scheduler(), replay), {
     numRuns: dstRunCount(40),
   });
+});
+
+// Pinned DST counterexample (seed -1853582415, path 13:2:0:5:9:17:28:28:28:28):
+// a multi-page latest read fetches page 1 anchored on the running turn, a rewind
+// removes that turn before page 2 arrives, and page 2 gets ERR_ANCHOR_NOT_FOUND
+// for the internal continuation anchor.
+it("counterexample: retries cleanly when a rewind removes a multi-page continuation anchor", async () => {
+  const ops: Op[] = [
+    { kind: "lateStart", turn: 4 },
+    { kind: "read", limit: 1 },
+    { kind: "lateRow", turn: 1 },
+    { kind: "read", limit: 20 },
+    { kind: "lateStart", turn: 4 },
+    { kind: "lateRow", turn: 4 },
+    { kind: "row", turn: 0 },
+    { kind: "rewind" },
+  ];
+  const order = [2, 3, 4, 1, 6, 8, 5, 10, 7, 9, 12, 11, 13, 14, 16, 17, 18, 15, 21, 19, 20, 22, 23, 24];
+  await replay(ops, fc.schedulerFor([
+    ...order,
+    ...Array.from({ length: 64 }, (_, index) => order.length + index + 1),
+  ]));
 });
