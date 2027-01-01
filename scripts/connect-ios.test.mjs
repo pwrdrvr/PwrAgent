@@ -459,7 +459,7 @@ it.each(["threads", "transcript"])("mounts each distinct row once while paging %
   });
   observer.observe(target, { childList: true });
   for (let page = 1; page <= 3; page++) {
-    if (history) detail.firstElementChild.click();
+    if (history) earlierButton(detail).click();
     else pageMore(main);
     await tick();
     const expected = Array.from({ length: 3 + 2 * page }, (_, i) => String(history ? i - 2 * page : i));
@@ -484,13 +484,13 @@ it("preserves paged history across a moving live window and retries the failed p
   main.querySelector(".thread").click();
   await tick();
   const keys = () => [...detail.querySelectorAll("[data-key]")].map(row => row.dataset.key);
-  detail.firstElementChild.click();
+  earlierButton(detail).click();
   await tick();
   advanced = true;
   invalidate();
   await tick(401);
   expect(keys()).toEqual(["-2", "-1", "0", "1", "2", "3"]);
-  detail.firstElementChild.click();
+  earlierButton(detail).click();
   await tick();
   document.getElementById("refresh").click();
   await tick();
@@ -508,7 +508,7 @@ it.each(["fits", "oversized", "denied"])("shrinks an oversized history page at m
   } });
   main.querySelector(".thread").click();
   await tick();
-  detail.firstElementChild.click();
+  earlierButton(detail).click();
   await tick();
   expect(attempts).toEqual(outcome === "denied" ? [[0, 10], [1, 10]] : [[0, 10], [1, 10], [1, 1]]);
   expect(detail.querySelectorAll("article")).toHaveLength(outcome === "fits" ? 4 : outcome === "denied" ? 0 : 3);
@@ -700,7 +700,7 @@ it("clears a revoked transcript without a reconnect or a stale reply", async () 
   main.querySelector(".thread").click();
   await tick();
   expect(detail.querySelector("article")).toBeTruthy();
-  detail.firstElementChild.click();
+  earlierButton(detail).click();
   await tick(30000);
   expect(detail.querySelector("article")).toBeNull();
   expect(sendBlocked()).toBe(true);
@@ -972,7 +972,7 @@ it("replaces only the streamed article and leaves earlier links focused across p
   expect(updated[2].querySelector("strong")?.textContent).toBe("partial answer");
   expect(link).toBeTruthy();
   expect(document.activeElement).toBe(link);
-  detail.firstElementChild.click();
+  earlierButton(detail).click();
   await tick();
   expect(detail.querySelectorAll("article")).toHaveLength(5);
   expect(document.activeElement).toBe(link);
@@ -982,8 +982,8 @@ it("keeps the earlier page after a double tap on its cursor", async () => {
   const { main, detail, tick, reads } = await phone();
   main.querySelector(".thread").click();
   await tick();
-  detail.firstElementChild.click();
-  detail.firstElementChild.click();
+  earlierButton(detail).click();
+  earlierButton(detail).click();
   await tick(500);
   expect(reads.slice(1)).toEqual([["thread.history", 0], ["thread.history", 1]]);
   expect(detail.querySelectorAll("article")).toHaveLength(5);
@@ -1545,7 +1545,7 @@ it.each([
   expect(detail.textContent).toContain("From remote-a");
 });
 
-it("keeps what a live window showed as it moves, and makes progress on the first Earlier tap", async () => {
+it("keeps a moving live window and checks one saved page per Earlier tap", async () => {
   let newest = 10;
   const range = end => Array.from({ length: 10 }, (_, index) => String(end - 9 + index));
   const { thread, tick, detail, invalidateThread } = await remotePhone({ answer(_method, _owner, params) {
@@ -1562,10 +1562,11 @@ it("keeps what a live window showed as it moves, and makes progress on the first
     await tick(401);
     expect(visible()).toEqual([...range(10), ...range(newest)].filter((id, i, all) => all.indexOf(id) === i));
   }
-  detail.firstElementChild.click();
+  earlierButton(detail).click();
   await tick();
-  // The owner continues from its newest page, which is what this read on from.
-  expect(visible()).toEqual([...range(0), ...range(10), ...range(20)]);
+  // One bounded request checks the saved page; another pull can continue above it.
+  expect(visible()).toEqual([...range(10), ...range(20)]);
+  expect(detail.textContent).toContain("Pull down or tap");
 });
 
 it.each([true, false])("only shows an empty transcript after the final page (older text %s)", async hasText => {
@@ -1577,7 +1578,7 @@ it.each([true, false])("only shows an empty transcript after the final page (old
   thread("Task A").click();
   await tick();
   expect(detail.querySelector(".empty-transcript")).toBeNull();
-  detail.firstElementChild.click();
+  earlierButton(detail).click();
   await tick();
   expect(detail.querySelectorAll(".empty-transcript")).toHaveLength(hasText ? 0 : 1);
   expect(detail.querySelectorAll("article")).toHaveLength(hasText ? 1 : 0);
@@ -1593,7 +1594,7 @@ it("demotes a retained latest answer when a new head supplies another one", asyn
   } });
   thread("Task A").click();
   await tick();
-  detail.firstElementChild.click();
+  earlierButton(detail).click();
   await tick();
   const latest = () => [...detail.querySelectorAll(".latest-answer")].map(node => node.dataset.key);
   expect(latest()).toEqual(["A"]);
@@ -1617,7 +1618,7 @@ it("keeps loaded pages and resumes only the timed-out earlier page of another co
   } });
   thread("Task A").click();
   await tick();
-  const earlier = () => [...detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+  const earlier = () => [...detail.querySelectorAll("button")].find(node => (node.getAttribute("aria-label") ?? "").toLowerCase().endsWith("earlier messages") || node.textContent === "Earlier messages").click();
   earlier();
   await tick();
   expect(detail.textContent).toContain("Page older");
@@ -8221,6 +8222,129 @@ const compactPage = (id, text, before) => ({
   ], before,
 });
 
+// Exercise the page's real touch boundary, rather than calling its callback.
+function historyTouch(node, kind, x, y, count = 1) {
+  const event = new window.Event(kind, { bubbles: true, cancelable: true });
+  const touches = Array.from({ length: count }, (_, identifier) => ({ identifier, clientX: x, clientY: y }));
+  Object.defineProperties(event, { touches: { value: kind === "touchend" ? [] : touches }, changedTouches: { value: touches } });
+  node.dispatchEvent(event);
+}
+function pullHistory(node, distance = 120, sideways = 0) {
+  historyTouch(node, "touchstart", 150, 180);
+  historyTouch(node, "touchmove", 150 + sideways, 180 + distance);
+  historyTouch(node, "touchend", 150 + sideways, 180 + distance);
+}
+const earlierButton = detail => detail.querySelector('.history-controls button')
+  ?? [...detail.querySelectorAll("button")].find(node => (node.getAttribute("aria-label") ?? "").toLowerCase().endsWith("earlier messages") || node.textContent === "Earlier messages");
+
+it.each([false, true])("pulls exactly one compact page on the selected route (remote=%s)", async remote => {
+  const pending = Promise.withResolvers();
+  const readWindow = vi.fn(async (_cache, thread, cursor) => {
+    expect([thread.backend, thread.remote]).toEqual(["codex", remote ? "remote-a" : undefined]);
+    if (cursor) { await pending.promise; return compactPage("first", "Earlier answer"); }
+    return compactPage("last", "Latest answer", "older");
+  });
+  const app = remote ? await remotePhone({ windowReader: readWindow, advertised: [true] })
+    : await phone({ configureViewer(viewer) { viewer.historyWindow = true; viewer.readWindow = readWindow; } });
+  (remote ? app.thread("Task A") : app.main.querySelector(".thread")).click();
+  await app.tick(300);
+  type("Keep this draft");
+  const editor = document.querySelector("footer textarea");
+  editor.blur();
+  const last = app.detail.querySelector('article[data-key="last"]');
+  pullHistory(last);
+  pullHistory(last);
+  await app.tick();
+  expect(readWindow.mock.calls.map(args => args[2])).toEqual([undefined, "older"]);
+  expect(app.detail.querySelector(".history-controls").getAttribute("aria-busy")).toBe("true");
+  pending.resolve();
+  await app.tick(300);
+  expect([...app.detail.querySelectorAll("article")].map(node => node.dataset.key)).toEqual(["first", "last"]);
+  expect(app.detail.querySelector('article[data-key="last"]')).toBe(last);
+  expect(editor.value).toBe("Keep this draft");
+  expect(app.detail.textContent).toContain("Start of thread");
+  pullHistory(last);
+  await app.tick();
+  expect(readWindow).toHaveBeenCalledTimes(2);
+});
+
+it("queues one accessible earlier request behind a head read and uses its current cursor", async () => {
+  const pending = Promise.withResolvers();
+  let heads = 0;
+  const readWindow = vi.fn(async (_cache, _thread, cursor) => {
+    if (cursor) return compactPage("first", "Earlier answer");
+    if (++heads === 2) await pending.promise;
+    return compactPage("last", "Latest answer", "older-" + heads);
+  });
+  const app = await remotePhone({ windowReader: readWindow, advertised: [true] });
+  app.thread("Task A").click();
+  await app.tick(300);
+  document.getElementById("refresh").click();
+  await app.tick();
+  const more = earlierButton(app.detail);
+  more.click();
+  more.click();
+  pending.resolve();
+  await app.tick(300);
+  expect(readWindow.mock.calls.map(args => args[2])).toEqual([undefined, undefined, "older-2"]);
+  expect(app.detail.textContent).toContain("Earlier answer");
+});
+
+it("keeps full details across refresh, expiry recovery and earlier pulls", async () => {
+  let reads = 0;
+  const readWindow = vi.fn(async () => compactPage("last", "Compact answer", "compact-only"));
+  const app = await remotePhone({ windowReader: readWindow, advertised: [true], answer(method, owner, args) {
+    if (method !== "thread.history") return;
+    expect(owner).toBe("remote-a");
+    expect([args.get(1).get(1), args.get(1).get(2)]).toEqual(["same", "codex"]);
+    reads++;
+    if (args.get(3) && reads === 2) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+    return tuple([tuple("last", [tuple("last", "assistant", "Full answer", "message", 0)])], "full-only");
+  } });
+  app.thread("Task A").click();
+  await app.tick(300);
+  [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Load details").click();
+  await app.tick(300);
+  earlierButton(app.detail).click();
+  await app.tick(1500);
+  document.getElementById("refresh").click();
+  await app.tick(300);
+  expect(readWindow).toHaveBeenCalledOnce();
+  expect(app.detail.textContent).toContain("Full answer");
+  pullHistory(app.detail.querySelector("article"));
+  await app.tick(300);
+  expect(reads).toBeGreaterThanOrEqual(4);
+  expect(app.routed.filter(([method]) => method === "thread.history").slice(1).map(([, , args]) => args.get(3)))
+    .not.toContain("compact-only");
+});
+
+it("keeps a short transcript's visible message at the same pixel after an explicit prepend", async () => {
+  const readWindow = vi.fn(async (_cache, _thread, cursor) => cursor
+    ? compactPage("first", "Earlier answer") : compactPage("last", "Latest answer", "older"));
+  const app = await phone({ configureViewer(viewer) { viewer.historyWindow = true; viewer.readWindow = readWindow; } });
+  app.main.querySelector(".thread").click();
+  await app.tick(300);
+  const pane = app.detail;
+  Object.defineProperties(pane, { clientHeight: { configurable: true, value: 800 },
+    scrollHeight: { configurable: true, get: () => pane.children.length * 100 } });
+  for (const node of pane.children) node.getBoundingClientRect = () => ({ top: [...pane.children].indexOf(node) * 100 - pane.scrollTop, bottom: 200 });
+  pane.scrollTop = 0;
+  pane.dispatchEvent(new window.Event("scroll"));
+  await app.tick(300);
+  const last = pane.querySelector("article");
+  const editor = document.querySelector("footer textarea");
+  type("Preserve selection");
+  editor.focus();
+  editor.setSelectionRange(2, 7);
+  pane.scrollTop = 0;
+  const before = last.getBoundingClientRect().top;
+  earlierButton(pane).click();
+  await app.tick(300);
+  expect(last.getBoundingClientRect().top).toBe(before);
+  expect(document.activeElement).toBe(editor);
+  expect([editor.selectionStart, editor.selectionEnd, editor.value]).toEqual([2, 7, "Preserve selection"]);
+});
+
 it.each([WireErrorCode.ERR_ITEM_TOO_LARGE, WireErrorCode.ERR_DEADLINE_EXCEEDED])(
   "keeps an unconfirmed head status across an access change and an older page (%s)", async code => {
     let failed = false;
@@ -8237,7 +8361,7 @@ it.each([WireErrorCode.ERR_ITEM_TOO_LARGE, WireErrorCode.ERR_DEADLINE_EXCEEDED])
     const message = code === WireErrorCode.ERR_ITEM_TOO_LARGE ? "Message too large" : "Catching up";
     await app.setAccess([3, 7]);
     expect(app.detailStatus.textContent).toContain(message);
-    [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+    [...app.detail.querySelectorAll("button")].find(node => (node.getAttribute("aria-label") ?? "").toLowerCase().endsWith("earlier messages") || node.textContent === "Earlier messages").click();
     await app.tick();
     expect(app.detail.textContent).toContain("Earlier answer");
     expect(app.detailStatus.textContent).toContain(message);
@@ -8253,7 +8377,7 @@ it.each(["head", "older"])("respects the owner's delay on repeated manual %s rea
   app.thread("Task A").click();
   await app.tick();
   const request = () => (part === "head" ? document.getElementById("refresh")
-    : [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages")).click();
+    : [...app.detail.querySelectorAll("button")].find(node => (node.getAttribute("aria-label") ?? "").toLowerCase().endsWith("earlier messages") || node.textContent === "Earlier messages")).click();
   request();
   await app.tick();
   for (let i = 0; i < 5; i++) request();
@@ -8278,7 +8402,7 @@ it("preserves a permanent head failure through a lost earlier page and its retry
   document.getElementById("refresh").click();
   await app.tick();
   expect(app.detailStatus.textContent).toContain("Message too large");
-  [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+  [...app.detail.querySelectorAll("button")].find(node => (node.getAttribute("aria-label") ?? "").toLowerCase().endsWith("earlier messages") || node.textContent === "Earlier messages").click();
   await app.tick(3000);
   expect(app.detail.textContent).toContain("Earlier answer");
   expect(app.detailStatus.textContent).toContain("Message too large");
@@ -8297,7 +8421,7 @@ it("keeps the head retry deadline when an earlier cursor expires", async () => {
   await app.tick();
   document.getElementById("refresh").click();
   await app.tick();
-  [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+  [...app.detail.querySelectorAll("button")].find(node => (node.getAttribute("aria-label") ?? "").toLowerCase().endsWith("earlier messages") || node.textContent === "Earlier messages").click();
   await app.tick(9999);
   expect(reads).toEqual(["head", "head", "older"]);
   await app.tick(1);
@@ -8317,7 +8441,7 @@ it.each(["head", "older"])("preserves both reads when the %s times out across an
   } });
   app.thread("Task A").click();
   await app.tick();
-  const older = () => [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+  const older = () => [...app.detail.querySelectorAll("button")].find(node => (node.getAttribute("aria-label") ?? "").toLowerCase().endsWith("earlier messages") || node.textContent === "Earlier messages").click();
   if (first === "head") document.getElementById("refresh").click();
   else older();
   await app.tick();
@@ -8361,7 +8485,7 @@ it.each([false, true])("uses one bounded window per user request, including empt
   (routed ? app.thread("Task A") : app.main.querySelector(".thread")).click();
   await app.tick(500);
   expect(app.detail.textContent).toContain("Last text");
-  const button = name => [...app.detail.querySelectorAll("button")].find(node => node.textContent === name);
+  const button = name => name === "Earlier messages" ? earlierButton(app.detail) : [...app.detail.querySelectorAll("button")].find(node => node.textContent === name);
   expect(windowReader).toHaveBeenCalledOnce();
   button("Earlier messages").click();
   button("Earlier messages").click();
