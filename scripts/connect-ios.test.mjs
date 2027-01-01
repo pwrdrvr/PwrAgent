@@ -7782,6 +7782,72 @@ it("restores an unsent draft offline without a saved transcript copy, keeps empt
   expect(document.getElementById("send").getAttribute("aria-disabled")).toBe("true");
 });
 
+it("keeps a saved read-only thread read-only when openDraft races ahead of store.read", async () => {
+  const store = savedStore(), local = new Map();
+  // Seed a saved read-only transcript copy alongside an unsent local draft.
+  const first = await phone({ store, local });
+  first.main.querySelector(".thread").click();
+  await first.tick(1);
+  const editor = document.querySelector("footer textarea");
+  editor.value = "Draft before downgrade";
+  editor.dispatchEvent(new window.Event("input"));
+  first.downgrade(3);
+  await first.tick(1000);
+  expect(readOnly()).toBe(true);
+  visibility(true);
+  await first.tick(10);
+  resetPage();
+
+  // On offline restart, delay the thread's Saved read so readLocal completes first while connecting.
+  let releaseSavedRead;
+  const savedReadHeld = new Promise(resolve => { releaseSavedRead = resolve; });
+  const pendingConnect = new Promise(() => {});
+  await phone({
+    store,
+    local,
+    beforeImport(window) {
+      const { postMessage } = window.webkit.messageHandlers.phone;
+      window.webkit.messageHandlers.phone.postMessage = async message => {
+        if (message.action === "open") return pendingConnect;
+        if (message.saved === "read" && message.pairing !== "app" && message.key !== "list") {
+          await savedReadHeld;
+        }
+        return postMessage(message);
+      };
+    },
+  });
+  // Before store.read resolves, openDraft must not flash an editable composer.
+  expect(document.querySelector("footer").hidden).toBe(true);
+  releaseSavedRead();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(document.querySelector("footer").hidden).toBe(false);
+  expect(readOnly()).toBe(true);
+  expect(document.querySelector("footer textarea").value).toBe("Draft before downgrade");
+});
+
+it("respects known read-only remote owner access when restoring an offline draft without a saved copy", async () => {
+  const store = savedStore(), local = new Map();
+  const first = await remotePhone({ store, local, access: [7, 7] });
+  first.thread("Task A").click();
+  await first.tick(1);
+  const editor = document.querySelector("footer textarea");
+  editor.value = "Remote draft";
+  editor.dispatchEvent(new window.Event("input"));
+  await first.setAccess([3, 7]);
+  await first.tick(1);
+  visibility(true);
+  await first.tick(10);
+  // Drop the thread's saved copy so offline restart relies on the saved dashboard list + local draft.
+  for (const [key, copy] of [...store.copies]) if (copy.pairing !== "app" && copy.key !== "list") store.copies.delete(key);
+  resetPage();
+
+  const second = await phone({ store, local, configureViewer() { throw new Error("Offline"); } });
+  expect(second.detailTitle.textContent).toBe("Task A");
+  expect(document.querySelector("footer").hidden).toBe(false);
+  expect(readOnly()).toBe(true);
+  expect(document.querySelector("footer textarea").value).toBe("Remote draft");
+});
+
 it("keeps the saved thread on screen while Cloudflare wants a sign-in", async () => {
   const store = savedStore();
   const first = await phone({ store });
