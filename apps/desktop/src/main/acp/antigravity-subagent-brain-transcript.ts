@@ -25,7 +25,7 @@ const TRANSCRIPT_FILENAMES = ["transcript_full.jsonl", "transcript.jsonl"] as co
 const CREATED_SUBAGENT_PREFIX_PATTERN = /^Created the following subagent:\s*/u;
 const SYSTEM_MESSAGE_OPEN_TAG = "<SYSTEM_MESSAGE>";
 const SYSTEM_MESSAGE_CLOSE_TAG = "</SYSTEM_MESSAGE>";
-const SYSTEM_MESSAGE_HEADER_CONTENT_PATTERN = /^\[Message\][^\r\n]*?\bcontent=([\s\S]*)$/u;
+const SYSTEM_MESSAGE_HEADER_PATTERN = /^\[Message\]([^\r\n]*?)\bcontent=([\s\S]*)$/u;
 const SYSTEM_MESSAGE_CONTENT_FALLBACK_PATTERN = /\bcontent=([\s\S]*)$/u;
 const SYSTEM_MESSAGE_SENDER_PATTERN = /\bsender=([^\s\]]+)/u;
 const GENERIC_SUBAGENT_TYPES = new Set(["general-purpose", "general", "default", "self"]);
@@ -429,13 +429,19 @@ function parseSystemMessage(content: string): { sender?: string; body?: string }
   const envelope = openIndex >= 0 && closeIndex > openIndex
     ? content.slice(openIndex + SYSTEM_MESSAGE_OPEN_TAG.length, closeIndex).trim()
     : content.trim();
-  const sender = SYSTEM_MESSAGE_SENDER_PATTERN.exec(envelope)?.[1];
-  const body = readTrimmedString(
-    SYSTEM_MESSAGE_HEADER_CONTENT_PATTERN.exec(envelope)?.[1]
-    ?? SYSTEM_MESSAGE_CONTENT_FALLBACK_PATTERN.exec(envelope)?.[1],
-  );
+  const headerMatch = SYSTEM_MESSAGE_HEADER_PATTERN.exec(envelope);
+  if (headerMatch) {
+    // Only extract `sender=` from the `[Message]` header attributes preceding `content=`,
+    // never from arbitrary message body text.
+    const sender = SYSTEM_MESSAGE_SENDER_PATTERN.exec(headerMatch[1] ?? "")?.[1];
+    const body = readTrimmedString(headerMatch[2]);
+    return {
+      ...(sender ? { sender } : {}),
+      ...(body ? { body } : {}),
+    };
+  }
+  const body = readTrimmedString(SYSTEM_MESSAGE_CONTENT_FALLBACK_PATTERN.exec(envelope)?.[1]);
   return {
-    ...(sender ? { sender } : {}),
     ...(body ? { body } : {}),
   };
 }
@@ -831,17 +837,18 @@ type BoundedTranscriptRead = {
   headText?: string;
 };
 
-async function readBoundedTranscriptText(
+async function readBoundedTranscriptCandidates(
   canonicalBrainRoot: string,
   conversationId: string,
   options?: { includeHeadOnTruncate?: boolean },
-): Promise<BoundedTranscriptRead | undefined> {
-  if (!SAFE_BRAIN_ID_PATTERN.test(conversationId)) return undefined;
+): Promise<BoundedTranscriptRead[]> {
+  if (!SAFE_BRAIN_ID_PATTERN.test(conversationId)) return [];
   const conversationDir = path.join(canonicalBrainRoot, conversationId);
   const canonicalConversationDir = await realpath(conversationDir).catch(() => undefined);
   if (!canonicalConversationDir || !isInsideCanonicalRoot(canonicalConversationDir, canonicalBrainRoot)) {
-    return undefined;
+    return [];
   }
+  const results: BoundedTranscriptRead[] = [];
   for (const filename of TRANSCRIPT_FILENAMES) {
     const candidate = path.join(canonicalConversationDir, ".system_generated", "logs", filename);
     const resolved = await realpath(candidate).catch(() => undefined);
@@ -867,12 +874,12 @@ async function readBoundedTranscriptText(
           headText = headBytes.toString("utf8");
         }
       }
-      return { text, ...(headText !== undefined ? { headText } : {}) };
+      results.push({ text, ...(headText !== undefined ? { headText } : {}) });
     } finally {
       await handle.close();
     }
   }
-  return undefined;
+  return results;
 }
 
 /**
@@ -906,19 +913,21 @@ export async function readAntigravitySubAgentTranscript(params: {
   let verifiedByParentLaunch = false;
 
   for (const parentId of validParentIds) {
-    const parentRead = await readBoundedTranscriptText(canonicalBrainRoot, parentId);
-    if (!parentRead) continue;
-    const launches = extractAntigravitySubAgentLaunchesFromJsonl(parentRead.text);
-    const matched = matchAntigravitySubAgentLaunch({
-      launches,
-      subAgentId: params.subAgentId,
-      card: params.card,
-    });
-    if (matched) {
-      childConversationId = matched.conversationId;
-      verifiedByParentLaunch = true;
-      break;
+    const parentReads = await readBoundedTranscriptCandidates(canonicalBrainRoot, parentId);
+    for (const parentRead of parentReads) {
+      const launches = extractAntigravitySubAgentLaunchesFromJsonl(parentRead.text);
+      const matched = matchAntigravitySubAgentLaunch({
+        launches,
+        subAgentId: params.subAgentId,
+        card: params.card,
+      });
+      if (matched) {
+        childConversationId = matched.conversationId;
+        verifiedByParentLaunch = true;
+        break;
+      }
     }
+    if (childConversationId) break;
   }
 
   if (!childConversationId && UUID_PATTERN.test(params.subAgentId)) {
@@ -936,24 +945,29 @@ export async function readAntigravitySubAgentTranscript(params: {
     throw new AntigravitySeparateThreadError("This conversation is now a separate thread.");
   }
 
-  const childRead = await readBoundedTranscriptText(canonicalBrainRoot, childConversationId, {
+  const childReads = await readBoundedTranscriptCandidates(canonicalBrainRoot, childConversationId, {
     includeHeadOnTruncate: !verifiedByParentLaunch,
   });
-  if (!childRead) {
-    throw new Error("Antigravity has no saved conversation for this sub-agent.");
+  // Recheck registration after async file I/O so a thread registered while the
+  // log was being read is never served as a sub-agent transcript.
+  if (params.isRegisteredConversation?.(normalizedChildId)) {
+    throw new AntigravitySeparateThreadError("This conversation is now a separate thread.");
   }
-  const childSteps = parseAntigravityTranscriptJsonl(childRead.text);
-  if (!verifiedByParentLaunch) {
-    const senderSteps = childRead.headText !== undefined
-      ? parseAntigravityTranscriptJsonl(childRead.headText)
-      : childSteps;
-    if (!hasParentSender(senderSteps, normalizedParentIds)) {
-      throw new Error("Antigravity has no saved conversation for this sub-agent.");
+  for (const childRead of childReads) {
+    const childSteps = parseAntigravityTranscriptJsonl(childRead.text);
+    if (childSteps.length === 0) continue;
+    if (!verifiedByParentLaunch) {
+      const senderSteps = childRead.headText !== undefined
+        ? parseAntigravityTranscriptJsonl(childRead.headText)
+        : childSteps;
+      if (!hasParentSender(senderSteps, normalizedParentIds)) {
+        continue;
+      }
     }
+    const entries = antigravitySubAgentTranscriptEntries(childSteps, { running: params.running });
+    if (entries.length === 0) continue;
+    return buildReplay(entries, params.running ? "active" : "idle");
   }
 
-  return buildReplay(
-    antigravitySubAgentTranscriptEntries(childSteps, { running: params.running }),
-    params.running ? "active" : "idle",
-  );
+  throw new Error("Antigravity has no saved conversation for this sub-agent.");
 }

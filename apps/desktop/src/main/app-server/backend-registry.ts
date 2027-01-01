@@ -537,6 +537,7 @@ import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { isTokenMiserSubAgent, parseAntigravityTranscriptId, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
+import { isTerminalStatus } from "../acp/acp-subagents";
 import { AntigravityPeerSnapshots, type AntigravityTranscriptView } from "../acp/antigravity-subagent-transcript";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { type FederationInstanceId, federatedThreadIdentityKey, isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
@@ -8740,7 +8741,9 @@ export class DesktopBackendRegistry {
       : this.antigravityPeerSnapshots.read(request.threadId, older, load));
     const replay = pageNormalizedReplay({
       ...snapshot,
-      threadStatus: card.status === "running" ? "active" : "idle",
+      threadStatus: !older && snapshot.threadStatus
+        ? snapshot.threadStatus
+        : (!isTerminalStatus(card.status) ? "active" : "idle"),
     }, { ...request, backend });
     return { backend, threadId: request.threadId, fetchedAt: Date.now(), replay, threadStatus: replay.threadStatus };
   }

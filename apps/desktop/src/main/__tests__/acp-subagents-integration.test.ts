@@ -187,10 +187,15 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
     }]);
     expect(row?.codexNativeSubAgents?.[0]?.threadId).toBe(address);
     const read = vi.spyOn(AcpBackendAdapter.prototype, "readAntigravitySubAgent").mockResolvedValue({
-      entries: [], messages: [], pagination: { hasPreviousPage: false, supportsPagination: false },
+      entries: [], messages: [], threadStatus: "active", pagination: { hasPreviousPage: false, supportsPagination: false },
     });
     try {
+      // Fresh read preserves snapshot.threadStatus ("active") even when the pre-load card was settled.
       await expect(registry.readThread({ backend, threadId: address, viewOnly: true })).resolves.toMatchObject({
+        backend, threadId: address, threadStatus: "active",
+      });
+      // Cached older page derives threadStatus from the current card status ("idle" for settled).
+      await expect(registry.readThread({ backend, threadId: address, before: "cursor", viewOnly: true })).resolves.toMatchObject({
         backend, threadId: address, threadStatus: "idle",
       });
       expect(read).toHaveBeenCalledWith(
@@ -412,6 +417,16 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
         new AntigravityTranscriptView(async () => true),
         async () => ({ agentName: "Reader", status: "success", monitorThreadId: registeredChildUuid }),
       )).rejects.toThrow(/unique conversation/i);
+      expect(brainSpy).toHaveBeenCalledTimes(4);
+
+      // 3b. Card rebound to a different running worker during initialize -> must NOT fall back.
+      await expect(adapter.readAntigravitySubAgent(
+        "parent",
+        "call_9b",
+        { agentName: "Reader", status: "success", monitorThreadId: childUuid },
+        new AntigravityTranscriptView(async () => true),
+        async () => ({ agentName: "Replacement", status: "running", monitorThreadId: registeredChildUuid }),
+      )).rejects.toThrow(/sub-agent changed/i);
       expect(brainSpy).toHaveBeenCalledTimes(4);
 
       // 4. Operator declined link confirmation -> must NOT fall back.

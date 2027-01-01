@@ -4929,12 +4929,16 @@ export class AcpBackendAdapter {
       || !!this.acpSessionStore?.listSessions?.(backend).some(session =>
         session.agentSessionId?.toLowerCase() === id || session.sessionId.toLowerCase() === id);
     let latestCard = card;
-    const assertIdle = (workerId?: string) => {
+    const assertParentAvailable = () => {
       const current = this.getSession(backend, parentThreadId);
       if (this.closed || !current || current.hidden || (current.agentSessionId ?? parentThreadId) !== parentId
         || (current.antigravityPrimaryCwd ?? current.cwd) !== cwd) {
         throw new Error("The parent conversation is unavailable.");
       }
+      return current;
+    };
+    const assertIdle = (workerId?: string) => {
+      const current = assertParentAvailable();
       const entry = owner();
       if ((current.status !== "idle" && current.status !== "failed")
         || !isTerminalStatus(latestCard.status)
@@ -4989,17 +4993,19 @@ export class AcpBackendAdapter {
             });
             await loadAntigravitySnapshot(run.transport, cwd, id, observe, async () => {
               // The operator prompt and process initialization can both outlive
-              // the original card. Recheck its binding and current activity.
+              // the original card. Verify card/parent/thread identity before
+              // classifying active status as fallback-eligible.
               const latest = await readCard();
+              if (latest.agentName !== card.agentName || latest.monitorThreadId?.toLowerCase() !== card.monitorThreadId?.toLowerCase()) {
+                throw new Error("The sub-agent changed. Open its transcript again.");
+              }
+              assertParentAvailable();
+              if (registered(id)) throw new Error("This conversation is now a separate thread.");
               latestCard = latest;
               if (!isTerminalStatus(latest.status)) {
                 throw new AntigravityTranscriptFallbackError("The sub-agent is active. Try again when it is idle.");
               }
-              if (latest.agentName !== card.agentName || latest.monitorThreadId?.toLowerCase() !== card.monitorThreadId?.toLowerCase()) {
-                throw new Error("The sub-agent changed. Open its transcript again.");
-              }
               assertIdle(id);
-              if (registered(id)) throw new Error("This conversation is now a separate thread.");
             });
           } finally {
             this.snapshotReaders--;
@@ -5011,13 +5017,15 @@ export class AcpBackendAdapter {
       if (!(error instanceof AntigravityTranscriptFallbackError)) {
         throw error;
       }
-      const currentParent = this.getSession(backend, parentThreadId);
-      if (this.closed || !currentParent || currentParent.hidden || this.brainTranscriptReaders >= 4) {
+      assertParentAvailable();
+      if (this.brainTranscriptReaders >= 4) {
         throw error;
       }
       this.brainTranscriptReaders++;
+      let replay: AppServerThreadReplay;
       try {
         const baseEnv = await this.resolveBaseEnv?.();
+        const currentParent = assertParentAvailable();
         const homeDir = baseEnv?.HOME?.trim() || baseEnv?.USERPROFILE?.trim() || undefined;
         const resolvedCandidate = latestCard.monitorThreadId
           ?? tracker()?.transcriptIdForLaunch(launch)
@@ -5027,7 +5035,7 @@ export class AcpBackendAdapter {
             resolvedCandidate
             && owner()?.client.hasActiveAntigravityWorker?.(parentThreadId, resolvedCandidate),
           );
-        return await readAntigravitySubAgentTranscript({
+        replay = await readAntigravitySubAgentTranscript({
           parentIds: [...(currentParent.agentSessionId ? [currentParent.agentSessionId] : []), parentThreadId],
           subAgentId: resolvedCandidate ?? launch,
           card: latestCard,
@@ -5039,10 +5047,13 @@ export class AcpBackendAdapter {
         if (fallbackError instanceof AntigravitySeparateThreadError) {
           throw fallbackError;
         }
+        assertParentAvailable();
         throw error;
       } finally {
         this.brainTranscriptReaders--;
       }
+      assertParentAvailable();
+      return replay;
     }
   }
 

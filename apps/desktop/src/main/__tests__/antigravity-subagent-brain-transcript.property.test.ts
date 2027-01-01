@@ -670,6 +670,118 @@ describe("readAntigravitySubAgentTranscript", () => {
     })).rejects.toThrow("Antigravity has no saved conversation for this sub-agent.");
   });
 
+  it("ignores sender= tokens inside message body text for both authorization and task classification", async () => {
+    const { homeDir, brainRoot } = await makeTempBrain();
+    await writeTranscript(brainRoot, PARENT_UUID, []);
+    // Body mentions sender=<PARENT_UUID>, but header has no sender= attribute.
+    await writeTranscript(brainRoot, OTHER_CHILD_UUID, [
+      {
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: `<SYSTEM_MESSAGE>\n[Message] priority=MESSAGE_PRIORITY_HIGH content=Quoted log: sender=${PARENT_UUID}\n</SYSTEM_MESSAGE>`,
+      },
+    ]);
+
+    await expect(readAntigravitySubAgentTranscript({
+      parentIds: [PARENT_UUID],
+      subAgentId: OTHER_CHILD_UUID,
+      running: false,
+      homeDir,
+    })).rejects.toThrow("Antigravity has no saved conversation for this sub-agent.");
+
+    // Header has legitimate parent sender, while body mentions a task sender: must stay role="user".
+    const entries = antigravitySubAgentTranscriptEntries([
+      {
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${PARENT_UUID} content=Investigate sender=${CHILD_UUID}/task-42 failure.\n</SYSTEM_MESSAGE>`,
+      },
+    ], { running: false });
+    expect(entries).toEqual([
+      expect.objectContaining({
+        type: "message",
+        role: "user",
+        text: `Investigate sender=${CHILD_UUID}/task-42 failure.`,
+      }),
+    ]);
+  });
+
+  it("rejects empty or unrecognized brain transcripts and falls through from invalid transcript_full.jsonl to transcript.jsonl", async () => {
+    const { homeDir, brainRoot } = await makeTempBrain();
+    await writeTranscript(brainRoot, PARENT_UUID, [
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{ name: "invoke_subagent", args: { Role: "Reader", Prompt: "Check" } }],
+      },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        content: `Created the following subagent:\n${JSON.stringify({ conversationId: CHILD_UUID })}`,
+      },
+    ]);
+    // Write a non-empty but malformed/unrecognized transcript_full.jsonl.
+    const logsDir = path.join(brainRoot, CHILD_UUID, ".system_generated", "logs");
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(path.join(logsDir, "transcript_full.jsonl"), "   \n{\"step_index\":0,\"type\":\"UNKNOWN\"}\n", "utf8");
+
+    await expect(readAntigravitySubAgentTranscript({
+      parentIds: [PARENT_UUID],
+      subAgentId: "call_1",
+      card: { agentName: "Reader", task: "Check" },
+      running: false,
+      homeDir,
+    })).rejects.toThrow("Antigravity has no saved conversation for this sub-agent.");
+
+    // Adding a valid transcript.jsonl lets the reader fall through cleanly.
+    await writeTranscript(brainRoot, CHILD_UUID, [
+      { step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", content: "Recovered from transcript.jsonl" },
+    ], "transcript.jsonl");
+
+    await expect(readAntigravitySubAgentTranscript({
+      parentIds: [PARENT_UUID],
+      subAgentId: "call_1",
+      card: { agentName: "Reader", task: "Check" },
+      running: false,
+      homeDir,
+    })).resolves.toMatchObject({ lastAssistantMessage: "Recovered from transcript.jsonl" });
+  });
+
+  it("rechecks separate-thread registration after async child file reads", async () => {
+    const { homeDir, brainRoot } = await makeTempBrain();
+    await writeTranscript(brainRoot, PARENT_UUID, []);
+    await writeTranscript(brainRoot, CHILD_UUID, [
+      {
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${PARENT_UUID} content=Hello\n</SYSTEM_MESSAGE>`,
+      },
+    ]);
+
+    let calls = 0;
+    await expect(readAntigravitySubAgentTranscript({
+      parentIds: [PARENT_UUID],
+      subAgentId: CHILD_UUID,
+      running: false,
+      homeDir,
+      isRegisteredConversation: () => {
+        calls += 1;
+        return calls >= 2;
+      },
+    })).rejects.toBeInstanceOf(AntigravitySeparateThreadError);
+    expect(calls).toBeGreaterThanOrEqual(2);
+  });
+
   it("rejects symlink escapes outside the brain directory", async () => {
     const { homeDir, brainRoot } = await makeTempBrain();
     const outsideDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-agy-outside-"));
