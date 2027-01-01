@@ -9,6 +9,7 @@ import { encodeWireError } from "@pwragent/federation/pwf3/codec";
 import { CollectionRpc } from "@pwragent/federation/pwf3-navigation/rpc";
 import { ConnectActions, deniedSources, type ConnectActionsPort } from "./connect-actions";
 import { viewerCommand } from "./viewer-command";
+import { ConnectSettingsRefusal, readConnectThreadSettings } from "./connect-thread-settings";
 import { ConnectDashboard, type DashboardGateway } from "./connect-dashboard";
 import { DashboardStreams } from "./connect-dashboard-streams";
 import { ConnectFeed, ConnectReaders } from "./connect-feed";
@@ -30,6 +31,7 @@ import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } fro
 import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection } from "../app-server/pwf3-collection-service";
 
 interface Owner extends ConnectThreadOwner, ConnectActionsPort {
+  settingsAllowed?(session: Session): boolean;
   ownerName?(): string;
   gateway?: DashboardGateway & { candidates?(): ReadonlyMap<string, string | undefined> };
   starts?: import("./connect-start-admission").ConnectStartAdmissions;
@@ -46,6 +48,7 @@ export class ConnectReads {
   private readonly feeds = new Map<Session, ConnectFeed>();
   private readonly readers = new ConnectReaders();
   private readonly actions: ConnectActions;
+  private readonly settingsPolicy = new WeakMap<Session, boolean>();
   private sequence = 1n;
   private busy = 0;
 
@@ -82,6 +85,7 @@ export class ConnectReads {
       admit: (phone, owner) => this.catalog?.admit(phone, owner),
       listed: gateway.listed, local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target), resources: () => owner.resources?.(),
       operations: () => owner.operations?.(),
+      settingsAllowed: session => owner.settingsAllowed?.(session) === true,
     });
     this.stopLive = owner.live?.follow(this.readers);
     if (owner.images) this.images = new ConnectImages(owner.images);
@@ -119,6 +123,8 @@ export class ConnectReads {
   }
 
   private readonly caller = (session: Session): ConnectCaller => ({
+    settingsAllowed: () => !session.signal.aborted && this.owner.settingsAllowed?.(session) === true,
+    settingsWritable: () => !session.signal.aborted && (session.scopes & 15n) === 15n && this.owner.settingsAllowed?.(session) === true,
     owner: session.localId, origin: session.peer, receipts: `phone:${session.peer}`,
     allows(mask) {
       session.refresh();
@@ -170,6 +176,16 @@ export class ConnectReads {
     this.relay?.refresh();
     this.aggregate?.refresh();
   }
+  refreshSettingsPolicy() {
+    for (const session of this.feeds.keys()) {
+      const allowed = this.owner.settingsAllowed?.(session) === true;
+      // The policy has no grant bit. Retire the phone session when consent
+      // narrows so forwarded in-flight calls lose their live authority too.
+      if (this.settingsPolicy.get(session) && !allowed) session.close();
+      else if (this.settingsPolicy.get(session) !== allowed) this.feeds.get(session)?.log.rotate();
+      this.settingsPolicy.set(session, allowed);
+    }
+  }
   dispose() {
     this.catalog?.invalidate();
     this.aggregate?.dispose();
@@ -211,6 +227,7 @@ export class ConnectReads {
     if (!feed) {
       feed = new ConnectFeed(session, undefined, this.readers);
       this.feeds.set(session, feed);
+      this.settingsPolicy.set(session, this.owner.settingsAllowed?.(session) === true);
     }
     if (frame.lane === 3) {
       if (this.aggregate && !envelope.has(5) && frame.frameType === Pwf3FrameType.EventStream.SUB_OPEN
@@ -240,7 +257,7 @@ export class ConnectReads {
     const service = viewerService(method, envelope.get(3));
     if (!service && method !== "collection.read" && method !== "thread.history" && method !== "thread.window" && method !== "connect.computers"
       && method !== "command.dispatch" && method !== "command.receipt"
-      && !(method === "connect.image" && (this.images || this.pictures))
+      && method !== "connect.settings" && !(method === "connect.image" && (this.images || this.pictures))
       && !isResourceMethod(method) && !(method === "connect.inbox" && this.inbox)) return refuse(E.ERR_SCOPE_DENIED);
     if (this.busy >= 8) return refuse(E.ERR_OVERLOADED_BUSY);
     this.busy++;
@@ -253,6 +270,14 @@ export class ConnectReads {
         return;
       }
       const caller = this.caller(session);
+      if (method === "connect.settings") {
+        if (!session.authenticatedConnectIngress || (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < Pwf3ConnectVersion.threadSettings) {
+          return refuse(E.ERR_PROFILE_UNSUPPORTED);
+        }
+        const result = await readConnectThreadSettings(this.owner, envelope.get(3)!, caller, signal);
+        if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(result) });
+        return;
+      }
       if (service && typeof method === "string") {
         const operations = this.owner.operations?.();
         if (!operations) return refuse(E.ERR_PROFILE_UNSUPPORTED);
@@ -370,7 +395,7 @@ export class ConnectReads {
       }, this.pictures);
     } catch (error) {
       feed.abandon(signal);
-      refuse(refusalCode(error), error instanceof ImageRefusal || error instanceof InboxRefusal ? error.message : undefined);
+      refuse(refusalCode(error), error instanceof ImageRefusal || error instanceof InboxRefusal || error instanceof ConnectSettingsRefusal ? error.message : undefined);
     } finally {
       this.busy--;
     }

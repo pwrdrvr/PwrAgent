@@ -50,6 +50,7 @@ export class RegistryTurnState {
   // value by its destination, keeping the original receipt as its handle.
   private readonly originsByThread = new Map<string, Map<StartingTurnOrigin, StartingTurnOrigin>>();
   private readonly turnInputSources = new Map<string, TurnInputSourceRecord>();
+  private readonly dispatchedModels = new Map<string, { turnId: string; model?: string; reasoningEffort?: string }>();
   private readonly registrationListeners = new Set<(turn: TurnIdentity) => void>();
   private readonly deletionListeners = new Set<(key: string) => void>();
   private readonly reservationReleaseListeners = new Set<(threadId: string) => void>();
@@ -63,6 +64,22 @@ export class RegistryTurnState {
   private order = 0;
   private statusSequence = 0;
   private readonly emptyActivity = idleCodexThreadActivity();
+
+  recordDispatchedModel(turn: TurnIdentity, settings: { model?: string; reasoningEffort?: string }): void {
+    // The successful RPC reply can precede turn/started. Reads still require
+    // the matching registered turn, and terminal cleanup owns retirement.
+    this.dispatchedModels.set(buildThreadIdentityKey(turn.backend, turn.threadId), { turnId: turn.turnId, ...settings });
+  }
+
+  dispatchedModel(turn: TurnIdentity): { model?: string; reasoningEffort?: string } | undefined {
+    const settings = this.dispatchedModels.get(buildThreadIdentityKey(turn.backend, turn.threadId));
+    return settings?.turnId === turn.turnId ? { model: settings.model, reasoningEffort: settings.reasoningEffort } : undefined;
+  }
+
+  private forgetDispatchedModel(turn: TurnIdentity): void {
+    const key = buildThreadIdentityKey(turn.backend, turn.threadId);
+    if (this.dispatchedModels.get(key)?.turnId === turn.turnId) this.dispatchedModels.delete(key);
+  }
 
   codex(threadId: string): CodexThreadActivity {
     return this.activities.get(threadId) ?? this.emptyActivity;
@@ -80,6 +97,7 @@ export class RegistryTurnState {
       if (next.turns.some(candidate => candidate.turnId === turn.turnId && candidate.phase === "announced")) continue;
       const key = buildActiveTurnKey("codex", threadId, turn.turnId);
       this.turnInputSources.delete(turnInputSourceKey({ backend: "codex", threadId, turnId: turn.turnId }));
+      this.forgetDispatchedModel({ backend: "codex", threadId, turnId: turn.turnId });
       for (const listener of this.deletionListeners) listener(key);
     }
     if (previous.reservation && !next.reservation) {
@@ -167,6 +185,7 @@ export class RegistryTurnState {
     const key = typeof reference === "string" ? reference : buildActiveTurnKey(reference.backend, reference.threadId, reference.turnId);
     if (!turn) return false;
     this.turnInputSources.delete(turnInputSourceKey(turn));
+    this.forgetDispatchedModel(turn);
     if (turn.backend === "codex") {
       const registered = this.hasRegisteredTurn(turn);
       this.transition(turn.threadId, { type: "unregistered", turnId: turn.turnId });

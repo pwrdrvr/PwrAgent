@@ -1,5 +1,7 @@
 {
   "codex-artifact-cursor-advance": {"commits": 1, "note": "Advance one Codex artifact cursor once; repeated observations of the same settled turn write nothing (~8.3 KB WAL per settled turn; ~0.83 MB/day at 100 settled Codex turns/day).", "observedWalBytes": 8272, "rowsChanged": 1, "statements": 1},
+  "phone-thread-access-save": {"commits": 5, "note": "One confirmed native access save plus a duplicate and two settings reads", "observedWalBytes": 49440, "rowsChanged": 5, "statements": 6},
+  "phone-thread-model-save": {"commits": 4, "note": "One owner model save plus a duplicate and two settings reads", "observedWalBytes": 37080, "rowsChanged": 4, "statements": 5},
   "factory-launch-failure-notice": {"commits": 5, "note": "Investigation and review claim/settlement pairs plus one owner notice. Duplicate delivery and restart write nothing.", "observedWalBytes": 49472, "rowsChanged": 5, "statements": 5},
   "agent-review-repair-scope": {"commits": 1, "note": "One additional repaired PR in a locked window. At 100 scope changes/day, about 0.82 MB/day.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "usage-checkpoints-long-turn": {"commits": 120, "note": "A turn reporting every 10 seconds for 20 minutes: 120 flushes and 5 checkpoint rows, no added commit. Control inside one step wrote 1483232 WAL bytes. At most 12 rows per line per hour: 10 turns reporting for 8 hours add 960 rows a day.", "observedWalBytes": 1503800, "rowsChanged": 125, "statements": 245},

@@ -37,6 +37,7 @@ it("lets an earlier manual selection settle before marking an older migration as
     getBackendLaunchpadOptions: async () => undefined,
     resolveModelSettings,
     threadHasActiveTurn: () => false,
+    getActiveTurnForThread: () => undefined,
     acpSessionPromptLocks: new PerKeyAsyncLock(),
     threadInfoStore: { getSummary: () => undefined },
   }));
@@ -90,6 +91,7 @@ it("reports status unavailable when an ACP thread migration targets a model abse
     }),
     resolveModelSettings: async (_backend, settings) => settings,
     threadHasActiveTurn: () => false,
+    getActiveTurnForThread: () => undefined,
     acpSessionPromptLocks: new PerKeyAsyncLock(),
     threadInfoStore: { getSummary: () => undefined },
   }));

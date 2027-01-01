@@ -2,7 +2,7 @@ import { Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId as Profile, Pwf3ConnectV
 
 /** Extra rights on an already paired sending phone. These are upper bounds.
  * Each consumer still restricts the operation, purpose, owner and thread. */
-export const phonePermissions = ["attachments", "terminal", "git", "merge"] as const;
+export const phonePermissions = ["attachments", "terminal", "git", "merge", "settings"] as const;
 export type PhonePermission = typeof phonePermissions[number];
 export interface ConnectDevice {
   key: string;
@@ -16,14 +16,15 @@ export function phoneRelayEntry(gateway: string | undefined, key: string) {
   return JSON.stringify(gateway + "/device-" + key + "/read");
 }
 
-export const phoneScope: Record<PhonePermission, bigint> = {
+export const phoneScope = {
   attachments: Pwf3GrantScope.SCOPE_BLOB_WRITE,
   terminal: Pwf3GrantScope.SCOPE_PTY_OPERATE,
   git: Pwf3GrantScope.SCOPE_GIT_READ,
   merge: Pwf3GrantScope.SCOPE_GIT_WRITE,
-};
+} satisfies Record<Exclude<PhonePermission, "settings">, bigint>;
+export const phoneScopePermissions = Object.keys(phoneScope) as (keyof typeof phoneScope)[];
 
-export const phoneExtras = phonePermissions.reduce((mask, permission) => mask | phoneScope[permission], 0n);
+export const phoneExtras = phoneScopePermissions.reduce((mask, permission) => mask | phoneScope[permission], 0n);
 export const phoneUpload = 7n | phoneScope.attachments;
 export const phoneTerminal = 7n | phoneScope.terminal;
 export const phoneGit = 7n | phoneScope.git;
@@ -58,5 +59,5 @@ export function pairedDevice({ key, send, permissions }: ConnectDevice): Connect
 
 export function deviceScopes(device: ConnectDevice): bigint {
   const { send, permissions } = pairedDevice(device);
-  return permissions?.reduce((mask, permission) => mask | phoneScope[permission], 15n) ?? (send ? 15n : 3n);
+  return send ? phoneScopePermissions.reduce((mask, permission) => permissions?.includes(permission) ? mask | phoneScope[permission] : mask, 15n) : 3n;
 }

@@ -32,6 +32,7 @@ import {
   type MonitorJobHeuristicEvidence,
   type MonitorJobSuggestionKind,
 } from "./monitor-job-suggestion";
+import { MONITOR_JOB_SUGGESTION_ORIGIN } from "./host-notice-steer-origins";
 import { TokenMiserPricingPage } from "./token-miser-pricing-page";
 import { LiveGatePricingLines, LivePricingLines, LivePricingMap } from "./live-pricing-lines";
 import { isCodexPricingLine, priceLocalModelUsage } from "@pwragent/shared/local-model-pricing";
@@ -3130,7 +3131,7 @@ export class ThreadUsageLedger {
       expectedTurnId: turnId,
       requestId: `monitor-job-suggestion:${backend}:${threadId}:${turnId}`,
       input: [{ type: "text", text }],
-    }, { kind: "pwragent", systemReason: "monitor-job-suggestion" });
+    }, MONITOR_JOB_SUGGESTION_ORIGIN);
   }
 
   async takeAcpMonitorJobSuggestion(

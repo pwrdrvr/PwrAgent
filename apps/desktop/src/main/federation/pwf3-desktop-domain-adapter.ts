@@ -31,6 +31,7 @@ import {
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { projectCodexEnvironmentRuntimeForWire, projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { ThreadSettingsConflict } from "../app-server/thread-settings-state";
 import { commandHandlers, DomainDispatcher, startOwnedThread, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
 import { type FederationServices, ServiceLinkRefusal } from "./federation-services";
 import { SERVICE_LEASE_MS } from "./federation-service-socket";
@@ -309,6 +310,7 @@ type Registry = Pick<DesktopBackendRegistry,
   "getActiveTurnForThread" | "isThreadLocked" | "listBackends" | "listThreadMcpServers" | "describeThreadMcpConnections"
   | "readThreadMcpConnections" | "setThreadMcpConnections" | "setThreadLock" | "renameThread" | "startThread" | "forkThread"
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
+  | "validateThreadSettingsChange"
   | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
   | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn"
   | "resolveNextTurnExecutionMode" | "resolveTurnExecutionMode" | "assertAgentMessageWithinThreadAccess">;
@@ -714,8 +716,24 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       await registry.setThreadJobMonitorCreation({ ...local(thread), enabled });
       return completed;
     },
-    async threadModel(thread, model) {
+    async threadModel(thread, model, context) {
       if (model.backend !== thread.backend) return failed;
+      if (model.phoneSettings) {
+        if (!context.phoneSettings || !model.modelOptions?.model || model.model !== model.modelOptions.model) return failed;
+        try {
+          const authorize = () => {
+            context.recheck?.();
+            if (!context.currentAccess?.()) throw new CommandError(E.ERR_SCOPE_DENIED);
+          };
+          const modelResult = omitUndefinedFields(await registry.setThreadModelSettings({ ...local(thread),
+            model: model.modelOptions.model, reasoningEffort: model.modelOptions.reasoningEffort }, {
+            expectedRevision: model.phoneSettings.expectedRevision, authorize,
+          }));
+          return { ...completed, result: { revision: revision(modelResult), modelResult } };
+        } catch (error) {
+          return error instanceof ThreadSettingsConflict || error instanceof CommandError ? failed : { state: "uncertain" as const };
+        }
+      }
       if (model.modelOptions) {
         const modelResult = omitUndefinedFields(await registry.setThreadModelSettings({ ...local(thread), ...model.modelOptions }));
         return { ...completed, result: { revision: revision(modelResult), modelResult } };
@@ -1457,6 +1475,31 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
 
     override async dispatch(request: Dispatch, context: OwnerContext) {
       check(options, context, request);
+      if ((request.tag === "thread.model" || request.tag === "execution.set") && request.typedInput.phoneSettings) {
+        if (!context.phoneSettings || !options.registry) deny();
+        // Replays retain their original outcome even if the catalog or thread
+        // has since changed. Every lookup still checks today's authority.
+        let replay = false;
+        try {
+          this.receipts.lookup(context, { tag: request.tag, owner: request.owner,
+            requestId: request.requestId, target: request.target });
+          replay = true;
+        } catch (error) {
+          if (!(error instanceof CommandError) || error.code !== E.ERR_RESOURCE_NOT_FOUND) throw error;
+        }
+        if (!replay) try {
+          const choice = await options.registry.validateThreadSettingsChange(local(request.target), request.tag === "thread.model"
+            ? { kind: "model", model: request.typedInput.model, reasoningEffort: request.typedInput.modelOptions?.reasoningEffort }
+            : { kind: "access", value: request.typedInput.phoneSettings.option ?? request.typedInput.mode,
+              confirmFullAccess: request.typedInput.phoneSettings.confirmFullAccess });
+          if (request.tag === "execution.set" && choice?.executionMode !== request.typedInput.mode) {
+            throw new Error("The access choice changed. Read its current settings before saving.");
+          }
+        } catch (error) {
+          throw new CommandError(E.ERR_INVALID_REQUEST, error instanceof Error ? error.message : "These settings are unavailable.");
+        }
+        check(options, context, request);
+      }
       if (!writes[commandBindings[request.tag][0]]) unsupported();
       if ((request.tag === "thread.create" || request.tag === "thread.fork" || request.tag === "handoff.import")
         && (!options.recordCreation || !context.threadAuthority)) unsupported();

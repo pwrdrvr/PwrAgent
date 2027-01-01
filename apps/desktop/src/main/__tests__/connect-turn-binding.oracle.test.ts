@@ -49,6 +49,7 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated" | "dele
   ["connect.inbox/list", "direct and delegated"],
   ["connect.inbox/item", "direct and delegated"],
   ["connect.inbox/decide", "direct and delegated"],
+  ["connect.settings/undefined", "direct and delegated"],
   // Only the paired gateway probes a destination on the phone's behalf.
   ["connect.checkStart/undefined", "delegated"],
 ]);
@@ -57,7 +58,7 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated" | "dele
 // before forwarding these to the shared owner services. A tag identifies
 // the consumer. Only the supported request shapes may reach it.
 const serviceQueries = new Set(["git.workingState", "git.diff", "git.preflight", "git.review", "pty.list", "pty.state", "pty.snapshot"]);
-const serviceCommands = new Set(["git.merge", "operator.respond", "pty.open", "pty.reattach", "pty.detach", "pty.close"]);
+const serviceCommands = new Set(["git.merge", "operator.respond", "pty.open", "pty.reattach", "pty.detach", "pty.close", "thread.model", "execution.set"]);
 
 // Classify the consumer boundary, not the permissions or services installed on
 // a particular machine. Desktop platform handler tests partition the domain

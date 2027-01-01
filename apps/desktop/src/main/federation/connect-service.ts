@@ -9,7 +9,7 @@ import type {
   CloudflareSetupRequest, CloudflareSetupStatus, ConnectGatewayReadiness,
 } from "@pwragent/shared/contracts/federation-cloudflare";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
-import { deviceScopes, pairedDevice, phonePermissions, phoneScope } from "@pwragent/shared/contracts/pwf3-phone";
+import { deviceScopes, pairedDevice, phonePermissions, phoneScope, phoneScopePermissions } from "@pwragent/shared/contracts/pwf3-phone";
 import { FALLBACK_LOCAL_MACHINE_LABEL, sanitizeMachineDisplayName } from "@pwragent/shared/connect-display-labels";
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
@@ -293,7 +293,7 @@ class ManagedConnect {
     this.pins = (record?.devices ?? []).filter(({ key }) => !this.removed.has(key)).map(device => {
       const { key } = device;
       let scopes = deviceScopes(device);
-      for (const permission of phonePermissions) {
+      for (const permission of phoneScopePermissions) {
         if (this.withdrawn.has(key + ":" + permission)) scopes &= ~phoneScope[permission];
       }
       if (!(scopes & phoneScope.git)) scopes &= ~phoneScope.merge;
@@ -590,6 +590,11 @@ class ManagedConnect {
     const runtime = getConnectOwner();
     let name = ownerName();
     const reads = new ConnectReads({
+      settingsAllowed: session => {
+        const key = session.peer?.replace(/^device-/, "");
+        return open() && !!key && !this.withdrawn.has(key + ":settings") && !this.removed.has(key)
+          && this.registration?.devices.some(device => device.key === key && device.send && device.permissions?.includes("settings")) === true;
+      },
       resources: () => runtime.phoneResources?.(), operations: () => runtime.phoneOperations?.(),
       ownerName,
       starts: startsFor(runtime.connectBridge),
@@ -631,6 +636,8 @@ class ManagedConnect {
       ...connectOwnerPort(registry, runtime),
     });
     const bridge = runtime.connectBridge;
+    const refreshSettings = () => reads.refreshSettingsPolicy();
+    this.refreshers.add(refreshSettings);
     const stopPolicy = bridge?.onSummaryPolicyChanged(() => reads.refreshDashboard());
     const stopRemote = runtime.onRemoteBackendEvent(event => {
       const target = event.federationTarget;
@@ -688,6 +695,7 @@ class ManagedConnect {
     });
     signal.addEventListener("abort", () => {
       unsubscribe();
+      this.refreshers.delete(refreshSettings);
       unsubscribeTodos?.();
       stopRemote();
       stopPolicy?.();

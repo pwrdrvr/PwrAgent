@@ -12,6 +12,7 @@ export const Pwf3ConnectVersion = {
   voiceLaunch: 27,
   files: 28,
   voiceText: 29,
+  threadSettings: 30,
 } as const;
 export const PWF3_CONNECT_NAVIGATION_VERSION = 5;
 export const PWF3_GIT_WORKSPACE_VERSION = 2;
@@ -136,6 +137,7 @@ export const pwf3ProfileHistory = {
     [C.voiceLaunch, "gateway", "voiceLaunch"],
     [C.files, "routed", "replyFiles"],
     [C.voiceText, "gateway", "voiceText"],
+    [C.threadSettings, "routed", "threadSettings"],
   ],
 } as const satisfies Record<keyof typeof Pwf3ProfileId, readonly Revision[]>;
 
@@ -147,7 +149,7 @@ const local = [...relay, "exactReview", "launchRoots", "inspectTodo", "threadTod
 const routed = [
   "discardLegacyCircuit", "dashboard", "knownRevision", "phoneManage", "phoneThreads", "phoneActions", "images", "launch",
   "inbox", "steer", "pictures", "pictureDownload", "activity", "steps", "reopen", "phoneOperations", "stagedStarts", "factoryFeed", "phoneReview",
-  "factoryBoard", "replyFiles",
+  "factoryBoard", "replyFiles", "threadSettings",
 ];
 const gateway = [...local, ...routed, "partialCoverage", "preview", "voice", "voiceEnding", "computerCatalog", "voiceLaunch", "voiceText"];
 export const pwf3Implementations: Record<Leg, readonly string[]> = {

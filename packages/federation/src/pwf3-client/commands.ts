@@ -23,7 +23,9 @@ export async function prepareCommand<D extends Dispatch>(input: D): Promise<D> {
 
 export function commandIdentity(request: Dispatch): Lookup {
   const { owner, tag, target, requestId, callerScope } = request;
-  return { owner, tag, target, requestId, ...(callerScope !== undefined && { callerScope }) } as Lookup;
+  const phoneSettings = (tag === "thread.model" || tag === "execution.set") && !!request.typedInput.phoneSettings;
+  return { owner, tag, target, requestId, ...(callerScope !== undefined && { callerScope }),
+    ...(phoneSettings && { phoneSettings: true }) } as Lookup;
 }
 
 export type CommandAnswer = Pwf3IpcResult<Receipt>;

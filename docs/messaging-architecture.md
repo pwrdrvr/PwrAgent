@@ -107,6 +107,13 @@ Grouped inputs with incompatible sources are marked ambiguous instead of grantin
 the last sender's authority. A restart resolves the source from the exact
 persisted turn origin and request key.
 
+Notices PwrAgent writes itself and steers into a running turn (a Job Monitor
+suggestion, an auto-compaction, a handoff wrap-up, a quiet restart) bring no
+request, so they leave the turn's source as it was. They are the frozen origins
+in `host-notice-steer-origins.ts`, recognized by object and never by metadata.
+Every other steer without the turn's contact still makes the turn ambiguous,
+and it stays refused until a fresh turn.
+
 `list_messaging_surfaces` returns authorized candidates ordered by descending
 human interaction time, with a separate causal recommendation, stable selectors,
 revision, route, conversation hierarchy and operation capabilities. Newer traffic

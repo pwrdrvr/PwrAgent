@@ -38,6 +38,7 @@ import {
   type ConnectProjectEnvironments,
 } from "./connect-launch";
 import { ConnectLive } from "./connect-live";
+import { describeThreadSettings } from "./connect-thread-settings";
 import { ownerHistory } from "../app-server/owner-capabilities";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { normalizeFederationImage } from "./federation-image-normalization";
@@ -73,6 +74,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
   };
   const pictureThread = ({ backend, threadId }: PictureThread) => ({ backend: backend as AppServerBackendKind, threadId });
   return {
+    settings: (thread, owner) => describeThreadSettings(registry, owner, thread),
     placement: localPlacement,
     live: new ConnectLive(listener => registry.onEvent(listener), Date.now,
       thread => registry.getActiveTurnForThread?.(thread)?.turnId),

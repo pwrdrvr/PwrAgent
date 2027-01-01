@@ -15,7 +15,8 @@ import {
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { OwnerContext } from "../app-server/pwf3-domain-dispatch";
-import { refusal, type ConnectCaller } from "./connect-threads";
+import { refusal, refusalCode, type ConnectCaller } from "./connect-threads";
+import { ConnectSettingsRefusal } from "./connect-thread-settings";
 import type { DomainServer } from "./pwf3-domain-command-rpc";
 import { StreamRelay } from "./pwf3-stream-relay";
 
@@ -171,20 +172,26 @@ export class ConnectOperations {
     if (route === undefined ? !session.authenticatedConnectIngress : call.connect !== "owner") throw refusal(E.ERR_SCOPE_DENIED);
     const device = route === undefined ? session.peer : decodeValue(routeSchema, route).path[0];
     const required = phoneService(method, params);
-    const decision = required === 15n;
-    if (!device || (!decision && required !== phoneTerminal && required !== phoneMerge && required !== phoneGit)) {
+    if (required === undefined) throw refusal(E.ERR_SCOPE_DENIED);
+    const tag = (method === "command.dispatch" || method === "command.receipt") && record(params).get(1);
+    const settings = tag === "thread.model" || tag === "execution.set";
+    const decision = required === 15n && !settings;
+    if (!device || (!decision && !settings && required !== phoneTerminal && required !== phoneMerge && required !== phoneGit)) {
       throw refusal(E.ERR_SCOPE_DENIED);
     }
     const viewer = principal(identity.receipts);
     const allows = () => !session.signal.aborted && identity.allows(required) && (required !== phoneTerminal || this.port.shells())
-      && (decision ? phoneRouteVersion(session.features, session.profiles) >= Pwf3ConnectVersion.viewer
+      && (settings ? identity.settingsAllowed?.() === true
+        && phoneRouteVersion(session.features, session.profiles) >= Pwf3ConnectVersion.threadSettings
+        : decision ? phoneRouteVersion(session.features, session.profiles) >= Pwf3ConnectVersion.viewer
         : (phoneOperations(required, session.features, session.profiles) | 7n) === required);
     const deadline = performance.now() + budget;
     signal.throwIfAborted();
     if (!allows()) throw refusal(E.ERR_SCOPE_DENIED);
     const actor = this.actor(session, identity, device);
     actor.allowed.set(required, allows);
-    const caps: FederationCapability[] = decision ? ["thread_navigation", "thread_detail", "turn_control", "operator_questions"]
+    const caps: FederationCapability[] = settings ? ["thread_navigation", "thread_detail", "turn_control"]
+      : decision ? ["thread_navigation", "thread_detail", "turn_control", "operator_questions"]
       : required === phoneTerminal ? ["remote_pty"]
       : required === phoneGit ? ["thread_navigation", "thread_detail"]
         : ["thread_navigation", "thread_detail", "turn_control", "thread_git_actions_v1", "thread_pull_request_merge_v1"];
@@ -192,7 +199,7 @@ export class ConnectOperations {
     // A selected Git view or inbox item can belong to an ordinary thread.
     // A stamped thread still requires its original device. Neither the phone
     // nor its gateway can claim another principal's work or change the stamp.
-    const authority: OwnerContext["threadAuthority"] = decision || required === phoneMerge || required === phoneGit ? {
+    const authority: OwnerContext["threadAuthority"] = settings || decision || required === phoneMerge || required === phoneGit ? {
       creationOrigin: deviceAuthority.creationOrigin,
       allows(origins) {
         const selected = [...origins()];
@@ -207,6 +214,7 @@ export class ConnectOperations {
     const context: OwnerContext = {
       role: PeerRole.client, authenticatedOrigin: viewer, currentAccess, grants: required,
       signal, monotonicDeadline: deadline, route: [viewer],
+      ...(settings && { phoneSettings: true }),
     };
     const check = () => {
       signal.throwIfAborted();
@@ -242,6 +250,19 @@ export class ConnectOperations {
         }
         await visible(request.target.thread);
         check();
+      } else if (settings) {
+        if (request.tag !== "thread.model" && request.tag !== "execution.set") throw refusal(E.ERR_SCOPE_DENIED);
+        if ("typedInput" in request) {
+          if (!request.typedInput.phoneSettings) throw refusal(E.ERR_SCOPE_DENIED);
+          if (request.tag === "thread.model" && (request.typedInput.backend !== request.target.backend
+            || !request.typedInput.modelOptions
+            || Object.keys(request.typedInput.modelOptions).some(key => key !== "model" && key !== "reasoningEffort"))) {
+            throw refusal(E.ERR_SCOPE_DENIED);
+          }
+          if (request.tag === "execution.set" && (request.typedInput.acpMode || !request.typedInput.modeDetails)) throw refusal(E.ERR_SCOPE_DENIED);
+        }
+        await visible(request.target);
+        check();
       } else if (request.tag === "git.merge") {
         if ("typedInput" in request && request.typedInput.rememberMethod !== undefined) throw refusal(E.ERR_SCOPE_DENIED);
         await visible(request.target.gitThread);
@@ -257,11 +278,16 @@ export class ConnectOperations {
           await visible(thread);
         } else if (request.tag === "pty.close") {
           if ("backgroundThread" in request.typedInput) throw refusal(E.ERR_SCOPE_DENIED);
-        } else if (!decision && request.tag !== "pty.reattach" && request.tag !== "pty.detach" && request.tag !== "git.merge") {
+        } else if (!decision && !settings && request.tag !== "pty.reattach" && request.tag !== "pty.detach" && request.tag !== "git.merge") {
           throw refusal(E.ERR_SCOPE_DENIED);
         }
         check();
-        answer = await owner.dispatch(request, caller);
+        try { answer = await owner.dispatch(request, caller); }
+        catch (error) {
+          check();
+          if (settings && error instanceof Error) throw new ConnectSettingsRefusal(refusalCode(error), error.message);
+          throw error;
+        }
       } else answer = await owner.receipt(request, caller);
     } else throw refusal(E.ERR_SCOPE_DENIED);
     check();

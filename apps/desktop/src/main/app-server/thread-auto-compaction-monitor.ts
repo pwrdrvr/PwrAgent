@@ -33,13 +33,8 @@ import {
   type AutoCompactionInput,
   type AutoCompactionState,
 } from "@pwragent/owner-core/auto-compaction-lifecycle";
+import { AUTO_COMPACTION_ORIGIN } from "./host-notice-steer-origins";
 import { isAcpPromptTurnId } from "./thread-turn-keys";
-
-/** Auto-compaction messages carry this origin, so the transcript names them. */
-export const AUTO_COMPACTION_ORIGIN: AppServerThreadMessageOrigin = {
-  kind: "pwragent",
-  systemReason: "auto-compaction",
-};
 
 /** After a steered `/compact` ends the turn it was steered into. */
 export const AUTO_COMPACTION_CONTINUATION_TEXT = [

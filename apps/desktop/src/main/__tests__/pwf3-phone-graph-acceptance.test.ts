@@ -90,7 +90,7 @@ describe("shipping phone graph (separate from full graph contract client)", () =
 
   it.each([
     [18, 12], [18, 14], [19, 12], [19, 14], [20, 12], [20, 14], [21, 12], [21, 14],
-    [25, 12], [25, 14], [26, 12], [26, 14], [27, 12], [27, 14], [28, 12], [28, 14], [29, 12], [29, 14],
+    [25, 12], [25, 14], [26, 12], [26, 14], [27, 12], [27, 14], [28, 12], [28, 14], [29, 12], [29, 14], [30, 12], [30, 14],
   ])("recovers a withheld delegated reply with CONNECT %i to owner %i and ignores the old answer", async (phoneVersion, ownerVersion) => {
     // Only this named dashboard debounce example uses fake timers. Generated
     // ordering cases do not advance time with frozen production deadlines.
@@ -98,7 +98,7 @@ describe("shipping phone graph (separate from full graph contract client)", () =
     onTestFinished(() => { vi.useRealTimers(); });
     // Cap older phones explicitly. The current phone must use the shipping offer.
     const g = await phoneGraph(fc.schedulerFor(Array.from({ length: 1000 }, (_, n) => n + 1)), 2, false,
-      ownerVersion, phoneVersion === 29 ? undefined : phoneVersion);
+      ownerVersion, phoneVersion === 30 ? undefined : phoneVersion);
     const [owner, unrelated] = g.owners;
     const active = g.phone;
     const versions = (phone: typeof active) => {
