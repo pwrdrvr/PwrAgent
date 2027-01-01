@@ -36,10 +36,12 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
   top.append(title, button("Done", close));
   const subtitle = node("p", thread.title, "settings-subtitle"), status = node("p", "", "settings-status");
   status.setAttribute("role", "status");
+  const announcement = node("p", "", "thread-settings-announcement");
+  announcement.setAttribute("role", "status"); announcement.setAttribute("aria-atomic", "true");
   const model = node("section"), access = node("section");
   const grabber = node("div", "", "sheet-grabber"); grabber.setAttribute("aria-hidden", "true");
   model.tabIndex = access.tabIndex = -1;
-  dialog.append(grabber, top, subtitle, status, model, access);
+  dialog.append(grabber, top, subtitle, status, announcement, model, access);
   document.body.append(dialog);
   const local = new window.AbortController();
   const picker = new ModelPicker({
@@ -152,9 +154,12 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
     status.textContent = !current ? "Last known · Reconnect to " + name() + " to change settings."
       : current.connect < VERSION ? "Update PwrAgent on the paired computer to use thread settings."
       : !compatible(current) ? "This route to " + name() + " does not support thread settings. Update PwrAgent on that computer. If it is behind another gateway, pair this iPhone directly with it."
-      : snapshot?.reason || message || (lastGroup && !requests.has(lastGroup) && messages[lastGroup]) || (reading ? "Checking settings…" : "");
+      : snapshot?.reason || message || (lastGroup && !requests.has(lastGroup) && messages[lastGroup]
+        && (lastGroup === "model" ? "Model and reasoning: " : "Access: ") + messages[lastGroup]) || (reading ? "Checking settings…" : "");
+    const pendingWords = [...requests].map(([group, request]) => requestLabel(request) + ": " + (messages[group] ?? "Saving…")).join(" ");
+    if (announcement.textContent !== pendingWords) announcement.textContent = pendingWords;
     const key = JSON.stringify([snapshot, draft?.model, draft?.access, picks, confirmation,
-      [...requests].map(([group, value]) => [group, value.checking]), messages, !!current, fresh]);
+      [...requests].map(([group, value]) => [group, value.checking, value.missing, value.stale, value.ended, value.reconcile]), messages, !!current, fresh]);
     if (key === renderKey) return;
     renderKey = key;
     model.replaceChildren(node("h2", "Model and reasoning"));
@@ -253,6 +258,7 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
       draft.apply(value, ticket);
       for (const [group, request] of requests) {
         if (!request.ended && !request.reconcile) continue;
+        lastGroup = group;
         draft.settle(group, request.input.requestId, false);
         draft.resolve(group, false); requests.delete(group);
         if (group === "model") picks = {};
@@ -316,6 +322,7 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
     if (receipt.tag !== "thread.model" && receipt.tag !== "execution.set") return;
     if (!request || receipt.owner !== request.owner || receipt.requestId !== request.input.requestId
       || receipt.target.threadId !== thread.id || receipt.target.backend !== thread.backend) return;
+    lastGroup = group;
     if (endedUncertain(receipt)) {
       request.ended = true;
       messages[group] = "The request ended without a confirmed outcome. Checking the computer’s saved settings…";
@@ -335,12 +342,19 @@ export function threadSettings(thread: Thread, name: () => string, signal: Abort
     const client = viewer.operations(thread.remote);
     if (client.peer !== request.owner) return;
     request.checking = true;
+    const sending = resend && request.missing && writable();
     try {
-      const receipt = resend && request.missing && writable() ? await client.command(request.input, signal)
+      const receipt = sending ? await client.command(request.input, signal)
         : await client.receipt({ tag: request.input.tag, owner: request.owner,
           requestId: request.input.requestId, target: request.input.target } as Lookup, signal);
       request.missing = false; settle(group, receipt);
     } catch (error) {
+      const uncertain = !!error && typeof error === "object" && "uncertain" in error && error.uncertain;
+      if (sending && !uncertain) {
+        draft?.settle(group, request.input.requestId, false); requests.delete(group); lastGroup = group;
+        messages[group] = refusalText(error, name()) ?? "The computer refused this change. Review permissions and provider availability.";
+        return;
+      }
       request.missing = error instanceof ReadError && error.code === WireErrorCode.ERR_RESOURCE_NOT_FOUND;
       messages[group] = request.missing ? name() + " did not find this request. Send again reuses the same request identity."
         : refusalText(error, name()) ?? "The computer could not confirm this request. Check the connection and settings permission.";

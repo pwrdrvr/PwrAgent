@@ -1081,6 +1081,10 @@ button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd
 }
 .thread-settings-sheet::backdrop { background: rgb(0 0 0 / .58); }
 .thread-settings-sheet section:focus { outline: none; }
+.thread-settings-announcement {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 .thread-settings-sheet > .row { position: sticky; top: -16px; background: var(--panel); z-index: 1; }
 .thread-settings-sheet button { min-inline-size: 44px; min-block-size: 44px; }
 .thread-settings-sheet .settings-subtitle, .thread-settings-sheet .settings-status { color: var(--secondary); font-size: .88rem; }

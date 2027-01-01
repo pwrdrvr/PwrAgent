@@ -17,7 +17,7 @@ async function phone(options = {}) {
   window.HTMLDialogElement.prototype.showModal = function() { this.open = true; };
   window.HTMLDialogElement.prototype.close = function() { this.open = false; this.dispatchEvent(new window.Event("close")); };
   lifetime = new window.AbortController();
-  let snapshot = settingsFixture(options), unanswered = false, ended = false, stale = false, drop = false, lookupError, online = true, last;
+  let snapshot = settingsFixture(options), unanswered = false, ended = false, stale = false, drop = false, lookupError, commandError, dispatching = false, failed = false, online = true, last;
   const { ReadError } = await import("../packages/federation/relay/viewer");
   const writes = [], reads = [];
   const receipt = input => ({ ...input, state: "completed", outcome: "completed", payloadHash: new Uint8Array(32), snapshot: {} });
@@ -25,6 +25,7 @@ async function phone(options = {}) {
     peer: "owner",
     async command(input) {
       writes.push(structuredClone(input)); last = input;
+      if (commandError) { const error = commandError; commandError = undefined; throw error; }
       if (drop) { drop = false; throw { uncertain: true }; }
       lookupError = undefined;
       if (input.tag === "execution.set") snapshot.access = { ...snapshot.access, applied: input.typedInput.mode, revision: "access-after" };
@@ -33,7 +34,13 @@ async function phone(options = {}) {
       if (unanswered) throw { uncertain: true };
       return receipt(input);
     },
-    async receipt() { if (lookupError) throw lookupError; return ended || stale ? { ...receipt(last), state: "uncertain", acceptedAtMs: 1n, updatedAtMs: stale ? 300001n : 2n } : receipt(last); },
+    async receipt(key) {
+      if (lookupError) throw lookupError;
+      const input = writes.find(item => item.requestId === key.requestId) ?? last;
+      if (dispatching) return { ...receipt(input), state: "dispatching" };
+      return ended || stale ? { ...receipt(input), state: "uncertain", acceptedAtMs: 1n, updatedAtMs: stale ? 300001n : 2n }
+        : { ...receipt(input), outcome: failed ? "failed" : "completed" };
+    },
   };
   const viewer = {
     connect: options.connect ?? 29, scopes: 15, operations: () => client,
@@ -58,7 +65,10 @@ async function phone(options = {}) {
     replace(value) { snapshot = value; controls.changed(); }, get snapshot() { return snapshot; },
     lose(value = true) { unanswered = value; },
     finishUncertain() { ended = true; },
-    stale() { stale = true; },
+    stale() { stale = true; dispatching = false; },
+    dispatching() { dispatching = true; },
+    failLookup() { failed = true; },
+    refuseNext() { commandError = Object.assign(new ReadError(WireErrorCode.ERR_SCOPE_DENIED), { uncertain: false }); },
     dropBeforeAdmission() { drop = true; },
     lookupError(code) { lookupError = new ReadError(code); },
     disconnect() { online = false; controls.update(); },
@@ -242,5 +252,59 @@ it("names unresolved access offline and lets a stale receipt be reconciled witho
   await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("Review current settings"));
   p.click("Review current settings");
   await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("may still finish"));
+  expect(p.writes).toHaveLength(1);
+});
+
+it("shows stale recovery after an earlier dispatching lookup with the same message", async () => {
+  const p = await phone(); await p.pick(); p.dropBeforeAdmission(); p.click("Save model");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("didn’t confirm"));
+  p.dispatching(); p.click("Check again");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("hasn’t confirmed"));
+  p.stale(); p.click("Check again");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("Review current settings"));
+});
+
+it("releases a definite resend refusal while retaining lookup failures", async () => {
+  const p = await phone(); await p.pick(); p.dropBeforeAdmission(); p.click("Save model");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("didn’t confirm"));
+  p.lookupError(WireErrorCode.ERR_RESOURCE_NOT_FOUND); p.click("Check again");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("Send again"));
+  p.refuseNext(); p.click("Send again");
+  await vi.waitFor(() => expect([...document.querySelectorAll(".thread-settings-sheet button")].some(item => item.textContent === "Check again")).toBe(false));
+  expect(document.querySelector(".settings-status").textContent).toMatch(/refused/i);
+});
+
+it("announces the latest settled group when an earlier model lookup is refused", async () => {
+  const p = await phone(); await p.pick(); p.dropBeforeAdmission(); p.click("Save model");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("didn’t confirm"));
+  p.click("Auto"); p.click("Save access");
+  await vi.waitFor(() => expect(document.querySelector(".settings-status").textContent).toContain("Saved on Studio"));
+  p.failLookup(); p.click("Check again");
+  await vi.waitFor(() => expect(document.querySelector(".settings-status").textContent).toMatch(/Model.*refused/));
+});
+
+it("keeps one persistent named live region for unresolved outcomes", async () => {
+  const p = await phone(); await p.pick(); p.dropBeforeAdmission(); p.click("Save model");
+  const live = document.querySelector(".thread-settings-announcement");
+  expect(live).not.toBeNull(); expect(live.getAttribute("role")).toBe("status");
+  await vi.waitFor(() => expect(live.textContent).toContain("didn’t confirm"));
+  expect(live.textContent).toContain("Fixture B");
+  p.lookupError(WireErrorCode.ERR_RESOURCE_NOT_FOUND); p.click("Check again");
+  await vi.waitFor(() => expect(live.textContent).toContain("did not find"));
+  expect(document.querySelectorAll(".thread-settings-announcement")).toHaveLength(1);
+  expect(document.querySelector(".thread-settings-announcement")).toBe(live);
+});
+
+it("keeps lookup failures pending when a stale resend control no longer permits dispatch", async () => {
+  const p = await phone(); await p.pick(); p.dropBeforeAdmission(); p.click("Save model");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("didn’t confirm"));
+  p.lookupError(WireErrorCode.ERR_RESOURCE_NOT_FOUND); p.click("Check again");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("Send again"));
+  const stale = [...document.querySelectorAll(".thread-settings-sheet button")].find(item => item.textContent === "Send again");
+  p.replace({ ...p.snapshot, writable: false });
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet .model-pill")).toBeNull());
+  p.lookupError(WireErrorCode.ERR_SCOPE_DENIED); stale.click();
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).not.toContain("Send again"));
+  expect([...document.querySelectorAll(".thread-settings-sheet button")].some(item => item.textContent === "Check again")).toBe(true);
   expect(p.writes).toHaveLength(1);
 });
