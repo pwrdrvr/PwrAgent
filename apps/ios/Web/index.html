@@ -57,7 +57,7 @@
   <div id="said" role="status"></div>
   <div id="heard" role="status"></div>
   <dialog id="voice" aria-labelledby="voice-state">
-    <div class="voice-top"><button data-part="hide" type="button" aria-label="Hide the call"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg></button><small data-part="computer"></small></div>
+    <div class="voice-top"><button data-part="hide" type="button" aria-label="Minimize call"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg><span>Minimize</span></button><small data-part="computer"></small></div>
     <div class="voice-now">
       <span class="voice-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></span>
       <h1 id="voice-state" data-part="state" tabindex="-1" aria-live="polite"></h1>
@@ -65,6 +65,12 @@
       <p data-part="microphone" class="voice-microphone"></p>
     </div>
     <div data-part="feed" class="voice-feed"></div>
+    <form class="voice-compose" data-part="compose">
+      <label for="voice-text">Message GPT Live</label>
+      <div><textarea id="voice-text" data-part="text" rows="1" placeholder="Type or paste to GPT Live…"></textarea><button type="submit" aria-label="Send to GPT Live">Send</button></div>
+      <p data-part="text-note" role="status"></p>
+      <button data-part="text-check" type="button" hidden>Check delivery</button>
+    </form>
     <div data-part="controls" class="voice-controls"></div>
   </dialog>
   <dialog id="filter-sheet" tabindex="-1" aria-labelledby="filter-title">

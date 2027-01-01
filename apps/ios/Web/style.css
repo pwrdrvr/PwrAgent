@@ -970,11 +970,15 @@ button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd
   border: 0; color: inherit; background: #000; overflow-wrap: anywhere;
 }
 #voice[open] { display: flex; flex-direction: column; }
+#voice { touch-action: pan-y pinch-zoom; }
+.voice-now { touch-action: none; }
 #voice::backdrop { background: #000; }
 .voice-top { flex: none; display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 0 14px 0 4px; }
-.voice-top button { flex: none; width: 44px; padding: 0; color: var(--secondary); }
+.voice-top { touch-action: none; }
+.voice-top button { flex: none; display: flex; align-items: center; gap: 4px; padding: 0 8px; color: var(--bright); }
+.voice-top button span { font-size: .88rem; }
 .voice-top svg { display: block; width: 22px; height: 22px; margin: auto; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.voice-top small { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.voice-top small { margin: 0 0 0 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .voice-now { flex: none; padding: 4px 20px 14px; text-align: center; border-bottom: 1px solid var(--line); }
 .voice-mark { display: flex; width: 64px; height: 64px; margin: 0 auto 8px; border-radius: 50%; color: var(--secondary); background: #1c1814; }
 .voice-mark svg { width: 30px; height: 30px; }
@@ -990,7 +994,7 @@ button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd
 #voice[data-state=speaking] .voice-mark { color: var(--bright); background: var(--soft); }
 #voice:is([data-state=thinking], [data-state=tool], [data-state=connecting], [data-state=lost]) .voice-mark { animation: writing 1s ease-in-out infinite alternate; }
 @media (prefers-reduced-motion: reduce) { #voice .voice-mark { animation: none !important; } }
-.voice-feed { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 16px 16px; overscroll-behavior-y: contain; }
+.voice-feed { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 16px 16px; overscroll-behavior-y: contain; touch-action: pan-y pinch-zoom; }
 .voice-feed section:empty { display: none; }
 .voice-ask { margin: 8px 0 14px; padding: 12px 14px; white-space: normal; border: 1px solid #93500f; border-radius: 14px; background: #18130d; }
 .voice-ask > small { margin: 0 0 2px; }
@@ -1032,6 +1036,36 @@ button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd
 .voice-controls button { flex: 1; min-height: 52px; border-radius: 26px; }
 .voice-controls button:not(.primary, .voice-end) { border: 1px solid #363330; color: inherit; }
 .voice-controls [aria-pressed=true] { color: #120800 !important; background: var(--bright); }
+.voice-strip-mute { flex: none; padding: 0 8px; color: var(--bright); }
+.voice-place { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.voice-compose { flex: none; padding: 8px 16px; border-top: 1px solid var(--line); background: var(--panel); }
+.voice-compose label { display: block; font-size: .85rem; margin-bottom: 4px; }
+.voice-compose > div { display: flex; align-items: flex-end; gap: 8px; }
+.voice-compose textarea { overflow-y: auto !important; flex: 1; min-width: 0; min-height: 44px; max-height: 96px; resize: none; font-size: 16px; padding: 10px; }
+.voice-compose [type=submit] { flex: none; min-height: 44px; padding: 0 12px; }
+.voice-compose p { margin: 4px 0 0; font-size: .78rem; line-height: 1.3; color: var(--secondary); }
+.voice-compose [data-part=text-check] { min-height: 44px; padding: 0 8px; }
+@media (max-height: 650px) { #voice .voice-mark { display: none; } }
+.voice-words p { white-space: pre-wrap; overflow-wrap: anywhere; }
+#voice[data-typing] .voice-mark { display: none; }
+#voice[data-typing] .voice-now { padding: 0 16px 6px; }
+#voice[data-typing] .voice-now h1 { font-size: 1.1rem; }
+@media (max-height: 500px) {
+  #voice .voice-mark { display: none; }
+  #voice .voice-now { padding: 0 16px 4px; }
+  #voice .voice-now h1 { font-size: 1.05rem; }
+  #voice .voice-place { display: none; }
+  .voice-compose textarea { max-height: 64px; }
+  #voice .voice-now p { font-size: .76rem; margin-top: 2px; }
+  .voice-top { min-height: 44px; }
+  .voice-controls { padding: 6px 16px; }
+  .voice-controls button { min-height: 44px; }
+  .voice-compose { padding: 4px 16px; }
+  .voice-compose p[data-default=true] { display: none; }
+}
+@media (max-height: 400px) {
+  .voice-compose textarea { max-height: 44px; }
+}
 
 /* Thread tools share the status line. Leave room for the thread name and
    global actions above it, including at large accessibility text sizes. */

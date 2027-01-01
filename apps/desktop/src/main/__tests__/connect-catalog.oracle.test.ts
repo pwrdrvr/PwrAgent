@@ -93,7 +93,7 @@ it.each([31, 32, 65])("reaches permitted extras without replacing the dashboard 
   picker.close();
   const { viewer, session } = await dial();
   expect(session.localId).toBe(pairing);
-  expect(viewer.connect).toBe(28);
+  expect(viewer.connect).toBe(29);
   const head = await viewer.read("collection.read", dashboard);
   expect(computers.slice(31).every(peer => peer.reads === 0)).toBe(true);
   const seen = [];

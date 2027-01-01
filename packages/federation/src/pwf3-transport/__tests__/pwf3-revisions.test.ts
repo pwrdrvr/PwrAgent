@@ -276,6 +276,10 @@ const witnesses: Witness[] = [
   { ...phone, change: "pictures", floor: 13, request: pictures, reply: picturePage },
   { ...phone, change: "pictureDownload", floor: 13, method: "connect.image", request: download, reply: piece },
   { ...phone, change: "replyFiles", floor: 28, method: "connect.image", request: linkedFile, reply: tuple(new Uint8Array(32), 1, Uint8Array.of(11)) },
+  // Own the minimum admitted wire request of each newly registered operation.
+  { ...phone, change: "voiceText", floor: 29, method: "connect.voice", request: tuple("text", "xxxxxxxx", 0, "xxxxxxxx", "x", tuple()), reply: tuple("pending") },
+  { ...phone, change: "voiceText", floor: 29, method: "connect.voice", request: tuple("textStatus", "xxxxxxxx", 0, "xxxxxxxx"), reply: tuple("missing") },
+  { ...phone, change: "voiceText", floor: 29, method: "connect.voice", request: tuple("openStatus", "xxxxxxxx", 0, 0, tuple().set(2, "x").set(3, "x")), reply: tuple(false) },
   { ...phone, change: "activity", floor: 14, request: activity, reply: live },
   { ...phone, change: "steps", floor: 14, request: tuple(thread, 1, "earlier").set(11, true), reply: steps },
   { ...phone, grant: 15n, change: "voiceLaunch", floor: 27, method: "connect.voice", request: tuple("startLaunch", "xxxxxxxx", "x"), reply: tuple() },

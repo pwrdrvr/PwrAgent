@@ -555,7 +555,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
 | Current desktop | `0x7ded` | `{1:2,2:26,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:28}` | 8191 |
-| Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:28}` | 639 |
+| Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:29}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. Unverified ingress and initial pairing omit bits 7, 12 and 14 and profiles 5 and 10 and offer THREADS_CORE 1 with a scope ceiling of 15. Dashboard coverage key 7 is true only for a reachable, authorized thread owner when both legs negotiate bit 12. Each device starts with read (3) or read and send (15). The offered mask is a ceiling. Only a local operator on the paired computer can add optional permissions to a sending phone.
@@ -654,7 +654,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do, v17 authorized viewer services and durable inbox decisions (§6.1), v18 steps of a slow thread start, v19 voice playback completion (phone ingress only), v20 Dreaming and Factory summaries, v21 attached review pages, v22 voice start admission, v23 sibling phone grants and v24 placement (desktop only), v25 computer picker (phone ingress only), v26 Factory board, v27 Full Access voice launch (phone ingress only), v28 files that a reply links | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do, v17 authorized viewer services and durable inbox decisions (§6.1), v18 steps of a slow thread start, v19 voice playback completion (phone ingress only), v20 Dreaming and Factory summaries, v21 attached review pages, v22 voice start admission, v23 sibling phone grants and v24 placement (desktop only), v25 computer picker (phone ingress only), v26 Factory board, v27 Full Access voice launch (phone ingress only), v28 files that a reply links, v29 same-session voice text and pending-open receipts (phone ingress only) | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -1578,6 +1578,9 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 | `decideLaunch` (v27) | Call ID, connection number, request ID and allow flag, requires 15 | Whether the answer matched a pending launch |
 | `listen` (v19) | Same fields as `pull` | Same events plus `closing` with the request sequence and final summary |
 | `resume` (v19) | Call ID, connection number, request sequence | Empty. Cancels that request only. Safe to repeat after a lost reply |
+| `text` (v29) | Call ID, connection number, random message ID, plain text (1–8000 UTF-8 bytes), viewed owner/backend/thread (or empty list view) | `pending`, `accepted`, `uncertain` or `missing` |
+| `textStatus` (v29) | Call ID, connection number, original message ID | Same states. Never appends, even for a missing ID |
+| `openStatus` (v29) | Call ID, connection number, tool use number, exact owner/backend/thread target | Whether that exact open is still pending, visible and authorized now |
 
 * *Events.* `answer`, `live`, `said`, `thinking`, `tool`, `threads`, `open`, `ask` and `ended`. They are numbered from one. A `pull` acknowledges every event up to its `after`, and an event that may have been delivered never changes. A phone that reconnects therefore misses none and applies none twice.
 * *One call.* The gateway has one voice session, shared by its own windows, dictation and every phone. A call belongs to the phone's device key, not to a connection. The same key replaces its own call. A repeated `start` with the same ID starts nothing.
@@ -1588,6 +1591,19 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 * *Launch permission.* Only a verified phone using `startLaunch` may answer a Full Access request. A retry must retain the call’s capabilities. The phone applies its own tap, call or saved preference to each request. A matching `decideLaunch` consumes the request once. A denial, timeout after 30 seconds, lock, reconnect or end cancels it. Ordinary launches stay at Default Access. The gateway binds the selected mode to the existing one-use admission token. For Full Access the token is `full:` followed by a random UUID. The owner checks the requested access against that mode and redeems the complete token over the authenticated return path before any workspace effect. A modified token fails redemption. Previous owners refuse elevated starts.
 * *Spoken hang-up.* Both peers must support `startPlayback`. A legacy `start` keeps manual hang-up. Only an explicit request in the person's finished speech can authorize `closing`. The request sequence names that `said` event. The phone checks playback of the matching response and sends `end` after the last audio or a 35-second deadline. An interruption cancels the pending request. During the final summary a broken control line stays down unless the person interrupts.
 * *Versions.* Desktop links never carry `connect.voice`, whatever version they select. A phone on v15 that finds an older gateway says that PwrAgent on the computer needs an update.
+
+CONNECT 29 text receipts are scoped to the authenticated phone and call, retain
+128 message IDs without eviction, bind text plus submitted view by hash, and
+serialize complete messages so numbered context parts cannot interleave.
+Admission returns pending immediately. Provider failure after admission is
+uncertain, including partial appends; duplicate submits only read the first
+receipt. A full map or competing submission is refused before dispatch.
+Every submit and check revalidates the live pairing and connection number.
+Checks have no consent, navigation, model or persistence side effects.
+A new call never replays text from a prior one. Typed text withdraws spoken
+consent without answering its underlying Inbox request. Reconnect invalidates
+the viewed context. A new phone checks an open's exact tool use and target
+before navigating; older gateways offer a tappable thread instead.
 
 **Image compatibility (CONNECT ≥9, verified phone ingress).** When the turn attachment path in §8.7 is unavailable, a phone sends images ahead of the message and names them in the turn. This is the image exception to Lane 5. `connect.image` (mask 7, routed like the CONNECT v7 calls) has two variants:
 
