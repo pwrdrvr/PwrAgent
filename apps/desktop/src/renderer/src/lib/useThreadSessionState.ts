@@ -10477,9 +10477,10 @@ export function useThreadSessionState(params: {
           const carriedSequence = readRendererSequence(previousMessage);
           const allocatedSequence =
             carriedSequence ?? current.nextLiveEntrySequence;
-          const nextEntrySequence = previousMessage
-            ? current.nextLiveEntrySequence
-            : current.nextLiveEntrySequence + 1;
+          const nextEntrySequence =
+            carriedSequence !== undefined
+              ? current.nextLiveEntrySequence
+              : current.nextLiveEntrySequence + 1;
 
           const nextMessage = appendAssistantText(withRendererSequence<Omit<AppServerThreadMessageEntry, "text">>({
             type: "message",
@@ -11189,7 +11190,8 @@ export function useThreadSessionState(params: {
                 (entry): entry is AppServerThreadMessageEntry =>
                   entry.type === "message"
                   && entry.role === "assistant"
-                  && entry.id === pendingAssistantId,
+                  && entry.id === pendingAssistantId
+                  && (!completedTurn?.id || !entry.turn?.id || entry.turn.id === completedTurn.id),
               )
             : undefined;
           const pendingAssistantPhase =

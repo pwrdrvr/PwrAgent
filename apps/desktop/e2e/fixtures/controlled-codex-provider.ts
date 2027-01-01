@@ -4,13 +4,14 @@ import os from "node:os";
 import path from "node:path";
 
 /**
- * Controlled executable-backed Codex provider (0.174.0) for desktop E2E.
+ * Controlled executable-backed Codex provider (`0.173.0` streaming & `0.174.0`
+ * bounded `thread.window`) for desktop E2E.
  *
  * Configured via production `[models.codex].path` so the shipping owner runs
  * its real `CodexAppServerClient`, `readHistoryTail` (`thread/turns/list` +
- * `thread/items/list` with `deferOutput`), PWF3 `thread.window`, and native
- * event subscriptions — while the test process drives exact deterministic
- * barriers over a loopback TCP NDJSON control socket.
+ * `thread/items/list` with `deferOutput`), PWF3 `thread.window` / `thread.history`,
+ * and native event subscriptions — while the test process drives exact
+ * deterministic barriers over a loopback TCP NDJSON control socket.
  */
 
 export const CONTROLLED_CODEX_STREAMING_VERSION = "0.173.0";
@@ -593,6 +594,7 @@ export class ControlledCodexProvider {
         newlineIndex = buffer.indexOf("\n");
       }
     });
+    socket.on("error", () => undefined);
     socket.on("close", () => {
       this.sockets.delete(socket);
       if (this.activeSocket === socket) {
@@ -689,7 +691,7 @@ export class ControlledCodexProvider {
   ): Promise<void> {
     switch (method) {
       case "initialize": {
-        const codexHome = process.env.CODEX_HOME || path.join(process.env.HOME || os.tmpdir(), ".codex");
+        const codexHome = path.join(this.rootDir, "codex-home");
         this.sendResponse(socket, id, {
           userAgent: `codex_app_server_controlled/${this.version}`,
           codexHome,

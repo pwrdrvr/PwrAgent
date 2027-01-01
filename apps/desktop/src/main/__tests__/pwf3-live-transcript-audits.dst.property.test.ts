@@ -127,8 +127,8 @@ describe("PWF3 desktop event publisher DST + scaling audit", () => {
               publisher.agent("viewer-a", {
                 backend: "codex",
                 notification: {
-                  method: "item/started",
-                  params: { threadId: "target", item: { id: "compact-1", type: "contextCompaction" } },
+                  method: "turn/started",
+                  params: { threadId: "target", turn: { id: "pending:compact:target" } },
                 },
               });
             }
@@ -533,6 +533,7 @@ describe("PWF3 thread.window fallback DST + scaling audit", () => {
 
           try {
             await ready.promise;
+            let emittedDeltas = 0;
             for (const op of ops) {
               if (op === "flipUnsupported") {
                 unsupported = !unsupported;
@@ -548,6 +549,7 @@ describe("PWF3 thread.window fallback DST + scaling audit", () => {
                 await expect(backend.readThread({ ...view, before: "pwf3:window:stale" }))
                   .rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
               } else {
+                emittedDeltas += 1;
                 const event = {
                   backend: "codex",
                   notification: {
@@ -558,6 +560,19 @@ describe("PWF3 thread.window fallback DST + scaling audit", () => {
                 for (const listener of owner.listeners) void listener(event);
                 ownerCapabilities(owner.desktop.registry).transcripts.stream.flush();
               }
+            }
+            if (emittedDeltas > 0) {
+              await vi.waitFor(() => {
+                const delivered = events
+                  .flatMap((event) =>
+                    event.notification.method === "item/agentMessage/delta"
+                    && event.notification.params.itemId === "a-live"
+                      ? [event.notification.params.delta]
+                      : [],
+                  )
+                  .join("");
+                expect(delivered).toBe("d".repeat(emittedDeltas));
+              });
             }
             expect(legacy).not.toHaveBeenCalled();
           } finally {

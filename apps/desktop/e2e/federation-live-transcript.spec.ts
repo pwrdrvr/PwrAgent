@@ -225,24 +225,26 @@ test.describe("federation live remote transcript", () => {
         ],
       });
 
-      const viewerFixture = await createLocalControlFixture({
-        threadId: localThreadId,
-        threadTitle: localTitle,
-        threadMessage: localMessage,
-      });
-      const gatewayFixture = topology === "relayed"
-        ? await createLocalControlFixture({
-            threadId: "gateway-control-thread",
-            threadTitle: "Relay gateway control",
-            threadMessage: "Relay gateway online.",
-          })
-        : undefined;
-
+      let viewerFixture: Awaited<ReturnType<typeof createLocalControlFixture>> | undefined;
+      let gatewayFixture: Awaited<ReturnType<typeof createLocalControlFixture>> | undefined;
       let gateway: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
       let owner: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
       let viewer: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
 
       try {
+        viewerFixture = await createLocalControlFixture({
+          threadId: localThreadId,
+          threadTitle: localTitle,
+          threadMessage: localMessage,
+        });
+        gatewayFixture = topology === "relayed"
+          ? await createLocalControlFixture({
+              threadId: "gateway-control-thread",
+              threadTitle: "Relay gateway control",
+              threadMessage: "Relay gateway online.",
+            })
+          : undefined;
+
         let gatewayInstanceId: string | undefined;
         let ownerInstanceId: string;
 
@@ -272,8 +274,9 @@ test.describe("federation live remote transcript", () => {
           gatewayInstanceId = (await waitForGatewayListening(gateway.window)).instanceId;
         }
 
-        // Launch shipping Owner app backed by our controlled Codex 0.174.0 binary
-        // (no replay fixture — real CodexAppServerClient & real PWF3 thread.window).
+        // Launch shipping Owner app backed by our controlled Codex 0.173.0 binary
+        // (no replay fixture — real CodexAppServerClient, PWF3 thread.history fallback,
+        // and unmoderated live PWF3 Lane 3 item/agentMessage/delta streaming).
         owner = await launchElectronApp({
           requiresReplayDriver: false,
           secretStorage: "file-key",
@@ -524,12 +527,14 @@ test.describe("federation live remote transcript", () => {
         console.error(`[federation-live-transcript:${topology}] ownerDiag=`, JSON.stringify(ownerDiag));
         throw error;
       } finally {
-        await viewer?.close();
-        await owner?.close();
-        await gateway?.close();
-        await viewerFixture.cleanup();
-        await gatewayFixture?.cleanup();
-        await provider.close();
+        await Promise.allSettled([
+          viewer?.close(),
+          owner?.close(),
+          gateway?.close(),
+          viewerFixture?.cleanup(),
+          gatewayFixture?.cleanup(),
+          provider.close(),
+        ]);
       }
     });
   }
@@ -583,22 +588,23 @@ test.describe("federation live remote transcript", () => {
       ],
     });
 
-    const viewerFixture = await createLocalControlFixture({
-      threadId: localThreadId,
-      threadTitle: localTitle,
-      threadMessage: localMessage,
-    });
-    const gatewayFixture = await createLocalControlFixture({
-      threadId: "gateway-control-window-thread",
-      threadTitle: "Relay gateway window control",
-      threadMessage: "Relay gateway window online.",
-    });
-
+    let viewerFixture: Awaited<ReturnType<typeof createLocalControlFixture>> | undefined;
+    let gatewayFixture: Awaited<ReturnType<typeof createLocalControlFixture>> | undefined;
     let gateway: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
     let owner: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
     let viewer: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
 
     try {
+      viewerFixture = await createLocalControlFixture({
+        threadId: localThreadId,
+        threadTitle: localTitle,
+        threadMessage: localMessage,
+      });
+      gatewayFixture = await createLocalControlFixture({
+        threadId: "gateway-control-window-thread",
+        threadTitle: "Relay gateway window control",
+        threadMessage: "Relay gateway window online.",
+      });
       gateway = await launchElectronApp({
         fixturePath: gatewayFixture.fixturePath,
         secretStorage: "file-key",
@@ -763,12 +769,14 @@ test.describe("federation live remote transcript", () => {
       console.error("[federation-live-transcript:window-relayed] providerRequests=", JSON.stringify(provider.requestLog()));
       throw error;
     } finally {
-      await viewer?.close();
-      await owner?.close();
-      await gateway?.close();
-      await viewerFixture.cleanup();
-      await gatewayFixture.cleanup();
-      await provider.close();
+      await Promise.allSettled([
+        viewer?.close(),
+        owner?.close(),
+        gateway?.close(),
+        viewerFixture?.cleanup(),
+        gatewayFixture?.cleanup(),
+        provider.close(),
+      ]);
     }
   });
 });

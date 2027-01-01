@@ -338,25 +338,36 @@ it("marks cold Antigravity rollouts with provider-owned history unsupported for 
       });
     expect(acpClient.initialize).not.toHaveBeenCalled();
 
-    // Once warm in memory with entries, passive tail serves the full warm replay.
+    // Once warm in memory with entries, passive tail serves the full warm replay,
+    // while another cold-rollout-only session on the same warmed client still
+    // refuses passive rollout fallback.
     await registry["acpBackend"].getClient("acp:antigravity");
-    acpClient.readReplay.mockReturnValue({
-      entries: [
-        { type: "message", id: "u1", role: "user", text: "Explain the diff", turn: { id: "t1", status: "completed" } },
-        { type: "message", id: "a1", role: "assistant", text: "The provider-owned reply.", turn: { id: "t1", status: "completed" } },
-      ],
-      messages: [
-        { id: "u1", role: "user", text: "Explain the diff" },
-        { id: "a1", role: "assistant", text: "The provider-owned reply." },
-      ],
-      pagination: { supportsPagination: false, hasPreviousPage: false },
-      threadStatus: "idle",
-    });
+    acpClient.readReplay
+      .mockReturnValueOnce({
+        entries: [
+          { type: "message", id: "u1", role: "user", text: "Explain the diff", turn: { id: "t1", status: "completed" } },
+          { type: "message", id: "a1", role: "assistant", text: "The provider-owned reply.", turn: { id: "t1", status: "completed" } },
+        ],
+        messages: [
+          { id: "u1", role: "user", text: "Explain the diff" },
+          { id: "a1", role: "assistant", text: "The provider-owned reply." },
+        ],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+        threadStatus: "idle",
+      })
+      .mockReturnValueOnce({
+        entries: [],
+        messages: [],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+        threadStatus: "idle",
+      });
     expect(await registry.readHistoryTail({ ...params, backend: "acp:antigravity", threadId: "cold-flagged" }))
       .toMatchObject({
         kind: "page",
         entries: [{ role: "user", text: "Explain the diff" }, { role: "assistant", text: "The provider-owned reply." }],
       });
+    expect(await registry.readHistoryTail({ ...params, backend: "acp:antigravity", threadId: "cold-rollout-only" }))
+      .toEqual({ kind: "unavailable", reason: "unsupported" });
   } finally {
     await registry.close();
   }

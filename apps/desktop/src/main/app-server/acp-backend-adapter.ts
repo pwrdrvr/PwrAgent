@@ -3478,7 +3478,9 @@ export class AcpBackendAdapter {
         ? cachedClient.supportsSessionLoad?.() ?? advertisedLoad : advertisedLoad;
       if (
         session &&
-        (cold || acpSessionHasConversationHistory(session)) &&
+        (cold
+          || acpSessionHasConversationHistory(session)
+          || (backend === "acp:antigravity" && tail?.source?.hasProviderOnlyHistory === true)) &&
         replay.entries.length === 0 &&
         canLoad
       ) {

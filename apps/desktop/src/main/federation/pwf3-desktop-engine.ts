@@ -2344,6 +2344,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           }
           const page = unwrap(await current.read({ thread, limit: 1 }, 5000, signal));
           signal.throwIfAborted();
+          if (invalidate && binding && !binding.current()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
           reads.observed(thread, page.snapshot, "install");
           if (invalidate) invalidate();
           else install?.(structuredClone(page));
