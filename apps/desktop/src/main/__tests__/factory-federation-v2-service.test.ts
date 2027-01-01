@@ -2,6 +2,9 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
+import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
 import { runGitCommand } from "../app-server/git-executable";
 import * as branchEvidence from "../factory/factory-branch-evidence";
 import { factoryProjectKeysHere } from "../factory/factory-held-work";
@@ -32,6 +35,7 @@ interface MockPeerEntry {
   backend: {
     listFactoryPeerProjects?: ReturnType<typeof vi.fn>;
     readFactoryPeerLocalItems?: ReturnType<typeof vi.fn>;
+    advanceFactoryLocalStep?: ReturnType<typeof vi.fn>;
     readFactoryPeerPolicies?: ReturnType<typeof vi.fn>;
     setFactoryPeerAutopilotMode?: ReturnType<typeof vi.fn>;
     syncFactoryRefineryAssignment?: ReturnType<typeof vi.fn>;
@@ -555,6 +559,34 @@ describe("DesktopAppServerService factory_federation_v2 integration", () => {
   });
 
   describe("Remote-only projects & cross-machine Semi-auto policy integration", () => {
+    it("preserves a Verify failure after a full earlier peer batch", async () => {
+      const repos = Array.from({ length: 101 }, (_, i) => "github.com/acme/app-" + i);
+      const { item, checkout, ports } = automaticFixture();
+      const scheduler = createFactoryAutomaticScheduler(ports);
+      const complete = ports.owner.advance;
+      ports.owner.advance = async input => input.step.kind === "verify"
+        ? { status: "blocked", reason: "Check failed" } : complete(input);
+      scheduler.request();
+      await scheduler.drain();
+      scheduler.dispose();
+      const current = item();
+      expect(current.run?.failed?.headOid).toBe(checkout.headOid);
+      const read = vi.fn(async ({ repositoryKeys }: { repositoryKeys: string[] }) => ({
+        items: repositoryKeys.map((repositoryKey, i) => repositoryKey === repos[100]
+          ? { ...current, repositoryKey }
+          : { ...current, threadId: "ordinary-" + i, repositoryKey, run: undefined }),
+      }));
+      state.peers = [makePeer("studio", "Studio", {
+        capabilities: [...V2_FULL_CAPS, "pending_request_control", "factory_verify_retry"],
+        backend: { readFactoryPeerLocalItems: read },
+      })];
+      const rows = await appServerService.readFactoryLocalItems({ projectKeys: [], recoveryRepositories: repos });
+      expect(read.mock.calls.map(([request]) => request.repositoryKeys.length)).toEqual([100, 1]);
+      expect(rows.map(row => row.repositoryKey)).toEqual([repos[100]]);
+      expect(rows[0]!.disposition.pillKind).toBe("blocked");
+      expect(factoryVerifyRecovery(rows[0]!)?.retry).toBeDefined();
+    });
+
     it("discovers, tracks, resolves, and reads local items for remote-only repo: projects without local checkouts", async () => {
       const internals = appServerService as unknown as ServiceInternals;
       vi.spyOn(internals, "listLocalFactoryProjects").mockResolvedValue([]);
@@ -630,6 +662,26 @@ describe("DesktopAppServerService factory_federation_v2 integration", () => {
 
       // Untracked remote-only repo does not resolve until tracked.
       expect(await internals.resolveFactoryProject(REMOTE_ONLY_KEY)).toBeUndefined();
+
+      const ref = { backend: remoteItem.backend, threadId: remoteItem.threadId };
+      const verifyThread = { ...ref, instanceId: peer.instanceId, repositoryKey: REMOTE_ONLY_REPO };
+      const verifyRetry = { headOid: remoteItem.headOid!, baseOid: "b".repeat(40), policyKey: "c".repeat(64), failedAt: 1 };
+      const request = { ...ref, verifyRetry, instanceId: peer.instanceId, projectKey: REMOTE_ONLY_KEY,
+        ownerProjectKey: remoteItem.projectKey, stepId: "verify" };
+      peer.backend.advanceFactoryLocalStep = vi.fn(async () => ({ ok: true, action: "verifying" }));
+      await expect(appServerService.advanceFactoryLocalStep(request)).rejects.toThrow("View only");
+      peer.capabilities = [...V2_FULL_CAPS, "pending_request_control", "factory_verify_retry"];
+      const selected = await appServerService.readFactoryLocalItems({ projectKeys: [], verifyThread });
+      expect(selected[0]).toMatchObject({ ...ref, projectKey: REMOTE_ONLY_KEY, ownerProjectKey: remoteItem.projectKey });
+      expect(peer.backend.readFactoryPeerLocalItems).toHaveBeenLastCalledWith({
+        repositoryKeys: [REMOTE_ONLY_REPO], verifyThread: ref,
+      }, expect.anything());
+      await appServerService.advanceFactoryLocalStep(request);
+      expect(peer.backend.advanceFactoryLocalStep).toHaveBeenCalledOnce();
+      expect(peer.backend.advanceFactoryLocalStep).toHaveBeenCalledWith({
+        ...ref, stepId: "verify", verifyRetry, projectKey: remoteItem.projectKey, ownerProjectKey: remoteItem.projectKey,
+      });
+      expect(state.factoryConfig.tracking).toEqual({});
 
       // Track the remote-only repo -> resolves with path: "" & remoteOnly: true.
       state.factoryConfig.tracking = { [REMOTE_ONLY_KEY]: true };

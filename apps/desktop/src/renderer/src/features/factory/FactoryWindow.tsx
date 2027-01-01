@@ -230,6 +230,7 @@ import { useFactoryBackendCatalogs } from "./useFactoryBackendCatalogs";
 import { useFactoryFederationTodos } from "./useFactoryFederationTodos";
 import { useFactoryFleetReads, type FactoryProjectFleetEntry } from "./useFactoryFleetReads";
 import { useFactoryKeyboard } from "./useFactoryKeyboard";
+import { FactoryVerifyBacklog } from "./FactoryVerifyRecovery";
 import { isPublicationWorkflow, launchApproval } from "./factory-launch-policy";
 import { FactoryLaunchSetup } from "./FactoryLaunchSetup";
 import { FactoryMachinesPanel, type FactoryMachinesProject } from "./FactoryMachinesPanel";
@@ -300,6 +301,7 @@ function sameFactoryProjectList(a: readonly FactoryProjectOption[], b: readonly 
         const other = right.peers?.[index];
         return !other
           || peer.instanceId !== other.instanceId
+          || peer.tracked !== other.tracked
           || peer.instanceLabel !== other.instanceLabel
           || peer.status !== other.status;
       })
@@ -1250,18 +1252,30 @@ function FactoryWorkspace(props: {
   // keys the effect on tracked project keys so metadata-only relists never double-fire IPCs on focus,
   // and reports read health (§5.2, §5.3).
   const trackedProjectKeysSignature = props.projects.map((p) => p.key).join("\0");
+  // An operator can view a failure on a peer that tracks this repository without enrolling this Mac.
+  const recoveryRepositorySignature = useMemo(() => {
+    if (homeView !== "backlog" || activeScope !== "all" || activeSelectedKeys) return "";
+    const tracked = new Set(props.projects.map(projectRepositoryKey));
+    const repositories = new Set<string>();
+    for (const project of props.pickerProjects) {
+      const key = projectRepositoryKey(project);
+      if (key && !tracked.has(key) && project.peers?.some(peer => peer.tracked)) repositories.add(key);
+    }
+    return [...repositories].sort().join("\0");
+  }, [homeView, activeScope, activeSelectedKeys, props.projects, props.pickerProjects]);
   const stableTrackedProjectKeys = useMemo(
     () => (trackedProjectKeysSignature ? trackedProjectKeysSignature.split("\0") : []),
     [trackedProjectKeysSignature],
   );
   useEffect(() => {
     const readLocals = api?.readFactoryLocalItems;
-    if (!readLocals || stableTrackedProjectKeys.length === 0) {
+    const recoveryRepositories = recoveryRepositorySignature ? recoveryRepositorySignature.split("\0") : [];
+    if (!readLocals || (!stableTrackedProjectKeys.length && !recoveryRepositories.length)) {
       prePrRequestSeqRef.current += 1;
       setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, { type: "reset" }));
       return undefined;
     }
-    const activeProjectKeySet = new Set(stableTrackedProjectKeys);
+    const activeProjectKeySet = new Set([...stableTrackedProjectKeys, ...recoveryRepositories.map(repo => "repo:" + repo)]);
     setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, {
       type: "prune",
       activeProjectKeys: activeProjectKeySet,
@@ -1272,7 +1286,10 @@ function FactoryWorkspace(props: {
       const seq = ++prePrRequestSeqRef.current;
       const startedAt = Date.now();
       setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, { type: "start", seq }));
-      void readLocals({ projectKeys: stableTrackedProjectKeys }).then(
+      void readLocals({
+        projectKeys: stableTrackedProjectKeys,
+        ...(recoveryRepositories.length ? { recoveryRepositories } : {}),
+      }).then(
         (items) => {
           if (!active || seq !== prePrRequestSeqRef.current) return;
           const observedAt = Math.max(startedAt, Date.now());
@@ -1319,11 +1336,18 @@ function FactoryWorkspace(props: {
       active = false;
       window.removeEventListener("focus", load);
     };
-  }, [api?.readFactoryLocalItems, localRefreshNonce, readHealth.recordFailure, readHealth.recordSuccess, stableTrackedProjectKeys]);
+  }, [api?.readFactoryLocalItems, localRefreshNonce, readHealth.recordFailure, readHealth.recordSuccess, stableTrackedProjectKeys, recoveryRepositorySignature]);
 
   const retryPrePrRead = useCallback(() => {
     setLocalRefreshNonce((n) => n + 1);
   }, []);
+
+  // A Verify claim may settle with no turn event or reminder. Re-read only while a step is in flight.
+  useEffect(() => {
+    if (prePrReadState.loading || !localItems.some(item => item.run?.running?.stepId === "verify")) return;
+    const timer = window.setTimeout(retryPrePrRead, 10_000);
+    return () => window.clearTimeout(timer);
+  }, [prePrReadState.loading, localItems, retryPrePrRead]);
 
   const localItemsByProject = useMemo(() => {
     const map = new Map<string, FactoryLocalItem[]>();
@@ -2557,6 +2581,7 @@ function FactoryWorkspace(props: {
       branchName?: string;
       draft?: boolean;
       approval?: FactoryAdvanceLocalStepRequestPayload["approval"];
+      verifyRetry?: FactoryAdvanceLocalStepRequestPayload["verifyRetry"];
       landing?: FactoryAdvanceLocalStepRequestPayload["landing"];
     },
     existingReceipt?: FactoryActionReceiptModel,
@@ -2568,8 +2593,10 @@ function FactoryWorkspace(props: {
       const skip = params.override === "skip" && current?.disposition.nextStep?.step.kind === "prompt"
         && current.disposition.nextStep.status === "blocked" && params.stepId !== "investigate"
         && !current.disposition.pausedAfter && !current.disposition.stoppedTurn;
-      if (existingReceipt || localItem.peer || params.draft || prePrReadState.loading || prePrReadState.error
+      if (existingReceipt || (localItem.peer && !params.verifyRetry) || params.draft || prePrReadState.loading || prePrReadState.error
+        || (request && "verifyRetry" in request ? request.verifyRetry.failedAt : undefined) !== params.verifyRetry?.failedAt
         || !request || request.stepId !== params.stepId || (!skip && request.override !== params.override)
+        || ("stoppedTurnId" in request.approval ? request.approval.stoppedTurnId : undefined) !== params.approval.stoppedTurnId
         || request.approval.headOid !== params.approval.headOid || request.approval.baseOid !== params.approval.baseOid
         || request.approval.policyKey !== params.approval.policyKey) {
         showToast("Refresh Factory and review the current evidence before approving.");
@@ -2584,7 +2611,8 @@ function FactoryWorkspace(props: {
     setLocalStepBusy(true);
     setLocalStepError(undefined);
     const stepEntry = localItem.plan.find((p) => p.step.id === params.stepId);
-    const verb = params.override === "continue_gate" ? "Continue workflow"
+    const verb = params.approval?.stoppedTurnId ? "Accept stopped turn"
+      : params.override === "continue_gate" ? "Continue workflow"
       : stepEntry?.step.kind === "open_pr" || params.override === "open_pr_now"
         ? "Open PR"
         : stepEntry?.step.kind === "commit"
@@ -2622,7 +2650,8 @@ function FactoryWorkspace(props: {
         commitMessage: params.commitMessage,
         branchName: params.branchName,
         draft: params.draft,
-        ...(params.approval ? { approval: params.approval } : {}),
+        ...(params.approval && !localItem.peer ? { approval: params.approval } : {}),
+        ...(params.verifyRetry ? { verifyRetry: params.verifyRetry } : {}),
         landing: params.landing,
         ...(localItem.peer?.instanceId ? { instanceId: localItem.peer.instanceId } : {}),
         ...(localItem.ownerProjectKey ? { ownerProjectKey: localItem.ownerProjectKey } : {}),
@@ -2732,7 +2761,9 @@ function FactoryWorkspace(props: {
           }));
         }
         if (result.action) {
-          showToast(`Updated workflow (${resultLabel})`);
+          showToast(result.action === "turn_accepted"
+            ? "Stopped turn accepted. Verify has not been retried."
+            : `Updated workflow (${resultLabel})`);
         }
       }
       setLocalRefreshNonce((n) => n + 1);
@@ -2754,6 +2785,7 @@ function FactoryWorkspace(props: {
         },
       });
       setLocalStepError(message);
+      if (params.verifyRetry) setLocalRefreshNonce((n) => n + 1);
     } finally {
       setLocalStepBusy(false);
     }
@@ -5258,6 +5290,13 @@ function FactoryWorkspace(props: {
             </div>
           ) : homeView === "backlog" ? (
             <FactoryBacklogView
+              verifyRecovery={<FactoryVerifyBacklog
+                items={localItems.filter(item => activeScope === "all"
+                  ? !activeSelectedKeys || activeSelectedKeys.has(item.projectKey)
+                  : item.projectKey === activeScope)}
+                api={api} refresh={retryPrePrRead} loading={prePrReadState.loading}
+                error={prePrReadState.error} openThread={props.openThread}
+              />}
               scope={activeScope}
               selectedProjectKeys={activeSelectedKeys ?? undefined}
               preFiltered={true}

@@ -456,6 +456,7 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     item.disposition.nextStep = {
       phase: "pre_pr", status: "blocked", step: { id: kind, kind, label, gate: "auto" },
     };
+    item.plan = [item.disposition.nextStep];
     const advance = vi.fn();
     const drawer = () => <FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
       drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
@@ -463,8 +464,9 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     const view = render(drawer());
     const name = new RegExp("Retry " + label);
     fireEvent.click(screen.getByRole("button", { name }));
-    expect(advance.mock.calls).toEqual([[{ stepId: kind,
-      approval: { headOid: HEAD, baseOid: item.git.baseTipCommit, policyKey: item.policyKey } }]]);
+    const approval = { headOid: HEAD, baseOid: item.git.baseTipCommit, policyKey: item.policyKey };
+    expect(advance.mock.calls).toEqual([[{ stepId: kind, approval,
+      ...(kind === "verify" ? { verifyRetry: { ...approval, failedAt: NOW } } : {}) }]]);
     for (const key of ["headOid", "baseOid", "policyKey"] as const) {
       for (const value of [undefined, "stale"]) {
         item.run.failed = { ...failure, [key]: value };

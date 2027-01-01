@@ -1,3 +1,5 @@
+import { ThreadVerifyRecovery } from "../../factory/FactoryVerifyRecovery";
+import { failedVerifyFixture } from "../../../test/factory-verify-fixture";
 import * as composerMentionSources from "../../composer/useComposerMentionSources";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
@@ -94,6 +96,109 @@ function ThreadView(props: Omit<ThreadViewProps, "terminals">): ReactElement {
     </>
   );
 }
+
+it.each([true, false])("refreshes Verify on the selected owner's to-do channel, remote=%s", async remote => {
+  const { item, thread } = failedVerifyFixture(remote);
+  let notify!: Parameters<NonNullable<DesktopApi["onThreadTodosChanged"]>>[0];
+  const unsubscribe = vi.fn();
+  const read = vi.fn(async () => [item]).mockResolvedValueOnce([]);
+  const api: Pick<DesktopApi, "onThreadTodosChanged" | "readFactoryLocalItems" | "advanceFactoryLocalStep"> = {
+    readFactoryLocalItems: read, advanceFactoryLocalStep: vi.fn(),
+    onThreadTodosChanged: fn => { notify = fn; return unsubscribe; },
+  };
+  const view = render(<ThreadVerifyRecovery thread={thread} api={api} active={false} />);
+  await act(async () => { await read.mock.results[0]!.value; });
+  const event = { backend: thread.source, threadId: thread.id, at: 1,
+    federationTarget: remote ? { scope: "remote" as const, instanceId: "peer" } : undefined };
+  act(() => {
+    notify({ ...event, threadId: "other" });
+    notify({ ...event, federationTarget: { scope: "remote", instanceId: "other" } });
+    notify({ ...event, backend: "claude" });
+  });
+  expect(read).toHaveBeenCalledTimes(1);
+  act(() => notify(event));
+  expect(await screen.findByRole("button", { name: /Retry Verify/ })).toBeEnabled();
+  expect(read).toHaveBeenCalledTimes(2);
+  view.unmount();
+  expect(unsubscribe).toHaveBeenCalled();
+});
+
+it("rechecks Verify when a lock or dirty files change at the same head", async () => {
+  const { item, thread } = failedVerifyFixture();
+  let locked = true;
+  let dirtyFiles = 1;
+  let untrackedFiles = 1;
+  const read = vi.fn(async () => locked ? [] : [{ ...item, git: { ...item.git, dirtyFiles, untrackedFiles } }]);
+  const api = { readFactoryLocalItems: read, advanceFactoryLocalStep: vi.fn() };
+  const show = () => <ThreadVerifyRecovery thread={{ ...thread,
+    lock: locked ? { source: "operator", lockedAt: 1 } : undefined,
+    gitWorkingState: { ...item.git, dirtyFiles, untrackedFiles, headCommit: item.headOid },
+  }} api={api} active={false} />;
+  const view = render(show());
+  await act(async () => { await read.mock.results[0]!.value; });
+  locked = false;
+  view.rerender(show());
+  expect(await screen.findByText(/Clean the working tree/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled();
+  dirtyFiles = 2;
+  view.rerender(show());
+  expect(read).toHaveBeenCalledTimes(2);
+  dirtyFiles = 0;
+  view.rerender(show());
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+  expect(screen.queryByRole("button", { name: /Retry Verify/ })).toBeNull();
+  untrackedFiles = 0;
+  view.rerender(show());
+  expect(await screen.findByRole("button", { name: /Retry Verify/ })).toBeEnabled();
+});
+
+it("does not infer a failed Verify from a peer window refusing the read", async () => {
+  const { thread } = failedVerifyFixture();
+  const read = vi.fn(async () => { throw new Error("Factory actions require the local operator window."); });
+  const { container } = render(<ThreadVerifyRecovery thread={thread} api={{ readFactoryLocalItems: read }} active={false} />);
+  await act(async () => { await expect(read.mock.results[0]!.value).rejects.toThrow("local operator window"); });
+  expect(container).toBeEmptyDOMElement();
+});
+
+it.each([true, false])("shows only the selected owner's current failed Verify, remote=%s", async remote => {
+  const { item, thread, retry } = failedVerifyFixture(remote);
+  thread.gitWorkingState = { ...item.git, headCommit: "d".repeat(40) };
+  let current = item;
+  const read = vi.fn(async () => [current]);
+  const advance = vi.fn(async () => {
+    current = { ...item, run: undefined };
+    return { ok: true, action: "verifying" } as const;
+  });
+  const api = { readFactoryLocalItems: read, advanceFactoryLocalStep: advance };
+  const show = (activeTurnId?: string) => <ThreadView
+    addOptimisticUserMessage={() => "optimistic"} backends={[]} clearPendingRequest={() => undefined}
+    composerDisabled={false} desktopApi={{}} localDesktopApi={api} activeTurnId={activeTurnId}
+    loading={false} loadingMore={false} messageCount={0} onLoadOlder={async () => undefined}
+    removeOptimisticMessage={() => undefined} selectedThread={thread} skills={[]} transcriptEntries={[]}
+  />;
+  const view = render(show("active"));
+  expect(await screen.findByText(/Available when this turn finishes/)).toBeVisible();
+  expect(screen.queryByText(/private evidence|Retry Verify/)).toBeNull();
+  expect(read).toHaveBeenCalledWith({ projectKeys: [], verifyThread: {
+    backend: item.backend, threadId: item.threadId, instanceId: item.peer?.instanceId, repositoryKey: item.repositoryKey,
+  } });
+  view.rerender(show());
+  const button = () => screen.queryByRole("button", { name: "Retry Verify at aaaaaaaaaa" });
+  await waitFor(() => expect(button()).toBeEnabled());
+  current = { ...item, headOid: "c".repeat(40) };
+  fireEvent.focus(window);
+  await waitFor(() => expect(button()).toBeNull());
+  current = item;
+  fireEvent.focus(window);
+  await waitFor(() => expect(button()).toBeEnabled());
+  fireEvent.click(button()!);
+  await waitFor(() => expect(screen.queryByText(/Verify failed/)).toBeNull());
+  expect(advance).toHaveBeenCalledOnce();
+  expect(advance).toHaveBeenCalledWith({
+    ...retry, projectKey: item.projectKey, threadId: item.threadId, backend: item.backend,
+    ...(remote ? { instanceId: "peer", ownerProjectKey: item.ownerProjectKey } : {}),
+  });
+});
 
 it("recalls a remote thread's sent prompt when the viewer journal is empty", async () => {
   const threadId = "thread-remote-recall";

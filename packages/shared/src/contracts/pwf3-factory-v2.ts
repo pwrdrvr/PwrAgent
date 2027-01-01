@@ -41,6 +41,7 @@ export const advance = row({
   ...local, stepId: id, override: opt(one("open_pr_now", "skip", "continue_gate", "continue_without_fixing",
     "abort_rebase", "hold", "release_hold", "commit_only")),
   commitMessage: opt(label), branchName: opt(id), draft: opt(bool),
+  verifyRetry: opt(row({ headOid: id, baseOid: id, policyKey: id, failedAt: u53 })),
 });
 export const advanced = row({
   ok: lit(true), action: id, prNumber: opt(u32), prUrl: opt(label), commit: opt(id), warnings: opt(array(body, 256)),

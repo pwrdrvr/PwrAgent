@@ -70,6 +70,29 @@ describe("PWF3 Factory gateway grants and two-peer ownership reads", () => {
     );
   });
 
+  it("routes the exact Verify attempt only with operator control over native PWF3", async () => {
+    const graph = await network(false, false, true);
+    const { viewer, owner, legacy } = graph;
+    for (const node of [owner, viewer]) node.caps.push("factory_verify_retry");
+    const peer = reverseBackend(graph);
+    const ref = { backend: "codex" as const, threadId: "t" };
+    const read = vi.fn(async (_request: unknown) => ({ items: [] }));
+    const advance = vi.fn(async (_request: unknown) => ({ ok: true, action: "verifying" }));
+    Object.assign(viewer.desktop.backend, { readFactoryPeerLocalItems: read, advanceFactoryLocalStep: advance });
+    const query = { repositoryKeys: [REPO], verifyThread: ref };
+    await peer.readFactoryPeerLocalItems(query);
+    expect(read.mock.calls[0]?.[0]).toEqual(query);
+    const request = { ...ref, projectKey: "directory:/owner", stepId: "verify",
+      verifyRetry: { headOid: "a".repeat(40), baseOid: "b".repeat(40), policyKey: "c".repeat(64), failedAt: 123 } };
+    await expect(peer.advanceFactoryLocalStep(request)).rejects.toMatchObject({ code: WireErrorCode.ERR_SCOPE_DENIED });
+    expect(advance).not.toHaveBeenCalled();
+    for (const node of [owner, viewer]) node.caps.push("pending_request_control");
+    await expect(peer.advanceFactoryLocalStep(request)).resolves.toEqual({ ok: true, action: "verifying" });
+    expect(advance).toHaveBeenCalledOnce();
+    expect(advance.mock.calls[0]?.[0]).toEqual(request);
+    expect(legacy).not.toHaveBeenCalled();
+  });
+
   it("gateway reads deliveryOwnership, peer policies, and fleet status from a connected full peer over native PWF3", async () => {
     const graph = await network(false, false, true);
     const { viewer, owner, legacy } = graph;
@@ -637,14 +660,14 @@ it("only learns fleet support from the direct peer and never adds a grant", () =
       if (v2) saved.push("factory_federation_v2");
       const before = nativeScopes("peer", "local", saved);
       const announced = ["thread_navigation", "turn_control", "thread_git_actions_v1", "factory_federation_v2"];
-      if (v3) announced.push("factory_federation_v3");
+      if (v3) announced.push("factory_federation_v3", "factory_verify_retry", "pending_request_control");
       const effective = factoryPeerCapabilities("peer", saved, {
         peerId: same ? "peer" : "other", statusFlags: connected ? 1 : 0,
         desktop: { role: "gateway", status: connected ? "connected" : "disconnected",
           permissionRole: full ? "full" : "contained", capabilities: announced, ...(revoked && { revokedAt: 1 }) },
       });
       const eligible = full && same && connected && !revoked && v2 && v3;
-      expect(effective).toEqual(eligible ? [...saved, "factory_federation_v3"] : saved);
+      expect(effective).toEqual(eligible ? [...saved, "factory_federation_v3", "factory_verify_retry"] : saved);
       expect(nativeScopes("peer", "local", effective)).toBe(before);
     }
   }

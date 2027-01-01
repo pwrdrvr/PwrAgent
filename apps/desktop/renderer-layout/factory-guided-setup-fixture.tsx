@@ -27,6 +27,8 @@ import { FactoryBacklogView } from "../src/renderer/src/features/factory/Factory
 import { FactoryFleetHealthStrip } from "../src/renderer/src/features/factory/FactoryFleetHealthStrip";
 import { FactoryLocalAutopilotPanel } from "../src/renderer/src/features/factory/FactoryPolicyPanel";
 import { FactoryLocalDrawer } from "../src/renderer/src/features/factory/FactoryLocalDrawer";
+import { failedVerifyFixture } from "../src/renderer/src/test/factory-verify-fixture";
+import { ThreadVerifyRecovery } from "../src/renderer/src/features/factory/FactoryVerifyRecovery";
 import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
 import { useModalDialog } from "../src/renderer/src/lib/useModalDialog";
 import {
@@ -888,4 +890,28 @@ function setupProfileOwnerScene() {
 
 const profileOwnerScene = scene.startsWith("s1-");
 if (profileOwnerScene) setupProfileOwnerScene();
-createRoot(document.getElementById("root")!).render(profileOwnerScene ? <FactoryWindow /> : <GuidedSetupSceneApp />);
+function VerifyScene() {
+  const { item, thread } = failedVerifyFixture();
+  item.branch = "fix/" + "long-branch-name-".repeat(5);
+  let resolved = false;
+  const api: DesktopApi = {
+    readFactoryLocalItems: async () => resolved ? [] : [item],
+    advanceFactoryLocalStep: async () => {
+      resolved = true;
+      return { ok: true, action: "verifying" };
+    },
+    listFactoryProjects: async () => [{ key: item.projectKey, label: "Acme", path: "/fixture", tracked: true }],
+    readFactoryProject: async () => ({
+      repository: { host: "github.com", owner: "acme", name: "app" },
+      projectKey: item.projectKey, authority: { source: "local_owner_git", observedAt: NOW },
+      inventory: "observed", truncated: false, pullRequests: [],
+    }),
+    openFactoryThread: async () => {},
+  };
+  if (scene === "verify-thread") return <main><ThreadVerifyRecovery thread={thread} api={api} active={false} /></main>;
+  Reflect.set(window, "pwragent", api);
+  return <FactoryWindow />;
+}
+
+createRoot(document.getElementById("root")!).render(scene.startsWith("verify-") ? <VerifyScene />
+  : profileOwnerScene ? <FactoryWindow /> : <GuidedSetupSceneApp />);

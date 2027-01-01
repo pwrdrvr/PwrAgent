@@ -12,6 +12,7 @@ export const factoryPeerLocalItemsRequest = row({
   repositoryKeys: array(label, 1024),
   deliveryOwnership: opt(lit(true)),
   recovery: opt(lit(true)),
+  verifyThread: opt(row({ backend, threadId: label })),
 });
 
 const peerFields = row({

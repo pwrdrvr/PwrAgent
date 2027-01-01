@@ -68,7 +68,7 @@ import {
   type FactoryPeerLocalItemsRequest,
 } from "@pwragent/shared/factory-workflow";
 
-const MAX_REPO_KEYS_PER_REQUEST = 100;
+export const MAX_REPO_KEYS_PER_REQUEST = 100;
 const HEX_OID_RE = /^[0-9a-f]{7,64}$/i;
 const VALID_OVERRIDES = new Set<FactoryAdvanceLocalStepOverrideKind>([
   "open_pr_now",
@@ -143,6 +143,15 @@ export function validateFactoryPeerLocalItemsRequest(raw: unknown): FactoryPeerL
   if (record.deliveryOwnership !== undefined && record.deliveryOwnership !== true) {
     throw new Error("deliveryOwnership must be true when specified.");
   }
+  if (record.verifyThread !== undefined) {
+    const target = assertRecord(record.verifyThread, "Verify thread");
+    if (record.deliveryOwnership || keys.size !== 1 || typeof target.backend !== "string" || !isAppServerBackendKind(target.backend)) {
+      throw new Error("Select one repository and thread for Verify.");
+    }
+    return { repositoryKeys: [...keys], verifyThread: {
+      backend: target.backend, threadId: readBoundedString(target.threadId, "threadId", 256)!,
+    } };
+  }
   return { repositoryKeys: [...keys], ...(record.deliveryOwnership ? { deliveryOwnership: true } : {}) };
 }
 
@@ -202,6 +211,7 @@ export function validateFactoryPeerPrStatesRequest(raw: unknown): FactoryPeerPrS
 
 export function validateFactoryRemoteAdvanceStepRequest(
   raw: unknown,
+  operatorStep = false,
 ): Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId"> {
   const record = assertRecord(raw, "Factory advance step request");
   const projectKey = readBoundedString(record.projectKey, "projectKey", 1024)!;
@@ -210,6 +220,19 @@ export function validateFactoryRemoteAdvanceStepRequest(
   }
   const threadId = readBoundedString(record.threadId, "threadId", 256)!;
   const stepId = readBoundedString(record.stepId, "stepId", 128)!;
+  if (record.approval !== undefined) throw new Error("Approve publication on the owning machine.");
+  if (record.verifyRetry !== undefined) {
+    const retry = assertRecord(record.verifyRetry, "Verify retry");
+    const { headOid, baseOid, policyKey, failedAt } = retry;
+    if (!operatorStep || stepId !== "verify" || [record.override, record.draft, record.branchName, record.commitMessage, record.landing]
+      .some(value => value !== undefined) || (record.ownerProjectKey !== undefined && record.ownerProjectKey !== projectKey)
+      || typeof headOid !== "string" || typeof baseOid !== "string" || typeof policyKey !== "string"
+      || ![headOid, baseOid].every(value => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value))
+      || !/^[a-f0-9]{64}$/.test(policyKey) || typeof failedAt !== "number" || !Number.isSafeInteger(failedAt) || failedAt < 0) {
+      throw new Error("Review the failed Verify attempt on the owning machine.");
+    }
+    return { projectKey, backend: record.backend, threadId, stepId, verifyRetry: { headOid, baseOid, policyKey, failedAt } };
+  }
   let override: FactoryAdvanceLocalStepOverrideKind | undefined;
   if (record.override !== undefined) {
     if (typeof record.override !== "string" || !VALID_OVERRIDES.has(record.override as FactoryAdvanceLocalStepOverrideKind)) {
@@ -541,6 +564,7 @@ export function mergeLocalAndPeerFactoryProjects(params: {
           instanceId: bucket.instanceId,
           instanceLabel: bucket.instanceLabel,
           status,
+          ...(summary.tracked ? { tracked: true } : {}),
           ...(validOwnerProjectKey ? { ownerProjectKey: validOwnerProjectKey } : {}),
         });
       }
@@ -678,12 +702,21 @@ export function matchOwnerProjectsByRepositoryKeys(
   return matched;
 }
 
+export function verifyRetryUnavailable(capabilities: readonly string[], owner: string, route?: "legacy" | "contained" | "pwf3") {
+  if (route === "contained" || !capabilities.includes("turn_control") || !capabilities.includes("pending_request_control")) {
+    return "View only. Ask an operator on " + owner + " to retry Verify.";
+  }
+  if (route === "legacy") return "Reconnect with PWF3 or retry on " + owner + ".";
+  if (!capabilities.includes("factory_verify_retry")) return "Update PwrAgent on " + owner + " or retry there.";
+}
+
 /**
  * Remaps owner-returned `FactoryLocalItem`s onto the viewer's matching local
  * project keys, stamping peer identity and collision-free keys & thread URLs.
  * Unmatched repositories are dropped fail-closed.
  */
 export function remapPeerLocalItemsForViewer(params: {
+  verifyRetryUnavailable?: string;
   items: readonly FactoryLocalItem[];
   instanceId: string;
   instanceLabel: string;
@@ -766,6 +799,7 @@ export function remapPeerLocalItemsForViewer(params: {
         instanceId,
         instanceLabel,
         status: peerStatus,
+        verifyRetryUnavailable: params.verifyRetryUnavailable,
       },
       ...(continuation ? { continuation } : {}),
       disposition,

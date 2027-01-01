@@ -61,6 +61,7 @@ import {
   validateFactoryPeerProjectsRequest,
   validateFactoryPeerPrStatesRequest,
   validateFactoryRemoteAdvanceStepRequest,
+  verifyRetryUnavailable,
   validateFactoryRemoteOpenPrRequest,
   validateFactorySetPeerAutopilotModeRequest,
   validateFactorySyncRefineryAssignmentRequest,
@@ -1200,6 +1201,23 @@ describe("factory-federation-peer", () => {
       })).toEqual({ repositoryKeys: ["github.com/fixture/aster"], deliveryOwnership: true });
       expect(() => validateFactoryPeerLocalItemsRequest({ repositoryKeys: [], deliveryOwnership: "true" }))
         .toThrow("deliveryOwnership");
+    });
+
+    it("offers a retry only on the native operator route and admits only the displayed attempt", () => {
+      const caps = ["turn_control", "pending_request_control", "factory_verify_retry"];
+      expect(verifyRetryUnavailable(caps, "Studio", "legacy")).toMatch(/PWF3/);
+      expect(verifyRetryUnavailable(caps, "Studio", "contained")).toMatch(/View only/);
+      expect(verifyRetryUnavailable(caps.slice(0, 2), "Studio", "pwf3")).toMatch(/Update/);
+      expect(verifyRetryUnavailable(caps, "Studio", "pwf3")).toBeUndefined();
+      const verifyRetry = { headOid: "a".repeat(40), baseOid: "b".repeat(40), policyKey: "f".repeat(64), failedAt: 2 };
+      const request = { backend: "codex", threadId: "test", projectKey: "directory:/repo", stepId: "verify", verifyRetry };
+      expect(validateFactoryRemoteAdvanceStepRequest(request, true)).toEqual(request);
+      expect(() => validateFactoryRemoteAdvanceStepRequest(request)).toThrow();
+      for (const change of [
+        { approval: verifyRetry }, { override: "continue_gate" }, { draft: true }, { landing: {} },
+        { stepId: "open_pr" }, { ownerProjectKey: "directory:/other" }, { verifyRetry: { ...verifyRetry, failedAt: -1 } },
+        { verifyRetry: { ...verifyRetry, headOid: "a".repeat(10) } }, { verifyRetry: { ...verifyRetry, baseOid: "" } },
+      ]) expect(() => validateFactoryRemoteAdvanceStepRequest({ ...request, ...change }, true)).toThrow();
     });
 
     it("rejects recursive federationTarget and instanceId on every peer RPC", () => {

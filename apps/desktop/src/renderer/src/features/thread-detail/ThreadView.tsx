@@ -10,6 +10,7 @@ import {
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { ActiveDictationProvider } from "../../../../shared/audio-transcription";
 import { ContinueAfterStatus } from "../thread-dependencies/ContinueAfterStatus";
+import { ThreadVerifyRecovery } from "../factory/FactoryVerifyRecovery";
 import { TurnRecoveryBanner } from "./TurnRecoveryBanner";
 import type {
   AppServerThreadTurnRecoveryStatus,
@@ -4118,6 +4119,14 @@ export function ThreadView(props: ThreadViewProps) {
                   onFocusComposer={props.onFocusComposer}
                 />
               ) : null}
+              {selectedThread && selectedThread.linkedDirectories.length > 0 && (
+                <ThreadVerifyRecovery
+                  key={JSON.stringify([threadOwnerTarget, selectedThread.source, selectedThread.id])}
+                  thread={selectedThread}
+                  api={props.localDesktopApi ?? props.desktopApi}
+                  active={Boolean(props.activeTurnId)}
+                />
+              )}
               {selectedThread && props.turnRecovery ? (
                 <TurnRecoveryBanner
                   canControl={Boolean(props.onControlTurnRecovery)}

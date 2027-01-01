@@ -308,6 +308,8 @@ export const FEDERATION_CAPABILITIES = [
    * `MESSAGING_BINDING_REVOKE_FEDERATION_CAPABILITY`.
    */
   "messaging_binding_revoke_v1",
+  /** Attempt-bound Verify retry through the operator-only PWF3 Factory step. */
+  "factory_verify_retry",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";

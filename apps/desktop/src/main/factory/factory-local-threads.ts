@@ -908,6 +908,13 @@ export async function collectFactoryLocalItems(
       : thread.gitWorkingState;
     const checkDeliveryBase = !isRemote && library.assignments[projectKey]?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
       && ports.readDeliveryBaseBranch?.(projectKey) !== thread.gitWorkingState?.baseBranch;
+    // A clean navigation cache can predate the failed commit. Only a fresh checkout read can retire it.
+    const pendingVerify = !isRemote && library.assignments[projectKey]?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+      && !agentRunning && !checkDeliveryBase && !prelimContinuation && !thread.lock
+      && thread.archivedAt === undefined && thread.settledAt === undefined
+      && !thread.gitWorkingState?.baseAheadCommitCount && !thread.gitWorkingState?.unpushedCommits
+      && !thread.gitWorkingState?.dirtyFiles && !thread.gitWorkingState?.untrackedFiles
+      ? ports.readWorkflowRun(thread.source, thread.id) : undefined;
     const eligible = isFactoryLocalThread(
       {
         projectKey,
@@ -917,7 +924,8 @@ export async function collectFactoryLocalItems(
         agentRunning,
         hasGitDirectory: Boolean(primaryDir),
         hasOpenPr,
-        hasPendingContinuation: Boolean(prelimContinuation || checkDeliveryBase || (!isRemote && ports.isLocalOnly?.(projectKey))),
+        hasPendingContinuation: Boolean(pendingVerify?.failed?.stepId === "verify" || pendingVerify?.running?.stepId === "verify"
+          || prelimContinuation || checkDeliveryBase || (!isRemote && ports.isLocalOnly?.(projectKey))),
         gitWorkingState: effectiveGitWorkingState,
       },
       trackedSet,

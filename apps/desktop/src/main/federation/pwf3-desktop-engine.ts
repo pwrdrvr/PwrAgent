@@ -858,6 +858,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if ("typedInput" in request && "factoryAction" in request.typedInput) {
           if (context.callerNamespace || !caps.includes("turn_control")) return false;
           const action = request.typedInput.factoryAction;
+          if ("verifyRetry" in action && action.verifyRetry) {
+            if (!caps.includes("pending_request_control")) return false;
+            const origin = context.authenticatedOrigin;
+            const self = context.route?.length === 1 && context.route[0] === origin
+              ? app.navigation(origin)?.directory?.peers.get(origin) : undefined;
+            if (!factoryPeerCapabilities(origin, caps, self).includes("factory_verify_retry")) return false;
+          }
           if ("threadId" in action && !context.threadAuthority?.allows(() => [app.origins.get(action.backend, action.threadId)])) return false;
         }
         const fleetRead = request.tag === "factory.policies" && request.selector.fleet;
@@ -6136,6 +6143,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async advanceFactoryLocalStep(request: Input<"advanceFactoryLocalStep">) {
     const client = this.native();
+    if (!client && request.verifyRetry) throw new Error("Reconnect with PWF3 or retry on the owning machine.");
     if (!client) return super.advanceFactoryLocalStep(request);
     if (request.landing || request.approval) throw new CommandError(E.ERR_SCOPE_DENIED);
     const receipt = await confirmed(client, {

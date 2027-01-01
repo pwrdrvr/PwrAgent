@@ -238,6 +238,22 @@ function reviewDiscovery(): Witness[] {
   ];
 }
 
+function verifyRetryCases(marked: boolean): Witness[] {
+  const gate = { change: "verifyRetry", profile: 8, floor: 3, plain: !marked };
+  const query = tuple([]);
+  if (marked) query.set(4, tuple("codex", ""));
+  const target = tuple("project", "x");
+  const action = tuple("x", "codex", "x").set(5, "x");
+  if (marked) action.set(10, tuple("x", "x", "x", 0));
+  return [
+    { ...gate, method: "domain.read", grant: 1025n,
+      request: tuple("factory.items", tuple("x").set(4, query)), reply: tuple([]).set(3, tuple([])) },
+    { ...gate, method: "command.dispatch", grant: 1028n,
+      request: tuple("factory.step", "x", "x", 0, new Uint8Array(32), target, tuple(action)),
+      reply: receipt("factory.step", target).set(1, "x").set(2, "x") },
+  ];
+}
+
 function settingsCommands(tag: "thread.model" | "execution.set"): Witness[] {
   const base = decode(conditional["command.dispatch/" + tag][1]!);
   if (!(base instanceof Map) || !(base.get(7) instanceof Map)) throw Error("Invalid settings control");
@@ -256,6 +272,10 @@ function settingsCommands(tag: "thread.model" | "execution.set"): Witness[] {
 }
 
 const witnesses: Witness[] = [
+  ...verifyRetryCases(false), ...verifyRetryCases(true),
+  { change: "verifyRetry", profile: 8, floor: 3, grant: 1025n, method: "domain.read",
+    request: tuple("factory.items", tuple("x").set(4, tuple([]).set(3, true).set(4, tuple("codex", "")))),
+    reply: tuple([], undefined, tuple([])) },
   ...settingsCommands("thread.model"), ...settingsCommands("execution.set"),
   { change: "threadSettings", profile: 13, floor: 30, grant: 3n, method: "connect.settings",
     request: tuple("x", tuple("x", "x")),

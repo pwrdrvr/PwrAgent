@@ -1,3 +1,5 @@
+import { writeFactoryViewPreferences } from "../factory-view-preferences";
+import { failedVerifyFixture } from "../../../test/factory-verify-fixture";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -396,6 +398,114 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps accepting a stopped turn distinct from retrying Verify", async () => {
+    const { item, retry } = failedVerifyFixture(false);
+    const owning = { ...item, projectKey: LOCAL_PROJECT.key, ownerProjectKey: LOCAL_PROJECT.key };
+    const waiting = { ...owning, disposition: { ...owning.disposition, stoppedTurn: {
+      turnId: "stopped", status: "interrupted" as const,
+    } } };
+    const advance = vi.fn(async () => ({ ok: true, action: "turn_accepted" }));
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [LOCAL_PROJECT],
+      readFactoryProject: async () => makeEmptyProjection(LOCAL_PROJECT.key),
+      readFactoryLocalItems: async () => [advance.mock.calls.length ? owning : waiting],
+      advanceFactoryLocalStep: advance, openFactoryThread: vi.fn(),
+      readFactoryWorkflowLibrary: async () => ({ workflows: [], snippets: [], assignments: {} }),
+      onAgentEvent: () => () => undefined,
+    });
+    render(<FactoryWindow />);
+    const accept = await screen.findByRole("button", { name: /Accept stopped turn/ });
+    expect(screen.queryByRole("button", { name: /Retry Verify/ })).toBeNull();
+    fireEvent.click(accept);
+    const retryButton = await screen.findByRole("button", { name: /Retry Verify/ });
+    expect(retryButton).toBeEnabled();
+    fireEvent.click(retryButton, { detail: 2 });
+    expect(advance).toHaveBeenCalledOnce();
+    expect(advance).toHaveBeenCalledWith(expect.objectContaining({ approval: {
+      headOid: item.headOid, baseOid: item.git.baseTipCommit, policyKey: item.policyKey, stoppedTurnId: "stopped",
+    } }));
+    expect(advance).not.toHaveBeenCalledWith(expect.objectContaining(retry));
+  });
+
+  it.each([true, false])("limits peer-only Backlog recovery to All, explicit scope=%s", async explicit => {
+    const repo = REMOTE_PROJECT.repositoryKey!;
+    const { item } = failedVerifyFixture();
+    const peerOnly = { ...REMOTE_PROJECT, tracked: false,
+      peers: REMOTE_PROJECT.peers!.map(peer => ({ ...peer, tracked: true })) };
+    const selected = { ...item, projectKey: "repo:" + repo, repositoryKey: repo };
+    const read = vi.fn(async (_request: { recoveryRepositories?: string[] }) => [selected]);
+    let revision = 0;
+    writeFactoryViewPreferences({ homeView: "backlog", scope: explicit ? LOCAL_PROJECT.key : "all",
+      scopeFilter: explicit ? { include: [LOCAL_PROJECT.key], exclude: [] } : undefined });
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [LOCAL_PROJECT, {
+        ...peerOnly,
+        peers: peerOnly.peers.map(peer => ({ ...peer, instanceLabel: `Peer ${++revision}` })),
+      }],
+      readFactoryProject: async () => makeEmptyProjection(LOCAL_PROJECT.key),
+      readFactoryLocalItems: read,
+      listThreadTodos: async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } }),
+      advanceFactoryLocalStep: vi.fn(), openFactoryThread: vi.fn(),
+      readFactoryWorkflowLibrary: async () => ({ workflows: [], snippets: [], assignments: {} }),
+      onAgentEvent: () => () => undefined,
+    });
+    render(<FactoryWindow />);
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    // A metadata-only relist on focus must not issue a second read for the same repository set.
+    const beforeFocus = read.mock.calls.length;
+    await act(async () => { fireEvent.focus(window); });
+    expect(read).toHaveBeenCalledTimes(beforeFocus + 1);
+    expect(read.mock.calls.at(-1)![0].recoveryRepositories).toEqual(explicit ? undefined : [repo]);
+    if (explicit) expect(screen.queryByText(/Retry Verify/)).toBeNull();
+    else expect(await screen.findByRole("button", { name: /Retry Verify/ })).toBeEnabled();
+  });
+
+  it("keeps a peer Verify failure reachable after the worker stops with no Backlog cards", async () => {
+    const { item, retry: expected } = failedVerifyFixture();
+    let running = true;
+    let current = item;
+    const advance = vi.fn(async () => {
+      current = { ...item, run: { ...item.run!, failed: undefined, running: {
+        stepId: "verify", startedAt: 1, claim: {
+          ...expected.verifyRetry, claimId: "new", planDigest: "digest", projectKey: item.projectKey,
+          worktreePath: item.worktreePath!, branch: item.branch!, baseBranch: "main",
+        },
+      } } };
+      return { ok: true, action: "verifying" };
+    });
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [LOCAL_PROJECT],
+      readFactoryProject: async () => makeEmptyProjection(LOCAL_PROJECT.key),
+      readFactoryLocalItems: async () => [{ ...current, agentRunning: running }],
+      listThreadTodos: async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } }),
+      advanceFactoryLocalStep: advance,
+      openFactoryThread: vi.fn(),
+      readFactoryWorkflowLibrary: async () => ({ workflows: [], snippets: [], assignments: {} }),
+      onAgentEvent: () => () => undefined,
+    });
+    render(<FactoryWindow />);
+    const drawer = await screen.findByTestId("factory-decision-card");
+    expect(within(drawer).queryByRole("button", { name: /Retry Verify/ })).toBeNull();
+    running = false;
+    fireEvent.focus(window);
+    const retry = { name: /Retry Verify at aaaaaaaaaa/ };
+    expect(await within(drawer).findByRole("button", retry)).toBeEnabled();
+    fireEvent.click(screen.getByRole("tab", { name: /^Backlog/ }));
+    const button = await screen.findByRole("button", retry);
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(advance).toHaveBeenCalledOnce());
+    expect(advance).toHaveBeenCalledWith(expect.objectContaining({
+      instanceId: "peer", ownerProjectKey: item.ownerProjectKey, backend: item.backend, threadId: "worker",
+      ...expected,
+    }));
+    expect(await screen.findByText(/Verifying · .*aaaaaaaaaa/)).toBeVisible();
+    expect(screen.queryByRole("button", retry)).toBeNull();
+    current = { ...item, run: undefined };
+    fireEvent.focus(window);
+    await waitFor(() => expect(screen.queryByText(/Verifying ·/)).toBeNull());
   });
 
   async function approveReadyPr(

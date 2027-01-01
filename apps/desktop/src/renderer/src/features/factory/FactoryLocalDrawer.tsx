@@ -20,6 +20,7 @@ import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryActionBarHost, FactoryActionBarScope, FactoryActionBarSlot } from "./FactoryActionBar";
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
 import { isPublicationWorkflow, launchApproval, stalledLaunchStep } from "./factory-launch-policy";
+import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
 import { FactoryStageTrace } from "./FactoryStageTrace";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
@@ -68,6 +69,7 @@ function FactoryLocalDrawerSheet(props: {
     branchName?: string;
     draft?: boolean;
     approval?: FactoryAdvanceLocalStepRequestPayload["approval"];
+    verifyRetry?: FactoryAdvanceLocalStepRequestPayload["verifyRetry"];
     landing?: FactoryAdvanceLocalStepRequestPayload["landing"];
   }) => Promise<void> | void;
   onControlContinuation?: (params: {
@@ -115,6 +117,8 @@ function FactoryLocalDrawerSheet(props: {
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
   const decision = props.canApprove === false ? undefined : launchApproval(item);
   const approval = decision?.request.approval;
+  const recovery = factoryVerifyRecovery(item);
+  const recoveryStatus = useRef<HTMLParagraphElement>(null);
   const isLanding = nextStep?.step.kind === "land_local" && !pausedAfter && !item.agentRunning;
   const landingHead = item.headOid;
   const landingBase = item.git.baseTipCommit;
@@ -521,6 +525,10 @@ function FactoryLocalDrawerSheet(props: {
             head={item.headOid} base={item.git.baseTipCommit} policyKey={item.policyKey} />
         )}
         <section className="factory-decision-card" data-testid="factory-decision-card">
+          {recovery && <p role="status" ref={recoveryStatus} tabIndex={-1}>
+            {recovery.explanation === "Verification failed." ? "" : recovery.explanation + " "}{recovery.detail}
+            {recovery.automatic && " If Verify passes, Factory may open the PR automatically."}
+          </p>}
           {approval && !isHeld && !stoppedTurn && (
             <p className="factory-stage-trace">
               Approve once for <code>{approval.headOid}</code> on base <code>{approval.baseOid}</code>
@@ -592,7 +600,11 @@ function FactoryLocalDrawerSheet(props: {
                 type="button"
                 className="button button--primary"
                 disabled={busy || (isLanding && (!landingHead || !landingBase || totalDirty > 0 || nextStep.status !== "current"))}
-                onClick={primaryAction.onClick}
+                onClick={event => {
+                  if (recovery && event.detail > 1) return;
+                  if (recovery && stoppedTurn) recoveryStatus.current?.focus();
+                  primaryAction.onClick();
+                }}
               >
                 {primaryAction.label}
               </button>
@@ -748,6 +760,8 @@ function FactoryLocalDrawerSheet(props: {
                   <p className="factory-budget-hold__recorded">{budgetHold.recorded.text}</p>
                 </div> : <span>
                   {isHeld ? factoryHeldStepReason(localHold, nextStep?.step.id) ?? "This thread is paused."
+                    : stoppedTurn && nextStep?.status === "blocked" && nextStep.step.kind === "verify"
+                      ? "Accepting the stopped turn leaves Verify blocked until you choose Retry Verify."
                     : stoppedTurn && nextStep
                       ? `The last turn in this thread ${stoppedTurn.status === "failed" ? "failed" : "was stopped"}, so Factory is waiting. `
                         + `It continues after another turn completes${decision ? `, or ${item.run?.running ? "continue" : "start"} ${nextStep.step.label} now` : ""}.`

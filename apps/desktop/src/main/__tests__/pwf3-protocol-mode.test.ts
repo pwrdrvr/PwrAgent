@@ -323,6 +323,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       publishRemotePtyStreamEvent(envelope: { method: string }, peer: string): boolean;
       retryHandoffNow: DesktopFederationRuntime["retryHandoffNow"];
       threadServices: DesktopFederationRuntime["threadServices"];
+      connectedPeerTargets: DesktopFederationRuntime["connectedPeerTargets"];
       listFactoryPlacementPeers: DesktopFederationRuntime["listFactoryPlacementPeers"];
       setFactoryPeerHandler: DesktopFederationRuntime["setFactoryPeerHandler"];
       remoteBackend: DesktopFederationRuntime["remoteBackend"];
@@ -569,7 +570,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       const key = "federation_gateway_pwf3_migration";
       const saved = JSON.parse(viewer.getMeta(key)!) as { capabilities: string[] };
       expect(saved.capabilities).toContain("factory_federation_v2");
-      saved.capabilities = saved.capabilities.filter(cap => cap !== "factory_federation_v3");
+      saved.capabilities = saved.capabilities.filter(cap => cap !== "factory_federation_v3" && cap !== "factory_verify_retry");
       const before = JSON.stringify(saved);
       viewer.setMeta(key, before);
       const repositoryKeys = ["github.com/pwrdrvr/pwragent"];
@@ -579,9 +580,10 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       const unused = async (): Promise<never> => { throw new Error("Unexpected Factory action"); };
       const query = { repositoryKeys, includeSettings: true };
       const gatewayStatus = vi.fn(async () => ({ ...facts, instanceId: "gateway_one" }));
+      const advanceLocalStep = vi.fn(async () => ({ ok: true as const, action: "verifying" }));
       gateway.setFactoryPeerHandler({
         readPeerStatus: gatewayStatus, readPeerLocalItems: unused, readPeerPrStates: unused,
-        advanceLocalStep: unused, openLocalPullRequest: unused,
+        advanceLocalStep, openLocalPullRequest: unused,
       });
       for (let attempt = 0; attempt < 2; attempt++) {
         client = runtime("client_one", new FederationStore(viewer));
@@ -592,7 +594,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
         client.setFactoryPeerHandler({
           syncPeer,
           readPeerLocalItems: async () => ({ items: [], deliveryOwnership: { [repositoryKeys[0]!]: [] } }),
-          readPeerStatus, readPeerPrStates: unused, advanceLocalStep: unused, openLocalPullRequest: unused,
+          readPeerStatus, readPeerPrStates: unused, advanceLocalStep, openLocalPullRequest: unused,
           configurePeer: async () => ({ ok: false, reason: "not_enrolled", detail: "Operator approval required." }),
           dispatchPeerThread: async () => ({ status: "refused", reason: "not_coordinator", detail: "No lease." }),
         });
@@ -630,7 +632,18 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
           .resolves.toMatchObject({ status: "refused", reason: "not_coordinator" });
         const advertised = () => client.listFactoryPlacementPeers().find(p => p.instanceId === "gateway_one")?.capabilities;
         expect(advertised()).toContain("factory_federation_v3");
+        const retry = { backend: "codex" as const, threadId: "worker", stepId: "verify", projectKey: "directory:/app",
+          verifyRetry: { headOid: "a".repeat(40), baseOid: "b".repeat(40), policyKey: "f".repeat(64), failedAt: 42 } };
+        for (const [source, instanceId] of [[client, "gateway_one"], [gateway, "client_one"]] as const) {
+          const target = source.connectedPeerTargets({ factory: true }).find(p => p.target.instanceId === instanceId);
+          expect(target?.factoryRoute).toBe("pwf3");
+          expect(target?.capabilities).toContain("factory_verify_retry");
+          await expect(source.remoteBackend({ scope: "remote", instanceId }).advanceFactoryLocalStep(retry))
+            .resolves.toMatchObject({ ok: true, action: "verifying" });
+        }
+        expect(advanceLocalStep).toHaveBeenCalledTimes(2 * (attempt + 1));
         navigation.retireDirectory();
+        expect(client.connectedPeerTargets({ factory: true })[0]?.capabilities).not.toContain("factory_verify_retry");
         expect(advertised()).not.toContain("factory_federation_v3");
         await expect(peer.readFactoryPeerStatus(query)).rejects.toMatchObject({ code: WireErrorCode.ERR_SCOPE_DENIED });
         expect(readPeerStatus).toHaveBeenCalledTimes(2 * (attempt + 1));

@@ -631,7 +631,7 @@ export interface FactoryLocalItem {
   title: string;
   model?: string;
   harnessLabel?: string;
-  peer?: { instanceId: string; instanceLabel: string; status?: string };
+  peer?: { instanceId: string; instanceLabel: string; status?: string; verifyRetryUnavailable?: string };
   worktreePath?: string;
   branch?: string;
   detached: boolean;
@@ -708,6 +708,10 @@ export type FactoryLocalLandingMethod = "squash" | "fast_forward";
 
 export interface FactoryReadLocalItemsRequest {
   projectKeys: string[];
+  /** Peer-tracked repositories visible in Backlog only. Never schedule work for them. */
+  recoveryRepositories?: string[];
+  /** Selected thread only. Read-only, including when the viewer has no local project. */
+  verifyThread?: { backend: AppServerBackendKind; threadId: string; instanceId?: string; repositoryKey?: string };
 }
 
 export interface FactoryPeerLocalItemsRequest {
@@ -715,6 +719,7 @@ export interface FactoryPeerLocalItemsRequest {
   repositoryKeys: string[];
   /** Read active thread ownership for these repositories without building pre-PR workflow rows. */
   deliveryOwnership?: true;
+  verifyThread?: { backend: AppServerBackendKind; threadId: string };
 }
 
 export interface FactoryPeerLocalItemsResponse {
@@ -730,7 +735,9 @@ export interface FactoryAdvanceLocalStepRequestPayload {
   threadId: string;
   stepId: string;
   /** One local operator decision, bound to the displayed publication evidence. */
-  approval?: { headOid: string; baseOid: string; policyKey: string };
+  approval?: { headOid: string; baseOid: string; policyKey: string; stoppedTurnId?: string };
+  /** Retry only this failed Verify. Never authorizes publication or continuing a gate. */
+  verifyRetry?: { headOid: string; baseOid: string; policyKey: string; failedAt: number };
   override?: FactoryAdvanceLocalStepOverrideKind;
   commitMessage?: string;
   branchName?: string;
@@ -1945,6 +1952,10 @@ export function disposeLocalThread(params: {
 
   // 2. Blocked step always needs the operator at rank 1.
   if (nextStep.status === "blocked") {
+    // A failed Verify and a later stopped implementing turn require independent decisions.
+    if (stoppedTurn && isSemiAuto && !isHeld && nextStep.step.kind === "verify" && run?.failed?.stepId === nextStep.step.id) {
+      return waitForTurn(stoppedTurn, nextStep);
+    }
     const pill = nextStep.step.kind === "rebase"
       ? "Conflicts"
       : nextStep.step.kind === "review"

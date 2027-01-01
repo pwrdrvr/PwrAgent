@@ -1007,6 +1007,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "factory_federation_v1",
   "factory_federation_v2",
   "factory_federation_v3",
+  "factory_verify_retry",
   "navigation_thread_filter_v2",
   "thread_search_filter_v1",
   "messaging_binding_revoke_v1",
@@ -2863,7 +2864,8 @@ export class DesktopFederationRuntime {
     };
   }
 
-  connectedPeerTargets(): Array<{
+  connectedPeerTargets(options?: { factory?: boolean }): Array<{
+    factoryRoute?: "legacy" | "contained" | "pwf3";
     target: FederationRemoteTarget;
     label: string;
     /**
@@ -2883,9 +2885,19 @@ export class DesktopFederationRuntime {
         target: { scope: "remote", instanceId: peer.id },
         ...formatFederationPeerTargetLabels({ ...peer, shortLabel }, label => defaults.has(label)),
         capabilities: [...peer.capabilities],
+        ...(options?.factory ? this.factoryRoute(peer) : {}),
         navigationQueryProtocol: peer.navigationQueryProtocol,
       };
     });
+  }
+
+  private factoryRoute(peer: { id: FederationInstanceId; permissionRole?: FederationPeerRole; capabilities: readonly FederationCapability[] }) {
+    const factoryRoute = this.assignedRoles.get(peer.id) === "contained" || peer.permissionRole === "contained"
+      ? "contained" : this.isNativePeerRoute(peer.id) ? "pwf3" : "legacy";
+    const capabilities = factoryRoute === "pwf3"
+      ? [...factoryPeerCapabilities(peer.id, peer.capabilities, this.application?.navigation(peer.id)?.directory?.peers.get(peer.id))]
+      : peer.capabilities.filter(cap => cap !== "factory_verify_retry");
+    return { factoryRoute, capabilities } as const;
   }
 
   /** Connected computers a phone paired here cannot fully reach, and why. */

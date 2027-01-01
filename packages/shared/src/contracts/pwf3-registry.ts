@@ -2894,7 +2894,8 @@ function buildRegistry() {
     if (tag === "factory.items") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => ({
         ...(selector.peerQuery && { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: q.mask | 1n }),
-        ...(selector.peerQuery?.recovery ? { profileVersion: 2 } : { responseSchema: previousFactoryItemsReply }),
+        profileVersion: selector.peerQuery?.verifyThread ? 3 : selector.peerQuery?.recovery ? 2 : 1,
+        ...(!selector.peerQuery?.recovery && { responseSchema: previousFactoryItemsReply }),
       }));
       continue;
     }
@@ -3204,6 +3205,7 @@ function buildRegistry() {
       if ("recentScope" in v.typedInput || "mcpOptions" in v.typedInput || "agentEdit" in v.typedInput || "memoryEdit" in v.typedInput
         || "rewindRequest" in v.typedInput || "undoDetails" in v.typedInput) return { profileVersion: 5 };
       if ("factoryAction" in v.typedInput) return {
+        profileVersion: "verifyRetry" in v.typedInput.factoryAction ? 3 : 1,
         additionalProfiles: [...additionalProfiles, [2, 5] as const], requiredGrantScopes: mask | 4n,
       };
       if ("groupAction" in v.typedInput || "collapseDetails" in v.typedInput || "mount" in v.typedInput) return { profileVersion: 5 };
