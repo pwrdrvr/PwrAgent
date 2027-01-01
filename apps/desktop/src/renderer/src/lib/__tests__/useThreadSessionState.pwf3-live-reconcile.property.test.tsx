@@ -304,3 +304,60 @@ it("property: PWF3 turn/completed keeps full live text and phase=final after a s
     { numRuns: 5 },
   );
 });
+
+it("scaling: n/2n/4n PWF3 live deltas on a hydrated assistant item keep readThread calls O(1)", async () => {
+  for (const n of [16, 32, 64]) {
+    const turnId = `turn-scale-${n}`;
+    const itemId = `assistant-scale-${n}`;
+    const runningTurn = { id: turnId, status: "in_progress" as const, startedAt: 1_000 };
+    const readThread = vi.fn(async () =>
+      makeResponse(
+        [
+          { type: "message", id: "user-1", role: "user", text: "Prompt", createdAt: 1_000, turn: runningTurn },
+          {
+            type: "message",
+            id: itemId,
+            role: "assistant",
+            phase: "final",
+            text: "prefix:",
+            createdAt: 1_100,
+            turn: runningTurn,
+          },
+        ],
+        true,
+      ),
+    );
+    let emit!: (event: AgentEvent) => void;
+    const desktopApi: DesktopApi = {
+      readThread,
+      onAgentEvent: (listener) => {
+        emit = listener;
+        return () => undefined;
+      },
+    };
+    const { result, unmount } = renderHook(() => useThreadSessionState({ desktopApi, thread: remoteThread() }));
+    try {
+      await waitFor(() => expect(result.current.entries.some((entry) => entry.id === itemId)).toBe(true));
+      const baselineReads = readThread.mock.calls.length;
+
+      for (let i = 0; i < n; i += 1) {
+        act(() => {
+          emit({
+            backend: "codex",
+            federationTarget: target,
+            notification: {
+              method: "item/agentMessage/delta",
+              params: { threadId, turnId, itemId, delta: "x" },
+            },
+          } as AgentEvent);
+        });
+      }
+
+      expect(result.current.pendingAssistantMessage?.text).toBe(`prefix:${"x".repeat(n)}`);
+      expect(result.current.pendingAssistantMessage?.phase).toBe("final");
+      expect(readThread.mock.calls.length).toBe(baselineReads);
+    } finally {
+      unmount();
+    }
+  }
+});
