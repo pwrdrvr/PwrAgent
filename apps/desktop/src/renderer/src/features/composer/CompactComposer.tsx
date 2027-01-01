@@ -44,6 +44,7 @@ import {
 import { isPlatformPrimaryAccel } from "../../lib/keyboard-accel";
 import { usePreferSteer } from "../../lib/follow-up-behavior";
 import {
+  COMMAND_NEEDS_OWN_TURN,
   describeSendDelivery,
   resolveEnterDelivery,
   useSendDeliveryTooltip,
@@ -170,8 +171,8 @@ export type CompactComposerProps = {
     files?: NavigationLaunchpadFileAttachment[],
   ) => void | boolean | Promise<boolean | void>;
   /**
-   * Delivers into the running turn. The keyboard preference chooses whether
-   * this or onSend (queue) is primary. Same false contract as onSend.
+   * Delivers into the running turn. Follow-up behavior chooses whether this
+   * or `onSend`, which queues, is primary. Same `false` contract as `onSend`.
    */
   onSteer?: (
     text: string,
@@ -179,9 +180,10 @@ export type CompactComposerProps = {
     files?: NavigationLaunchpadFileAttachment[],
   ) => void | boolean | Promise<boolean | void>;
   /**
-   * Why a steer would fail right now, when the host knows. Under "Steer by
-   * default" the primary action then queues and its tooltip gives the reason.
-   * An explicit steer chord still reaches `onSteer`, which reports the refusal.
+   * Why a steer would fail right now, when the host knows. With Follow-up
+   * behavior on Steer, the primary action then queues and its tooltip gives
+   * the reason. On Queue, the accelerator still reaches `onSteer`, which
+   * reports the refusal.
    */
   steerBlockedReason?: string;
   pastedImageMaxPatches?: number;
@@ -308,13 +310,16 @@ export function CompactComposer(props: CompactComposerProps) {
   const steerAvailable = Boolean(props.busy && onSteer);
   const canSteerNow = steerAvailable && props.canSteer !== false;
   const preferSteer = usePreferSteer();
-  const steerFirst = preferSteer === true && canSteerNow && !props.steerBlockedReason;
+  // A command runs only from the start of a prompt, so it takes its own turn.
+  const steerBlockedReason = props.steerBlockedReason
+    ?? (mentions.commandChip || mentions.activeCommandText ? COMMAND_NEEDS_OWN_TURN : undefined);
+  const steerFirst = preferSteer === true && canSteerNow && !steerBlockedReason;
   const sendTooltip = useSendDeliveryTooltip(
     describeSendDelivery({
       canSteer: canSteerNow,
       preferSteer,
       steerFirst,
-      steerBlockedReason: steerAvailable ? props.steerBlockedReason : undefined,
+      steerBlockedReason: steerAvailable ? steerBlockedReason : undefined,
     }),
   );
   const imagesSupported = props.imagesSupported !== false;
@@ -725,7 +730,7 @@ export function CompactComposer(props: CompactComposerProps) {
         // composer. Tab and pointer selection still flow through the mention
         // hook below and insert the command for further editing.
         event.preventDefault();
-        void send(mentions.activeCommandText, steerFirst ? "steer" : "send");
+        void send(mentions.activeCommandText);
         return;
       }
       // An open mention popover claims the arrows, Enter, Tab, and Escape
@@ -746,8 +751,8 @@ export function CompactComposer(props: CompactComposerProps) {
       if (props.disabled) return;
       event.preventDefault();
       // With no running turn to steer into, either key is an ordinary send.
-      // By default the accelerator does nothing in a turn that cannot take a
-      // steer, rather than quietly queueing.
+      // On Queue, the accelerator does nothing in a turn that cannot take a
+      // steer, rather than quietly queueing. On Steer, it always queues.
       const delivery = resolveEnterDelivery({
         accel,
         canSteer: steerFirst,

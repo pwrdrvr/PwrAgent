@@ -16368,6 +16368,7 @@ describe("Composer", () => {
 
     function renderSteerable(platform: string, options: {
       inspectPdfReferencePaths?: (request: { paths: string[] }) => Promise<{ filePaths: string[]; pdfPaths: string[] }>;
+      providerCommands?: ComponentProps<typeof Composer>["providerCommands"];
       supportsSteering?: boolean;
     } = {}) {
       (window as PwrWindow).pwragent = { platform };
@@ -16416,6 +16417,7 @@ describe("Composer", () => {
               : {}),
           }}
           disabled={false}
+          providerCommands={options.providerCommands}
           skills={[]}
           thread={{
             id: "thread-1",
@@ -16456,7 +16458,7 @@ describe("Composer", () => {
       }
     });
 
-    // The accelerator means "queue" under the preference. It must not fall
+    // The accelerator means "queue" on Steer. It must not fall
     // back to a steer where this turn cannot take one.
     it.each(["a model that cannot steer", "a steer still going in", "a /review draft"])(
       "Follow-up behavior Steer: keeps Command+Enter a queue with %s",
@@ -16528,6 +16530,44 @@ describe("Composer", () => {
         }
       },
     );
+
+    // On Queue the accelerator asks for a steer, which has no id to name yet.
+    it.each(["the accelerator", "a queued message's Steer button"])(
+      "Follow-up behavior Queue: sends no placeholder turn id from %s",
+      async (input) => {
+        const { nameTurn, startTurn, steerTurn, textarea } = renderSteerable("darwin");
+        nameTurn(buildPendingTurnId("thread-1"));
+        const button = input === "a queued message's Steer button";
+        fireEvent.keyDown(textarea, { key: "Enter", metaKey: !button });
+        await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+        if (button) {
+          const steer = await screen.findByRole("button", { name: "Steer" });
+          await waitFor(() => expect(steer).toBeEnabled());
+          await act(async () => { fireEvent.click(steer); });
+          expect(screen.getByText(/Still identifying the running turn/)).toBeInTheDocument();
+          expect(screen.getByLabelText("Queued message")).toHaveTextContent("Change direction");
+        }
+        expect(steerTurn).not.toHaveBeenCalled();
+      },
+    );
+
+    it("Follow-up behavior Steer: a provider command queues for its own turn", async () => {
+      setFollowUpBehaviorForTests("steer");
+      try {
+        const { startTurn, steerTurn, textarea } = renderSteerable("darwin", {
+          providerCommands: [{ backend: "claude", name: "compact", description: "Free up context" }],
+        });
+        fireEvent.change(textarea, { target: { value: "/compact keep the plan" } });
+        const button = screen.getByRole("button", { name: "Queue" });
+        fireEvent.mouseEnter(button);
+        expect(await screen.findByRole("tooltip")).toHaveTextContent(/Commands start their own turn/);
+        await act(async () => { fireEvent.keyDown(textarea, { key: "Enter" }); });
+        await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+        expect(steerTurn).not.toHaveBeenCalled();
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
 
     // Plan needs a turn of its own, so joining the running one would drop it.
     it("Follow-up behavior Steer: a draft in Plan mode queues and keeps Plan", async () => {

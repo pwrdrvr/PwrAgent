@@ -4,7 +4,7 @@ import {
   type AppServerThreadMessageOrigin,
   type AppServerTurnInputItem,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { type SteerTurnRequest } from "@pwragent/shared/contracts/agent";
+import { NATIVE_REVIEW_STEER_REFUSAL, type SteerTurnRequest } from "@pwragent/shared/contracts/agent";
 import type { ThreadSteeringSubmission } from "./thread-steering-lifecycle";
 import { ThreadTurnQueueDispatchBusy, ThreadTurnQueueDispatchDeferred } from "./thread-turn-queue";
 
@@ -78,7 +78,7 @@ export class ThreadSteerSubmissionLifecycle {
       return await this.defer(request, origin);
     }
     if (this.host.reviewMode?.(request) === "native") {
-      throw new Error("Native review steering is unsupported; queue a follow-up instead.");
+      throw new Error(NATIVE_REVIEW_STEER_REFUSAL);
     }
     // The monitor enters "steering" before submitting the compact command itself.
     if (origin?.systemReason !== "auto-compaction" && this.host.isSteerTargetCompacting?.(request)) {

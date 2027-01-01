@@ -34,7 +34,7 @@ import {
 } from "../thread-detail/thread-artifacts-collector";
 import { supportsThreadOutputFiles } from "../thread-detail/thread-output-files";
 import type { ChangesReveal, ChangesRevealSection } from "../thread-detail/context-panels/context-tab";
-import { type ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
+import { NATIVE_REVIEW_STEER_REFUSAL, type ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { CelestialIcon, PauseIcon, PencilIcon, TrashIcon } from "../../icons";
 import {
   resolveProviderAccessControl,
@@ -1292,12 +1292,13 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
 
       // A steer whose turn ended before the click has nothing to steer
       // into, so it starts the next turn like any other send.
+      let reviewRefusedSteer = false;
       if (delivery === "steer" && sessionRef.current.threadBusy) {
         if (!desktopApi?.steerTurn) {
           setSendError("This thread is busy and steering is unavailable.");
           return false;
         }
-        if (!activeTurnId) {
+        if (!activeTurnId || isPendingTurnId(thread.id, activeTurnId)) {
           // Do NOT fall through to `startTurn` here. A thread can report
           // busy before its turn id is hydrated — a peer's or a messaging
           // adapter's turn does exactly that — and the operator asked for
@@ -1333,12 +1334,18 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           return true;
         } catch (error) {
           sessionRef.current.removeOptimisticMessage(optimisticId);
-          setSendError(
-            error instanceof Error
-              ? error.message
-              : "Could not steer that turn.",
-          );
-          return false;
+          // The owner refuses before the provider sees the message, so it is
+          // safe to queue it, as the main composer does.
+          reviewRefusedSteer = error instanceof Error
+            && error.message.includes(NATIVE_REVIEW_STEER_REFUSAL);
+          if (!reviewRefusedSteer) {
+            setSendError(
+              error instanceof Error
+                ? error.message
+                : "Could not steer that turn.",
+            );
+            return false;
+          }
         }
       }
 
@@ -1425,6 +1432,11 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           );
         }
         reportAcceptedReply();
+        if (reviewRefusedSteer && response.queueStatus === "queued") {
+          setSendNotice(
+            "Queued for the next turn. This type of Codex review can't take messages mid-turn.",
+          );
+        }
         return true;
       } catch (error) {
         if (ownedComposerDraftStore) {

@@ -14,10 +14,10 @@ describe("Enter while a turn runs", () => {
     "keeps one key for queueing: prefer=$preferSteer can=$canSteer accel=$accel",
     ({ accel, canSteer, preferSteer }) => {
       const delivery = resolveEnterDelivery({ accel, canSteer, preferSteer });
-      // The key that queues is plain Enter by default and the accelerator under
-      // the preference. It queues whether or not the turn can take a steer.
+      // The key that queues is plain Enter on Queue and the accelerator on
+      // Steer. It queues whether or not the turn can take a steer.
       if (accel === preferSteer) expect(delivery).toBe("queue");
-      // Under the preference plain Enter never attempts a steer that would fail.
+      // On Steer, plain Enter never attempts a steer that would fail.
       if (preferSteer && !canSteer) expect(delivery).toBe("queue");
       if (canSteer && accel !== preferSteer) expect(delivery).toBe("steer");
     },

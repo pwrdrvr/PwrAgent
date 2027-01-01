@@ -828,6 +828,10 @@ export type SteerTurnRequest = {
   };
 };
 
+/** The owner's refusal to steer a native review. Nothing reached the provider. */
+export const NATIVE_REVIEW_STEER_REFUSAL =
+  "Native review steering is unsupported; queue a follow-up instead.";
+
 export type SteerTurnResponse = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;

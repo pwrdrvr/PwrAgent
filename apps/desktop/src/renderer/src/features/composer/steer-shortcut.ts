@@ -14,6 +14,9 @@ export function formatEnterShortcut(): string {
 /** Why a turn the provider has not named yet cannot take a steer. */
 export const TURN_NOT_IDENTIFIED = "Still identifying the running turn";
 
+/** Why a draft that starts with a provider command queues. */
+export const COMMAND_NEEDS_OWN_TURN = "Commands start their own turn";
+
 /** Modified Enter as a send-menu shortcut hint. */
 export function formatModifiedEnterShortcut(): string {
   return formatPrimaryAccel(formatEnterShortcut());

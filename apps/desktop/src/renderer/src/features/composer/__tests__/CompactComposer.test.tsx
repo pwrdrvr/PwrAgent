@@ -641,7 +641,7 @@ describe("CompactComposer", () => {
       }
     });
 
-    it("Follow-up behavior Steer: steers a highlighted slash command, as its button says", async () => {
+    it("Follow-up behavior Steer: queues a highlighted slash command, as its button says", async () => {
       (window as PwrWindow).pwragent = { platform: "darwin" };
       setFollowUpBehaviorForTests("steer");
       try {
@@ -651,8 +651,25 @@ describe("CompactComposer", () => {
             commands: [{ name: "simplify", description: "Simplify the change", sourceLabel: "Claude" }],
           },
         }, "/sim");
-        expect(onSteer).toHaveBeenCalledWith("/simplify");
-        expect(onSend).not.toHaveBeenCalled();
+        expect(onSend).toHaveBeenCalledWith("/simplify");
+        expect(onSteer).not.toHaveBeenCalled();
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
+    it("Follow-up behavior Steer: queues a typed provider command with its arguments", async () => {
+      (window as PwrWindow).pwragent = { platform: "darwin" };
+      setFollowUpBehaviorForTests("steer");
+      try {
+        const { onSend, onSteer } = await pressEnter({}, {
+          busy: true,
+          mentionSources: {
+            commands: [{ chip: true, name: "compact", description: "Free up context", sourceLabel: "Claude" }],
+          },
+        }, "/compact keep the plan");
+        expect(onSend).toHaveBeenCalledWith("/compact keep the plan");
+        expect(onSteer).not.toHaveBeenCalled();
       } finally {
         setFollowUpBehaviorForTests("queue");
       }

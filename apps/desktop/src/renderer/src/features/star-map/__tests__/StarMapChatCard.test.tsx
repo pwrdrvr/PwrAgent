@@ -14,7 +14,7 @@ import {
 import fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
-import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { NATIVE_REVIEW_STEER_REFUSAL, type AgentEvent } from "@pwragent/shared/contracts/agent";
 import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import type { AppServerReadThreadResponse, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendCapabilities } from "@pwragent/shared/contracts/backend";
@@ -2894,6 +2894,35 @@ describe("StarMapChatCard sending into a live turn", () => {
         expect(steerTurn ? desktopApi.steerTurn : queue.startTurn).toHaveBeenCalledTimes(1);
       });
       expect(steerTurn ? queue.startTurn : desktopApi.steerTurn).not.toHaveBeenCalled();
+    } finally {
+      setFollowUpBehaviorForTests("queue");
+    }
+  });
+
+  it("queues a steer that a native review refuses, and says so", async () => {
+    setFollowUpBehaviorForTests("steer");
+    try {
+      const queue = admittingQueue("t-local", "queue-native-review");
+      const desktopApi = busyApi({
+        startTurn: queue.startTurn,
+        getNavigationQueueProjection: queue.getNavigationQueueProjection,
+        // Electron wraps a rejection from main.
+        steerTurn: vi.fn(async () => {
+          throw new Error(`Error invoking remote method 'agent:steer-turn': Error: ${NATIVE_REVIEW_STEER_REFUSAL}`);
+        }),
+      } as unknown as Partial<DesktopApi>);
+      renderCard({ desktopApi, thread: localThread(BUSY) });
+      const button = await screen.findByRole("button", { name: "Steer" });
+      const input = screen.getByRole("textbox", { name: "Message Local work" }) as HTMLTextAreaElement;
+      fireEvent.change(input, { target: { value: "also check the logs" } });
+      await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+
+      await waitFor(() => expect(queue.startTurn).toHaveBeenCalledTimes(1));
+      expect(desktopApi.steerTurn).toHaveBeenCalledTimes(1);
+      expect(await screen.findByText(/This type of Codex review can't take messages mid-turn/)).toBeTruthy();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(input.value).toBe("");
     } finally {
       setFollowUpBehaviorForTests("queue");
     }

@@ -535,6 +535,7 @@ import {
 } from "./useComposerDraftStore";
 import { useComposerMentionSources } from "./useComposerMentionSources";
 import {
+  COMMAND_NEEDS_OWN_TURN,
   describeSendDelivery,
   formatEnterShortcut,
   formatModifiedEnterShortcut,
@@ -10651,10 +10652,21 @@ function useComposerController(props: ComposerProps) {
     preserveCancelledQueuedTurnInScope(scopeKey, queued);
   };
 
+  /** The running turn still has the placeholder id, so no steer can name it. */
+  const activeTurnIsUnnamed = (): boolean => Boolean(
+    props.thread && activeTurnIdRef.current
+    && isPendingTurnId(props.thread.id, activeTurnIdRef.current),
+  );
+
   const steerQueuedTurn = async (queued: QueuedTurnDraft): Promise<void> => {
     const expectedTurnId = activeTurnIdRef.current;
     const expectedScopeKey = composerScopeKey;
     if (!expectedTurnId) {
+      return;
+    }
+    if (activeTurnIsUnnamed()) {
+      // Leave it queued. Steering cancels its queue entry first.
+      setSendError(`${TURN_NOT_IDENTIFIED}. Try again in a moment.`);
       return;
     }
     let contentHash: string | undefined;
@@ -10746,7 +10758,7 @@ function useComposerController(props: ComposerProps) {
 
     if (shouldQueueThreadSubmit()) {
       const turnId = activeTurnIdRef.current;
-      if (busyBehavior !== "queue" && turnId && supportsSteering && !pendingSteer) {
+      if (busyBehavior !== "queue" && turnId && !activeTurnIsUnnamed() && supportsSteering && !pendingSteer) {
         const created = createPendingSteer(reply, turnId, composerScopeKey);
         const pending = isPromiseLike(created) ? await created : created;
         if (pending) {
@@ -10931,6 +10943,8 @@ function useComposerController(props: ComposerProps) {
     if (shouldQueueThreadSubmit()) {
       if (
         activeTurnIdRef.current
+        // A turn without its real id cannot be named, so the message queues.
+        && !activeTurnIsUnnamed()
         && (mode === "steer" || mode === "interrupt")
       ) {
         const steering = steerCurrentDraft(
@@ -13328,8 +13342,12 @@ function useComposerController(props: ComposerProps) {
     // Plan needs a turn of its own, so a draft with Plan on queues. Steer is
     // still in the menu, where choosing it gives Plan up knowingly.
     const planNeedsOwnTurn = planModeEnabled && supportsPlanMode;
+    // An agent runs a command only from the start of a prompt. Mid-turn it
+    // would read as text, or cut the running work off.
+    const commandNeedsOwnTurn = Boolean(commandChip);
     const steerFirst =
-      preferSteer === true && canSteerNow && !effectiveScheduledSendAt && !planNeedsOwnTurn;
+      preferSteer === true && canSteerNow && !effectiveScheduledSendAt
+      && !planNeedsOwnTurn && !commandNeedsOwnTurn;
     const submitTooltip = useSendDeliveryTooltip(
       describeSendDelivery({
         canSteer: canSteerNow,
@@ -13339,6 +13357,7 @@ function useComposerController(props: ComposerProps) {
           ? steerUnavailableReason
             ?? pendingSteerReason
             ?? (planNeedsOwnTurn ? "Plan mode starts its own turn" : undefined)
+            ?? (commandNeedsOwnTurn ? COMMAND_NEEDS_OWN_TURN : undefined)
           : undefined,
       }),
       submitButtonLabel,
