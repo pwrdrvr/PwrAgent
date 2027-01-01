@@ -4,7 +4,7 @@ import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerReadThreadResponse, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
-import { WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_EARLIER_TURNS_VERSION, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { HistoryProjection, type HistoryRequest } from "../app-server/pwf3-history-projection";
 import { createDesktopHistoryAdapter } from "../federation/pwf3-desktop-history-adapter";
@@ -604,6 +604,74 @@ it("treats a missing internal continuation anchor on page 2 as ERR_CURSOR_EXPIRE
   const exhausted = await run();
   await expect(exhausted.result).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
   expect(exhausted.stack.historyReadCalls).toBe(8);
+});
+
+it("scaling: skips re-probing the same stale cached page across continuation retries", async () => {
+  const makeActivity = (index: number, active: boolean): AppServerThreadEntry => ({
+    type: "activity",
+    id: `t${index}:a`,
+    summary: "x".repeat(140_000),
+    status: active ? "in_progress" : "completed",
+    createdAt: 1,
+    details: [],
+    turn: active
+      ? { id: `t${index}`, status: "in_progress", startedAt: 1 }
+      : { id: `t${index}`, status: "completed", startedAt: 1, completedAt: 2 },
+  });
+  const entries = [makeActivity(0, false), makeActivity(1, false), makeActivity(2, false), makeActivity(3, true)];
+  let activeTurnId: string | undefined = "t3";
+  const cursor = { epoch: 1n, seq: 1n };
+  const earlier = { epoch: 1n, seq: 0n };
+  const adapter = createDesktopHistoryAdapter({
+    registry: {
+      getActiveTurnForThread: () => activeTurnId ? { ...thread, turnId: activeTurnId } as never : undefined,
+      readThread: async () => makePage(entries.slice()),
+    },
+    cursor: () => cursor,
+    earlierRevision: () => earlier,
+    visible: () => true,
+  });
+  const projection = new HistoryProjection(adapter("viewer")!.capture);
+  let probeCalls = 0;
+  let remainingRewinds = 0;
+  const client = {
+    peer: "owner",
+    desktopHistory: true,
+    threadsVersion: PWF3_EARLIER_TURNS_VERSION,
+    sessionSignal: new AbortController().signal,
+    shareRead: <T>(_req: unknown, load: () => Promise<T>) => load(),
+    history: {
+      read: async (request: HistoryRequest, _budget: number, abortSignal: AbortSignal) => {
+        if (!request.beforeTurnId && request.limit === 1) probeCalls++;
+        if (request.beforeTurnId && remainingRewinds > 0) {
+          remainingRewinds--;
+          entries.pop();
+          activeTurnId = undefined;
+          cursor.seq++;
+          earlier.seq++;
+        }
+        return projection.read(request, abortSignal);
+      },
+    },
+    transfers: { transcriptMedia: vi.fn() },
+  };
+  const backend = new DesktopRemoteBackend(() => client as never, () => [], new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: vi.fn(),
+  }));
+
+  // Warm the cached latest page while t3 is active.
+  await backend.readThread({ ...thread, limit: 4 });
+  // Edit an earlier turn so the first probe misses, then rewind during page 2 twice.
+  entries[0] = { ...entries[0]!, id: "t0:edited" };
+  cursor.seq++;
+  earlier.seq++;
+  probeCalls = 0;
+  remainingRewinds = 2;
+
+  const result = await backend.readThread({ ...thread, limit: 4 });
+  expect(result.replay.entries.map(entry => entry.id)).toEqual(["t0:edited", "t1:a"]);
+  // Exactly one probe attempt across all retries (pre-fix made 3 probes: 1 initial + 2 retries).
+  expect(probeCalls).toBe(1);
 });
 
 it("handles live streaming deltas and concurrent user messages over the full PWF3 desktop engine", async () => {
