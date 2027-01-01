@@ -133,13 +133,13 @@ async function started(threadId: string, turnId: string): Promise<Turn> {
   return { backend: "codex", threadId, turnId };
 }
 
-async function request(actor: Actor, threadId = `thread-${++sequence}`): Promise<Turn> {
+async function request(actor: Actor, threadId = `thread-${++sequence}`, announced = true): Promise<Turn> {
   const messageOrigin = origins[actor]();
   const result = await registry.submitTurn({
     backend: "codex", threadId, input: text("Do the work"), ...(messageOrigin ? { messageOrigin } : {}),
   });
   if (result.status !== "started") throw new Error(`Expected a started turn, got ${result.status}`);
-  return await started(threadId, result.turnId);
+  return announced ? await started(threadId, result.turnId) : { backend: "codex", threadId, turnId: result.turnId };
 }
 
 /** Runs `start`, then returns the turn PwrAgent started because of it. */
@@ -225,15 +225,20 @@ const operatorRetry = (turn: Turn) => withRecovery(async ({ controller }) => {
 });
 
 /** Codex compacts between turns in a turn of its own. That turn fails, and a recovery follows. */
-const failedCompaction = (turn: Turn) => withRecovery(async ({ fire }) => {
+const failingCompaction = (announced: boolean) => (turn: Turn) => withRecovery(async ({ fire }) => {
   await end(turn);
   await registry.compactThread({ backend: "codex", threadId: turn.threadId });
-  const compaction = await started(turn.threadId, `compact-${sequence}`);
+  const compaction: Turn = { ...turn, turnId: `compact-${sequence}` };
+  if (announced) await started(compaction.threadId, compaction.turnId);
   return await nextTurn(turn, async () => {
     await end(compaction, "turn/failed", "context-compaction-item");
     await fire();
   });
 });
+
+const failedCompaction = failingCompaction(true);
+/** Its failure is the first event that names the compaction. */
+const unannouncedCompaction = failingCompaction(false);
 
 async function compaction(turn: Turn): Promise<Turn> {
   // No Codex turn takes a steered /compact. Everything but that answer is the real registry.
@@ -323,7 +328,7 @@ async function workspaceMove(turn: Turn): Promise<Turn> {
 }
 
 const carriers = {
-  recovery, operatorRetry, failedCompaction, compaction, restart, dependencyNotice, handoffSummary, workspaceMove,
+  recovery, operatorRetry, failedCompaction, unannouncedCompaction, compaction, restart, dependencyNotice, handoffSummary, workspaceMove,
 };
 type Carrier = keyof typeof carriers;
 const carrierNames = Object.keys(carriers) as Carrier[];
@@ -355,6 +360,36 @@ it("lets a contact who has the permission use it in the continuation", async () 
   // A revoked grant applies to the work already carried on.
   messaging.policy.named = new Set();
   expect(await tool(turn)).toMatchObject({ success: false, text: expect.stringContaining("tools.thread_orchestration") });
+});
+
+it("keeps the contact of a turn first named by its end, through a failed compaction", async () => {
+  for (const carry of [failedCompaction, unannouncedCompaction]) {
+    const local = await request("operator");
+    await end(local);
+    await expectAuthority(await carry(await request("contact", local.threadId, false)), "contact");
+  }
+});
+
+it("keeps the contact when an earlier end repeats while the compaction starts", async () => {
+  const next = await withRecovery(async ({ fire }) => {
+    const turn = await request("contact");
+    await end(turn);
+    let respond = () => {};
+    vi.mocked(codexClient.compactThread).mockImplementationOnce(({ threadId }) => new Promise((resolve) => {
+      respond = () => resolve({ threadId, turnId: `compact:${threadId}`, itemId: "compact-item" });
+    }));
+    const compacting = registry.compactThread({ backend: "codex", threadId: turn.threadId });
+    await vi.waitFor(() => expect(codexClient.compactThread).toHaveBeenCalled());
+    await end(turn);
+    const compaction = await started(turn.threadId, `compact-${++sequence}`);
+    respond();
+    await compacting;
+    return await nextTurn(turn, async () => {
+      await end(compaction, "turn/failed", "context-compaction-item");
+      await fire();
+    });
+  });
+  await expectAuthority(next, "contact");
 });
 
 it("waits for a steer that is still merging into the turn it carries on", async () => {
@@ -408,6 +443,7 @@ it("keeps one authority through any chain of continuations (generated)", async (
   ), { numRuns: 5, examples: [
     ["contact", ["compaction", "recovery", "restart"]],
     ["contact", ["failedCompaction", "dependencyNotice", "operatorRetry"]],
+    ["operator", ["unannouncedCompaction", "contact", "unannouncedCompaction", "failedCompaction"]],
     ["operator", ["recovery", "steer", "handoffSummary", "operator", "restart"]],
   ] });
 });

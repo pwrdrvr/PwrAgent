@@ -1996,14 +1996,24 @@ export class DesktopBackendRegistry {
 
   /**
    * Codex runs a compaction between turns as its own turn with no origin. Per
-   * thread: the last turn somebody requested, and a compaction that followed it.
+   * thread: the last turn somebody requested, and a compaction that followed
+   * it. `compacting` is set from the compaction request until its turn starts
+   * or another turn is requested, so the next new id is the compaction's.
    */
-  private readonly codexRequestedTurns = new Map<string, { requested?: string; compaction?: string }>();
+  private readonly codexRequestedTurns = new Map<string, { requested?: string; compaction?: string; compacting?: boolean }>();
 
-  private observeCodexRequestedTurn(threadId: string, turnId: string, compaction: boolean): void {
-    if (isPendingTurnId(threadId, turnId)) return;
-    const requested = compaction ? this.codexRequestedTurns.get(threadId)?.requested : turnId;
-    this.codexRequestedTurns.set(threadId, { requested, ...(compaction ? { compaction: turnId } : {}) });
+  private setCodexCompacting(threadId: string, compacting: boolean): void {
+    const observed = this.codexRequestedTurns.get(threadId);
+    if (observed || compacting) this.codexRequestedTurns.set(threadId, { ...observed, compacting });
+  }
+
+  /** Any event can be the first to name a turn, and an earlier turn's end can repeat. */
+  private observeCodexRequestedTurn(threadId: string, turnId: string, event: "started" | "ended"): void {
+    const observed = this.codexRequestedTurns.get(threadId);
+    if (isPendingTurnId(threadId, turnId) || turnId === observed?.requested) return;
+    this.codexRequestedTurns.set(threadId, observed?.compacting || turnId === observed?.compaction
+      ? { requested: observed.requested, compaction: turnId, compacting: event === "ended" && observed.compacting }
+      : { requested: turnId });
   }
 
   /** The turn whose request `turn` served, or undefined when nothing names it. */
@@ -17648,6 +17658,7 @@ export class DesktopBackendRegistry {
         : undefined;
     if (retryableCodexTurnStart) {
       this.codexRuntimeSupervisor.beginCodexTurnResponse(retryableCodexTurnStart, this.codexMessageContextTurnSequence);
+      this.setCodexCompacting(params.threadId, false);
     }
     const startingOrigin = this.beginStartingTurnOrigin({
       backend: params.backend,
@@ -17848,7 +17859,10 @@ export class DesktopBackendRegistry {
         return this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved());
       },
       bindRetry: () => {
-        if (retryableCodexTurnStart) this.codexRuntimeSupervisor.bindCodexTurnResponse(retryableCodexTurnStart, result.turnId);
+        if (retryableCodexTurnStart) {
+          this.observeCodexRequestedTurn(result.threadId, result.turnId, "started");
+          this.codexRuntimeSupervisor.bindCodexTurnResponse(retryableCodexTurnStart, result.turnId);
+        }
       },
       bindPdf: () => this.pdfAttachmentStore.bindTurn(
         { backend: params.backend, threadId: result.threadId, turnId: result.turnId }, pdfAttachments,
@@ -19570,6 +19584,7 @@ export class DesktopBackendRegistry {
     // recovery cannot stop the shared process while this request is in flight.
     const compactionReservation = this.context.turnState.reserveStart(params.threadId, "compact", candidate);
     this.context.turnState.assignRetry(params.threadId, candidate);
+    this.setCodexCompacting(params.threadId, true);
     try {
       const result = await this.withCodexThreadClient(params.threadId, async (client) => {
         if (!client.compactThread) {
@@ -19609,6 +19624,7 @@ export class DesktopBackendRegistry {
         turnId: bound.turnId?.startsWith("pending:") ? result.turnId : bound.turnId!,
       };
     } catch (error) {
+      this.setCodexCompacting(params.threadId, false);
       if (this.context.turnState.ownsRetry(params.threadId, candidate)) {
         this.context.turnState.forgetRetry(params.threadId);
       }
@@ -25156,6 +25172,11 @@ export class DesktopBackendRegistry {
             this.rememberTurnError("codex", threadId, codexTerminal);
           }
           observedCodexTerminal = this.codexRuntimeSupervisor.observeCodexOperationTerminal(threadId, turnId);
+          // The end can be the first event that names the turn. An end that
+          // came before the start response is named by that response instead.
+          if (turnId && observedCodexTerminal && !observedCodexTerminal.acceptedTurnId) {
+            this.observeCodexRequestedTurn(threadId, turnId, "ended");
+          }
           if (turnId) {
             this.managedReviewService.candidateLedger.retireToolTurn({ backend, threadId, turnId });
           }
@@ -25185,7 +25206,7 @@ export class DesktopBackendRegistry {
             const started = notification as Extract<AppServerNotification, { method: "turn/started" }>;
             void this.guardLockedGoalTurn(started);
             const candidate = this.context.turnState.retryOperation(started.params.threadId);
-            this.observeCodexRequestedTurn(started.params.threadId, turnIdFromStartedNotification(started), candidate?.kind === "compact");
+            this.observeCodexRequestedTurn(started.params.threadId, turnIdFromStartedNotification(started), "started");
             if (candidate?.kind === "compact") {
               this.context.turnState.updateRetry(candidate, {
                 lifecycleStarted: true,
