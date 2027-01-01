@@ -127,6 +127,7 @@ import {
 } from "../factory/factory-evidence-collector";
 import {
   collectFactoryLocalPrStates,
+  createBatchedPrivatePrReviewReader,
   createFactoryActivitySnapshot,
   projectPersistedRemotePinForFactory,
   type FactoryLiveReviewRef,
@@ -143,7 +144,6 @@ import {
   type ReviewCoverageThreadRef,
 } from "../factory/factory-review-coverage-runtime";
 import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
-import type { FactoryPrivatePrReviewRecord } from "@pwragent/shared/factory-private-pr-review";
 import {
   createFactoryAutopilotStorage,
   createFactoryPrivatePrReviewStorage,
@@ -7437,18 +7437,10 @@ class DesktopAppServerService {
     } catch {
       registry = undefined;
     }
-    let privateReviewsByPr: Map<number, FactoryPrivatePrReviewRecord[]> | undefined;
-    const readRepoPrivateReviews = (repository: { owner: string; name: string }) => {
-      if (privateReviewsByPr) return privateReviewsByPr;
-      try {
-        privateReviewsByPr = createFactoryPrivatePrReviewStorage().listForRepository(
-          `${repository.owner}/${repository.name}`,
-        );
-      } catch {
-        privateReviewsByPr = new Map();
-      }
-      return privateReviewsByPr;
-    };
+    const readPrivatePrReviews = createBatchedPrivatePrReviewReader(
+      () => createFactoryPrivatePrReviewStorage(),
+      params.pullRequests.map((pr) => pr.number),
+    );
     return collectFactoryLocalPrStates(params.repository, params.pullRequests, params.now, {
       linkedThreadKeys: (prKey) =>
         this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)),
@@ -7493,8 +7485,7 @@ class DesktopAppServerService {
           return [];
         }
       },
-      readPrivatePrReviews: (repository, prNumber) =>
-        readRepoPrivateReviews(repository).get(prNumber) ?? [],
+      readPrivatePrReviews,
       ...(params.includeFederatedThreads
         ? { federatedThreads: () => (params.readFederatedThreads ? params.readFederatedThreads() : this.readFactoryFederatedThreads()) }
         : {}),
@@ -7719,18 +7710,22 @@ class DesktopAppServerService {
 
   async hasFactoryOwningThreadForPr(prKey: string): Promise<boolean> {
     const canonical = this.prRepositoryAliases.canonicalizeKey(prKey);
-    let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
-    try {
-      registry = getDesktopBackendRegistry();
-    } catch {
-      registry = undefined;
-    }
-    for (const threadKey of this.primaryPrThreadsByKey.get(canonical) ?? []) {
-      const identity = parseThreadIdentityKey(threadKey);
-      if (!identity) continue;
-      if (registry?.getThreadInfo(identity)?.archived === true) continue;
-      return true;
-    }
+    const hasLocalOwner = (): boolean => {
+      let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+      try {
+        registry = getDesktopBackendRegistry();
+      } catch {
+        registry = undefined;
+      }
+      for (const threadKey of this.primaryPrThreadsByKey.get(canonical) ?? []) {
+        const identity = parseThreadIdentityKey(threadKey);
+        if (!identity) continue;
+        if (registry?.getThreadInfo(identity)?.archived === true) continue;
+        return true;
+      }
+      return false;
+    };
+    if (hasLocalOwner()) return true;
     const federated = await this.readFactoryFederatedThreads().catch(() => []);
     for (const thread of federated) {
       if (thread.archivedAt !== undefined || thread.settledAt !== undefined || !thread.prs?.length) continue;
@@ -7738,7 +7733,9 @@ class DesktopAppServerService {
         return true;
       }
     }
-    return false;
+    // Recheck local ownership after awaiting federated lookup so a thread that
+    // attached this PR while remote pins were being read cannot be missed.
+    return hasLocalOwner();
   }
 
   notifyFactoryReviewCoverageUpdated(

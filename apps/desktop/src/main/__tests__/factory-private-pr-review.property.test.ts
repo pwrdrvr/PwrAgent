@@ -27,7 +27,10 @@ import {
   resolveFactoryPrReviewCoverage,
 } from "../factory/factory-agent-tools-service";
 import type { GithubPrLiveSnapshot } from "../factory/factory-autopilot-live-pr";
-import { collectFactoryLocalPrStates } from "../factory/factory-local-pr-state";
+import {
+  collectFactoryLocalPrStates,
+  createBatchedPrivatePrReviewReader,
+} from "../factory/factory-local-pr-state";
 import {
   FactoryPrivatePrReview,
   prepareExactPrivatePrRevision,
@@ -633,8 +636,8 @@ describe("operator-requested private PR review-only path", () => {
     expect(await fileExists(path.join(h.localProject, ".git", "FETCH_HEAD"))).toBe(false);
     expect(await fileExists(h.hookMarker)).toBe(false);
     expect((await git(h.localProject, ["for-each-ref", "refs/pwragent/private-review-fetch"])).trim()).toBe("");
-    expect((await git(h.localProject, ["rev-parse", `refs/pwragent/review-objects/${h.headOid}`])).trim().toLowerCase())
-      .toBe(h.headOid);
+    await h.service.waitForPendingPinCleanups();
+    expect((await git(h.localProject, ["for-each-ref", "refs/pwragent/"])).trim()).toBe("");
 
     // Codex subagent isolation: ephemeral read-only sandbox, never approvals,
     // inherited MCP servers disabled, web_search disabled, hooks/multi_agent disabled,
@@ -781,8 +784,13 @@ describe("operator-requested private PR review-only path", () => {
 
     const record = h.store.read(started.record.id);
     expect(record?.result).toBe("findings");
-    expect(record?.findings).toHaveLength(1);
-    expect(record?.findings?.[0]?.title).toBe("Reject untrusted path traversal");
+    expect(record?.findingCount).toBe(1);
+    // Profile SQLite stores only structured metadata (zero assistant prose columns).
+    const columns = (h.db.raw.prepare("PRAGMA table_info(factory_private_pr_reviews)").all() as Array<{ name: string }>)
+      .map((c) => c.name);
+    expect(columns).not.toContain("summary");
+    expect(columns).not.toContain("findings_json");
+    expect(columns).toContain("finding_count");
     expect(getReviewAutoFixArming().takeOnCompletion({ backend: "codex", threadId: REVIEWER_THREAD_ID }, started.record.turnId!)).toBe(false);
 
     const coverage = await resolveFactoryPrReviewCoverage({
@@ -1007,6 +1015,14 @@ describe("operator-requested private PR review-only path", () => {
       writes: readOnlyWrites,
     });
 
+    // Guarded recovery rejects abandoning an actively running attempt in this runtime.
+    await expect(h.service.abandon({
+      projectKey: h.projectKey,
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      reviewAttemptId: first.record.id,
+    })).rejects.toThrow(/still running/);
+
     // Restart while active -> fenced as uncertain, never starts a duplicate turn.
     await h.restart();
     const afterRestart = await h.service.start({
@@ -1018,16 +1034,23 @@ describe("operator-requested private PR review-only path", () => {
     expect(afterRestart.status).toBe("uncertain");
     expect(h.client.startTurnCallCount).toBe(0);
 
+    // Operator recovers the abandoned post-restart claim via the guarded abandon command.
+    const abandoned = await handleOutpostCommand(
+      { factoryPrivatePrReview: h.service } as unknown as Parameters<typeof handleOutpostCommand>[0],
+      "factory-private-pr-review",
+      {
+        action: "abandon",
+        projectKey: h.projectKey,
+        repository: REPO,
+        prNumber: PR_NUMBER,
+        reviewAttemptId: first.record.id,
+      },
+    ) as Awaited<ReturnType<FactoryPrivatePrReview["abandon"]>>;
+    expect(abandoned.abandoned).toBe(true);
+    expect(abandoned.record.result).toBe("cancelled");
+
     // Settle a fresh head and confirm duplicate requests after clear return already_reviewed.
     const nextHead = await h.pushNewForkCommit("export const value = 99;\n", "fresh head");
-    // Clear the uncertain row directly to simulate a fresh PR number/head test cleanly.
-    h.store.observeSettled({
-      id: first.record.id,
-      reviewerThreadId: REVIEWER_THREAD_ID,
-      turnId: first.record.turnId!,
-      result: "cancelled",
-      now: Date.now(),
-    });
     h.setLiveHead(nextHead);
     const freshStart = await h.service.start({
       projectKey: h.projectKey,
@@ -1039,6 +1062,44 @@ describe("operator-requested private PR review-only path", () => {
     if (freshStart.status !== "started") return;
     await h.finishTurn(freshStart.record.turnId!, CLEAR_OUTPUT);
 
+    // Verify status uses the live PR head (not stale expectedHeadSha) and surfaces mismatch separately.
+    const staleStatus = await handleOutpostCommand(
+      { factoryPrivatePrReview: h.service } as unknown as Parameters<typeof handleOutpostCommand>[0],
+      "factory-private-pr-review",
+      {
+        action: "status",
+        projectKey: h.projectKey,
+        repository: REPO,
+        prNumber: PR_NUMBER,
+        expectedHeadSha: h.headOid,
+      },
+    ) as Awaited<ReturnType<FactoryPrivatePrReview["status"]>>;
+    expect(staleStatus.currentHeadOid).toBe(nextHead);
+    expect(staleStatus.expectedHeadSha).toBe(h.headOid);
+    expect(staleStatus.headMatchesExpected).toBe(false);
+    expect(staleStatus.coversCurrentHead).toBe(true);
+
+    // If live GitHub moves to a newer head while caller passes old reviewed expectedHeadSha,
+    // status must NOT claim coversCurrentHead for the old expectedHeadSha.
+    const unreviewedHead = await h.pushNewForkCommit("export const value = 100;\n", "unreviewed head");
+    h.setLiveHead(unreviewedHead);
+    const movedStatus = await handleOutpostCommand(
+      { factoryPrivatePrReview: h.service } as unknown as Parameters<typeof handleOutpostCommand>[0],
+      "factory-private-pr-review",
+      {
+        action: "status",
+        projectKey: h.projectKey,
+        repository: REPO,
+        prNumber: PR_NUMBER,
+        expectedHeadSha: nextHead,
+      },
+    ) as Awaited<ReturnType<FactoryPrivatePrReview["status"]>>;
+    expect(movedStatus.currentHeadOid).toBe(unreviewedHead);
+    expect(movedStatus.headMatchesExpected).toBe(false);
+    expect(movedStatus.coversCurrentHead).toBe(false);
+
+    // Restore live head to nextHead to verify already_reviewed deduplication.
+    h.setLiveHead(nextHead);
     const turnCallsBeforeDup = h.client.startTurnCallCount;
     const dupSettled = await h.service.start({
       projectKey: h.projectKey,
@@ -1048,6 +1109,11 @@ describe("operator-requested private PR review-only path", () => {
     });
     expect(dupSettled.status).toBe("already_reviewed");
     expect(h.client.startTurnCallCount).toBe(turnCallsBeforeDup);
+
+    // Verify no permanent private review pin refs remain in the local repository.
+    await h.service.waitForPendingPinCleanups();
+    const remainingPinRefs = (await git(h.localProject, ["for-each-ref", "refs/pwragent/"])).trim();
+    expect(remainingPinRefs).toBe("");
   });
 
   it("refuses to record partial, malformed, prose-only, could_not_run, failed, or cancelled results as valid settled evidence, and allows operator retry", async () => {
@@ -1112,8 +1178,7 @@ describe("operator-requested private PR review-only path", () => {
 
       const recorded = h.store.read(started.record.id);
       expect(recorded?.result, testCase.name).toBe(testCase.expectedResult);
-      expect(recorded?.summary, testCase.name).toBeUndefined();
-      expect(recorded?.findings, testCase.name).toBeUndefined();
+      expect(recorded?.findingCount, testCase.name).toBe(0);
 
       const coverage = await resolveFactoryPrReviewCoverage({
         repository: REPO,
@@ -1152,6 +1217,61 @@ describe("operator-requested private PR review-only path", () => {
       actualEffort: "high",
     })).toMatchObject({ result: "inconclusive", validEvidence: false, settled: false });
 
+    // Contradictory raw verdict ("patch is correct" with findings) must fail closed.
+    expect(evaluatePrivatePrReviewTerminal({
+      method: "turn/completed",
+      rawOutput: JSON.stringify({
+        findings: [{
+          title: "Real bug",
+          body: "Details",
+          confidence_score: 0.9,
+          priority: 1,
+          code_location: { absolute_file_path: "/synthetic/src/contributor.ts", line_range: { start: 1, end: 2 } },
+        }],
+        overall_correctness: "patch is correct",
+        overall_explanation: "Contradictory verdict.",
+      }),
+      requestedBackend: "codex",
+      requestedModel: "gpt-6.3-astra",
+      requestedEffort: "high",
+      actualBackend: "codex",
+      actualModel: "gpt-6.3-astra",
+      actualEffort: "high",
+    })).toMatchObject({ result: "inconclusive", validEvidence: false, settled: false });
+
+    // Keeping 2 candidates in the ledger but submitting only 1 finding must fail closed.
+    expect(evaluatePrivatePrReviewTerminal({
+      method: "turn/completed",
+      rawOutput: FINDINGS_OUTPUT,
+      ledgerCounts: { keep: 2, drop: 0, pending: 0 },
+      keptCandidates: [
+        { file: "src/contributor.ts", startLine: 1, endLine: 4 },
+        { file: "src/other.ts", startLine: 10, endLine: 15 },
+      ],
+      requestedBackend: "codex",
+      requestedModel: "gpt-6.3-astra",
+      requestedEffort: "high",
+      actualBackend: "codex",
+      actualModel: "gpt-6.3-astra",
+      actualEffort: "high",
+    })).toMatchObject({ result: "inconclusive", validEvidence: false, settled: false });
+
+    // Keeping 1 candidate in the ledger whose file/line does not match the submitted finding fails closed.
+    expect(evaluatePrivatePrReviewTerminal({
+      method: "turn/completed",
+      rawOutput: FINDINGS_OUTPUT,
+      ledgerCounts: { keep: 1, drop: 0, pending: 0 },
+      keptCandidates: [
+        { file: "src/unrelated.ts", startLine: 50, endLine: 55 },
+      ],
+      requestedBackend: "codex",
+      requestedModel: "gpt-6.3-astra",
+      requestedEffort: "high",
+      actualBackend: "codex",
+      actualModel: "gpt-6.3-astra",
+      actualEffort: "high",
+    })).toMatchObject({ result: "inconclusive", validEvidence: false, settled: false });
+
     // After non-evidence failures, the operator can retry the same head and settle cleanly.
     const retry = await h.service.start({
       projectKey: h.projectKey,
@@ -1171,6 +1291,279 @@ describe("operator-requested private PR review-only path", () => {
       privateReviews: h.service.listForPr(REPO, PR_NUMBER),
     });
     expect(finalCoverage.coversCurrentHead).toBe(true);
+  });
+
+  it("preserves pre-ack and mid-turn reroute deviations, ignores thread/start defaults, handles inline terminal turns, and cleans up unused threads", async () => {
+    const h = await createSyntheticForkFixture();
+
+    // 1. thread/start returning model+effort defaults MUST NOT certify a turn whose
+    //    turn-level metadata is missing.
+    vi.spyOn(h.client, "startThread").mockResolvedValueOnce({
+      threadId: REVIEWER_THREAD_ID,
+      model: "gpt-6.3-astra",
+      reasoningEffort: "high",
+    } as { threadId: string });
+    const threadDefaultOnly = await h.service.start({
+      projectKey: h.projectKey,
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      expectedHeadSha: h.headOid,
+    });
+    expect(threadDefaultOnly.status).toBe("started");
+    if (threadDefaultOnly.status !== "started") return;
+    await h.finishTurn(threadDefaultOnly.record.turnId!, CLEAR_OUTPUT, "turn/completed", {});
+    expect(h.store.read(threadDefaultOnly.record.id)?.result).toBe("inconclusive");
+
+    // 2. Mid-turn reroute followed by a matching terminal model/effort MUST retain
+    //    the sticky mismatch and hold as inconclusive.
+    const stickyStart = await h.service.start({
+      projectKey: h.projectKey,
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      expectedHeadSha: h.headOid,
+    });
+    expect(stickyStart.status).toBe("started");
+    if (stickyStart.status !== "started") return;
+    await h.client.emit({
+      method: "turn/modelRerouted",
+      params: {
+        threadId: REVIEWER_THREAD_ID,
+        turnId: stickyStart.record.turnId!,
+        fromModel: "gpt-6.3-astra",
+        toModel: "gpt-6.2-sol",
+        reason: "capacity_fallback",
+      },
+    });
+    await h.finishTurn(stickyStart.record.turnId!, CLEAR_OUTPUT, "turn/completed", {
+      model: "gpt-6.3-astra",
+      effort: "high",
+    });
+    const stickyRecord = h.store.read(stickyStart.record.id);
+    expect(stickyRecord?.result).toBe("inconclusive");
+    expect(stickyRecord?.modelEvidence?.actualModel).toBe("gpt-6.2-sol");
+
+    // 3. Pre-ack reroute arriving BEFORE startTurn resolves MUST be buffered and
+    //    kept sticky even when the terminal completion reports Astra High.
+    const origStartTurn = h.client.startTurn.bind(h.client);
+    vi.spyOn(h.client, "startTurn").mockImplementationOnce(async (params) => {
+      await h.client.emit({
+        method: "turn/modelRerouted",
+        params: {
+          threadId: params.threadId,
+          turnId: "turn-pre-ack-reroute",
+          fromModel: "gpt-6.3-astra",
+          toModel: "gpt-6.2-sol",
+          reason: "pre_ack_reroute",
+        },
+      });
+      return await origStartTurn(params);
+    });
+    const preAckStart = await h.service.start({
+      projectKey: h.projectKey,
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      expectedHeadSha: h.headOid,
+    });
+    expect(preAckStart.status).toBe("started");
+    if (preAckStart.status !== "started") return;
+    await h.finishTurn(preAckStart.record.turnId!, CLEAR_OUTPUT, "turn/completed", {
+      model: "gpt-6.3-astra",
+      effort: "high",
+    });
+    // Buffer matched by threadId+turnId (or unturned); verify when turnId matches:
+    const preAckExactTurn = await h.service.start({
+      projectKey: h.projectKey,
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      expectedHeadSha: h.headOid,
+    });
+    expect(preAckExactTurn.status).toBe("already_reviewed");
+
+    // Re-test pre-ack reroute on a fresh head where the reroute carries the exact turnId
+    // that startTurn will return (matching real Codex event ordering).
+    const preAckHead = await h.pushNewForkCommit("export const value = 123;\n", "pre-ack reroute head");
+    h.setLiveHead(preAckHead);
+    vi.spyOn(h.client, "startTurn").mockImplementationOnce(async (params) => {
+      const resolved = await origStartTurn(params);
+      await h.client.emit({
+        method: "turn/modelRerouted",
+        params: {
+          threadId: resolved.threadId,
+          turnId: resolved.turnId,
+          fromModel: "gpt-6.3-astra",
+          toModel: "gpt-6.2-sol",
+          reason: "pre_ack_reroute",
+        },
+      });
+      return resolved;
+    });
+    const preAckMatched = await h.service.start({
+      projectKey: h.projectKey,
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      expectedHeadSha: preAckHead,
+    });
+    expect(preAckMatched.status).toBe("started");
+    if (preAckMatched.status !== "started") return;
+    await h.finishTurn(preAckMatched.record.turnId!, CLEAR_OUTPUT, "turn/completed", {
+      model: "gpt-6.3-astra",
+      effort: "high",
+    });
+    expect(h.store.read(preAckMatched.record.id)?.result).toBe("inconclusive");
+    expect(h.store.read(preAckMatched.record.id)?.modelEvidence?.actualModel).toBe("gpt-6.2-sol");
+
+    // 4. Inline terminal turn/start reply (via onTerminalResult) settles immediately
+    //    without leaving an active NULL-result claim.
+    vi.spyOn(h.client, "startTurn").mockImplementationOnce(async (params) => {
+      const turnParams = params as typeof params & {
+        onTerminalResult?: (result: {
+          threadId: string;
+          turn: { id: string; status: "completed" | "failed" | "interrupted"; error?: { message: string } };
+        }) => void;
+      };
+      turnParams.onTerminalResult?.({
+        threadId: params.threadId,
+        turn: { id: "inline-failed-turn", status: "failed", error: { message: "Inline failure" } },
+      });
+      return { threadId: params.threadId, turnId: "inline-failed-turn" };
+    });
+    const inlineFailed = await h.service.start({
+      projectKey: h.projectKey,
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      expectedHeadSha: preAckHead,
+    });
+    expect(inlineFailed.status).toBe("failed");
+    expect(h.store.readActiveForPr(REPO, PR_NUMBER)).toBeUndefined();
+
+    // 5. Refused pre-dispatch start (head moves during beforeTurn after startThread)
+    //    releases the unused ephemeral thread via discardUnusedThread and leaves no pin refs behind.
+    const discardSpy = vi.fn(async () => undefined);
+    (h.client as unknown as { discardUnusedThread?: (p: { threadId: string }) => Promise<void> }).discardUnusedThread = discardSpy;
+    const movedHead = "f".repeat(40);
+    let snapCalls = 0;
+    const origSnap = h.readLivePrSnapshot.getMockImplementation();
+    h.readLivePrSnapshot.mockImplementation(async () => {
+      snapCalls += 1;
+      const base = await origSnap!();
+      return { ...base, headOid: snapCalls === 1 ? preAckHead : movedHead };
+    });
+    const refusedStart = await h.service.start({
+      projectKey: h.projectKey,
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      expectedHeadSha: preAckHead,
+    });
+    expect(refusedStart.status).toBe("stale_head");
+    expect(discardSpy).toHaveBeenCalledWith({ threadId: REVIEWER_THREAD_ID });
+    await h.service.waitForPendingPinCleanups();
+    expect((await git(h.localProject, ["for-each-ref", "refs/pwragent/"])).trim()).toBe("");
+    if (origSnap) h.readLivePrSnapshot.mockImplementation(origSnap);
+  });
+
+  it("attributes coverage anchor to the covering private review, scopes board SQLite batching per PR, and distinguishes exhausted rules", async () => {
+    const h = await createSyntheticForkFixture();
+
+    // 1. Older handled thread review on oldHead + exact-head private review on h.headOid ->
+    //    coverageAnchorReviewId and reviewedHeadSha must point to the covering private review.
+    const started = await h.service.start({
+      projectKey: h.projectKey,
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      expectedHeadSha: h.headOid,
+    });
+    expect(started.status).toBe("started");
+    if (started.status !== "started") return;
+    await h.finishTurn(started.record.turnId!, CLEAR_OUTPUT);
+
+    const oldThreadReview = makeThreadReview({
+      id: "older-thread-review",
+      headCommit: h.baseOid,
+      origin: "automatic",
+      status: "handled",
+      createdAt: 1_700_000_000_000,
+    });
+    const resolved = await resolveFactoryPrReviewCoverage({
+      repository: REPO,
+      prNumber: PR_NUMBER,
+      currentHeadSha: h.headOid,
+      baseSha: h.baseOid,
+      reviews: [oldThreadReview],
+      privateReviews: h.service.listForPr(REPO, PR_NUMBER),
+    });
+    expect(resolved.coversCurrentHead).toBe(true);
+    expect(resolved.coverageAnchorReviewId).toBe(`private-pr-review:${started.record.id}`);
+    expect(resolved.reviewedHeadSha).toBe(h.headOid);
+
+    // 2. Scoped SQLite board batching via production createBatchedPrivatePrReviewReader:
+    //    even after >260 newer attempts on unrelated PRs, PR #42's valid clear evidence
+    //    is returned in exactly 1 SQLite query (0 per-PR listForPr calls).
+    const baseNow = Date.now() + 10_000;
+    for (let i = 0; i < 270; i++) {
+      const otherPr = 1000 + i;
+      h.store.claim({
+        id: `noise-attempt-${i}`,
+        projectKey: h.projectKey,
+        repository: REPO,
+        prNumber: otherPr,
+        prUrl: `https://github.com/${REPO}/pull/${otherPr}`,
+        headOid: h.headOid,
+        baseOid: h.baseOid,
+        mergeBaseOid: h.baseOid,
+        isFork: true,
+        runtimeId: "noise-runtime",
+        now: baseNow + i,
+      });
+      h.store.observeRefused(`noise-attempt-${i}`, baseNow + i + 1);
+    }
+
+    const listForPrsSpy = vi.spyOn(h.store, "listForPrs");
+    const listForPrSpy = vi.spyOn(h.store, "listForPr");
+    const boardPrs = [
+      { number: PR_NUMBER, headOid: h.headOid, baseOid: h.baseOid },
+      ...Array.from({ length: 49 }, (_, idx) => ({ number: 2000 + idx, headOid: h.headOid, baseOid: h.baseOid })),
+    ];
+    const readPrivatePrReviews = createBatchedPrivatePrReviewReader(
+      () => h.store,
+      boardPrs.map((pr) => pr.number),
+    );
+    const states = await collectFactoryLocalPrStates(
+      { host: "github.com", owner: "northwind-labs", name: "fixture" },
+      boardPrs,
+      Date.now(),
+      {
+        linkedThreadKeys: () => undefined,
+        readOverlays: async () => ({}),
+        isArchived: () => false,
+        hasActiveTurn: () => false,
+        liveReviews: () => [],
+        iterateThreadReviews: () => [],
+        readPrivatePrReviews,
+      },
+    );
+    expect(listForPrsSpy).toHaveBeenCalledTimes(1);
+    expect(listForPrSpy).toHaveBeenCalledTimes(0);
+    expect(states.get(PR_NUMBER)?.managedReview).toBe("settled");
+
+    // 3. Active project rule whose members are all rejected reports exhausted-rule provenance.
+    const now = Date.now();
+    const exhaustedSelection = await selectPrivatePrReviewTarget({
+      projectKey: h.projectKey,
+      setup: makeReviewSetup(h.projectKey),
+      owner: makeCodingOwner(() => [makeCodexBackendSummary()]),
+      readRules: () => [{
+        id: "exhausted-review-rule",
+        version: 1,
+        priority: 100,
+        enabled: true,
+        factory: { startsAt: now - 60_000, expiresAt: now + 60_000 },
+        match: { projectKey: h.projectKey, role: "review", stepKind: "review" },
+        set: {},
+        group: [{ backend: "codex", model: "gpt-6.1-terra", reasoningEffort: "low" }],
+      }],
+    });
+    expect(exhaustedSelection.ok).toBe(true);
+    expect(exhaustedSelection.evidence.selectionReason).toContain("active project review rules had no eligible candidate");
   });
 
   it("distinguishes ad hoc opinions and partial reviews from managed review evidence across all coverage surfaces", async () => {
@@ -1300,6 +1693,7 @@ describe("operator-requested private PR review-only path", () => {
       runtimeId: "owner-1",
       reviewerThreadId: REVIEWER_THREAD_ID,
       turnId: "turn-1",
+      findingCount: 0,
       createdAt: 100,
       updatedAt: 100,
     };
@@ -1328,7 +1722,7 @@ describe("operator-requested private PR review-only path", () => {
       readThreadReviewsForPr: () => [
         makeThreadReview({ id: "explicit-1", headCommit: head, origin: "explicit", status: "handled" }),
       ],
-      readPrivatePrReviewsForPr: () => [{ ...privateRecord, result: "clear", summary: "Clean isolated review." }],
+      readPrivatePrReviewsForPr: () => [{ ...privateRecord, result: "clear", findingCount: 0 }],
     });
 
     // 1. Ownerless external contributor PR routes to private review-only automatically.
@@ -1568,7 +1962,7 @@ describe("operator-requested private PR review-only path", () => {
     });
     const downgradedRecord = h.store.read(fallbackStart.record.id);
     expect(downgradedRecord?.result).toBe("inconclusive");
-    expect(downgradedRecord?.summary).toBeUndefined();
+    expect(downgradedRecord?.findingCount).toBe(0);
     expect(downgradedRecord?.modelEvidence).toMatchObject({
       requestedModel: "gpt-6.2-sol",
       requestedEffort: "high",
@@ -1726,7 +2120,7 @@ describe("operator-requested private PR review-only path", () => {
 
       const recorded = h.store.read(started.record.id);
       expect(recorded?.result, testCase.name).toBe("inconclusive");
-      expect(recorded?.summary, testCase.name).toBeUndefined();
+      expect(recorded?.findingCount, testCase.name).toBe(0);
       expect(recorded?.modelEvidence?.requestedModel, testCase.name).toBe("gpt-6.3-astra");
       expect(recorded?.modelEvidence?.requestedEffort, testCase.name).toBe("high");
       expect(recorded?.modelEvidence?.actualModel, testCase.name).toBe(testCase.expectedActualModel);
@@ -1859,8 +2253,9 @@ describe("operator-requested private PR review-only path", () => {
       effort: "high",
     });
 
-    // Case 2: projection.pr has stale firstParty: true, zero linked threads, no Factory checks,
-    // on a newly pushed fork head -> explicit privateReviewOnly still uses verified live fork data.
+    // Case 2: projection.pr has stale firstParty: true AND a stale old revision.headOid,
+    // zero linked threads, no Factory checks, while live GitHub moved to nextHead ->
+    // explicit privateReviewOnly checks expectedHeadSha against the live head (not the stale cache).
     const nextHead = await h.pushNewForkCommit("export const value = 99;\n", "fork head v2");
     h.setLiveHead(nextHead);
     const staleProjection: FactoryProjectProjection = {
@@ -1873,6 +2268,7 @@ describe("operator-requested private PR review-only path", () => {
           lifecycle: "open",
           draft: false,
           firstParty: true,
+          revision: { headOid: h.headOid, baseOid: h.baseOid },
         },
       ],
     };
@@ -2110,19 +2506,7 @@ describe("operator-requested private PR review-only path", () => {
             isFork: true,
             runtimeId: "owner-1",
             result: spec.result,
-            ...(spec.result === "clear" ? { summary: "Clear" } : {}),
-            ...(spec.result === "findings"
-              ? {
-                  summary: "Findings",
-                  findings: [{
-                    title: "Finding",
-                    codeLocation: {
-                      absolute_file_path: "a.ts",
-                      line_range: { start: 1, end: 1 },
-                    },
-                  }],
-                }
-              : {}),
+            findingCount: spec.result === "findings" ? 1 : 0,
             createdAt: spec.updatedAt,
             updatedAt: spec.updatedAt,
           }));

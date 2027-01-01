@@ -140,6 +140,11 @@ export type ReviewFactoryPrToolArgs = {
    * a pull request with no owning PwrAgent thread.
    */
   privateReviewOnly?: boolean;
+  /**
+   * Operator-acknowledged uncertain private review attempt ID to abandon before
+   * starting a fresh private review. Never cancels a live running attempt.
+   */
+  recoverUncertainAttemptId?: string;
 };
 
 export type ConfigureFactoryProjectWorkflowArgs =

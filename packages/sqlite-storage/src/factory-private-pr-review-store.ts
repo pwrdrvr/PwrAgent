@@ -1,5 +1,4 @@
 import type {
-  FactoryPrivatePrReviewFinding,
   FactoryPrivatePrReviewModelEvidence,
   FactoryPrivatePrReviewRecord,
   FactoryPrivatePrReviewResult,
@@ -21,8 +20,7 @@ type RawPrivatePrReviewRow = {
   reviewerThreadId: string | null;
   turnId: string | null;
   result: FactoryPrivatePrReviewResult | null;
-  summary: string | null;
-  findingsJson: string | null;
+  findingCount: number;
   modelEvidenceJson: string | null;
   createdAt: number;
   updatedAt: number;
@@ -48,21 +46,10 @@ export type ObserveSettledPrivatePrReviewInput = {
   reviewerThreadId: string;
   turnId: string;
   result: Exclude<FactoryPrivatePrReviewResult, "refused">;
-  summary?: string;
-  findings?: FactoryPrivatePrReviewFinding[];
+  findingCount?: number;
   modelEvidence?: FactoryPrivatePrReviewModelEvidence;
   now: number;
 };
-
-function parseFindings(raw: string | null): FactoryPrivatePrReviewFinding[] | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as FactoryPrivatePrReviewFinding[]) : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 function parseModelEvidence(raw: string | null): FactoryPrivatePrReviewModelEvidence | undefined {
   if (!raw) return undefined;
@@ -78,8 +65,9 @@ function parseModelEvidence(raw: string | null): FactoryPrivatePrReviewModelEvid
 
 function hydrateRow(row: RawPrivatePrReviewRow | undefined): FactoryPrivatePrReviewRecord | undefined {
   if (!row) return undefined;
-  const findings = row.result === "findings" ? parseFindings(row.findingsJson) : undefined;
-  const validSummary = (row.result === "clear" || row.result === "findings") && row.summary ? row.summary : undefined;
+  const findingCount = row.result === "findings" && Number.isSafeInteger(row.findingCount) && row.findingCount > 0
+    ? row.findingCount
+    : 0;
   const modelEvidence = parseModelEvidence(row.modelEvidenceJson);
   return {
     id: row.id,
@@ -95,8 +83,7 @@ function hydrateRow(row: RawPrivatePrReviewRow | undefined): FactoryPrivatePrRev
     ...(row.reviewerThreadId ? { reviewerThreadId: row.reviewerThreadId } : {}),
     ...(row.turnId ? { turnId: row.turnId } : {}),
     ...(row.result ? { result: row.result } : {}),
-    ...(validSummary ? { summary: validSummary } : {}),
-    ...(findings ? { findings } : {}),
+    findingCount,
     ...(modelEvidence ? { modelEvidence } : {}),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -105,9 +92,9 @@ function hydrateRow(row: RawPrivatePrReviewRow | undefined): FactoryPrivatePrRev
 
 /**
  * Durable profile-local storage for operator-requested private review-only PR
- * reviews. Enforces at most one active attempt per (repository, pr_number)
- * via a partial unique index and records summary/findings only for valid
- * structured managed review outcomes.
+ * reviews. Stores strictly structured metadata (zero assistant prose) and
+ * enforces at most one active attempt per (repository, pr_number) via a
+ * partial unique index.
  */
 export class SqliteFactoryPrivatePrReviewStore {
   constructor(private readonly state: StateDb) {}
@@ -128,8 +115,7 @@ export class SqliteFactoryPrivatePrReviewStore {
         reviewer_thread_id AS reviewerThreadId,
         turn_id AS turnId,
         result,
-        summary,
-        findings_json AS findingsJson,
+        finding_count AS findingCount,
         model_evidence_json AS modelEvidenceJson,
         created_at AS createdAt,
         updated_at AS updatedAt
@@ -156,8 +142,7 @@ export class SqliteFactoryPrivatePrReviewStore {
         reviewer_thread_id AS reviewerThreadId,
         turn_id AS turnId,
         result,
-        summary,
-        findings_json AS findingsJson,
+        finding_count AS findingCount,
         model_evidence_json AS modelEvidenceJson,
         created_at AS createdAt,
         updated_at AS updatedAt
@@ -186,8 +171,7 @@ export class SqliteFactoryPrivatePrReviewStore {
         reviewer_thread_id AS reviewerThreadId,
         turn_id AS turnId,
         result,
-        summary,
-        findings_json AS findingsJson,
+        finding_count AS findingCount,
         model_evidence_json AS modelEvidenceJson,
         created_at AS createdAt,
         updated_at AS updatedAt
@@ -200,38 +184,73 @@ export class SqliteFactoryPrivatePrReviewStore {
   }
 
   /**
-   * Batched read for a repository's Factory board page: one indexed query
-   * instead of O(N) per-PR queries, grouping bounded recent records by PR.
+   * Batched read scoped to the requested PR numbers with a per-PR bound before
+   * limiting: one indexed SQLite query per board page, and unrelated PR history
+   * never crowds out an open PR's active or valid review evidence.
    */
-  listForRepository(repository: string, limit = 256): Map<number, FactoryPrivatePrReviewRecord[]> {
+  listForPrs(
+    repository: string,
+    prNumbers: readonly number[],
+    perPrLimit = 16,
+  ): Map<number, FactoryPrivatePrReviewRecord[]> {
+    const byPr = new Map<number, FactoryPrivatePrReviewRecord[]>();
+    const uniquePrs = [...new Set(prNumbers.filter((n) => Number.isSafeInteger(n) && n > 0))];
+    if (uniquePrs.length === 0) return byPr;
     const normalized = normalizePrivatePrRepository(repository);
-    const capped = Math.max(1, Math.min(512, Math.trunc(limit)));
+    const capped = Math.max(1, Math.min(64, Math.trunc(perPrLimit)));
     const rows = this.state.raw.prepare(`
+      WITH ranked AS (
+        SELECT
+          id,
+          project_key AS projectKey,
+          repository,
+          pr_number AS prNumber,
+          pr_url AS prUrl,
+          head_oid AS headOid,
+          base_oid AS baseOid,
+          merge_base_oid AS mergeBaseOid,
+          is_fork AS isFork,
+          runtime_id AS runtimeId,
+          reviewer_thread_id AS reviewerThreadId,
+          turn_id AS turnId,
+          result,
+          finding_count AS findingCount,
+          model_evidence_json AS modelEvidenceJson,
+          created_at AS createdAt,
+          updated_at AS updatedAt,
+          ROW_NUMBER() OVER (
+            PARTITION BY pr_number
+            ORDER BY
+              CASE WHEN result IS NULL OR result IN ('clear', 'findings') THEN 0 ELSE 1 END ASC,
+              updated_at DESC,
+              id ASC
+          ) AS rn
+        FROM factory_private_pr_reviews
+        WHERE repository = ?
+          AND pr_number IN (SELECT value FROM json_each(?))
+      )
       SELECT
         id,
-        project_key AS projectKey,
+        projectKey,
         repository,
-        pr_number AS prNumber,
-        pr_url AS prUrl,
-        head_oid AS headOid,
-        base_oid AS baseOid,
-        merge_base_oid AS mergeBaseOid,
-        is_fork AS isFork,
-        runtime_id AS runtimeId,
-        reviewer_thread_id AS reviewerThreadId,
-        turn_id AS turnId,
+        prNumber,
+        prUrl,
+        headOid,
+        baseOid,
+        mergeBaseOid,
+        isFork,
+        runtimeId,
+        reviewerThreadId,
+        turnId,
         result,
-        summary,
-        findings_json AS findingsJson,
-        model_evidence_json AS modelEvidenceJson,
-        created_at AS createdAt,
-        updated_at AS updatedAt
-      FROM factory_private_pr_reviews
-      WHERE repository = ?
-      ORDER BY updated_at DESC, id ASC
-      LIMIT ?
-    `).all(normalized, capped) as RawPrivatePrReviewRow[];
-    const byPr = new Map<number, FactoryPrivatePrReviewRecord[]>();
+        findingCount,
+        modelEvidenceJson,
+        createdAt,
+        updatedAt
+      FROM ranked
+      WHERE rn <= ?
+      ORDER BY prNumber ASC, updatedAt DESC, id ASC
+    `).all(normalized, JSON.stringify(uniquePrs), capped) as RawPrivatePrReviewRow[];
     for (const raw of rows) {
       const record = hydrateRow(raw);
       if (!record) continue;
@@ -240,7 +259,7 @@ export class SqliteFactoryPrivatePrReviewStore {
         list = [];
         byPr.set(record.prNumber, list);
       }
-      if (list.length < 16) list.push(record);
+      list.push(record);
     }
     return byPr;
   }
@@ -275,8 +294,7 @@ export class SqliteFactoryPrivatePrReviewStore {
               reviewer_thread_id = NULL,
               turn_id = NULL,
               result = NULL,
-              summary = NULL,
-              findings_json = NULL,
+              finding_count = 0,
               model_evidence_json = ?,
               updated_at = ?
           WHERE id = ?
@@ -298,8 +316,8 @@ export class SqliteFactoryPrivatePrReviewStore {
         INSERT INTO factory_private_pr_reviews (
           id, project_key, repository, pr_number, pr_url,
           head_oid, base_oid, merge_base_oid, is_fork, runtime_id,
-          model_evidence_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          finding_count, model_evidence_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
         ON CONFLICT DO NOTHING
       `).run(
         attempt.id,
@@ -345,16 +363,12 @@ export class SqliteFactoryPrivatePrReviewStore {
   }
 
   observeSettled(input: ObserveSettledPrivatePrReviewInput): void {
-    // Only valid complete managed review outcomes (`clear` or `findings`)
-    // persist summary/findings evidence. Partial, inconclusive, failed, or
-    // cancelled attempts persist only their non-evidence status and model
-    // selection provenance.
-    const storeSummary = input.result === "clear" || input.result === "findings"
-      ? (input.summary ?? null)
-      : null;
-    const storeFindings = input.result === "findings" && input.findings && input.findings.length > 0
-      ? JSON.stringify(input.findings)
-      : null;
+    const findingCount = input.result === "findings"
+      && typeof input.findingCount === "number"
+      && Number.isSafeInteger(input.findingCount)
+      && input.findingCount > 0
+      ? input.findingCount
+      : 0;
     const modelEvidenceJson = input.modelEvidence ? JSON.stringify(input.modelEvidence) : undefined;
     this.durable(() => {
       if (modelEvidenceJson !== undefined) {
@@ -363,8 +377,7 @@ export class SqliteFactoryPrivatePrReviewStore {
           SET reviewer_thread_id = ?,
               turn_id = ?,
               result = ?,
-              summary = ?,
-              findings_json = ?,
+              finding_count = ?,
               model_evidence_json = ?,
               updated_at = ?
           WHERE id = ?
@@ -374,8 +387,7 @@ export class SqliteFactoryPrivatePrReviewStore {
           input.reviewerThreadId,
           input.turnId,
           input.result,
-          storeSummary,
-          storeFindings,
+          findingCount,
           modelEvidenceJson,
           input.now,
           input.id,
@@ -388,8 +400,7 @@ export class SqliteFactoryPrivatePrReviewStore {
           SET reviewer_thread_id = ?,
               turn_id = ?,
               result = ?,
-              summary = ?,
-              findings_json = ?,
+              finding_count = ?,
               updated_at = ?
           WHERE id = ?
             AND result IS NULL
@@ -398,8 +409,7 @@ export class SqliteFactoryPrivatePrReviewStore {
           input.reviewerThreadId,
           input.turnId,
           input.result,
-          storeSummary,
-          storeFindings,
+          findingCount,
           input.now,
           input.id,
           input.turnId,
@@ -415,17 +425,32 @@ export class SqliteFactoryPrivatePrReviewStore {
       if (modelEvidenceJson !== undefined) {
         this.state.raw.prepare(`
           UPDATE factory_private_pr_reviews
-          SET result = 'refused', summary = NULL, findings_json = NULL, model_evidence_json = ?, updated_at = ?
+          SET result = 'refused', finding_count = 0, model_evidence_json = ?, updated_at = ?
           WHERE id = ? AND result IS NULL AND turn_id IS NULL
         `).run(modelEvidenceJson, now, id);
       } else {
         this.state.raw.prepare(`
           UPDATE factory_private_pr_reviews
-          SET result = 'refused', summary = NULL, findings_json = NULL, updated_at = ?
+          SET result = 'refused', finding_count = 0, updated_at = ?
           WHERE id = ? AND result IS NULL AND turn_id IS NULL
         `).run(now, id);
       }
     });
+  }
+
+  /**
+   * Explicitly closes an abandoned/uncertain active claim (`result IS NULL`) as
+   * `cancelled` so a future operator review can proceed without silently
+   * duplicating an unknown attempt.
+   */
+  abandon(id: string, now: number): boolean {
+    return this.durable(() =>
+      this.state.raw.prepare(`
+        UPDATE factory_private_pr_reviews
+        SET result = 'cancelled', finding_count = 0, updated_at = ?
+        WHERE id = ? AND result IS NULL
+      `).run(now, id).changes === 1,
+    );
   }
 
   private durable<T>(write: () => T): T {

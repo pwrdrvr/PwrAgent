@@ -3295,8 +3295,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         reviewer_thread_id TEXT,
         turn_id TEXT,
         result TEXT,
-        summary TEXT,
-        findings_json TEXT,
+        finding_count INTEGER NOT NULL DEFAULT 0 CHECK (finding_count >= 0),
         model_evidence_json TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL

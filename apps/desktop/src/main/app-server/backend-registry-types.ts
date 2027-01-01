@@ -1,6 +1,5 @@
 import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import type {
-  FactoryPrivatePrReviewFinding,
   FactoryPrivatePrReviewModelEvidence,
 } from "@pwragent/shared/factory-private-pr-review";
 import type { ArchiveDisplayDemand } from "./archive-display-demand";
@@ -296,6 +295,7 @@ export type BackendClient = {
     caller?: DirectoryEnrichmentCaller,
   ): Promise<AppServerThreadSummary[]>;
   deleteThread?(params: { threadId: string }): Promise<{ threadId: string }>;
+  discardUnusedThread?(params: { threadId: string }): Promise<void>;
   archiveThread?(params: { threadId: string }): Promise<{ threadId: string }>;
   retireReviewThread?: CodexAppServerClient["retireReviewThread"];
   restoreThread?(params: { threadId: string }): Promise<{ threadId: string }>;
@@ -947,7 +947,7 @@ export type PinnedManagedBranchReview = {
 export type PrivatePrReviewTerminalOutcome =
   | {
     result: "clear";
-    summary: string;
+    findingCount: 0;
     reviewerThreadId: string;
     turnId: string;
     actualBackend: AppServerBackendKind;
@@ -956,8 +956,7 @@ export type PrivatePrReviewTerminalOutcome =
   }
   | {
     result: "findings";
-    summary: string;
-    findings: FactoryPrivatePrReviewFinding[];
+    findingCount: number;
     reviewerThreadId: string;
     turnId: string;
     actualBackend: AppServerBackendKind;
@@ -1028,8 +1027,12 @@ export type ReviewSubAgentRecord = {
   model?: string;
   /** Last model named by the provider for this review, independent of the requested alias. */
   reportedModel?: string;
+  /** First observed model that deviated from the authorized pin; sticky through settlement. */
+  reportedModelMismatch?: string;
   /** Last reasoning effort named by the provider for this review, independent of the request. */
   reportedReasoningEffort?: string;
+  /** First observed reasoning effort that deviated from the authorized pin; sticky through settlement. */
+  reportedEffortMismatch?: string;
   reasoningEffort?: string;
   /** Backend owning the thread being reviewed. */
   parentBackend: AppServerBackendKind;

@@ -50,6 +50,7 @@ export function createOwnerFactoryPrivatePrReview(options: {
       });
     },
     startReview: (pin) => registry.startPinnedPrivatePrReview(pin),
+    isTurnAlive: (reviewerThreadId, turnId) => registry.hasLivePrivatePrReviewTurn(reviewerThreadId, turnId),
     store: createFactoryPrivatePrReviewStorage(),
     runtimeId: getProcessRuntimeIdentity().instanceId,
     onSettled: ({ projectKey, repository, prNumber }) => {

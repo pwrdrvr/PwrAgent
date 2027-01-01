@@ -132,6 +132,7 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   setThreadPermissions: "thread",
   archiveThread: "thread",
   retireReviewThread: "thread",
+  discardUnusedThread: "thread",
   deleteThread: "thread",
   restoreThread: "thread",
   renameThread: "thread",

@@ -33,6 +33,33 @@ import {
 const MAX_THREADS_PER_PR = 8;
 const MAX_SCANNED_THREADS_PER_PR = 64;
 const MAX_REVIEWS_PER_THREAD = 20;
+
+/**
+ * Production board-page batching cache for private PR reviews: issues at most
+ * one scoped SQLite query per board page across all requested PR numbers.
+ */
+export function createBatchedPrivatePrReviewReader(
+  readStore: () => {
+    listForPrs(
+      repository: string,
+      prNumbers: readonly number[],
+      perPrLimit?: number,
+    ): Map<number, FactoryPrivatePrReviewRecord[]>;
+  },
+  prNumbers: readonly number[],
+): (repository: { owner: string; name: string }, prNumber: number) => FactoryPrivatePrReviewRecord[] {
+  let cached: Map<number, FactoryPrivatePrReviewRecord[]> | undefined;
+  return (repository, prNumber) => {
+    if (!cached) {
+      try {
+        cached = readStore().listForPrs(`${repository.owner}/${repository.name}`, prNumbers);
+      } catch {
+        cached = new Map();
+      }
+    }
+    return cached.get(prNumber) ?? [];
+  };
+}
 /** PRs whose review coverage is evaluated at once; each may run a few Git reads. */
 const COVERAGE_CONCURRENCY = 6;
 

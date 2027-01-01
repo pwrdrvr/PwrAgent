@@ -18575,6 +18575,10 @@ export class DesktopBackendRegistry {
     return this.managedReviewService.startPinnedPrivatePrReview(pin);
   }
 
+  hasLivePrivatePrReviewTurn(reviewerThreadId: string, turnId?: string): boolean {
+    return this.managedReviewService.hasLivePrivatePrReviewTurn(reviewerThreadId, turnId);
+  }
+
   submitReview(
     params: StartReviewRequest & {
       idempotencyKey?: string;

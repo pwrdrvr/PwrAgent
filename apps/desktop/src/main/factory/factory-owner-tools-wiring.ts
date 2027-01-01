@@ -531,6 +531,10 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           const agentRunning = !turnDone ? true : prRow?.localState?.agentRunning;
           const baseOid = live?.baseOid?.toLowerCase();
           const projectDir = await resolveProjectDirForCoverage(gate.projectKey);
+          const privateReviews = readPrivatePrReviewsForPr({
+            repository: gate.repository,
+            prNumber: gate.prNumber,
+          });
           const coverageResolution = await resolveFactoryPrReviewCoverage({
             repository: gate.repository,
             prNumber: gate.prNumber,
@@ -539,6 +543,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             currentHeadSha: headOid,
             baseSha: baseOid,
             reviews,
+            privateReviews,
             run,
             // A GitHub approval fills a human seat. It cannot replace independent review.
             githubApprovals: [],

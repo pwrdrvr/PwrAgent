@@ -880,7 +880,7 @@ export async function resolveFactoryPrReviewCoverage(
         id: `private-pr-review:${record.id}`,
         status: record.result === "clear" ? "handled" : "open",
         headCommit: record.headOid.toLowerCase(),
-        openFindings: record.result === "findings" ? (record.findings?.length ?? 1) : 0,
+        openFindings: record.result === "findings" ? record.findingCount : 0,
         evidenceKind: "managed_review",
         scope: "private_review_only",
       });
@@ -1015,7 +1015,7 @@ export async function resolveFactoryPrReviewCoverage(
   if (!liveReviewRunning && openBlockers === 0 && !coversCurrentHead && privateCoverage.coversExactHead && privateCoverage.coverage) {
     coversCurrentHead = true;
     coverage = privateCoverage.coverage;
-    if (!anchor && privateCoverage.record) {
+    if (privateCoverage.record) {
       anchor = {
         reviewId: `private-pr-review:${privateCoverage.record.id}`,
         reviewedHead: privateCoverage.record.headOid.toLowerCase(),
@@ -1688,9 +1688,8 @@ export function createFactoryAgentToolsHandler(
                   mergeBaseSha: record.mergeBaseOid,
                   isFork: record.isFork,
                   result: record.result ?? "running",
-                  ...(record.summary ? { summary: record.summary } : {}),
                   ...(record.modelEvidence ? { modelEvidence: record.modelEvidence } : {}),
-                  findingsCount: record.findings?.length ?? 0,
+                  findingsCount: record.findingCount,
                   updatedAt: record.updatedAt,
                 })),
               }
@@ -1882,15 +1881,6 @@ export function createFactoryAgentToolsHandler(
       pr?.revision?.headOid
       ?? (projection.selected?.kind === "observed" ? projection.selected.evidence.revision?.headOid : undefined)
     )?.toLowerCase();
-    if (args.expectedHeadSha && currentHead && currentHead !== args.expectedHeadSha.toLowerCase()) {
-      return {
-        ok: false,
-        error: {
-          code: "stale_head",
-          message: `Pull request #${prNumber} head moved from ${args.expectedHeadSha.slice(0, 7)} to ${currentHead.slice(0, 7)}. Refresh before starting a review.`,
-        },
-      };
-    }
     const prUrl = pr?.url ?? `https://github.com/${repository}/pull/${prNumber}`;
     const receipt = { repository, prNumber, prUrl, ...(currentHead ? { headSha: currentHead } : {}) };
     if (pr?.localState?.managedReview === "running" || deps.hasLiveReviewForPr?.({ repository, prNumber })) {
@@ -1926,6 +1916,15 @@ export function createFactoryAgentToolsHandler(
       const shouldUsePrivateReviewOnly = args.privateReviewOnly === true
         || (args.privateReviewOnly !== false && isExternalContributorPr && Boolean(deps.startPrivatePrReview));
       if (!shouldUsePrivateReviewOnly) {
+        if (args.expectedHeadSha && currentHead && currentHead !== args.expectedHeadSha.toLowerCase()) {
+          return {
+            ok: false,
+            error: {
+              code: "stale_head",
+              message: `Pull request #${prNumber} head moved from ${args.expectedHeadSha.slice(0, 7)} to ${currentHead.slice(0, 7)}. Refresh before starting a review.`,
+            },
+          };
+        }
         return {
           ok: false,
           error: {
@@ -1943,11 +1942,14 @@ export function createFactoryAgentToolsHandler(
           },
         };
       }
+      // Defer expectedHeadSha validation to startPrivatePrReview so the check
+      // compares against the live GitHub PR head instead of a stale cached projection.
       const privateResult = await deps.startPrivatePrReview({
         projectKey: project.key,
         repository,
         prNumber,
         ...(args.expectedHeadSha ? { expectedHeadSha: args.expectedHeadSha } : {}),
+        ...(args.recoverUncertainAttemptId ? { recoverUncertainAttemptId: args.recoverUncertainAttemptId } : {}),
       });
       if (privateResult.status === "stale_head") {
         return {
@@ -1966,7 +1968,7 @@ export function createFactoryAgentToolsHandler(
           ok: false,
           error: {
             code: "policy_blocked",
-            message: `PR #${prNumber} has an unconfirmed private review from another runtime (${privateResult.record.id.slice(0, 12)}), so no duplicate review was started.`,
+            message: `PR #${prNumber} has an unconfirmed private review attempt (${privateResult.record.id}), so no duplicate review was started. Pass recoverUncertainAttemptId="${privateResult.record.id}" or abandon that attempt to retry.`,
           },
         };
       }
@@ -1997,6 +1999,16 @@ export function createFactoryAgentToolsHandler(
           ...(record.turnId ? { turnId: record.turnId } : {}),
           ...(record.result ? { result: record.result } : {}),
           ...(record.modelEvidence ? { modelEvidence: record.modelEvidence } : {}),
+        },
+      };
+    }
+
+    if (args.expectedHeadSha && currentHead && currentHead !== args.expectedHeadSha.toLowerCase()) {
+      return {
+        ok: false,
+        error: {
+          code: "stale_head",
+          message: `Pull request #${prNumber} head moved from ${args.expectedHeadSha.slice(0, 7)} to ${currentHead.slice(0, 7)}. Refresh before starting a review.`,
         },
       };
     }

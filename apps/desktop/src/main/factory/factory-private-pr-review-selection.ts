@@ -253,12 +253,14 @@ export async function selectPrivatePrReviewTarget(params: {
     };
   };
 
+  let hadActiveRule = false;
   for (const rule of rules) {
     const problem = factoryPreferenceProblem(rule, ruleScope, now, windows);
     if (problem) {
       skipped.push({ source: "rule", ruleId: rule.id, reason: problem });
       continue;
     }
+    hadActiveRule = true;
     for (const [index, member] of (rule.group ?? []).entries()) {
       const candidate = chooseAuthorizedMember(member);
       if (typeof candidate === "string") {
@@ -290,7 +292,9 @@ export async function selectPrivatePrReviewTarget(params: {
     return accept(primary, {
       slot: "review",
       selectionSource: "project_review_default",
-      selectionReason: "Using project authorized review role selection (no active project review rules).",
+      selectionReason: hadActiveRule
+        ? "Using project authorized review role selection (active project review rules had no eligible candidate)."
+        : "Using project authorized review role selection (no active project review rules).",
     });
   }
 

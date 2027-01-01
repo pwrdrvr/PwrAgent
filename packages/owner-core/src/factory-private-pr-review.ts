@@ -6,18 +6,12 @@ import type {
   AppServerReviewOutput,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
-  reviewTextExcerpt,
-  THREAD_REVIEW_TEXT_LIMITS,
-} from "@pwragent/shared/contracts/thread-reviews";
-import {
   isValidManagedPrivatePrReview,
   isValidSettledPrivatePrReview,
-  type FactoryPrivatePrReviewFinding,
   type FactoryPrivatePrReviewRecord,
 } from "@pwragent/shared/factory-private-pr-review";
 import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
 import {
-  normalizeReviewCategory,
   parseReviewCouldNotRunText,
   parseReviewOutputText,
 } from "@pwragent/shared/review-output";
@@ -158,14 +152,13 @@ export type PrivatePrReviewTerminalEvaluation =
     result: "clear";
     validEvidence: true;
     settled: true;
-    summary: string;
+    findingCount: 0;
   }
   | {
     result: "findings";
     validEvidence: true;
     settled: false;
-    summary: string;
-    findings: FactoryPrivatePrReviewFinding[];
+    findingCount: number;
   }
   | {
     result: "inconclusive" | "failed" | "cancelled";
@@ -178,6 +171,59 @@ export interface PrivatePrReviewLedgerCounts {
   keep: number;
   drop: number;
   pending: number;
+}
+
+export interface PrivatePrReviewKeptCandidate {
+  file: string;
+  startLine: number;
+  endLine: number;
+}
+
+function normalizeCandidatePath(raw: string): string {
+  return raw.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "").toLowerCase();
+}
+
+function candidateMatchesFindingLocation(
+  candidate: PrivatePrReviewKeptCandidate,
+  location: { absolute_file_path?: string; line_range?: { start: number; end: number } } | undefined,
+): boolean {
+  if (!location?.absolute_file_path || !location.line_range) return false;
+  const candidatePath = normalizeCandidatePath(candidate.file);
+  const findingPath = normalizeCandidatePath(location.absolute_file_path);
+  if (!candidatePath || !findingPath) return false;
+  const pathMatches = findingPath === candidatePath
+    || findingPath.endsWith(`/${candidatePath}`)
+    || candidatePath.endsWith(`/${findingPath}`);
+  if (!pathMatches) return false;
+  return location.line_range.start <= candidate.endLine && location.line_range.end >= candidate.startLine;
+}
+
+function allKeptCandidatesRepresented(
+  keptCandidates: readonly PrivatePrReviewKeptCandidate[],
+  findings: readonly AppServerReviewOutput["findings"][number][],
+): boolean {
+  if (keptCandidates.length === 0) return true;
+  if (findings.length < keptCandidates.length) return false;
+  // Bipartite matching (DFS augmenting path) ensures every kept candidate maps
+  // to a distinct submitted finding with matching file and overlapping lines.
+  const matchedFinding = new Array<number>(findings.length).fill(-1);
+  const assign = (candidateIndex: number, visited: boolean[]): boolean => {
+    const candidate = keptCandidates[candidateIndex]!;
+    for (let findingIndex = 0; findingIndex < findings.length; findingIndex++) {
+      if (visited[findingIndex]) continue;
+      if (!candidateMatchesFindingLocation(candidate, findings[findingIndex]?.code_location)) continue;
+      visited[findingIndex] = true;
+      if (matchedFinding[findingIndex] === -1 || assign(matchedFinding[findingIndex]!, visited)) {
+        matchedFinding[findingIndex] = candidateIndex;
+        return true;
+      }
+    }
+    return false;
+  };
+  for (let i = 0; i < keptCandidates.length; i++) {
+    if (!assign(i, new Array<boolean>(findings.length).fill(false))) return false;
+  }
+  return true;
 }
 
 export function normalizePrivatePrRepository(repository: string): string {
@@ -222,6 +268,7 @@ export function evaluatePrivatePrReviewTerminal(params: {
   submittedCouldNotRun?: AppServerReviewCouldNotRun;
   rawOutput?: string;
   ledgerCounts?: PrivatePrReviewLedgerCounts;
+  keptCandidates?: readonly PrivatePrReviewKeptCandidate[];
   errorMessage?: string;
   requestedBackend?: AppServerBackendKind;
   requestedModel?: string;
@@ -320,28 +367,39 @@ export function evaluatePrivatePrReviewTerminal(params: {
       result: "clear",
       validEvidence: true,
       settled: true,
-      summary: reviewTextExcerpt(explanation, THREAD_REVIEW_TEXT_LIMITS.summary),
+      findingCount: 0,
     };
   }
 
-  const findings: FactoryPrivatePrReviewFinding[] = exact.findings.map((finding) => {
-    const category = normalizeReviewCategory(finding.category);
+  if (exact.overall_correctness !== "patch is incorrect") {
     return {
-      title: reviewTextExcerpt(finding.title.trim(), THREAD_REVIEW_TEXT_LIMITS.title),
-      ...(finding.body.trim()
-        ? { body: reviewTextExcerpt(finding.body.trim(), THREAD_REVIEW_TEXT_LIMITS.body) }
-        : {}),
-      ...(typeof finding.priority === "number" ? { priority: finding.priority } : {}),
-      ...(category ? { category } : {}),
-      codeLocation: finding.code_location,
+      result: "inconclusive",
+      validEvidence: false,
+      settled: false,
+      reason: "Private review reported a contradictory verdict (\"patch is correct\" with findings).",
     };
-  });
+  }
+  if (ledger.keep > 0 && exact.findings.length < ledger.keep) {
+    return {
+      result: "inconclusive",
+      validEvidence: false,
+      settled: false,
+      reason: `Private review kept ${ledger.keep} candidate(s) in the ledger but submitted only ${exact.findings.length} finding(s).`,
+    };
+  }
+  if (params.keptCandidates && !allKeptCandidatesRepresented(params.keptCandidates, exact.findings)) {
+    return {
+      result: "inconclusive",
+      validEvidence: false,
+      settled: false,
+      reason: "Private review omitted one or more kept ledger candidates from the submitted findings.",
+    };
+  }
   return {
     result: "findings",
     validEvidence: true,
     settled: false,
-    summary: reviewTextExcerpt(explanation, THREAD_REVIEW_TEXT_LIMITS.summary),
-    findings,
+    findingCount: exact.findings.length,
   };
 }
 
@@ -408,7 +466,7 @@ export function evaluatePrivatePrReviewCoverage(
   const exact = valid.find((record) => record.headOid.toLowerCase() === head);
   const chosen = exact ?? valid[0]!;
   const settled = isValidSettledPrivatePrReview(chosen);
-  const openFindings = chosen.result === "findings" ? (chosen.findings?.length ?? 1) : 0;
+  const openFindings = chosen.result === "findings" ? chosen.findingCount : 0;
   const anchor = {
     reviewId: `private-pr-review:${chosen.id}`,
     reviewedHead: chosen.headOid.toLowerCase(),

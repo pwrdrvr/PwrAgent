@@ -335,6 +335,8 @@ export class ManagedReviewService {
   private readonly pendingPrReviewStarts = new Map<string, object>();
   private readonly publishingReviewResults = new Set<ReviewSubAgentRecord>();
   private readonly reviewTurnAliases = new Map<string, string>();
+  private readonly startingPrivateReviewThreads = new Set<string>();
+  private readonly bufferedPrivateReviewObservations = new Map<string, { models: string[]; efforts: string[] }>();
   private inFlightReviewStarts = 0;
   private readonly liveReviewListeners = new Set<(context: AppServerReviewContext | undefined) => void>();
 
@@ -346,6 +348,90 @@ export class ManagedReviewService {
     this.context = context;
     this.host = host;
     this.candidateLedger = candidateLedger;
+  }
+
+  private recordPrivateReviewObservation(
+    record: ReviewSubAgentRecord,
+    observedModel?: string,
+    observedEffort?: string,
+  ): void {
+    const pin = record.privatePrReview;
+    if (!pin) return;
+    const model = observedModel?.trim();
+    if (model) {
+      record.reportedModel = model;
+      if (!record.reportedModelMismatch && model.toLowerCase() !== pin.model.trim().toLowerCase()) {
+        record.reportedModelMismatch = model;
+      }
+    }
+    const effort = observedEffort?.trim();
+    if (effort) {
+      record.reportedReasoningEffort = effort;
+      if (!record.reportedEffortMismatch && effort.toLowerCase() !== pin.reasoningEffort.trim().toLowerCase()) {
+        record.reportedEffortMismatch = effort;
+      }
+    }
+  }
+
+  private bufferPrivateReviewObservation(
+    backend: AppServerBackendKind,
+    threadId: string,
+    turnId: string | undefined,
+    observedModel?: string,
+    observedEffort?: string,
+  ): void {
+    const threadKey = `${backend}\0${threadId}`;
+    if (!this.startingPrivateReviewThreads.has(threadKey)) return;
+    const model = observedModel?.trim();
+    const effort = observedEffort?.trim();
+    if (!model && !effort) return;
+    const key = `${threadKey}\0${turnId ?? ""}`;
+    let entry = this.bufferedPrivateReviewObservations.get(key);
+    if (!entry) {
+      entry = { models: [], efforts: [] };
+      this.bufferedPrivateReviewObservations.set(key, entry);
+      while (this.bufferedPrivateReviewObservations.size > 64) {
+        const oldest = this.bufferedPrivateReviewObservations.keys().next().value;
+        if (oldest === undefined) break;
+        this.bufferedPrivateReviewObservations.delete(oldest);
+      }
+    }
+    if (model) entry.models.push(model);
+    if (effort) entry.efforts.push(effort);
+  }
+
+  private takeBufferedPrivateReviewObservations(
+    backend: AppServerBackendKind,
+    threadId: string,
+    turnId: string,
+  ): { models: string[]; efforts: string[] } {
+    const threadKey = `${backend}\0${threadId}`;
+    const exactKey = `${threadKey}\0${turnId}`;
+    const unturnedKey = `${threadKey}\0`;
+    const unturned = this.bufferedPrivateReviewObservations.get(unturnedKey);
+    const exact = this.bufferedPrivateReviewObservations.get(exactKey);
+    this.bufferedPrivateReviewObservations.delete(unturnedKey);
+    this.bufferedPrivateReviewObservations.delete(exactKey);
+    return {
+      models: [...(unturned?.models ?? []), ...(exact?.models ?? [])],
+      efforts: [...(unturned?.efforts ?? []), ...(exact?.efforts ?? [])],
+    };
+  }
+
+  private clearBufferedPrivateReviewObservations(backend: AppServerBackendKind, threadId: string): void {
+    const prefix = `${backend}\0${threadId}\0`;
+    for (const key of this.bufferedPrivateReviewObservations.keys()) {
+      if (key.startsWith(prefix)) this.bufferedPrivateReviewObservations.delete(key);
+    }
+  }
+
+  hasLivePrivatePrReviewTurn(reviewerThreadId: string, turnId?: string): boolean {
+    const live = this.findManagedReviewForChildRequest({
+      backend: "codex",
+      reviewThreadId: reviewerThreadId,
+      ...(turnId ? { turnId } : {}),
+    });
+    return Boolean(live?.privatePrReview);
   }
 
   setReviewPullRequestLookup(lookup: ReviewPullRequestLookup | undefined): void {
@@ -558,8 +644,9 @@ export class ManagedReviewService {
                 ? paramsRecord.effort.trim()
                 : undefined;
     if (managedReview?.privatePrReview) {
-      if (observedModel) managedReview.reportedModel = observedModel;
-      if (observedEffort) managedReview.reportedReasoningEffort = observedEffort;
+      this.recordPrivateReviewObservation(managedReview, observedModel, observedEffort);
+    } else {
+      this.bufferPrivateReviewObservation(event.backend, notification.params.threadId, turnId, observedModel, observedEffort);
     }
     await this.settleReviewTerminal({
       backend: event.backend,
@@ -914,8 +1001,11 @@ export class ManagedReviewService {
     this.inFlightReviewStarts += 1;
     let reviewChildKey: string | undefined;
     let startedThreadId: string | undefined;
+    let startingThreadKey: string | undefined;
     let startReservation: object | undefined;
     let reviewRecord: ReviewSubAgentRecord | undefined;
+    let turnDispatchAttempted = false;
+    let inlineTerminal: ReviewTerminal | undefined;
     try {
       const thread = await this.host().withArchiveWorkspaceWrite([pin.context.repositoryPath], async () =>
         await client.startThread({
@@ -937,6 +1027,8 @@ export class ManagedReviewService {
         }),
       );
       startedThreadId = thread.threadId;
+      startingThreadKey = `codex\0${thread.threadId}`;
+      this.startingPrivateReviewThreads.add(startingThreadKey);
       reviewChildKey = buildThreadIdentityKey("codex", thread.threadId);
       this.context.turnState.linkReviewChild(reviewChildKey, {
         parentBackend: "codex",
@@ -950,7 +1042,6 @@ export class ManagedReviewService {
         });
       }
       startReservation = this.context.turnState.reserveStart(thread.threadId, "worker");
-      await pin.beforeTurn();
       const target = buildPrivatePrReviewTarget({
         repository: pin.repository,
         prNumber: pin.prNumber,
@@ -959,8 +1050,12 @@ export class ManagedReviewService {
         headOid: pin.context.headCommit,
         isFork: pin.isFork,
       });
-      const turn = await this.host().threadStarts.admit({ backend: "codex", threadId: thread.threadId }, async () =>
-        await client.startTurn({
+      const turn = await this.host().threadStarts.admit({ backend: "codex", threadId: thread.threadId }, async () => {
+        // Validate the pinned head, ownerlessness, routing, and lease AFTER
+        // turn admission so an intervening Git hold cannot dispatch a stale pin.
+        await pin.beforeTurn();
+        turnDispatchAttempted = true;
+        return await client.startTurn({
           threadId: thread.threadId,
           input: [{ type: "text", text: buildManagedReviewPrompt(target, { candidateLedger }) }],
           cwd: pin.context.repositoryPath,
@@ -969,29 +1064,36 @@ export class ManagedReviewService {
           sandbox: modeSettings.sandbox,
           model: pin.model,
           reasoningEffort: pin.reasoningEffort,
-        }),
-        pin.context.repositoryPath,
-      );
-      const threadMeta = thread as { model?: unknown; reasoningEffort?: unknown; reasoning_effort?: unknown; effort?: unknown };
+          onTerminalResult: ({ threadId: terminalThreadId, turn: terminalTurn }) => {
+            const method = terminalTurn.status === "failed"
+              ? "turn/failed"
+              : terminalTurn.status === "interrupted"
+                ? "turn/cancelled"
+                : "turn/completed";
+            inlineTerminal = {
+              backend: "codex",
+              threadId: terminalThreadId,
+              turnId: terminalTurn.id,
+              method,
+              completedAt: Date.now(),
+              ...(terminalTurn.error?.message ? { errorMessage: terminalTurn.error.message } : {}),
+            };
+          },
+        });
+      }, pin.context.repositoryPath);
+      // Require turn-level observed metadata (never thread/start defaults, which
+      // predate the review turn request and can mask missing turn metadata).
       const turnMeta = turn as { model?: unknown; reasoningEffort?: unknown; reasoning_effort?: unknown; effort?: unknown };
-      const observedModel = typeof turnMeta.model === "string" && turnMeta.model.trim()
+      const turnObservedModel = typeof turnMeta.model === "string" && turnMeta.model.trim()
         ? turnMeta.model.trim()
-        : typeof threadMeta.model === "string" && threadMeta.model.trim()
-          ? threadMeta.model.trim()
-          : undefined;
-      const observedEffort = typeof turnMeta.reasoningEffort === "string" && turnMeta.reasoningEffort.trim()
+        : undefined;
+      const turnObservedEffort = typeof turnMeta.reasoningEffort === "string" && turnMeta.reasoningEffort.trim()
         ? turnMeta.reasoningEffort.trim()
         : typeof turnMeta.reasoning_effort === "string" && turnMeta.reasoning_effort.trim()
           ? turnMeta.reasoning_effort.trim()
           : typeof turnMeta.effort === "string" && turnMeta.effort.trim()
             ? turnMeta.effort.trim()
-            : typeof threadMeta.reasoningEffort === "string" && threadMeta.reasoningEffort.trim()
-              ? threadMeta.reasoningEffort.trim()
-              : typeof threadMeta.reasoning_effort === "string" && threadMeta.reasoning_effort.trim()
-                ? threadMeta.reasoning_effort.trim()
-                : typeof threadMeta.effort === "string" && threadMeta.effort.trim()
-                  ? threadMeta.effort.trim()
-                  : undefined;
+            : undefined;
       if (turn.threadId !== thread.threadId) {
         const nextKey = buildThreadIdentityKey("codex", turn.threadId);
         this.context.turnState.unlinkReviewChild(reviewChildKey);
@@ -1004,9 +1106,7 @@ export class ManagedReviewService {
       }
       const child = { backend: "codex" as const, threadId: turn.threadId, turnId: turn.turnId };
       const reviewSubAgentKey = buildReviewSubAgentKey(child.backend, child.threadId, child.turnId);
-      const earlyTerminal = this.context.turnState.reviewStartTerminal(terminals, reviewSubAgentKey);
-      const finalObservedModel = earlyTerminal?.reportedModel?.trim() || observedModel;
-      const finalObservedEffort = earlyTerminal?.reportedReasoningEffort?.trim() || observedEffort;
+      const earlyTerminal = this.context.turnState.reviewStartTerminal(terminals, reviewSubAgentKey) ?? inlineTerminal;
       if (!earlyTerminal) {
         if (!isPendingTurnId(child.threadId, child.turnId)) this.candidateLedger.confirmToolTurn(child);
         this.context.turnState.registerTurn(child);
@@ -1021,8 +1121,6 @@ export class ManagedReviewService {
         mode: "managed",
         model: pin.model,
         reasoningEffort: pin.reasoningEffort,
-        ...(finalObservedModel ? { reportedModel: finalObservedModel } : {}),
-        ...(finalObservedEffort ? { reportedReasoningEffort: finalObservedEffort } : {}),
         parentBackend: "codex",
         parentThreadId: privateParentThreadId,
         privatePrReview: pin,
@@ -1030,15 +1128,35 @@ export class ManagedReviewService {
         task: `Private review of ${pin.repository}#${pin.prNumber}`,
         turnId: turn.turnId,
       };
+      // Apply turn-level observations in arrival order so any earlier model or
+      // effort deviation (including pre-ack reroutes) stays sticky through settlement.
+      this.recordPrivateReviewObservation(reviewRecord, turnObservedModel, turnObservedEffort);
+      const bufferedPrimary = this.takeBufferedPrivateReviewObservations("codex", thread.threadId, turn.turnId);
+      for (const m of bufferedPrimary.models) this.recordPrivateReviewObservation(reviewRecord, m, undefined);
+      for (const e of bufferedPrimary.efforts) this.recordPrivateReviewObservation(reviewRecord, undefined, e);
+      if (turn.threadId !== thread.threadId) {
+        const bufferedTurn = this.takeBufferedPrivateReviewObservations("codex", turn.threadId, turn.turnId);
+        for (const m of bufferedTurn.models) this.recordPrivateReviewObservation(reviewRecord, m, undefined);
+        for (const e of bufferedTurn.efforts) this.recordPrivateReviewObservation(reviewRecord, undefined, e);
+      }
+      if (earlyTerminal) {
+        this.recordPrivateReviewObservation(
+          reviewRecord,
+          earlyTerminal.reportedModel,
+          earlyTerminal.reportedReasoningEffort,
+        );
+      }
       this.context.turnState.activateReview(reviewRecord);
       const historyOrder = this.reviewSubAgentsByReviewTurn.get(reviewSubAgentKey)?.order ?? this.reviewSubAgentsByReviewTurn.size;
       this.reviewSubAgentsByReviewTurn.set(reviewSubAgentKey, { record: reviewRecord, order: historyOrder });
+      const startedActualModel = reviewRecord.reportedModelMismatch ?? reviewRecord.reportedModel;
+      const startedActualEffort = reviewRecord.reportedEffortMismatch ?? reviewRecord.reportedReasoningEffort;
       if (!isPendingTurnId(turn.threadId, turn.turnId)) {
         try {
           pin.onStarted(turn.threadId, turn.turnId, {
             actualBackend: "codex",
-            ...(finalObservedModel ? { actualModel: finalObservedModel } : {}),
-            ...(finalObservedEffort ? { actualEffort: finalObservedEffort } : {}),
+            ...(startedActualModel ? { actualModel: startedActualModel } : {}),
+            ...(startedActualEffort ? { actualEffort: startedActualEffort } : {}),
           });
         } catch (error) {
           backendRegistryLog.warn("could not record private PR review start receipt", {
@@ -1057,6 +1175,9 @@ export class ManagedReviewService {
       if (!reviewRecord) {
         if (startedThreadId) {
           this.candidateLedger.clearThread({ backend: "codex", threadId: startedThreadId });
+          if (!turnDispatchAttempted) {
+            await client.discardUnusedThread?.({ threadId: startedThreadId }).catch(() => undefined);
+          }
         }
         if (reviewChildKey) {
           this.context.turnState.unlinkReviewChild(reviewChildKey);
@@ -1064,6 +1185,12 @@ export class ManagedReviewService {
       }
       throw error;
     } finally {
+      if (startingThreadKey) {
+        this.startingPrivateReviewThreads.delete(startingThreadKey);
+      }
+      if (startedThreadId) {
+        this.clearBufferedPrivateReviewObservations("codex", startedThreadId);
+      }
       if (startedThreadId && startReservation) {
         this.context.turnState.releaseStart(startedThreadId, startReservation);
       }
@@ -3108,16 +3235,30 @@ export class ManagedReviewService {
       ? await this.readManagedReviewOutput(params.record, params.output, completedItemOutput)
       : undefined;
     const actualBackend = params.record.backend;
+    this.recordPrivateReviewObservation(
+      params.record,
+      params.reportedModel,
+      params.reportedReasoningEffort,
+    );
     // Keep observed provider metadata strictly distinct from requested pin
-    // fields. Never backfill missing provider actuals from record.model or pin.
-    const actualModel = (params.reportedModel ?? params.record.reportedModel)?.trim() || undefined;
-    const actualEffort = (params.reportedReasoningEffort ?? params.record.reportedReasoningEffort)?.trim() || undefined;
+    // fields, and retain any sticky mid-turn mismatch even if a later event
+    // names the requested model.
+    const actualModel = (params.record.reportedModelMismatch ?? params.record.reportedModel)?.trim() || undefined;
+    const actualEffort = (params.record.reportedEffortMismatch ?? params.record.reportedReasoningEffort)?.trim() || undefined;
+    const keptCandidates = ledgerSnapshot.candidates
+      .filter((candidate) => candidate.disposition === "keep")
+      .map((candidate) => ({
+        file: candidate.file,
+        startLine: candidate.startLine,
+        endLine: candidate.endLine,
+      }));
     const evaluation = evaluatePrivatePrReviewTerminal({
       method: params.method,
       submittedOutput: params.submittedOutput,
       submittedCouldNotRun: params.submittedCouldNotRun,
       rawOutput,
       ledgerCounts: ledgerSnapshot.counts,
+      keptCandidates,
       errorMessage: params.errorMessage,
       requestedBackend: "codex",
       requestedModel: pin.model,
@@ -3135,13 +3276,12 @@ export class ManagedReviewService {
     };
     try {
       if (evaluation.result === "clear") {
-        pin.onSettled({ ...base, result: "clear", summary: evaluation.summary });
+        pin.onSettled({ ...base, result: "clear", findingCount: 0 });
       } else if (evaluation.result === "findings") {
         pin.onSettled({
           ...base,
           result: "findings",
-          summary: evaluation.summary,
-          findings: evaluation.findings,
+          findingCount: evaluation.findingCount,
         });
       } else {
         pin.onSettled({ ...base, result: evaluation.result, reason: evaluation.reason });
@@ -4313,29 +4453,30 @@ export class ManagedReviewService {
           reviewThreadId: threadId,
           ...(turnId ? { turnId } : {}),
         });
+        const observedModel = typeof startedParams.turn?.model === "string" && startedParams.turn.model.trim()
+          ? startedParams.turn.model.trim()
+          : typeof startedParams.model === "string" && startedParams.model.trim()
+            ? startedParams.model.trim()
+            : undefined;
+        const startedTurn = startedParams.turn as { reasoningEffort?: unknown; reasoning_effort?: unknown; effort?: unknown } | undefined;
+        const startedRoot = startedParams as { reasoningEffort?: unknown; reasoning_effort?: unknown; effort?: unknown };
+        const observedEffort = typeof startedTurn?.reasoningEffort === "string" && startedTurn.reasoningEffort.trim()
+          ? startedTurn.reasoningEffort.trim()
+          : typeof startedTurn?.reasoning_effort === "string" && startedTurn.reasoning_effort.trim()
+            ? startedTurn.reasoning_effort.trim()
+            : typeof startedTurn?.effort === "string" && startedTurn.effort.trim()
+              ? startedTurn.effort.trim()
+              : typeof startedRoot.reasoningEffort === "string" && startedRoot.reasoningEffort.trim()
+                ? startedRoot.reasoningEffort.trim()
+                : typeof startedRoot.reasoning_effort === "string" && startedRoot.reasoning_effort.trim()
+                  ? startedRoot.reasoning_effort.trim()
+                  : typeof startedRoot.effort === "string" && startedRoot.effort.trim()
+                    ? startedRoot.effort.trim()
+                    : undefined;
         if (active?.privatePrReview) {
-          const observedModel = typeof startedParams.turn?.model === "string" && startedParams.turn.model.trim()
-            ? startedParams.turn.model.trim()
-            : typeof startedParams.model === "string" && startedParams.model.trim()
-              ? startedParams.model.trim()
-              : undefined;
-          const startedTurn = startedParams.turn as { reasoningEffort?: unknown; reasoning_effort?: unknown; effort?: unknown } | undefined;
-          const startedRoot = startedParams as { reasoningEffort?: unknown; reasoning_effort?: unknown; effort?: unknown };
-          const observedEffort = typeof startedTurn?.reasoningEffort === "string" && startedTurn.reasoningEffort.trim()
-            ? startedTurn.reasoningEffort.trim()
-            : typeof startedTurn?.reasoning_effort === "string" && startedTurn.reasoning_effort.trim()
-              ? startedTurn.reasoning_effort.trim()
-              : typeof startedTurn?.effort === "string" && startedTurn.effort.trim()
-                ? startedTurn.effort.trim()
-                : typeof startedRoot.reasoningEffort === "string" && startedRoot.reasoningEffort.trim()
-                  ? startedRoot.reasoningEffort.trim()
-                  : typeof startedRoot.reasoning_effort === "string" && startedRoot.reasoning_effort.trim()
-                    ? startedRoot.reasoning_effort.trim()
-                    : typeof startedRoot.effort === "string" && startedRoot.effort.trim()
-                      ? startedRoot.effort.trim()
-                      : undefined;
-          if (observedModel) active.reportedModel = observedModel;
-          if (observedEffort) active.reportedReasoningEffort = observedEffort;
+          this.recordPrivateReviewObservation(active, observedModel, observedEffort);
+        } else {
+          this.bufferPrivateReviewObservation(event.backend, threadId, turnId, observedModel, observedEffort);
         }
       }
     } else if (method === "turn/modelRerouted") {
@@ -4354,7 +4495,9 @@ export class ManagedReviewService {
           ...(turnId ? { turnId } : {}),
         });
         if (active?.privatePrReview) {
-          active.reportedModel = toModel;
+          this.recordPrivateReviewObservation(active, toModel, undefined);
+        } else {
+          this.bufferPrivateReviewObservation(event.backend, threadId, turnId, toModel, undefined);
         }
       }
     }

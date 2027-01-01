@@ -1,6 +1,5 @@
 import type {
   AppServerBackendKind,
-  AppServerReviewFinding,
 } from "./contracts/normalized-app-server";
 
 export type FactoryPrivatePrReviewVerdict = "clear" | "findings" | "inconclusive";
@@ -67,14 +66,6 @@ export type FactoryPrivatePrReviewModelEvidence = {
   skipped?: FactoryPrivatePrReviewSkippedRoute[];
 };
 
-export type FactoryPrivatePrReviewFinding = {
-  title: string;
-  body?: string;
-  priority?: number;
-  category?: AppServerReviewFinding["category"];
-  codeLocation?: AppServerReviewFinding["code_location"];
-};
-
 /**
  * Durable owner-local record of an operator-requested private review-only
  * managed review for a pull request with no owning PwrAgent thread.
@@ -102,10 +93,8 @@ export type FactoryPrivatePrReviewRecord = {
   reviewerThreadId?: string;
   turnId?: string;
   result?: FactoryPrivatePrReviewResult;
-  /** Validated summary excerpt (present only for valid `clear` or `findings`). */
-  summary?: string;
-  /** Validated findings (present only for valid `findings`). */
-  findings?: FactoryPrivatePrReviewFinding[];
+  /** Count of validated findings (0 for `clear` or non-evidence outcomes; >0 for `findings`). */
+  findingCount: number;
   /** Structured review role intent, selection reason, and requested vs actual model/effort. */
   modelEvidence?: FactoryPrivatePrReviewModelEvidence;
   createdAt: number;
@@ -113,15 +102,15 @@ export type FactoryPrivatePrReviewRecord = {
 };
 
 export function isValidSettledPrivatePrReview(
-  record: Pick<FactoryPrivatePrReviewRecord, "result" | "findings"> | undefined,
+  record: Pick<FactoryPrivatePrReviewRecord, "result" | "findingCount"> | undefined,
 ): boolean {
-  return record?.result === "clear" && (!record.findings || record.findings.length === 0);
+  return record?.result === "clear" && record.findingCount === 0;
 }
 
 export function isValidManagedPrivatePrReview(
-  record: Pick<FactoryPrivatePrReviewRecord, "result" | "findings"> | undefined,
+  record: Pick<FactoryPrivatePrReviewRecord, "result" | "findingCount"> | undefined,
 ): boolean {
   if (!record) return false;
-  if (record.result === "clear") return !record.findings || record.findings.length === 0;
-  return record.result === "findings" && Array.isArray(record.findings) && record.findings.length > 0;
+  if (record.result === "clear") return record.findingCount === 0;
+  return record.result === "findings" && Number.isSafeInteger(record.findingCount) && record.findingCount > 0;
 }

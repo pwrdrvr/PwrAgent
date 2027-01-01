@@ -18,7 +18,10 @@ import type {
 } from "@pwragent/sqlite-storage/factory-private-pr-review-store";
 import type { PinnedPrivatePrReview } from "../app-server/backend-registry-types";
 import type { GithubPrLiveSnapshot } from "../factory/factory-autopilot-live-pr";
-import { collectFactoryLocalPrStates } from "../factory/factory-local-pr-state";
+import {
+  collectFactoryLocalPrStates,
+  createBatchedPrivatePrReviewReader,
+} from "../factory/factory-local-pr-state";
 import {
   FactoryPrivatePrReview,
   prepareExactPrivatePrRevision,
@@ -118,8 +121,7 @@ class InMemoryPrivatePrReviewStore {
         reviewerThreadId: undefined,
         turnId: undefined,
         result: undefined,
-        summary: undefined,
-        findings: undefined,
+        findingCount: 0,
         modelEvidence: attempt.modelEvidence ? structuredClone(attempt.modelEvidence) : undefined,
         updatedAt: attempt.now,
       });
@@ -136,6 +138,7 @@ class InMemoryPrivatePrReviewStore {
       mergeBaseOid: attempt.mergeBaseOid.toLowerCase(),
       isFork: attempt.isFork,
       runtimeId: attempt.runtimeId,
+      findingCount: 0,
       ...(attempt.modelEvidence ? { modelEvidence: structuredClone(attempt.modelEvidence) } : {}),
       createdAt: attempt.now,
       updatedAt: attempt.now,
@@ -167,8 +170,9 @@ class InMemoryPrivatePrReviewStore {
     row.reviewerThreadId = input.reviewerThreadId;
     row.turnId = input.turnId;
     row.result = input.result;
-    row.summary = input.result === "clear" || input.result === "findings" ? input.summary : undefined;
-    row.findings = input.result === "findings" && input.findings?.length ? structuredClone(input.findings) : undefined;
+    row.findingCount = input.result === "findings" && input.findingCount && input.findingCount > 0
+      ? input.findingCount
+      : 0;
     if (input.modelEvidence) row.modelEvidence = structuredClone(input.modelEvidence);
     row.updatedAt = input.now;
   }
@@ -181,10 +185,18 @@ class InMemoryPrivatePrReviewStore {
     const row = this.rows.get(id);
     if (!row || row.result !== undefined || row.turnId !== undefined) return;
     row.result = "refused";
-    row.summary = undefined;
-    row.findings = undefined;
+    row.findingCount = 0;
     if (modelEvidence) row.modelEvidence = structuredClone(modelEvidence);
     row.updatedAt = now;
+  }
+
+  abandon(id: string, now: number): boolean {
+    const row = this.rows.get(id);
+    if (!row || row.result !== undefined) return false;
+    row.result = "cancelled";
+    row.findingCount = 0;
+    row.updatedAt = now;
+    return true;
   }
 
   all(): FactoryPrivatePrReviewRecord[] {
@@ -365,6 +377,8 @@ describe("DST, MBT, and scaling audits for private contributor PR review", () =>
               headOid: string;
               model: string;
               effort: string;
+              concurrentActiveAtStart: number;
+              floorOk: boolean;
               ownedSeenLast: boolean;
               leaseAtStart: boolean;
               headSeenLast: string;
@@ -432,22 +446,20 @@ describe("DST, MBT, and scaling audits for private contributor PR review", () =>
                 verifyMergeBase: scheduler.scheduleFunction(async () => BASE_OID),
                 startReview: async (pin) => {
                   await pin.beforeTurn();
-                  // Invariant: mutual exclusion — never two concurrent provider turns for the same PR.
-                  expect(activeTurns.size).toBe(0);
-                  // Invariant: review floor & authorization strictly enforced at dispatch boundary.
-                  expect(validatePrivatePrReviewModelFloor({
+                  // Record all dispatch observations FIRST without throwing inside
+                  // production's catch boundary; assert invariants outside start().
+                  const floorResult = validatePrivatePrReviewModelFloor({
                     backend: "codex",
                     model: pin.model,
                     reasoningEffort: pin.reasoningEffort,
-                  })).toEqual({ ok: true });
-                  if (!hasAuthorizedFallback) {
-                    expect(pin.model).toBe("gpt-6.3-astra");
-                  }
+                  });
                   startedTurns.push({
                     id: pin.id,
                     headOid: pin.context.headCommit,
                     model: pin.model,
                     effort: pin.reasoningEffort,
+                    concurrentActiveAtStart: activeTurns.size,
+                    floorOk: floorResult.ok,
                     ownedSeenLast: lastObservedOwned,
                     leaseAtStart: leaseHeld,
                     headSeenLast: lastObservedHead,
@@ -525,9 +537,9 @@ describe("DST, MBT, and scaling audits for private contributor PR review", () =>
                 ...(actualEffort ? { actualEffort } : {}),
               };
               if (evaluation.result === "clear") {
-                first.pin.onSettled({ ...base, result: "clear", summary: evaluation.summary });
+                first.pin.onSettled({ ...base, result: "clear", findingCount: 0 });
               } else if (evaluation.result === "findings") {
-                first.pin.onSettled({ ...base, result: "findings", summary: evaluation.summary, findings: evaluation.findings });
+                first.pin.onSettled({ ...base, result: "findings", findingCount: evaluation.findingCount });
               } else {
                 first.pin.onSettled({ ...base, result: evaluation.result, reason: evaluation.reason });
               }
@@ -578,9 +590,14 @@ describe("DST, MBT, and scaling audits for private contributor PR review", () =>
             const activeRows = store.all().filter((row) => row.result === undefined);
             expect(activeRows.length).toBeLessThanOrEqual(1);
 
-            // Invariant 2: every started provider turn satisfied exact-head snapshot,
-            // ownership, and synchronous lease checks at beforeTurn.
+            // Invariant 2: every started provider turn satisfied mutual exclusion,
+            // floor/authorization, exact-head snapshot, ownership, and synchronous lease checks.
             for (const started of startedTurns) {
+              expect(started.concurrentActiveAtStart).toBe(0);
+              expect(started.floorOk).toBe(true);
+              if (!hasAuthorizedFallback) {
+                expect(started.model).toBe("gpt-6.3-astra");
+              }
               expect(started.ownedSeenLast).toBe(false);
               expect(started.leaseAtStart).toBe(true);
               expect(started.headOid).toBe(started.headSeenLast);
@@ -744,7 +761,7 @@ describe("DST, MBT, and scaling audits for private contributor PR review", () =>
 
   it("breaks same-timestamp ties between clear and findings fail-closed toward findings", () => {
     const sharedTs = 1_700_000_000_000;
-    const baseRecord: Omit<FactoryPrivatePrReviewRecord, "id" | "result" | "summary" | "findings"> = {
+    const baseRecord: Omit<FactoryPrivatePrReviewRecord, "id" | "result" | "findingCount"> = {
       projectKey: PROJECT_KEY,
       repository: REPO,
       prNumber: PR_NUMBER,
@@ -761,17 +778,13 @@ describe("DST, MBT, and scaling audits for private contributor PR review", () =>
       ...baseRecord,
       id: "aaa-clear",
       result: "clear",
-      summary: "Looks clean.",
+      findingCount: 0,
     };
     const findingsRec: FactoryPrivatePrReviewRecord = {
       ...baseRecord,
       id: "zzz-findings",
       result: "findings",
-      summary: "Found issue.",
-      findings: [{
-        title: "Security bug",
-        codeLocation: { absolute_file_path: "/dst/a.ts", line_range: { start: 1, end: 2 } },
-      }],
+      findingCount: 1,
     };
     // Regardless of input order, same-timestamp tie fails closed to findings.
     for (const order of [[clearRec, findingsRec], [findingsRec, clearRec]]) {
@@ -929,7 +942,8 @@ describe("DST, MBT, and scaling audits for private contributor PR review", () =>
       expect(listBackendsCalls).toBe(1);
     }
 
-    // 2. Batched repository private-review read executes 1 repo query across n = 25, 50, 100 PRs.
+    // 2. Production board batching cache (createBatchedPrivatePrReviewReader) executes
+    //    exactly 1 scoped listForPrs query across n = 25, 50, 100 PRs.
     for (const prCount of [25, 50, 100]) {
       let repoQueryCount = 0;
       const pullRequests = Array.from({ length: prCount }, (_, idx) => ({
@@ -937,11 +951,11 @@ describe("DST, MBT, and scaling audits for private contributor PR review", () =>
         headOid: HEADS[idx % HEADS.length]!,
         baseOid: BASE_OID,
       }));
-      let cachedMap: Map<number, FactoryPrivatePrReviewRecord[]> | undefined;
-      const getRepoMap = () => {
-        if (!cachedMap) {
+      const instrumentedStore = {
+        listForPrs: (_repository: string, prNumbers: readonly number[]) => {
           repoQueryCount += 1;
-          cachedMap = new Map([[1, [{
+          expect(prNumbers).toHaveLength(prCount);
+          return new Map([[1, [{
             id: "settled-1",
             projectKey: PROJECT_KEY,
             repository: REPO,
@@ -953,13 +967,16 @@ describe("DST, MBT, and scaling audits for private contributor PR review", () =>
             isFork: true,
             runtimeId: "owner-1",
             result: "clear" as FactoryPrivatePrReviewResult,
-            summary: "Clean.",
+            findingCount: 0,
             createdAt: now,
             updatedAt: now,
           }]]]);
-        }
-        return cachedMap;
+        },
       };
+      const readPrivatePrReviews = createBatchedPrivatePrReviewReader(
+        () => instrumentedStore,
+        pullRequests.map((pr) => pr.number),
+      );
       const states = await collectFactoryLocalPrStates(
         { host: "github.com", owner: "northwind-labs", name: "fixture" },
         pullRequests,
@@ -971,7 +988,7 @@ describe("DST, MBT, and scaling audits for private contributor PR review", () =>
           hasActiveTurn: () => false,
           liveReviews: () => [],
           iterateThreadReviews: () => [],
-          readPrivatePrReviews: (_repo, prNumber) => getRepoMap().get(prNumber) ?? [],
+          readPrivatePrReviews,
         },
       );
       expect(repoQueryCount).toBe(1);

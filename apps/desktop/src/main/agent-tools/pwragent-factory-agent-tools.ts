@@ -343,7 +343,13 @@ function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Recor
           expectedHeadSha: { type: "string", minLength: 40, maxLength: 64 },
           privateReviewOnly: {
             type: "boolean",
-            description: "Run an isolated private read-only managed review for an ownerless PR (such as an external contributor fork) without starting a thread, running contributor code, enabling repairs, or touching GitHub.",
+            description: "Run an isolated private read-only managed review for an ownerless PR (such as an external contributor fork) using live GitHub read-only metadata, an isolated PR ref fetch, and an ephemeral read-only Codex reviewer without creating an implementation thread, checking out or running contributor code, enabling repairs, or making GitHub writes.",
+          },
+          recoverUncertainAttemptId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description: "Operator-acknowledged uncertain private review attempt ID to abandon before starting a fresh private review. Refused if the attempt is still running.",
           },
         },
       };
@@ -653,7 +659,14 @@ async function parseArgs(
       return { args: parsed };
     }
     case "review_factory_pr": {
-      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "prNumber", "expectedHeadSha", "privateReviewOnly"]);
+      const unknown = rejectUnknownKeys(obj, [
+        "projectKey",
+        "repository",
+        "prNumber",
+        "expectedHeadSha",
+        "privateReviewOnly",
+        "recoverUncertainAttemptId",
+      ]);
       if (unknown) return { error: unknown };
       const projectKey = optionalText(obj.projectKey, "projectKey");
       if ("error" in projectKey) return projectKey;
@@ -668,12 +681,15 @@ async function parseArgs(
       }
       const privateReviewOnly = optionalBool(obj.privateReviewOnly, "privateReviewOnly");
       if ("error" in privateReviewOnly) return privateReviewOnly;
+      const recoverUncertainAttemptId = optionalText(obj.recoverUncertainAttemptId, "recoverUncertainAttemptId", 128);
+      if ("error" in recoverUncertainAttemptId) return recoverUncertainAttemptId;
       const parsed: ReviewFactoryPrToolArgs = {
         ...(projectKey.value !== undefined ? { projectKey: projectKey.value } : {}),
         ...(repository.value !== undefined ? { repository: repository.value } : {}),
         ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
         ...(expectedHeadSha.value !== undefined ? { expectedHeadSha: expectedHeadSha.value.toLowerCase() } : {}),
         ...(privateReviewOnly.value !== undefined ? { privateReviewOnly: privateReviewOnly.value } : {}),
+        ...(recoverUncertainAttemptId.value !== undefined ? { recoverUncertainAttemptId: recoverUncertainAttemptId.value } : {}),
       };
       return { args: parsed };
     }

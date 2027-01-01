@@ -57,6 +57,8 @@ export interface PreparedPrivatePrRevision {
   headOid: string;
   baseOid: string;
   mergeBaseOid: string;
+  /** Releases attempt-scoped temporary pin refs once the attempt ends or is rejected. */
+  releasePins?: () => Promise<void>;
 }
 
 export interface FactoryPrivatePrReviewPorts {
@@ -71,7 +73,10 @@ export interface FactoryPrivatePrReviewPorts {
     prNumber: number;
     headOid: string;
     baseOid: string;
+    attemptId?: string;
   }) => Promise<PreparedPrivatePrRevision>;
+  /** Optional cleanup hook for deterministic attempt pin refs (e.g., after a process restart). */
+  releasePins?: (params: { projectPath: string; attemptId: string }) => Promise<void>;
   verifyMergeBase?: (params: {
     projectPath: string;
     baseOid: string;
@@ -87,9 +92,11 @@ export interface FactoryPrivatePrReviewPorts {
     prNumber: number;
   }) => Promise<PrivatePrReviewSelectionResult>;
   startReview: (pin: PinnedPrivatePrReview) => Promise<{ reviewThreadId: string; turnId: string }>;
+  /** Optional check confirming whether a claimed turn is still live in the local review service. */
+  isTurnAlive?: (reviewerThreadId: string, turnId?: string) => boolean;
   store: Pick<
     SqliteFactoryPrivatePrReviewStore,
-    "read" | "readActiveForPr" | "listForPr" | "claim" | "observeStarted" | "observeSettled" | "observeRefused"
+    "read" | "readActiveForPr" | "listForPr" | "claim" | "observeStarted" | "observeSettled" | "observeRefused" | "abandon"
   >;
   runtimeId: string;
   now?: () => number;
@@ -107,6 +114,23 @@ export type FactoryPrivatePrReviewStartRequest = {
   repository: string;
   prNumber: number;
   expectedHeadSha?: string;
+  /**
+   * Explicitly acknowledge and close a specific uncertain/abandoned attempt ID
+   * before claiming a new private review. Refused if the attempt is still live.
+   */
+  recoverUncertainAttemptId?: string;
+};
+
+export type FactoryPrivatePrReviewAbandonRequest = {
+  projectKey: string;
+  repository: string;
+  prNumber: number;
+  reviewAttemptId: string;
+};
+
+export type FactoryPrivatePrReviewAbandonResponse = {
+  abandoned: boolean;
+  record: FactoryPrivatePrReviewRecord;
 };
 
 export type FactoryPrivatePrReviewStartResponse =
@@ -134,6 +158,12 @@ export type FactoryPrivatePrReviewStatusResponse = {
   attempts: FactoryPrivatePrReviewRecord[];
   active?: FactoryPrivatePrReviewRecord;
   latestValid?: FactoryPrivatePrReviewRecord;
+  /** Observed live PR head SHA used for coverage evaluation, when GitHub confirmed it. */
+  currentHeadOid?: string;
+  /** Caller-supplied expected head SHA, surfaced separately from observed coverage. */
+  expectedHeadSha?: string;
+  /** True when both observed and expected heads are present and equal. */
+  headMatchesExpected?: boolean;
   coversCurrentHead: boolean;
   openFindings: number;
   coverage?: FactoryReviewCoverageSummary;
@@ -231,12 +261,25 @@ export async function verifyPrivatePrMergeBase(params: {
  * checking out contributor code, creating a worktree, modifying branches,
  * writing `FETCH_HEAD`, or executing Git hooks.
  */
+export async function releasePrivatePrReviewPins(params: {
+  projectPath: string;
+  attemptId: string;
+  runGit?: PrivatePrReviewGitRunner;
+}): Promise<void> {
+  const runner = params.runGit ?? runGitCommand;
+  const pinNamespace = `refs/pwragent/private-review-pin/${params.attemptId}`;
+  for (const suffix of ["base", "head"]) {
+    await runIsolatedGit(runner, params.projectPath, ["update-ref", "-d", `${pinNamespace}/${suffix}`], 5_000).catch(() => undefined);
+  }
+}
+
 export async function prepareExactPrivatePrRevision(params: {
   projectPath: string;
   repository: string;
   prNumber: number;
   headOid: string;
   baseOid: string;
+  attemptId?: string;
   runGit?: PrivatePrReviewGitRunner;
 }): Promise<PreparedPrivatePrRevision> {
   const runner = params.runGit ?? runGitCommand;
@@ -299,32 +342,62 @@ export async function prepareExactPrivatePrRevision(params: {
     throw new Error(`Pull request head commit ${headOid.slice(0, 10)} is unavailable after isolated fetch.`);
   }
 
-  for (const sha of new Set([baseOid, headOid])) {
-    await runIsolatedGit(runner, params.projectPath, ["update-ref", `refs/pwragent/review-objects/${sha}`, sha], 5_000);
-  }
-  const mergeBaseOid = await verifyPrivatePrMergeBase({
-    projectPath: params.projectPath,
-    baseOid,
-    headOid,
-    runGit: runner,
-  });
-  if (!mergeBaseOid) {
-    throw new Error("Private PR review requires a unique merge base with committed changes to review.");
-  }
-  return {
-    repositoryPath: params.projectPath,
-    remote,
-    headOid,
-    baseOid,
-    mergeBaseOid,
+  // Use attempt-scoped temporary pin refs keyed by attemptId so abandoned,
+  // rejected, or settled attempts (even across process restarts) can clean up
+  // deterministically without disturbing other queued/active reviews.
+  const pinNamespace = `refs/pwragent/private-review-pin/${params.attemptId ?? randomUUID()}`;
+  const pinRefs: Array<{ ref: string; sha: string }> = [
+    { ref: `${pinNamespace}/base`, sha: baseOid },
+    ...(headOid !== baseOid ? [{ ref: `${pinNamespace}/head`, sha: headOid }] : []),
+  ];
+  let released = false;
+  const releasePins = async (): Promise<void> => {
+    if (released) return;
+    released = true;
+    for (const entry of pinRefs) {
+      await runIsolatedGit(runner, params.projectPath, ["update-ref", "-d", entry.ref], 5_000).catch(() => undefined);
+    }
   };
+  try {
+    for (const entry of pinRefs) {
+      await runIsolatedGit(runner, params.projectPath, ["update-ref", entry.ref, entry.sha], 5_000);
+    }
+    const mergeBaseOid = await verifyPrivatePrMergeBase({
+      projectPath: params.projectPath,
+      baseOid,
+      headOid,
+      runGit: runner,
+    });
+    if (!mergeBaseOid) {
+      throw new Error("Private PR review requires a unique merge base with committed changes to review.");
+    }
+    return {
+      repositoryPath: params.projectPath,
+      remote,
+      headOid,
+      baseOid,
+      mergeBaseOid,
+      releasePins,
+    };
+  } catch (error) {
+    await releasePins();
+    throw error;
+  }
 }
 
 function readCommand(input: Record<string, unknown>) {
-  const { action, projectKey, repository, prNumber, expectedHeadSha } = input;
-  const allowedKeys = new Set(["action", "projectKey", "repository", "prNumber", "expectedHeadSha"]);
+  const { action, projectKey, repository, prNumber, expectedHeadSha, reviewAttemptId, recoverUncertainAttemptId } = input;
+  const allowedKeys = new Set([
+    "action",
+    "projectKey",
+    "repository",
+    "prNumber",
+    "expectedHeadSha",
+    "reviewAttemptId",
+    "recoverUncertainAttemptId",
+  ]);
   if (
-    (action !== "start" && action !== "status")
+    (action !== "start" && action !== "status" && action !== "abandon")
     || typeof projectKey !== "string"
     || !isFactoryProjectKey(projectKey)
     || typeof repository !== "string"
@@ -334,9 +407,12 @@ function readCommand(input: Record<string, unknown>) {
     || prNumber <= 0
     || (expectedHeadSha !== undefined
       && (typeof expectedHeadSha !== "string" || !isGitObjectId(expectedHeadSha) || /^0+$/.test(expectedHeadSha)))
+    || (reviewAttemptId !== undefined && (typeof reviewAttemptId !== "string" || !reviewAttemptId.trim()))
+    || (recoverUncertainAttemptId !== undefined && (typeof recoverUncertainAttemptId !== "string" || !recoverUncertainAttemptId.trim()))
+    || (action === "abandon" && (typeof reviewAttemptId !== "string" || !reviewAttemptId.trim()))
     || Object.keys(input).some((key) => !allowedKeys.has(key))
   ) {
-    throw new Error("Specify action (start or status), registered projectKey, GitHub repository (owner/repo), positive prNumber, and optional full expectedHeadSha.");
+    throw new Error("Specify action (start, status, or abandon), registered projectKey, GitHub repository (owner/repo), positive prNumber, and valid optional attempt/head fields.");
   }
   return {
     action,
@@ -344,6 +420,10 @@ function readCommand(input: Record<string, unknown>) {
     repository: repository.trim(),
     prNumber,
     ...(expectedHeadSha ? { expectedHeadSha: expectedHeadSha.toLowerCase() } : {}),
+    ...(typeof reviewAttemptId === "string" && reviewAttemptId.trim() ? { reviewAttemptId: reviewAttemptId.trim() } : {}),
+    ...(typeof recoverUncertainAttemptId === "string" && recoverUncertainAttemptId.trim()
+      ? { recoverUncertainAttemptId: recoverUncertainAttemptId.trim() }
+      : {}),
   };
 }
 
@@ -361,14 +441,38 @@ function readCommand(input: Record<string, unknown>) {
  */
 export class FactoryPrivatePrReview {
   private readonly inFlightIds = new Set<string>();
+  private readonly activePinReleases = new Map<string, () => Promise<void>>();
+  private readonly pendingPinCleanups = new Set<Promise<void>>();
 
   constructor(private readonly ports: FactoryPrivatePrReviewPorts) {}
 
   private activeStatusFor(record: FactoryPrivatePrReviewRecord): "already_running" | "uncertain" {
-    if (record.runtimeId === this.ports.runtimeId && (Boolean(record.turnId) || this.inFlightIds.has(record.id))) {
-      return "already_running";
+    if (record.runtimeId !== this.ports.runtimeId) return "uncertain";
+    if (this.inFlightIds.has(record.id)) return "already_running";
+    if (!record.turnId) return "uncertain";
+    if (this.ports.isTurnAlive && record.reviewerThreadId) {
+      return this.ports.isTurnAlive(record.reviewerThreadId, record.turnId) ? "already_running" : "uncertain";
     }
-    return "uncertain";
+    return "already_running";
+  }
+
+  private trackPinCleanup(promise: Promise<void>): Promise<void> {
+    this.pendingPinCleanups.add(promise);
+    const tracked = promise.catch(() => undefined).finally(() => {
+      this.pendingPinCleanups.delete(promise);
+    });
+    return tracked;
+  }
+
+  private releaseAttemptPins(id: string): Promise<void> {
+    const release = this.activePinReleases.get(id);
+    if (!release) return Promise.resolve();
+    this.activePinReleases.delete(id);
+    return this.trackPinCleanup(release());
+  }
+
+  async waitForPendingPinCleanups(): Promise<void> {
+    await Promise.all([...this.pendingPinCleanups].map((p) => p.catch(() => undefined)));
   }
 
   private now(): number {
@@ -379,17 +483,56 @@ export class FactoryPrivatePrReview {
     return this.ports.store.listForPr(normalizePrivatePrRepository(repository), prNumber);
   }
 
+  /**
+   * Guarded operator recovery for an abandoned or uncertain active private
+   * review claim (e.g., after a process restart or an unconfirmed dispatch).
+   * Refuses to abandon an attempt that is currently live in this runtime.
+   */
+  async abandon(request: FactoryPrivatePrReviewAbandonRequest): Promise<FactoryPrivatePrReviewAbandonResponse> {
+    if (!this.ports.leaseHeld()) {
+      throw new Error("Private PR review recovery requires an active local Factory owner profile.");
+    }
+    const normalizedRepo = normalizePrivatePrRepository(request.repository);
+    const existing = this.ports.store.read(request.reviewAttemptId);
+    if (!existing || existing.repository !== normalizedRepo || existing.prNumber !== request.prNumber || existing.projectKey !== request.projectKey) {
+      throw new Error(`Private review attempt ${request.reviewAttemptId} was not found for ${request.repository}#${request.prNumber}.`);
+    }
+    if (existing.result !== undefined) {
+      return { abandoned: false, record: existing };
+    }
+    if (this.activeStatusFor(existing) === "already_running") {
+      throw new Error(`Private review attempt ${existing.id} is still running in this runtime and cannot be abandoned.`);
+    }
+    const abandoned = this.ports.store.abandon(existing.id, this.now());
+    if (this.activePinReleases.has(existing.id)) {
+      await this.releaseAttemptPins(existing.id);
+    } else {
+      const projectPath = await this.ports.resolveProjectPath(existing.projectKey).catch(() => undefined);
+      if (projectPath) {
+        await (this.ports.releasePins ?? releasePrivatePrReviewPins)({
+          projectPath,
+          attemptId: existing.id,
+        }).catch(() => undefined);
+      }
+    }
+    const updated = this.ports.store.read(existing.id) ?? existing;
+    return { abandoned, record: updated };
+  }
+
   status(params: {
     projectKey: string;
     repository: string;
     prNumber: number;
     currentHeadOid?: string;
+    expectedHeadSha?: string;
   }): FactoryPrivatePrReviewStatusResponse {
     const normalizedRepo = normalizePrivatePrRepository(params.repository);
     const prUrl = `https://github.com/${params.repository}/pull/${params.prNumber}`;
     const attempts = this.ports.store.listForPr(normalizedRepo, params.prNumber);
     const active = attempts.find((entry) => entry.result === undefined);
-    const coverageResult = evaluatePrivatePrReviewCoverage(attempts, params.currentHeadOid);
+    const observedHead = params.currentHeadOid?.trim().toLowerCase() || undefined;
+    const expectedHead = params.expectedHeadSha?.trim().toLowerCase() || undefined;
+    const coverageResult = evaluatePrivatePrReviewCoverage(attempts, observedHead);
     return {
       projectKey: params.projectKey,
       repository: params.repository,
@@ -398,6 +541,8 @@ export class FactoryPrivatePrReview {
       attempts,
       ...(active ? { active } : {}),
       ...(coverageResult.record ? { latestValid: coverageResult.record } : {}),
+      ...(observedHead ? { currentHeadOid: observedHead } : {}),
+      ...(expectedHead ? { expectedHeadSha: expectedHead, headMatchesExpected: observedHead === expectedHead } : {}),
       coversCurrentHead: coverageResult.coversExactHead,
       openFindings: coverageResult.openFindings,
       ...(coverageResult.coverage ? { coverage: coverageResult.coverage } : {}),
@@ -459,6 +604,16 @@ export class FactoryPrivatePrReview {
       baseOid,
     });
 
+    const recoverId = request.recoverUncertainAttemptId?.trim();
+    if (recoverId) {
+      await this.abandon({
+        projectKey: request.projectKey,
+        repository: request.repository,
+        prNumber: request.prNumber,
+        reviewAttemptId: recoverId,
+      });
+    }
+
     const existing = ports.store.read(id);
     if (existing) {
       if (existing.result === "clear" || existing.result === "findings") {
@@ -500,6 +655,7 @@ export class FactoryPrivatePrReview {
         prNumber: request.prNumber,
         headOid,
         baseOid,
+        attemptId: id,
       });
     } catch (error) {
       if (error instanceof PrivatePrReviewStaleHeadError) {
@@ -514,6 +670,7 @@ export class FactoryPrivatePrReview {
     }
 
     if (!ports.leaseHeld()) {
+      await prepared.releasePins?.().catch(() => undefined);
       throw new Error("The local Factory owner lease is no longer held.");
     }
     const baseEvidence: FactoryPrivatePrReviewModelEvidence = selection.evidence;
@@ -532,6 +689,7 @@ export class FactoryPrivatePrReview {
       now: this.now(),
     });
     if (!claimed) {
+      await prepared.releasePins?.().catch(() => undefined);
       const winner = ports.store.read(id) ?? ports.store.readActiveForPr(normalizedRepo, request.prNumber);
       if (winner) {
         if (winner.result === "clear" || winner.result === "findings") {
@@ -545,6 +703,10 @@ export class FactoryPrivatePrReview {
         }
       }
       throw new Error(`PR #${request.prNumber} already has an active or uncertain private review.`);
+    }
+
+    if (prepared.releasePins) {
+      this.activePinReleases.set(id, prepared.releasePins);
     }
 
     const [org = "", repo = ""] = request.repository.split("/");
@@ -664,15 +826,13 @@ export class FactoryPrivatePrReview {
             reviewerThreadId: outcome.reviewerThreadId,
             turnId: outcome.turnId,
             result: persistedResult,
-            ...(persistedResult === "clear" || persistedResult === "findings"
-              ? { summary: (outcome as Extract<typeof outcome, { result: "clear" | "findings" }>).summary }
-              : {}),
             ...(persistedResult === "findings"
-              ? { findings: (outcome as Extract<typeof outcome, { result: "findings" }>).findings }
-              : {}),
+              ? { findingCount: (outcome as Extract<typeof outcome, { result: "findings" }>).findingCount }
+              : { findingCount: 0 }),
             modelEvidence: settledEvidence,
             now: this.now(),
           });
+          this.releaseAttemptPins(id);
           ports.onSettled?.({
             projectKey: request.projectKey,
             repository: request.repository,
@@ -689,6 +849,7 @@ export class FactoryPrivatePrReview {
           this.now(),
           error instanceof PrivatePrReviewHeldError ? error.modelEvidence : baseEvidence,
         );
+        await this.releaseAttemptPins(id);
       }
       if (error instanceof PrivatePrReviewHeldError) {
         return {
@@ -732,6 +893,14 @@ export class FactoryPrivatePrReview {
   /** Local operator transport entrypoint (`factory-private-pr-review`). */
   async command(params: Record<string, unknown>) {
     const parsed = readCommand(params);
+    if (parsed.action === "abandon") {
+      return this.abandon({
+        projectKey: parsed.projectKey,
+        repository: parsed.repository,
+        prNumber: parsed.prNumber,
+        reviewAttemptId: parsed.reviewAttemptId!,
+      });
+    }
     if (parsed.action === "status") {
       const live = await this.ports.readLivePrSnapshot({
         repository: parsed.repository,
@@ -741,7 +910,8 @@ export class FactoryPrivatePrReview {
         projectKey: parsed.projectKey,
         repository: parsed.repository,
         prNumber: parsed.prNumber,
-        currentHeadOid: parsed.expectedHeadSha ?? live?.headOid,
+        currentHeadOid: live?.headOid,
+        ...(parsed.expectedHeadSha ? { expectedHeadSha: parsed.expectedHeadSha } : {}),
       });
     }
     return this.start({
@@ -749,6 +919,7 @@ export class FactoryPrivatePrReview {
       repository: parsed.repository,
       prNumber: parsed.prNumber,
       ...(parsed.expectedHeadSha ? { expectedHeadSha: parsed.expectedHeadSha } : {}),
+      ...(parsed.recoverUncertainAttemptId ? { recoverUncertainAttemptId: parsed.recoverUncertainAttemptId } : {}),
     });
   }
 }

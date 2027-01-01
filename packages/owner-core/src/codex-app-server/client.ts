@@ -15886,6 +15886,29 @@ export class CodexAppServerClient {
     return true;
   }
 
+  /**
+   * Release an ephemeral thread that failed before its first turn was started.
+   * Clears local first-turn tracking so client restart is never blocked, and
+   * unsubscribes on a best-effort basis.
+   */
+  async discardUnusedThread(params: { threadId: string }): Promise<void> {
+    this.threadsAwaitingFirstTurn.delete(params.threadId);
+    this.freshNativeVoiceThreads.delete(params.threadId);
+    this.admittedNativeVoiceThreads.delete(params.threadId);
+    this.pendingFirstTurnThreadResults.delete(params.threadId);
+    this.pendingFirstTurnShellEnvironments.delete(params.threadId);
+    try {
+      await this.ensureInitialized();
+      await this.connection.request(
+        "thread/unsubscribe",
+        { threadId: params.threadId },
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      );
+    } catch {
+      // Ephemeral threads with no started turn may already be closed or absent.
+    }
+  }
+
   async deleteThread(params: { threadId: string }): Promise<{ threadId: string }> {
     await this.ensureInitialized();
     await requestWithFallbacks({
