@@ -29,7 +29,6 @@ import { buildThreadIdentityKey, resolvePullRequestIdentity, type PrSummary } fr
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type {
   FactoryAutopilotCommand,
-  FactoryAutopilotMode,
   FactoryAutopilotProjectSnapshot,
   FactoryLocalProjectPolicy,
   FactoryPrImportPolicy,
@@ -150,6 +149,7 @@ import {
   trackersToSave,
 } from "./FactoryAtlassianScope";
 import { FactoryProblemDetail, useFactoryReadHealth } from "./FactoryStallRecovery";
+import { canEditPeerMode, localModeControls, modeLabels, remoteModeOwner } from "./factory-mode-controls";
 import { useFactoryGuidedWorkspace } from "./useFactoryGuidedWorkspace";
 import { useFactoryOwnership } from "./useFactoryOwnership";
 import { FactoryLocalDrawer } from "./FactoryLocalDrawer";
@@ -234,13 +234,6 @@ import { FactoryMachinesPanel, type FactoryMachinesProject } from "./FactoryMach
 import "./factory.css";
 import "./factory-launch.css";
 import "./factory-guided-setup.css";
-
-const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
-  off: "Off",
-  observe: "Observe",
-  semi_auto: "Semi-auto",
-  enforce: "Enforce",
-};
 
 type FactoryOverlay = "launch" | "policy" | "machines" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
 
@@ -597,7 +590,7 @@ export function FactoryWindow() {
                   onClick={() => openPolicyOverlay()}
                 >
                   <span className="factory-mode-dot" aria-hidden="true" />
-                  Autopilot · {MODE_LABELS[mode]}
+                  Autopilot · {modeLabels[mode]}
                 </button>
               </div>
             ) : null}
@@ -870,6 +863,7 @@ function FactoryWorkspace(props: {
     Record<string, FactoryFederationRepositoryPolicySummary>
   >({});
   const [federationPolicyBusy, setFederationPolicyBusy] = useState(false);
+  const federationReads = useRef(new Map<string, symbol>());
   const autopilotSnapshotsRef = useRef(autopilotSnapshots);
   const storeAutopilotSnapshot = useCallback((projectKey: string, snapshot: FactoryAutopilotProjectSnapshot) => {
     // Inventory can arrive after an IPC settles but before React renders its snapshot.
@@ -2169,6 +2163,10 @@ function FactoryWorkspace(props: {
   });
 
   const primaryRepoKey = primaryProject ? projectRepositoryKey(primaryProject) : undefined;
+  const setupPolicy = primaryRepoKey ? federationPoliciesByRepo[primaryRepoKey] : undefined;
+  const setupPeer = remoteModeOwner(primaryProject, setupPolicy)?.host;
+  const manageInPeers = primaryProject?.remoteOnly && (!setupPeer || !canEditPeerMode(setupPeer));
+  const setupSnapshot = primaryProject && !primaryProject.remoteOnly ? autopilotSnapshots[primaryProject.key] : undefined;
   const fleetProjects = useMemo(() => machinesProjects(props.projects), [props.projects]);
 
   const primaryPrTiming = useMemo<"early" | "late">(() => {
@@ -3259,7 +3257,7 @@ function FactoryWorkspace(props: {
           return nextFilter;
         });
         props.onRefreshProjects();
-        showToast(`Stopped tracking ${project.label}`);
+        showToast(`Stopped tracking ${project.label} in this profile. Other machines can still run automation.`);
       },
       (cause) => {
         setAutopilotError(cause instanceof Error ? cause.message : `Could not stop tracking ${project.label}.`);
@@ -3270,7 +3268,8 @@ function FactoryWorkspace(props: {
   }, [projectKeys, props, showToast, trackingProjectKey]);
 
   const handleUpdateLocalPolicy = useCallback(async (projectKey: string, patch: FactoryLocalProjectPolicy): Promise<boolean> => {
-    if (!props.autopilot) return false;
+    if (!props.autopilot || autopilotBusy) return false;
+    setAutopilotSavedLabel(undefined);
     setAutopilotBusy(true);
     setAutopilotError(undefined);
     try {
@@ -3279,15 +3278,20 @@ function FactoryWorkspace(props: {
         projectKey,
         patch,
       }) as FactoryAutopilotProjectSnapshot | undefined;
-      if (result && typeof result.projectKey === "string") {
+      if (patch.autopilotMode && (result?.projectKey !== projectKey
+        || (result.localMode === undefined ? result.policy.autopilot.mode : result.localMode) !== patch.autopilotMode)) {
+        throw new Error("Could not confirm the saved mode. Refresh Autopilot to check this profile.");
+      }
+      if (result?.projectKey === projectKey) {
         storeAutopilotSnapshot(projectKey, result);
+        if (patch.autopilotMode) setLocalRefreshNonce((value) => value + 1);
       }
       // The owner filters the queue by the import policy; read it again so the
       // queue and the remote list move together (the forge cache answers it).
       const changedProject = patch.prImport !== undefined ? projectByKey.get(projectKey) : undefined;
       if (changedProject && online) void fleet.readProjects([changedProject]);
       const label = projectByKey.get(projectKey)?.label ?? "profile";
-      setAutopilotSavedLabel(`✓ Saved to profile · ${label}`);
+      setAutopilotSavedLabel(`✓ Saved to profile · ${label}${patch.autopilotMode ? ` · ${modeLabels[patch.autopilotMode]}` : ""}`);
       return true;
     } catch (cause) {
       setAutopilotError(cause instanceof Error ? cause.message : "Could not save project policy.");
@@ -3295,7 +3299,7 @@ function FactoryWorkspace(props: {
     } finally {
       setAutopilotBusy(false);
     }
-  }, [fleet, online, projectByKey, props.autopilot, storeAutopilotSnapshot]);
+  }, [autopilotBusy, fleet, online, projectByKey, props.autopilot, storeAutopilotSnapshot]);
 
   const remotePrProjects = useMemo<FactoryRemotePrProject[]>(() => scopedProjects.flatMap((project) => {
     const inventory = fleet.entriesByProject.get(project.key)?.inventory;
@@ -4182,14 +4186,19 @@ function FactoryWorkspace(props: {
   const refreshFederationPolicies = useCallback(async (repoKey: string | undefined) => {
     const readFed = api?.readFactoryFederationPolicies;
     if (!readFed || !repoKey) return;
+    const pending = federationReads.current;
+    const token = Symbol();
+    pending.set(repoKey, token);
     try {
       const response = await readFed({ repositoryKeys: [repoKey] });
       const summary = response?.repositories?.[repoKey];
-      if (summary) {
+      if (summary && pending.get(repoKey) === token) {
         setFederationPoliciesByRepo((prev) => ({ ...prev, [repoKey]: summary }));
       }
     } catch {
-      // Non-fatal: peer policies remain hidden if unavailable.
+      // A failed refresh must leave confirmed writes visible.
+    } finally {
+      if (pending.get(repoKey) === token) pending.delete(repoKey);
     }
   }, [api?.readFactoryFederationPolicies]);
 
@@ -4209,14 +4218,38 @@ function FactoryWorkspace(props: {
 
   const handleSetPeerAutopilotMode = useCallback(async (request: FactoryViewerSetPeerAutopilotModeRequest): Promise<boolean> => {
     const setPeerMode = api?.setFactoryPeerAutopilotMode;
-    if (!setPeerMode) return false;
+    if (!setPeerMode || federationPolicyBusy) return false;
     setFederationPolicyBusy(true);
+    setAutopilotSavedLabel(undefined);
     setAutopilotError(undefined);
     try {
-      await setPeerMode(request);
-      await refreshFederationPolicies(request.repositoryKey);
+      const response = await setPeerMode(request);
+      if (!response.ok || !response.policy || response.policy.localMode !== request.mode
+        || response.policy.repositoryKey !== request.repositoryKey
+        || (request.ownerProjectKey && response.policy.ownerProjectKey !== request.ownerProjectKey)) {
+        throw new Error("Could not confirm the change on this peer. Refresh its policy.");
+      }
+      const { policy } = response;
+      const { repositoryKey, instanceId } = request;
+      setFederationPoliciesByRepo((prev) => {
+        const summary = prev[repositoryKey];
+        if (!summary) return prev;
+        const hosts = summary.hosts.map((host) => {
+          if (host.isLocal || host.instanceId !== instanceId || host.ownerProjectKey !== policy.ownerProjectKey) return host;
+          return {
+            ...host,
+            localMode: policy.localMode,
+            effectiveMode: policy.effectiveMode,
+            policySource: policy.policySource,
+            repoPolicyFound: policy.repoPolicyFound,
+            tracked: policy.tracked,
+          };
+        });
+        return { ...prev, [repositoryKey]: { ...summary, hosts } };
+      });
+      setAutopilotSavedLabel(`✓ Updated peer Autopilot · ${modeLabels[request.mode]}`);
+      void refreshFederationPolicies(repositoryKey);
       setLocalRefreshNonce((value) => value + 1);
-      setAutopilotSavedLabel(`✓ Updated peer Autopilot · ${request.mode === "semi_auto" ? "Semi-auto" : request.mode === "observe" ? "Observe" : "Off"}`);
       return true;
     } catch (cause) {
       setAutopilotError(cause instanceof Error ? cause.message : "Could not update peer Autopilot mode.");
@@ -4224,7 +4257,7 @@ function FactoryWorkspace(props: {
     } finally {
       setFederationPolicyBusy(false);
     }
-  }, [api?.setFactoryPeerAutopilotMode, refreshFederationPolicies]);
+  }, [api?.setFactoryPeerAutopilotMode, federationPolicyBusy, refreshFederationPolicies]);
 
   const handleGoLive = useCallback(async (
     params: {
@@ -4791,7 +4824,11 @@ function FactoryWorkspace(props: {
                       ) : undefined}
                       planBusy={deliveryLoopState.busy}
                       saving={setupSaving}
-                      autopilotMode={autopilotSnapshots[primaryProject.key]?.policy.autopilot.mode ?? "off"}
+                      authorityDisabled={Boolean(ownership.holder || (!primaryProject.remoteOnly && !setupSnapshot))}
+                      onChoosePeer={manageInPeers ? () => props.openPolicyOverlay(primaryProject.key) : undefined}
+                      peerHosts={manageInPeers ? setupPolicy?.hosts : undefined}
+                      modeControls={setupSnapshot ? localModeControls(setupSnapshot) : undefined}
+                      autopilotMode={setupSnapshot?.policy.autopilot.mode ?? setupPeer?.effectiveMode ?? "off"}
                       loopLive={Boolean(primaryDeliveryLoopSnapshot?.config.enrolled && primaryDeliveryLoopSnapshot.config.mode === "live")}
                       wipCap={guided.setupPlan.wip.cap}
                       stageWipCap={primaryDeliveryLoopSnapshot?.config.caps.stageWip?.implement}
@@ -4916,30 +4953,30 @@ function FactoryWorkspace(props: {
                         setSetupSaving(true);
                         void (async () => {
                           try {
+                            const snapshot = autopilotSnapshots[primaryProject.key];
+                            if (ownership.holder || (!primaryProject.remoteOnly && (!props.autopilot || !snapshot
+                              || (mode && !localModeControls(snapshot).allowed.includes(mode))))) {
+                              showToast("Check the project owner and mode in Autopilot before saving.");
+                              return;
+                            }
                             if (openPrAuthority && !primaryProject.remoteOnly) {
                               const saved = await handleSaveWorkflowLibrary(withProjectOpenPrAuthority(projectWorkflowLibrary, primaryProject.key, openPrAuthority));
                               if (!saved) return;
                             }
                             let policyOk = true;
-                            if (primaryProject.remoteOnly) {
-                              const fedPolicy = primaryRepoKey ? federationPoliciesByRepo[primaryRepoKey] : undefined;
-                              const remoteHost = fedPolicy?.hosts.find((h) => !h.isLocal && h.hasCheckout)
-                                ?? fedPolicy?.hosts.find((h) => !h.isLocal);
-                              const peerFallback = primaryProject.peers?.[0];
-                              const targetInstanceId = remoteHost?.instanceId ?? peerFallback?.instanceId;
-                              const targetOwnerKey = remoteHost?.ownerProjectKey ?? peerFallback?.ownerProjectKey;
-                              if (primaryRepoKey && targetInstanceId && api?.setFactoryPeerAutopilotMode) {
-                                policyOk = await handleSetPeerAutopilotMode({
-                                  repositoryKey: primaryRepoKey,
-                                  instanceId: targetInstanceId,
-                                  mode,
-                                  ...(targetOwnerKey ? { ownerProjectKey: targetOwnerKey } : {}),
-                                });
-                              } else {
-                                policyOk = false;
-                                showToast("Remote peer is unavailable to save Autopilot policy.");
+                            if (primaryProject.remoteOnly && mode) {
+                              if (!primaryRepoKey || !setupPeer?.ownerProjectKey || !canEditPeerMode(setupPeer)) {
+                                props.openPolicyOverlay(primaryProject.key);
+                                showToast("Choose an available checkout in Autopilot → Peers.");
+                                return;
                               }
-                            } else if (props.autopilot) {
+                              policyOk = await handleSetPeerAutopilotMode({
+                                repositoryKey: primaryRepoKey,
+                                instanceId: setupPeer.instanceId,
+                                mode,
+                                ownerProjectKey: setupPeer.ownerProjectKey,
+                              });
+                            } else if (!primaryProject.remoteOnly && props.autopilot && mode) {
                               policyOk = await handleUpdateLocalPolicy(primaryProject.key, { autopilotMode: mode });
                             }
                             if (!policyOk) {
@@ -4979,7 +5016,7 @@ function FactoryWorkspace(props: {
                             if (primaryProjectKeyRef.current === primaryProject.key) {
                               setSelectedSetupStep(primaryProject.remoteOnly ? undefined : "first-work");
                             }
-                            showToast("Factory authority saved");
+                            showToast(manageInPeers ? "Setup saved. Peer modes were not changed." : "Factory authority saved");
                           } finally {
                             setSetupSaving(false);
                           }
@@ -5378,7 +5415,8 @@ function FactoryWorkspace(props: {
             footer={(
               <>
                 <span className={autopilotSavedLabel ? "factory-ap-saved" : undefined} data-testid="factory-ap-save-status">
-                  {autopilotSavedLabel ?? "Changes save to this profile immediately."}
+                  {autopilotBusy || federationPolicyBusy ? "Saving…" : autopilotSavedLabel
+                    ?? (effectiveAutopilotProject.remoteOnly ? "Peer changes save on that machine." : "Changes save to this profile immediately.")}
                 </span>
                 <span className="factory-sheet__spacer" />
                 {effectiveAutopilotSnapshot ? (
@@ -5414,7 +5452,8 @@ function FactoryWorkspace(props: {
                 ? activeDrawerItem.row.pr?.number
                 : undefined}
               snapshot={effectiveAutopilotSnapshot}
-              busy={autopilotBusy}
+              ownerUnavailable={ownership.holder?.deviceName}
+              busy={autopilotBusy || federationPolicyBusy}
               error={autopilotError}
               localMachineLabel={federationTodos.localMachineLabel}
               backendOptions={autopilotBackendOptions}

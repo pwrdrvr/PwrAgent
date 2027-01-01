@@ -128,6 +128,7 @@ import {
   projectPersistedRemotePinForFactory,
   type FactoryLiveReviewRef,
 } from "../factory/factory-local-pr-state";
+import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { effectiveFactoryPolicy, createGitDefaultBranchPolicyReader } from "../factory/factory-autopilot-runtime";
 import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
 import {
@@ -8483,17 +8484,29 @@ class DesktopAppServerService {
     });
   }
 
+  // Fleet inventory includes untracked checkouts. Resolving by tracked project key
+  // would silently fall back to origin or local main for those directories.
+  private async readFleetCheckoutPolicy(project: FactoryProjectOption, repositoryKey: string, fresh = false) {
+    const resolveSsh = createScopedSshResolver();
+    const origin = fresh
+      ? await readFactoryDeliveryRemote(project.path, resolveSsh)
+      : await this.readCachedFactoryOrigin(project.path, resolveSsh);
+    if (!origin || normalizeCanonicalRepositoryKey(`${origin.host}/${origin.owner}/${origin.repo}`) !== repositoryKey) {
+      return undefined;
+    }
+    return this.factoryPolicyReader.readDefaultBranchPolicy(project.path, { remote: origin.remoteName ?? "origin" });
+  }
+
   private async readLocalProjectPolicyStatus(
     project: FactoryProjectOption,
     repositoryKey: string,
+    verifiedPolicy?: ParsedFactoryPolicy,
   ): Promise<FactoryPeerProjectPolicyStatus> {
     const config = getExistingDesktopConfigStore();
     const factoryConfig = config?.read("factory");
     const localPolicy = factoryConfig?.projectPolicies?.[project.key];
     const localMode = localPolicy?.autopilotMode ?? "off";
-    const parsedRepo = await this.factoryPolicyReader
-      .readDefaultBranchPolicy(project.path)
-      .catch(() => undefined);
+    const parsedRepo = verifiedPolicy ?? await this.readFleetCheckoutPolicy(project, repositoryKey).catch(() => undefined);
     const effective = parsedRepo
       ? effectiveFactoryPolicy(parsedRepo, localPolicy)
       : undefined;
@@ -8624,34 +8637,15 @@ class DesktopAppServerService {
   async setFactoryPeerAutopilotModeForFederation(
     request: FactorySetPeerAutopilotModeRequest,
   ): Promise<FactorySetPeerAutopilotModeResponse> {
-    const localProjects = await this.listLocalFactoryProjects(true).catch(
-      () => [] as FactoryProjectOption[],
-    );
-    const matched = matchOwnerProjectsByRepositoryKeys(localProjects, [request.repositoryKey]);
-    if (matched.size === 0) {
-      throw new Error(`This machine has no checkout for ${request.repositoryKey}.`);
+    if (!request.ownerProjectKey) throw new Error("Select a checkout on the owning machine.");
+    const targetProject = await this.findFactoryFleetCheckout(request.repositoryKey, request.ownerProjectKey);
+    if (!targetProject) throw new Error("The selected Factory checkout is no longer available.");
+    const parsed = await this.readFleetCheckoutPolicy(targetProject, request.repositoryKey, true);
+    if (!parsed || parsed.policy.source.found || /^0+$/.test(parsed.policy.source.commitOid)) {
+      throw new Error("Check repository policy on the owning machine before changing Autopilot there.");
     }
-    const projectByKey = new Map(localProjects.map((project) => [project.key, project]));
-    let targetProject: FactoryProjectOption | undefined;
-    if (request.ownerProjectKey && matched.has(request.ownerProjectKey)) {
-      targetProject = projectByKey.get(request.ownerProjectKey);
-    }
-    if (!targetProject) {
-      // Pick best matched local project (tracked primary clone preferred).
-      for (const projectKey of matched.keys()) {
-        const candidate = projectByKey.get(projectKey);
-        if (!candidate) continue;
-        if (!targetProject) {
-          targetProject = candidate;
-          continue;
-        }
-        const candTracked = Boolean(candidate.tracked ?? !candidate.requiresRegistration);
-        const curTracked = Boolean(targetProject.tracked ?? !targetProject.requiresRegistration);
-        if (candTracked && !curTracked) targetProject = candidate;
-      }
-    }
-    if (!targetProject) {
-      throw new Error(`This machine has no accessible checkout for ${request.repositoryKey}.`);
+    if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) {
+      throw new Error("Changing Autopilot requires the active Factory owner.");
     }
     await getDesktopSettingsService().writeConfigPatchTargeted({
       factory: {
@@ -8662,7 +8656,7 @@ class DesktopAppServerService {
       },
     });
     this.invalidateFactoryReviewPolicy(targetProject.key);
-    const policy = await this.readLocalProjectPolicyStatus(targetProject, request.repositoryKey);
+    const policy = await this.readLocalProjectPolicyStatus(targetProject, request.repositoryKey, parsed);
     return { ok: true, policy };
   }
 
@@ -8912,7 +8906,7 @@ class DesktopAppServerService {
           canTogglePolicy: Boolean(
             peer.status === "connected"
             && supportsV2
-            && hasCheckout
+            && fetchedPolicy?.ownerProjectKey
             && peer.capabilities.includes("turn_control")
             && !fetchedPolicy?.repoPolicyFound,
           ),
@@ -8973,13 +8967,7 @@ class DesktopAppServerService {
       throw new Error("Invalid repositoryKey.");
     }
     const { instanceId: localId } = this.localFactoryIdentity();
-    if (!request.instanceId || request.instanceId === localId) {
-      return await this.setFactoryPeerAutopilotModeForFederation({
-        repositoryKey: repoKey,
-        mode: request.mode,
-        ...(request.ownerProjectKey ? { ownerProjectKey: request.ownerProjectKey } : {}),
-      });
-    }
+    if (!request.instanceId || request.instanceId === localId) throw new Error("Select a remote machine.");
     const federation = existingThreadOwner();
     if (!federation) throw new Error("Federation runtime is unavailable.");
     const peer = federation.connectedPeerTargets().find(

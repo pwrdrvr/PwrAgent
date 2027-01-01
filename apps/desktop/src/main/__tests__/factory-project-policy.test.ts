@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
@@ -12,6 +12,73 @@ import { factoryDispatchThread, resolveFactoryDispatchBackend } from "../factory
 import { createGitDefaultBranchPolicyReader, createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
 import { performFactoryPullRequestAction } from "../factory/factory-pull-request-actions";
 import { applyDesktopSettingsPatch, readDesktopSettingsConfig } from "../settings/desktop-config";
+import { hasFactoryLaunchGrant } from "../factory/factory-local-authority";
+
+it("restarts with a lower profile mode, the default-branch budget and the same PR Late assignment", async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "factory-mode-"));
+  const config = path.join(directory, "config.toml");
+  const projectKey = "directory:/projects/local";
+  const profile = () => readDesktopSettingsConfig(config).factory;
+  const start = () => createOwnerFactoryAutopilot({
+    leaseHeld: () => true,
+    resolveProjectDir: async () => directory,
+    resolvePolicySelection: async () => "refs/heads/main",
+    store: {
+      listRuns: () => [], listObserveEntries: () => [], readRun: () => undefined, readRunBySource: () => undefined,
+      saveRunAndObserveEntries: () => { throw new Error("Unexpected run write"); }, resolveObserveEntry: () => undefined,
+    },
+    readLocalPolicy: (key) => profile()?.projectPolicies?.[key],
+    readSpendingAuthority: () => ({ setupUsd: 100 }),
+    updateLocalPolicy: async (key, patch) => {
+      applyDesktopSettingsPatch(config, { factory: { projectPolicy: { projectKey: key, patch } } });
+    },
+  });
+  try {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: directory, stdio: "ignore" });
+    git("init", "-b", "main");
+    mkdirSync(path.join(directory, ".pwragent"));
+    const policyPath = path.join(directory, ".pwragent", "FACTORY.md");
+    writeFileSync(policyPath, "---\nautopilot:\n  daily_spend_usd: 500\n---\n");
+    git("add", ".pwragent/FACTORY.md");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "budget only");
+    writeFileSync(policyPath, "---\nautopilot:\n  mode: off\n---\n");
+    writeFileSync(config, `[[factory.projects]]
+project_key = "${projectKey}"
+autopilot_mode = "semi_auto"
+workflow = "pr-late"
+automation_mode = "live"
+automation_paused = false
+excluded_thread_refs = []
+repair_authority = "ask"
+merge_authority = "observe"
+automation_spend_usd = 100
+`);
+    const assignment = profile()?.workflowLibrary?.assignments[projectKey];
+    expect(hasFactoryLaunchGrant(projectKey, profile())).toBe(true);
+    const runtime = start();
+    const snapshot = { action: "snapshot", projectKey };
+    expect(await runtime.command(snapshot)).toMatchObject({
+      localMode: "semi_auto", policy: { autopilot: { mode: "semi_auto", dailySpendUsd: 500 } },
+      budget: { limitUsd: 100, limits: [{ source: "setup", usd: 100 }, { source: "repository", usd: 500 }] },
+    });
+    const save = (autopilotMode: string) => runtime.command({
+      action: "update_local_policy", projectKey, patch: { autopilotMode },
+    });
+    expect(await save("observe")).toMatchObject({ policy: { autopilot: { mode: "observe" } } });
+    expect(hasFactoryLaunchGrant(projectKey, profile())).toBe(false);
+    await save("off");
+    expect(await start().command(snapshot)).toMatchObject({
+      localMode: "off", policy: { autopilot: { mode: "off", dailySpendUsd: 500 } },
+    });
+    expect(profile()?.projectPolicies?.[projectKey]?.autopilotMode).toBe("off");
+    // Legacy profiles infer tracking from a non-Off mode until explicitly saved.
+    expect(profile()?.tracking?.[projectKey]).toBe(true);
+    expect(profile()?.workflowLibrary?.assignments[projectKey]).toEqual(assignment);
+    expect(hasFactoryLaunchGrant(projectKey, profile())).toBe(false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 it("merges successive operator edits across profile reloads, then overlays only explicit repository fields", async () => {
   const directory = mkdtempSync(path.join(tmpdir(), "factory-policy-"));
@@ -47,16 +114,37 @@ it("merges successive operator edits across profile reloads, then overlays only 
     } });
     markdown = "---\nautopilot:\n  mode: off\nseats:\n  low: 2\n  always_human:\n    - critical/**\nrisk_routing:\n  low_risk_max_files: 1\n---\n";
     const repo = await runtime.command({ projectKey, action: "snapshot" }) as FactoryAutopilotProjectSnapshot;
-    expect(repo).toMatchObject({ policySource: "repo", repoPolicyFound: true, policy: {
-      autopilot: { mode: "off" }, intake: { linearTeam: "ENG" }, riskRouting: { lowRiskMaxFiles: 1, allowGithubApprovedReady: false },
+    expect(repo).toMatchObject({ policySource: "repo", repoPolicyFound: true, localMode: "semi_auto", policy: {
+      autopilot: { mode: "off", repoMode: "off" }, intake: { linearTeam: "ENG" }, riskRouting: { lowRiskMaxFiles: 1, allowGithubApprovedReady: false },
     } });
     expect(repo.policy.seats.byBand.low).toBe(2);
     expect(repo.policy.seats.alwaysHuman).toEqual(expect.arrayContaining(["critical/**", "AGENTS.md"]));
     expect(readDesktopSettingsConfig(config).factory?.requireExactHeadReview).toBe(true);
     await expect(save({ riskRouting: { lowRiskMaxFiles: -1 } })).rejects.toThrow();
+    await expect(runtime.command({
+      action: "update_local_policy", projectKey: "repo:github.com/org/repo", patch: { autopilotMode: "off" },
+    })).rejects.toThrow(/local checkout/i);
     held = false;
     await expect(save({ autopilotMode: "observe" })).rejects.toThrow(/lease/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+it("reports the declared mode separately from the lower of the repository and local modes", () => {
+  const source = { ref: "refs/heads/main", commitOid: "a".repeat(40), found: true };
+  const modes = ["off", "observe", "semi_auto", "enforce"] as const;
+  for (const autopilotMode of ["off", "observe", "semi_auto"] as const) {
+    for (const declared of [...modes, undefined, "invalid"] as const) {
+      const field = declared ? `  mode: ${declared}\n` : "";
+      const { policy, warnings } = parseFactoryPolicy(
+        `---\nautopilot:\n  daily_spend_usd: 500\n${field}---\n`, source, { autopilotMode },
+      );
+      const ceiling = declared === "invalid" ? "observe" : declared ?? "enforce";
+      const expected = modes[Math.min(modes.indexOf(ceiling), modes.indexOf(autopilotMode))];
+      expect(policy.autopilot.mode).toBe(expected);
+      expect(policy.autopilot.repoMode).toBe(declared === "invalid" ? undefined : declared ?? null);
+      if (declared === "invalid") expect(warnings.length).toBeGreaterThan(0);
+    }
+  }
 });
 
 it.each([

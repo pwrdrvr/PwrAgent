@@ -265,6 +265,7 @@ export function parseFactoryPolicy(
   }
 
   const autopilot = asMapping(root.autopilot);
+  if (autopilot?.mode === undefined) base.autopilot.repoMode = null;
   warnForbiddenRepoAuthorityKeys(autopilot, "autopilot", warnings);
   if (!local?.preferredBackend && typeof autopilot?.preferred_backend === "string" && autopilot.preferred_backend.trim()) {
     base.preferredBackend = autopilot.preferred_backend.trim();
@@ -280,6 +281,7 @@ export function parseFactoryPolicy(
   }
   if (autopilot) {
     const mode = parseMode(autopilot.mode, warnings);
+    if (mode) base.autopilot.repoMode = mode;
     if (autopilot.mode !== undefined) {
       const repoMode = mode ?? "observe";
       if (local?.autopilotMode && AUTOPILOT_MODE_RANK[repoMode] > AUTOPILOT_MODE_RANK[local.autopilotMode]) {
@@ -791,7 +793,7 @@ export function evaluateSeats(input: EvaluateSeatsInput): FactorySeatEvaluation 
 }
 
 function parseMode(value: YamlValue | undefined, warnings: string[]): FactoryAutopilotMode | undefined {
-  if (value === undefined || value === null) return undefined;
+  if (value === undefined) return undefined;
   if (value === "off" || value === "observe" || value === "semi_auto" || value === "enforce") return value;
   warnings.push('autopilot.mode must be "off", "observe", "semi_auto", or "enforce"; using default.');
   return undefined;

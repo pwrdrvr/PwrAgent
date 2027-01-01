@@ -551,6 +551,9 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
           if (isRemoteOnly) {
             expect(summary.remoteOnly).toBeDefined();
             expect(summary.rows[0]?.id).toBe("owner");
+            // No policy from this owner. Never substitute the viewer's mode.
+            expect(summary.rows.find((row) => row.id === "mode")?.value).toBe("Unknown");
+            expect(summary.grants.find((grant) => grant.id === "plan")?.answer).toBe("Unknown");
           } else {
             expect(summary.remoteOnly).toBeUndefined();
             expect(ids).not.toContain("owner");

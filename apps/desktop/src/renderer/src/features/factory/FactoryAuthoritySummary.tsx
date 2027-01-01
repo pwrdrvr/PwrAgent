@@ -146,10 +146,8 @@ export function FactoryAuthoritySummary(props: FactoryAuthoritySummaryProps) {
         >
           <ServerIcon size={14} />
           <span>
-            <b>Remote-only repository · owned by {remote.ownerLabel}.</b>{" "}
-            {remote.ownerOnline
-              ? "This Mac views and configures policy here. Steps run on the peer."
-              : "This Mac can view and change policy when it reconnects. Steps run there."}
+            <b>Remote-only repository · {remote.ownerLabel}.</b>{" "}
+            Check each machine’s mode and access in Peers. Steps run on the owning machine.
           </span>
         </div>
       ) : null}

@@ -179,6 +179,91 @@ function autopilotSnapshot(mode: "off" | "observe" | "semi_auto"): FactoryAutopi
   };
 }
 
+it("a repository budget leaves the operator free to lower local Semi-auto by mouse or keyboard", () => {
+  const snapshot = autopilotSnapshot("semi_auto");
+  snapshot.localMode = "semi_auto";
+  snapshot.repoPolicyFound = true;
+  snapshot.policySource = "repo";
+  snapshot.policy.source.found = true;
+  snapshot.policy.source.rawMarkdown = "---\nautopilot:\n  daily_spend_usd: 500\n---\n";
+  snapshot.policy.autopilot.dailySpendUsd = 60;
+  snapshot.policyWarnings = ["daily_spend_usd exceeds the local ceiling."];
+  snapshot.policy.autopilot.repoMode = null;
+  const writes: unknown[] = [];
+  const view = render(
+    <FactoryLocalAutopilotPanel
+      projects={[PROJECT]}
+      selectedProject={PROJECT}
+      snapshot={snapshot}
+      onSelectProject={() => {}}
+      onUpdateLocalPolicy={(key, patch) => { writes.push([key, patch]); }}
+      onOpenBacklog={() => {}}
+    />,
+  );
+  const modes = within(view.getByRole("radiogroup", { name: "Autopilot mode" }));
+  expect(modes.getByRole("radio", { name: "Semi-auto" })).not.toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(modes.getByRole("radio", { name: "Observe" }));
+  fireEvent.keyDown(modes.getByRole("radio", { name: "Semi-auto" }), { key: "Home" });
+  expect(writes).toEqual([
+    [PROJECT.key, { autopilotMode: "observe" }],
+    [PROJECT.key, { autopilotMode: "off" }],
+  ]);
+});
+
+it("shows saved authority separately and fences pending, denied and invalid changes", () => {
+  const snapshot = autopilotSnapshot("observe");
+  snapshot.localMode = "semi_auto";
+  snapshot.repoPolicyFound = true;
+  snapshot.policy.source.found = true;
+  snapshot.policy.source.rawMarkdown = "---\nautopilot:\n  mode: observe\n---\n";
+  snapshot.policy.autopilot.repoMode = "observe";
+  const writes: unknown[] = [];
+  const panel = (busy = false, ownerUnavailable?: string) => (
+    <FactoryLocalAutopilotPanel
+      projects={[PROJECT]}
+      selectedProject={PROJECT}
+      snapshot={snapshot}
+      localMachineLabel="Studio"
+      busy={busy}
+      ownerUnavailable={ownerUnavailable}
+      workflowLibrary={{ workflows: [], snippets: [], assignments: {
+        [PROJECT.key]: { workflowId: "pr-late", automation: {
+          mode: "live", paused: false, excludedThreadRefs: [], models: {},
+          spendUsd: 50, repairAuthority: "ask", mergeAuthority: "observe",
+        } },
+      } }}
+      onSelectProject={() => {}}
+      onUpdateLocalPolicy={(key, patch) => { writes.push([key, patch]); }}
+      onOpenBacklog={() => {}}
+    />
+  );
+  const view = render(panel(true));
+  const group = within(view.getByRole("radiogroup", { name: "Autopilot mode" }));
+  const semi = group.getByRole("radio", { name: "Semi-auto" });
+  const observe = group.getByRole("radio", { name: "Observe" });
+  expect(semi).toHaveAttribute("aria-checked", "true");
+  expect(view.getByText("Effective mode · Observe")).toBeVisible();
+  expect(view.getByText("Local profile · Semi-auto")).toBeVisible();
+  expect(view.getByText("Owner · Studio")).toBeVisible();
+  expect(view.getByText("PR Late · Assigned · Live")).toBeVisible();
+  expect(view.getByText(/PR Late still controls publication/)).toBeVisible();
+  fireEvent.click(observe);
+  view.rerender(panel(false, "Laptop"));
+  fireEvent.keyDown(semi, { key: "Home" });
+  expect(writes).toEqual([]);
+  view.rerender(panel());
+  expect(semi).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(observe);
+  expect(writes).toEqual([[PROJECT.key, { autopilotMode: "observe" }]]);
+  snapshot.localMode = "observe";
+  delete snapshot.policy.autopilot.repoMode;
+  snapshot.policyWarnings = ["Invalid policy"];
+  view.rerender(panel());
+  fireEvent.click(semi);
+  fireEvent.keyDown(observe, { key: "ArrowRight" });
+  expect(writes).toEqual([[PROJECT.key, { autopilotMode: "observe" }], [PROJECT.key, { autopilotMode: "off" }]]);
+});
+
 function AutopilotHarness() {
   const [mode, setMode] = useState<"off" | "observe" | "semi_auto">("off");
   return (
@@ -218,8 +303,6 @@ const WIDGETS: readonly Widget[] = [
     selectedAttribute: "aria-selected",
   },
   {
-    // Enforce is a rung the operator can read but not pick here, so the
-    // settable rungs are the composite's members.
     name: "Autopilot mode radios",
     orientation: "both",
     count: 3,

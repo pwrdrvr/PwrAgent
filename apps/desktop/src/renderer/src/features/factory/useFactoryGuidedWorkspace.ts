@@ -1,3 +1,4 @@
+import { modeLabels, remoteModeOwner } from "./factory-mode-controls";
 import { factoryFirstWorkItem } from "./FactoryFirstWork";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
@@ -107,26 +108,8 @@ export function useFactoryGuidedWorkspace(
     online: true,
   }), [localMachineLabel]);
 
-  const remoteOwner = useMemo<FactoryHostRef | undefined>(() => {
-    if (!primaryProject?.remoteOnly) return undefined;
-    const peerHost = federationPolicy?.hosts.find((h) => !h.isLocal && h.hasCheckout)
-      ?? federationPolicy?.hosts.find((h) => !h.isLocal);
-    if (peerHost) {
-      return {
-        hostId: peerHost.instanceId,
-        label: peerHost.instanceLabel,
-        local: false,
-        online: peerHost.status === "connected",
-      };
-    }
-    const projectPeer = primaryProject.peers?.[0];
-    return {
-      hostId: projectPeer?.instanceId ?? "remote",
-      label: projectPeer?.instanceLabel ?? "Remote peer",
-      local: false,
-      online: Boolean(projectPeer),
-    };
-  }, [federationPolicy?.hosts, primaryProject?.peers, primaryProject?.remoteOnly]);
+  const remote = useMemo(() => remoteModeOwner(primaryProject, federationPolicy), [primaryProject, federationPolicy]);
+  const remoteOwner = remote?.ref;
 
   const actingOwner = remoteOwner ?? localHost;
 
@@ -275,8 +258,11 @@ export function useFactoryGuidedWorkspace(
     const workflowSavedAt = config?.workflowSavedAt ?? localState?.workflowSavedAt;
     const workflowConfigured = workflowSavedAt !== undefined || Boolean(config?.enrolled || autopilotSnapshot?.repoPolicyFound);
     const dispatchCount = setupPlan?.rows.filter((r) => r.decision === "dispatch").length ?? 0;
-    const mode = autopilotSnapshot?.policy.autopilot.mode ?? "off";
-    const modeLabel = mode === "semi_auto" ? "Semi-auto" : mode === "observe" ? "Observe" : mode === "enforce" ? "Enforce" : "Off";
+    const mode = remote ? remote.host?.effectiveMode : autopilotSnapshot?.policy.autopilot.mode;
+    const peers = remote && !remote.host
+      ? federationPolicy?.hosts.filter((host) => !host.isLocal && host.hasCheckout) ?? []
+      : [];
+    const multiple = peers.length > 1;
     const timingLabel = localOnly ? "Local delivery" : prTiming === "late" ? "PR Late" : "PR Early";
 
     return deriveFactorySetupProgress({
@@ -289,7 +275,7 @@ export function useFactoryGuidedWorkspace(
         : `${repoSlug} · main`,
       workflowConfigured,
       localOnly,
-      authoritySaved: config?.authoritySaved,
+      authoritySaved: config?.authoritySaved || (multiple && peers.some((host) => host.effectiveMode && host.effectiveMode !== "off")),
       firstWorkStarted: Boolean(factoryFirstWorkItem(deliveryLoopSnapshot)),
       remoteOnly: primaryProject.remoteOnly,
       workflowSummary: `${timingLabel} · ${enabledCount} ${enabledCount === 1 ? "source" : "sources"}`,
@@ -298,13 +284,15 @@ export function useFactoryGuidedWorkspace(
       workflowSavedAt,
       planReviewedAt: localState?.planReviewedRevision === planRevision ? localState.planReviewedAt : undefined,
       dryRunSummary: `${dispatchCount} would dispatch`,
-      autopilotMode: mode,
-      authoritySummary: `${modeLabel} · ${actingOwner.label}`,
+      autopilotMode: mode ?? "off",
+      authoritySummary: multiple ? "Varies by machine" : `${mode ? modeLabels[mode] : "Unknown"} · ${actingOwner.label}`,
       dismissedAt: localState?.dismissedAt,
       previousDoneCount: localState?.lastDoneCount,
     });
   }, [
     actingOwner.label,
+    remote,
+    federationPolicy,
     autopilotSnapshot?.policy.autopilot.mode,
     autopilotSnapshot?.repoPolicyFound,
     config?.enrolled,

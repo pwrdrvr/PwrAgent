@@ -30,6 +30,15 @@ async function createTempDb() {
   return { dir, db, store: new SqliteFactoryAutopilotStore(db) };
 }
 
+it("an oversized policy may restrict Semi-auto to Observe but cannot raise a local Off", () => {
+  const parsed = {
+    policy: defaultFactoryPolicy({ ref: "refs/heads/main", commitOid: "a".repeat(40), found: true }),
+    warnings: ["FACTORY.md exceeds 128 KiB"],
+  };
+  expect(effectiveFactoryPolicy(parsed, { autopilotMode: "off" }).policy.autopilot.mode).toBe("off");
+  expect(effectiveFactoryPolicy(parsed, { autopilotMode: "semi_auto" }).policy.autopilot.mode).toBe("observe");
+});
+
 it("fences a policy write when project resolution outlives Factory ownership", async () => {
   const { store } = await createTempDb();
   let held = true;
@@ -238,6 +247,36 @@ describe("createGitDefaultBranchPolicyReader", () => {
 });
 
 describe("createOwnerFactoryAutopilot", () => {
+  it("keeps the saved and effective mode together when the profile changes during a shared-project read", async () => {
+    const { store } = await createTempDb();
+    const captured = Promise.withResolvers<void>();
+    const shared = Promise.withResolvers<boolean>();
+    let mode: "off" | "semi_auto" = "semi_auto";
+    const runtime = createOwnerFactoryAutopilot({
+      store,
+      leaseHeld: () => true,
+      resolveProjectDir: async () => "/example/aster",
+      readLocalPolicy: () => {
+        captured.resolve();
+        return { autopilotMode: mode };
+      },
+      isSharedProject: () => shared.promise,
+      policyReader: {
+        readDefaultBranchPolicy: async () => ({
+          policy: defaultFactoryPolicy({ ref: "refs/heads/main", commitOid: "a".repeat(40), found: false }),
+          warnings: [],
+        }),
+      },
+    });
+    const snapshot = () => runtime.command({ action: "snapshot", projectKey: "directory:/example/aster" });
+    const pending = snapshot();
+    await captured.promise;
+    mode = "off";
+    shared.resolve(false);
+    await expect(pending).resolves.toMatchObject({ localMode: "semi_auto", policy: { autopilot: { mode: "semi_auto" } } });
+    await expect(snapshot()).resolves.toMatchObject({ localMode: "off", policy: { autopilot: { mode: "off" } } });
+  });
+
   it("syncs PR inventory into durable runs, records observe ledger entries, and enforces lease on mutations", async () => {
     const { store } = await createTempDb();
     let leaseHeld = true;
