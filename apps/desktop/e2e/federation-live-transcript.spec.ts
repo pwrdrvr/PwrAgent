@@ -190,7 +190,7 @@ test.describe("federation live remote transcript", () => {
       const preStartDelta = `Alpha ${topology} pre-start delta. `;
       const overtakenDelta = `Beta ${topology} live delta overtaking delayed history. `;
       const closingDelta = `Gamma ${topology} final clause.`;
-      const expectedFinalAnswer = preStartDelta + overtakenDelta + closingDelta;
+      const expectedFinalAnswer = overtakenDelta + closingDelta;
 
       const provider = await ControlledCodexProvider.create({
         version: CONTROLLED_CODEX_STREAMING_VERSION,
@@ -429,36 +429,37 @@ test.describe("federation live remote transcript", () => {
 
         const turn = await provider.waitForTurnStart(remoteThreadId);
         expect(turn.prompt).toBe(livePrompt);
+        const commentaryItemId = `commentary-${turn.turnId}`;
         const answerItemId = `assistant-${turn.turnId}`;
 
         // Emit the first assistant text delta BEFORE turn/started and BEFORE turn/start finishes,
         // without recording it in stored history yet so only live PWF3 Lane 3 delivery can render it.
-        provider.emitAgentDelta(remoteThreadId, turn.turnId, answerItemId, preStartDelta, { updateStoredTurn: false });
+        provider.emitAgentDelta(remoteThreadId, turn.turnId, commentaryItemId, preStartDelta, { updateStoredTurn: false });
         turn.accept();
 
         // Turn is still running: stop button is visible AND streamed assistant text is visibly rendered.
         await expect(page.getByTestId("composer-stop-turn")).toBeVisible({ timeout: 15_000 });
         await expect(transcript.getByText(preStartDelta.trim(), { exact: false })).toBeVisible({ timeout: 15_000 });
 
-        // Persist the already-streamed prefix in the controlled provider and emit delayed turn/started.
-        provider.recordStoredAssistantText(remoteThreadId, turn.turnId, answerItemId, preStartDelta);
+        // Persist the already-streamed pre-tool commentary in the controlled provider and emit delayed turn/started.
+        provider.recordStoredAssistantText(remoteThreadId, turn.turnId, commentaryItemId, preStartDelta, "commentary");
         provider.emitTurnStarted(remoteThreadId, turn.turnId);
         await expect(transcript.getByText(preStartDelta.trim(), { exact: false })).toBeVisible();
 
         // 3. Delayed history read overtaken by a live delta (#5950).
         // A mid-turn tool completion forces a PWF3 subscription reset:
         // - flight #1 (subscription reinstall) re-installs the live subscription immediately (`skip: 1`)
-        // - flight #2 (renderer readThread) pauses at our barrier with the stale pre-delta snapshot
+        // - flight #2 (renderer readThread) pauses at our barrier with the stale pre-answer snapshot
         const delayedRead = provider.holdNextItemsList({ turnId: turn.turnId, skip: 1 });
         provider.emitCompletedCommandTool(remoteThreadId, turn.turnId, `tool-${turn.turnId}`, "echo verify");
         await delayedRead.arrived;
 
-        // While the stale history read is held in flight, stream a live delta and assert it
-        // visibly overtakes the delayed read in the remote transcript DOM.
+        // While the stale history read is held in flight, stream a live delta on the post-tool
+        // final answer item and assert it visibly overtakes the delayed read in the remote transcript DOM.
         provider.emitAgentDelta(remoteThreadId, turn.turnId, answerItemId, overtakenDelta);
         await expect(transcript.getByText(overtakenDelta.trim(), { exact: false })).toBeVisible({ timeout: 15_000 });
 
-        // Release the delayed stale history read and stream the final mid-turn delta.
+        // Release the delayed stale history read (which lacks answerItemId) and stream the closing delta.
         delayedRead.release();
         provider.emitAgentDelta(remoteThreadId, turn.turnId, answerItemId, closingDelta);
 
@@ -484,15 +485,16 @@ test.describe("federation live remote transcript", () => {
         await expect(transcript.getByText(expectedFinalAnswer, { exact: false })).toBeVisible({ timeout: 30_000 });
         expect(countOccurrences(await transcript.innerText(), expectedFinalAnswer)).toBe(1);
       } catch (error) {
+        const transcriptText = viewer
+          ? await viewer.window.getByRole("region", { name: "Transcript" }).innerText().catch(() => null)
+          : null;
         const viewerDiag = viewer
           ? await viewer.window.evaluate(async () => {
               const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
               const events = (window as unknown as { __fedLiveEvents?: unknown[] }).__fedLiveEvents ?? [];
               const health = await api.readFederationHealth?.().catch(() => null);
-              const region = document.querySelector('[role="region"][aria-label="Transcript"]');
               return {
                 events: events.slice(-40),
-                transcriptText: region ? (region as HTMLElement).innerText.slice(0, 1200) : null,
                 peers: health?.health?.peers?.map((peer) => ({
                   id: peer.id,
                   status: peer.status,
@@ -517,6 +519,7 @@ test.describe("federation live remote transcript", () => {
             }).catch((diagErr) => ({ diagErr: String(diagErr) }))
           : null;
         console.error(`[federation-live-transcript:${topology}] providerRequests=`, JSON.stringify(provider.requestLog()));
+        console.error(`[federation-live-transcript:${topology}] transcriptText=`, JSON.stringify(transcriptText?.slice(0, 1200) ?? null));
         console.error(`[federation-live-transcript:${topology}] viewerDiag=`, JSON.stringify(viewerDiag));
         console.error(`[federation-live-transcript:${topology}] ownerDiag=`, JSON.stringify(ownerDiag));
         throw error;

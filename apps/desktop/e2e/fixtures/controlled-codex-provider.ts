@@ -422,8 +422,14 @@ export class ControlledCodexProvider {
     });
   }
 
-  recordStoredAssistantText(threadId: string, turnId: string, itemId: string, text: string): void {
-    this.appendStoredAssistantText(threadId, turnId, itemId, text);
+  recordStoredAssistantText(
+    threadId: string,
+    turnId: string,
+    itemId: string,
+    text: string,
+    phase: "commentary" | "final" = "final",
+  ): void {
+    this.appendStoredAssistantText(threadId, turnId, itemId, text, phase);
   }
 
   emitCompletedAgentMessage(
@@ -543,7 +549,13 @@ export class ControlledCodexProvider {
     return this.threads.get(threadId)?.turns.find((turn) => turn.id === turnId);
   }
 
-  private appendStoredAssistantText(threadId: string, turnId: string, itemId: string, delta: string): void {
+  private appendStoredAssistantText(
+    threadId: string,
+    turnId: string,
+    itemId: string,
+    delta: string,
+    phase: "commentary" | "final" = "final",
+  ): void {
     const turn = this.findTurn(threadId, turnId);
     if (!turn) return;
     const existing = turn.items.find(
@@ -557,7 +569,7 @@ export class ControlledCodexProvider {
         id: itemId,
         type: "agentMessage",
         text: delta,
-        phase: "final",
+        phase,
         startedAtMs: Date.now(),
       });
     }
