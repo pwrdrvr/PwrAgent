@@ -56,7 +56,7 @@ function pollingWorld(prCount: number, focused: ReadonlySet<string>, visible: bo
     isWindowVisible: () => visible,
     tryTakeToken: () => true,
     fetchPullRequests: async (refs) => await client.fetchPullRequests(refs),
-    getCooldownUntil: (entry) => client.getCooldownUntil(entry.pr.provider),
+    getCooldown: (entry) => client.getCooldown(entry.pr.provider),
     applyResults: async () => [],
   });
   return {
@@ -108,6 +108,44 @@ describe("GitHub outage recovery", () => {
     const world = pollingWorld(1, new Set(), true);
     world.setOnline(false);
     await world.lookups(5);
-    expect(world.client.getCooldownUntil()).toBe(world.now() + 15_000);
+    expect(world.client.getCooldown()).toEqual({ until: world.now() + 15_000, unanswered: true });
+  });
+
+  it("does not keep GitHub paused for a PR whose checks GitHub always refuses", async () => {
+    let now = 1_000_000;
+    let polls = 0;
+    const client = new GithubGraphqlPrClient({
+      now: () => now,
+      sleep: async () => {},
+      getToken: async () => "token",
+      request: async (query) => {
+        if (!query.includes("PollPullRequests")) {
+          throw Object.assign(new Error("Bad gateway"), { status: 502, response: { headers: {} } });
+        }
+        polls += 1;
+        const contexts = { nodes: [], pageInfo: { hasNextPage: true, endCursor: "next" } };
+        return { r0: { pullRequest: {
+          number: 1,
+          url: "https://github.com/pwrdrvr/PwrAgent/pull/1",
+          commits: { nodes: [{ commit: { id: "commit", statusCheckRollup: { state: "SUCCESS", contexts } } }] },
+        } } };
+      },
+    });
+    const scheduler = new PrPollingScheduler({
+      now: () => now,
+      listTargets: () => [target(1)],
+      getFocusedThreadKeys: () => new Set<string>(),
+      isWindowVisible: () => true,
+      tryTakeToken: () => true,
+      fetchPullRequests: async (refs) => await client.fetchPullRequests(refs),
+      getCooldown: (entry) => client.getCooldown(entry.pr.provider),
+      applyResults: async () => [],
+    });
+    for (let elapsed = 0; elapsed < 60 * 60_000; elapsed += TICK_MS) {
+      now += TICK_MS;
+      await scheduler.tick();
+    }
+    // Once per 150-second warm cadence, as without any cooldown handling.
+    expect(polls).toBe(24);
   });
 });

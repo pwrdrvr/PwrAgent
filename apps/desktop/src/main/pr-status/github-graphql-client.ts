@@ -1096,6 +1096,12 @@ export type GithubAuthenticationFailureEvent = {
   reason: "token-command-failed" | "token-unavailable";
 };
 
+export type GithubHostCooldown = {
+  until: number;
+  /** The last request got no answer at all, so the network is the likely cause. */
+  unanswered: boolean;
+};
+
 type HostClientState = {
   tokenCache?: { token: string; fetchedAt: number; account?: string };
   /** Failed cycles GitHub answered (rate limit, server error). */
@@ -1187,13 +1193,34 @@ export class GithubGraphqlPrClient {
   }
 
   /**
-   * When this host may be asked again, or undefined when it may be asked now.
-   * Lets callers hold work back instead of spending a poll on a skipped read.
+   * The host's current cooldown, or undefined when it may be asked now. Lets
+   * callers hold work back instead of spending a poll on a skipped read.
+   * `unanswered` tells a dropped connection from an error GitHub sent.
    */
-  getCooldownUntil(host?: string): number | undefined {
+  getCooldown(host?: string): GithubHostCooldown | undefined {
     const state = this.hostStates.get(normalizeGithubHost(host));
     if (!state || state.reconnectBypassAvailable) return undefined;
-    return state.failureBackoffUntil > this.now() ? state.failureBackoffUntil : undefined;
+    const remainingMs = this.cooldownRemainingMs(state);
+    return remainingMs > 0
+      ? { until: this.now() + remainingMs, unanswered: state.consecutiveTransportFailures > 0 }
+      : undefined;
+  }
+
+  /** No cooldown is ever set longer than the maximum; more means the clock went back. */
+  private cooldownRemainingMs(state: HostClientState): number {
+    const remainingMs = state.failureBackoffUntil - this.now();
+    return remainingMs > MAX_FAILURE_BACKOFF_MS ? 0 : Math.max(0, remainingMs);
+  }
+
+  /**
+   * One attempt is enough to learn whether a silent host is back. Each costs a
+   * full connect timeout, and the poller waits for it before serving any other
+   * host. A reconnect probe keeps its retries: the network may still be settling.
+   */
+  private maxAttempts(host: string, bypassFailureBackoff: boolean): number {
+    return !bypassFailureBackoff && this.stateForHost(host).consecutiveTransportFailures > 0
+      ? 1
+      : MAX_RETRIES;
   }
 
   /**
@@ -1657,7 +1684,8 @@ export class GithubGraphqlPrClient {
       return undefined;
     }
     const startedEpoch = this.stateForHost(host).outageEpoch;
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt += 1) {
+    const maxAttempts = this.maxAttempts(host, bypassFailureBackoff);
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         const data = (await this.runRequest(
           built.query,
@@ -1684,7 +1712,7 @@ export class GithubGraphqlPrClient {
         }
 
         const delay = retryDelayMs(error, attempt);
-        if (delay === null || attempt === MAX_RETRIES) {
+        if (delay === null || attempt === maxAttempts) {
           const failureBackoff = this.recordRequestCompletion(host, delay, error, startedEpoch);
           graphqlLog.warn("PR batch failed", {
             host,
@@ -1718,7 +1746,8 @@ export class GithubGraphqlPrClient {
 
     let data: BatchedPrResponse | undefined;
     const startedEpoch = this.stateForHost(host).outageEpoch;
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt += 1) {
+    const maxAttempts = this.maxAttempts(host, bypassFailureBackoff);
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         data = (await this.runRequest(query, variables, token, host)) as BatchedPrResponse;
         this.recordRequestSuccess(host);
@@ -1741,7 +1770,7 @@ export class GithubGraphqlPrClient {
         }
 
         const delay = retryDelayMs(error, attempt);
-        if (delay === null || attempt === MAX_RETRIES) {
+        if (delay === null || attempt === maxAttempts) {
           const failureBackoff = this.recordRequestCompletion(host, delay, error, startedEpoch);
           graphqlLog.warn("PR poll batch failed", {
             host,
@@ -1801,7 +1830,7 @@ export class GithubGraphqlPrClient {
 
   private deferForFailureBackoff(host: string, operation: string): boolean {
     const state = this.stateForHost(host);
-    const retryInMs = state.failureBackoffUntil - this.now();
+    const retryInMs = this.cooldownRemainingMs(state);
     if (retryInMs <= 0) {
       return false;
     }
@@ -1852,16 +1881,17 @@ export class GithubGraphqlPrClient {
         ? [state.consecutiveTransportFailures, TRANSPORT_BACKOFF_BASE_MS, MAX_TRANSPORT_BACKOFF_MS]
         : [state.consecutiveRetryableFailures, FAILURE_BACKOFF_BASE_MS, MAX_FAILURE_BACKOFF_MS];
       const exponentialDelay = Math.min(baseMs * 2 ** Math.min(failures - 1, 30), maxMs);
-      state.failureBackoffUntil = Math.max(
-        state.failureBackoffUntil,
-        now + Math.max(retryDelay, exponentialDelay),
+      state.failureBackoffUntil = now + Math.max(
+        this.cooldownRemainingMs(state),
+        retryDelay,
+        exponentialDelay,
       );
     } else if (!transport) {
       // Same outage, but GitHub's own requested wait still has to be honored.
-      state.failureBackoffUntil = Math.max(state.failureBackoffUntil, now + retryDelay);
+      state.failureBackoffUntil = now + Math.max(this.cooldownRemainingMs(state), retryDelay);
     }
     return {
-      backoffMs: Math.max(0, state.failureBackoffUntil - now),
+      backoffMs: this.cooldownRemainingMs(state),
       consecutiveFailures: state.consecutiveRetryableFailures + state.consecutiveTransportFailures,
     };
   }

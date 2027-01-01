@@ -966,14 +966,27 @@ describe("GithubGraphqlPrClient", () => {
     });
     const graphqlClient = client(request, { now: () => now });
 
-    for (const waitMs of [15_000, 30_000, 60_000, 60_000, 60_000]) {
+    // Once the host is known to be silent, each probe costs one timeout.
+    for (const [waitMs, attempts] of [[15_000, 4], [30_000, 1], [60_000, 1], [60_000, 1]] as const) {
       const sent = request.mock.calls.length;
       await graphqlClient.fetchPullRequests([refs[0]!]);
-      expect(request).toHaveBeenCalledTimes(sent + 4);
-      expect(graphqlClient.getCooldownUntil()).toBe(now + waitMs);
+      expect(request).toHaveBeenCalledTimes(sent + attempts);
+      expect(graphqlClient.getCooldown()?.until).toBe(now + waitMs);
       now += waitMs;
-      expect(graphqlClient.getCooldownUntil()).toBeUndefined();
+      expect(graphqlClient.getCooldown()).toBeUndefined();
     }
+  });
+
+  it("does not stretch a cooldown when the clock is set back", async () => {
+    let now = 10_000_000;
+    const graphqlClient = client(async () => {
+      throw new Error("connect timeout");
+    }, { now: () => now });
+
+    await graphqlClient.fetchPullRequests([refs[0]!]);
+    expect(graphqlClient.getCooldown()).toBeDefined();
+    now -= 2 * 60 * 60_000;
+    expect(graphqlClient.getCooldown()).toBeUndefined();
   });
 
   it("still waits longer each time GitHub itself keeps failing, up to 15 minutes", async () => {
@@ -984,7 +997,7 @@ describe("GithubGraphqlPrClient", () => {
 
     for (const minutes of [1, 2, 4, 8, 15, 15]) {
       await graphqlClient.fetchPullRequests([refs[0]!]);
-      expect(graphqlClient.getCooldownUntil()).toBe(now + minutes * 60_000);
+      expect(graphqlClient.getCooldown()?.until).toBe(now + minutes * 60_000);
       now += minutes * 60_000;
     }
   });
@@ -1010,7 +1023,7 @@ describe("GithubGraphqlPrClient", () => {
     await graphqlClient.fetchPullRequests([refs[0]!]);
     failLate();
     await slow;
-    expect(graphqlClient.getCooldownUntil()).toBeUndefined();
+    expect(graphqlClient.getCooldown()).toBeUndefined();
   });
 
   it("allows one reconnect probe through an active failure backoff", async () => {
