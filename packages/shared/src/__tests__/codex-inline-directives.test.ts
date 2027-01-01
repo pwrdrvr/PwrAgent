@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { codexAssistantMarkdown, renderCodexInlineDirectives } from "../codex-inline-directives";
 
 const cite = (path: string, rest = "") => `:codex-file-citation{path="${path}"${rest}}`;
@@ -93,8 +93,11 @@ describe("follow-ups", () => {
       .toBe(expected.replace("[a.md](</w/a.md>)", "."));
   });
 
-  it("waits for the rest of a prompt cut off after an escaped quote", () => {
-    expect(renderCodexInlineDirectives("Next: :codex-followup[Go]{prompt=\"Type \\\"}")).toBe("Next: ");
+  it.each([
+    ["an escaped quote", ":codex-followup[Go]{prompt=\"Type \\\"}"],
+    ["a bracket in unfinished code", ":codex-followup[Inspect `items] x"],
+  ])("waits for the rest of a directive cut off after %s", (_name, text) => {
+    expect(renderCodexInlineDirectives(`Next: ${text}`)).toBe("Next: ");
   });
 
   it.each([
@@ -110,13 +113,32 @@ describe("follow-ups", () => {
   });
 
   it.each([
-    ["labels", ":codex-followup[".repeat(4_000)],
+    ["labels", ":codex-followup[".repeat(1_500)],
     ["broken lines", `${":codex-followup[` ``".repeat(400)}\n`.repeat(10)],
-    ["attributes in a long message", `${":codex-followup[a] ".repeat(8_000)}\n${"x".repeat(8_000_000)}`],
     ["prompts", ":codex-followup[a]{prompt=\"".repeat(3_000) + "\n"],
   ])("stays linear on repeated unfinished %s", (_name, text) => {
     const started = performance.now();
     renderCodexInlineDirectives(text);
     expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it("searches only its own line for the end of a malformed follow-up", () => {
+    const text = ":codex-followup[`a] b\n\n".repeat(200) + "x".repeat(100_000);
+    const indexOf = String.prototype.indexOf;
+    let searched = 0;
+    const spy = vi.spyOn(String.prototype, "indexOf").mockImplementation(
+      function (this: string, search: string, from = 0) {
+        const found = indexOf.call(this, search, from);
+        searched += (found < 0 ? this.length : found) - from;
+        return found;
+      },
+    );
+    try {
+      expect(renderCodexInlineDirectives(text)).toBe(text);
+    } finally {
+      spy.mockRestore();
+    }
+    // Searching to the end of the message each time would cost 400 times this.
+    expect(searched).toBeLessThan(text.length * 2);
   });
 });

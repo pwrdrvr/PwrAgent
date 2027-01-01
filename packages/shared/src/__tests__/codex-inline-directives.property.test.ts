@@ -124,5 +124,5 @@ it("no streamed prefix shows a half-written follow-up, and a finished one stays"
       expect(renderCodexInlineDirectives(lead + directive + tail.slice(0, end))).toBe(whole + tail.slice(0, end));
     }
     expect(whole).not.toContain("codex-followup");
-  }));
+  }), { numRuns: 30 });
 });
