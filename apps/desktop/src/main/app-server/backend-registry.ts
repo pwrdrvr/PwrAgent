@@ -627,7 +627,14 @@ import { acpStartedExecutionMode, applyAcpRuntimeSelection } from "./acp-runtime
 import { exceedsRestrictedAcpAccess, exceedsRestrictedAcpLaunchAccess, NATIVE_ACCESS_REFUSAL } from "./acp-launch-access";
 import {
   CodexThreadBusyBeforeStartError,
+  computeNextCodexArtifactCursor,
   extractRateLimitSummaries,
+  filterUncoveredReplayEntries,
+  mergePendingTranscriptRepairReplay,
+  replayContainsCodexNativeSubAgent,
+  summarizeScannedTurnsFromReplay,
+  type CodexArtifactRecoveryCursor,
+  type CodexCompletionRecoveryResult,
   type CodexPwrdrvrTokenMiserActivation,
   type CodexServerCapabilities,
 } from "../codex-app-server/desktop-client";
@@ -1696,6 +1703,9 @@ export class DesktopBackendRegistry {
   private readonly activeClaudeCompactionTurns = new Map<string, string>();
   private readonly transcriptRepairs = new Map<string, Promise<void>>();
   private readonly pendingTranscriptRepairReplays = new Map<string, AppServerThreadReplay>();
+  private readonly pendingTranscriptRepairCallbacks = new Map<string, Array<(workersRepaired: boolean) => void>>();
+  private readonly codexArtifactCursors = new Map<string, CodexArtifactRecoveryCursor | null>();
+  private readonly codexArtifactCursorEpochs = new Map<string, number>();
   private readonly inboxSweepTimer: NodeJS.Timeout;
   private readonly taskMonitorWatchdogTimer?: NodeJS.Timeout;
   private readonly runtimeInstanceId: string;
@@ -11021,35 +11031,133 @@ export class DesktopBackendRegistry {
     });
   }
 
-  private scheduleTranscriptRepairs(threadId: string, replay: AppServerThreadReplay): void {
-    if (this.closed) return;
-    // Keep only the newest pending replay while a repair runs. Repeated opens
-    // must not retain a queue of whole transcripts or repeat stale discovery.
-    this.pendingTranscriptRepairReplays.set(threadId, replay);
-    if (this.transcriptRepairs.has(threadId)) return;
+  private codexArtifactCursorEpoch(threadId: string): number {
+    return this.codexArtifactCursorEpochs.get(threadId) ?? 0;
+  }
+
+  private async loadCodexArtifactCursor(threadId: string): Promise<string | undefined> {
+    if (this.codexArtifactCursors.has(threadId)) {
+      return this.codexArtifactCursors.get(threadId)?.coveredTurnId;
+    }
+    const epoch = this.codexArtifactCursorEpoch(threadId);
+    let persisted: CodexArtifactRecoveryCursor | undefined;
+    try {
+      persisted = await this.overlayStore.readCodexArtifactCursor?.(threadId);
+    } catch (error) {
+      backendRegistryLog.warn("failed to read codex artifact cursor", {
+        threadId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
+    if (this.codexArtifactCursorEpoch(threadId) === epoch && !this.codexArtifactCursors.has(threadId)) {
+      this.codexArtifactCursors.set(threadId, persisted ?? null);
+    }
+    return persisted?.coveredTurnId;
+  }
+
+  private async commitCodexArtifactCursor(
+    threadId: string,
+    coveredTurnId: string | undefined,
+    expectedEpoch: number,
+  ): Promise<void> {
+    if (!coveredTurnId || this.closed) return;
+    if (this.codexArtifactCursorEpoch(threadId) !== expectedEpoch) return;
+    if (this.codexArtifactCursors.get(threadId)?.coveredTurnId === coveredTurnId) return;
+    this.codexArtifactCursorEpochs.set(threadId, expectedEpoch + 1);
+    const next: CodexArtifactRecoveryCursor = {
+      v: 1,
+      coveredTurnId,
+      coveredAt: Date.now(),
+    };
+    this.codexArtifactCursors.set(threadId, next);
+    try {
+      await this.overlayStore.setCodexArtifactCursor?.(threadId, next);
+    } catch (error) {
+      backendRegistryLog.warn("failed to persist codex artifact cursor", {
+        threadId,
+        coveredTurnId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private invalidateCodexArtifactCursor(threadId: string): void {
+    this.codexArtifactCursorEpochs.set(threadId, this.codexArtifactCursorEpoch(threadId) + 1);
+    this.codexArtifactCursors.set(threadId, null);
+    if (typeof this.overlayStore.clearCodexArtifactCursor === "function") {
+      void this.overlayStore.clearCodexArtifactCursor(threadId).catch((error: unknown) => {
+        backendRegistryLog.warn("failed to clear codex artifact cursor", {
+          threadId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+  }
+
+  private scheduleTranscriptRepairs(
+    threadId: string,
+    replay: AppServerThreadReplay,
+  ): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
+    // Keep only the newest pending replay while a repair runs, merging any
+    // queued codex-native worker coverage when a bounded/delta replay arrives
+    // so background completion recovery never clobbers fuller worker coverage.
+    this.pendingTranscriptRepairReplays.set(
+      threadId,
+      mergePendingTranscriptRepairReplay(this.pendingTranscriptRepairReplays.get(threadId), replay),
+    );
+    const settled = Promise.withResolvers<boolean>();
+    const callbacks = this.pendingTranscriptRepairCallbacks.get(threadId) ?? [];
+    callbacks.push(settled.resolve);
+    this.pendingTranscriptRepairCallbacks.set(threadId, callbacks);
+    if (this.transcriptRepairs.has(threadId)) return settled.promise;
+    const drainCallbacks = (batch: Array<(workersRepaired: boolean) => void>, workersRepaired: boolean): void => {
+      for (const resolve of batch) resolve(workersRepaired);
+    };
     const repair = Promise.resolve().then(async () => {
       while (!this.closed) {
         const next = this.pendingTranscriptRepairReplays.get(threadId);
         if (!next) break;
         this.pendingTranscriptRepairReplays.delete(threadId);
+        const batch = this.pendingTranscriptRepairCallbacks.get(threadId) ?? [];
+        this.pendingTranscriptRepairCallbacks.delete(threadId);
+        let workersRepaired = true;
         try {
           await joinConcurrent([
             this.threadDirectoryService.repairCodexThreadDirectoryRelationship({ reason: "selected-thread", threadId }),
-            this.subAgentMonitorService.restoreCodexNativeSubAgentsFromReplay(threadId, next),
+            this.subAgentMonitorService.restoreCodexNativeSubAgentsFromReplay(threadId, next).catch((error: unknown) => {
+              workersRepaired = false;
+              throw error;
+            }),
           ]);
         } catch (error) {
           backendRegistryLog.warn("codex transcript metadata repair failed", {
             threadId, error: error instanceof Error ? error.message : String(error),
           });
         }
+        drainCallbacks(batch, workersRepaired && !this.closed);
+      }
+      const remaining = this.pendingTranscriptRepairCallbacks.get(threadId);
+      if (remaining) {
+        this.pendingTranscriptRepairCallbacks.delete(threadId);
+        drainCallbacks(remaining, false);
       }
     }).finally(() => {
       this.transcriptRepairs.delete(threadId);
       const latest = this.pendingTranscriptRepairReplays.get(threadId);
       this.pendingTranscriptRepairReplays.delete(threadId);
-      if (latest && !this.closed) this.scheduleTranscriptRepairs(threadId, latest);
+      const leftover = this.pendingTranscriptRepairCallbacks.get(threadId) ?? [];
+      this.pendingTranscriptRepairCallbacks.delete(threadId);
+      if (latest && !this.closed) {
+        const chained = this.scheduleTranscriptRepairs(threadId, latest);
+        void chained.then((ok) => drainCallbacks(leftover, ok));
+      } else {
+        drainCallbacks(leftover, false);
+      }
     });
     this.transcriptRepairs.set(threadId, repair);
+    return settled.promise;
   }
 
   private async readThreadData(
@@ -11126,6 +11234,9 @@ export class DesktopBackendRegistry {
       };
     }
 
+    const codexCursorEpoch = backend === "codex"
+      ? this.codexArtifactCursorEpoch(request.threadId)
+      : 0;
     const codexStatusObservationSequence =
       this.reserveCodexThreadStatusObservationSequence();
 
@@ -11152,6 +11263,7 @@ export class DesktopBackendRegistry {
       "read",
     );
 
+    let codexRepairSettled: Promise<boolean> | undefined;
     if (
       backend === "codex" &&
       !request.viewOnly &&
@@ -11161,7 +11273,7 @@ export class DesktopBackendRegistry {
       // Navigation repairs publish their own updates. Neither directory
       // discovery nor native-worker metadata is needed to render this replay.
       // Retain/drain the work so shutdown cannot close its store underneath it.
-      this.scheduleTranscriptRepairs(request.threadId, replay);
+      codexRepairSettled = this.scheduleTranscriptRepairs(request.threadId, replay);
     }
 
     const overlay = await this.overlayStore.getThreadOverlayState({
@@ -11260,8 +11372,15 @@ export class DesktopBackendRegistry {
       subAgents: transcriptCards,
       threadId: request.threadId,
     });
-    this.threadTodoHandler?.importReviews?.({ backend, threadId: request.threadId },
-      replayWithReviewMetadata.entries.filter((entry): entry is AppServerThreadReviewEntry => entry.type === "review"));
+    const reviewEntriesForImport = replayWithReviewMetadata.entries.filter(
+      (entry): entry is AppServerThreadReviewEntry => entry.type === "review",
+    );
+    const failedReviewIds = new Set(
+      this.threadTodoHandler?.importReviews?.(
+        { backend, threadId: request.threadId },
+        reviewEntriesForImport,
+      ) ?? [],
+    );
     if (!request.viewOnly && !request.before && shouldAppendTranscriptOverlays) {
       // Hydration supersedes live rows for the same turn in sqlite. Preserve
       // that ordering now that live observations are delayed in memory: first
@@ -11274,6 +11393,51 @@ export class DesktopBackendRegistry {
         await this.threadUsageLedger.flushLiveThreadUsageLines({ durabilityOnly: true });
         await this.threadUsageLedger.persistReplayUsageLines(replayWithEnvironment);
       });
+      if (backend === "codex" && !replay.pagination.hasPreviousPage) {
+        const failedReviewTurnIds = new Set<string>();
+        let failedReviewWithoutTurnId = false;
+        const missingTodoImporter =
+          reviewEntriesForImport.length > 0 && !this.threadTodoHandler?.importReviews;
+        for (const entry of reviewEntriesForImport) {
+          if (!missingTodoImporter && !failedReviewIds.has(entry.id)) continue;
+          if (entry.turn?.id) failedReviewTurnIds.add(entry.turn.id);
+          else failedReviewWithoutTurnId = true;
+        }
+        const scannedTurns = summarizeScannedTurnsFromReplay(replayWithReviewMetadata);
+        const candidateCursor = computeNextCodexArtifactCursor({
+          previousCoveredTurnId: undefined,
+          coverage: {
+            complete: true,
+            matchedCursor: false,
+            scannedTurns,
+            alreadyCoveredTurnIds: [],
+          },
+          failedReviewTurnIds,
+          failedReviewWithoutTurnId,
+          usagePersisted: true,
+          workersRepaired: true,
+        });
+        if (candidateCursor) {
+          if (replayContainsCodexNativeSubAgent(replay) && codexRepairSettled) {
+            void codexRepairSettled.then((workersRepaired) => {
+              if (workersRepaired) {
+                return this.commitCodexArtifactCursor(
+                  request.threadId,
+                  candidateCursor,
+                  codexCursorEpoch,
+                );
+              }
+              return undefined;
+            });
+          } else {
+            await this.commitCodexArtifactCursor(
+              request.threadId,
+              candidateCursor,
+              codexCursorEpoch,
+            );
+          }
+        }
+      }
     }
     const includeAccounting = request.includeAccounting !== false;
     const pricing = includeAccounting
@@ -17897,6 +18061,179 @@ export class DesktopBackendRegistry {
     }, 0);
   }
 
+  private async recoverCodexCompletedTurnFromReplay(params: {
+    backend: "codex";
+    threadId: string;
+    turnId: string;
+  }): Promise<AppServerThreadReplay> {
+    this.assertOrdinaryThread(params.backend, params.threadId);
+    this.threadArchiveCoordinator.cancelAutomaticArchive(params.backend, params.threadId);
+
+    const previousCoveredTurnId = await this.loadCodexArtifactCursor(params.threadId);
+    const cursorEpoch = this.codexArtifactCursorEpoch(params.threadId);
+    const codexStatusObservationSequence =
+      this.reserveCodexThreadStatusObservationSequence();
+
+    const delta: CodexCompletionRecoveryResult = await listingDiagnostics.trace(
+      "workflow",
+      { query: "completion-recovery" },
+      async () =>
+        await this.withCodexThreadClient(
+          params.threadId,
+          async (client) => {
+            if (typeof client.readThreadCompletionDelta === "function") {
+              return await client.readThreadCompletionDelta({
+                threadId: params.threadId,
+                recoverTurnId: params.turnId,
+                ...(previousCoveredTurnId !== undefined
+                  ? { coveredTurnId: previousCoveredTurnId }
+                  : {}),
+              });
+            }
+            const replay = await client.readThread({
+              threadId: params.threadId,
+            });
+            const scannedTurns = summarizeScannedTurnsFromReplay(replay);
+            return {
+              replay,
+              coverage: {
+                complete: !replay.pagination.hasPreviousPage,
+                matchedCursor: false,
+                scannedTurns,
+                alreadyCoveredTurnIds: [],
+              },
+              metrics: {
+                headerTurnsRead: scannedTurns.length,
+                hydratedTurns: 0,
+                projectedTurns: scannedTurns.length,
+                usedInlineFallback: false,
+                usedDeferredCommandOutput: false,
+              },
+            };
+          },
+          undefined,
+          false,
+        ),
+    );
+
+    this.reconcileBackendCodexThreadStatus(
+      params.threadId,
+      delta.replay.threadStatus,
+      codexStatusObservationSequence,
+      "read",
+    );
+
+    const uncoveredReplay = filterUncoveredReplayEntries(
+      delta.replay,
+      delta.coverage.alreadyCoveredTurnIds,
+    );
+    const hasNativeWorkers = replayContainsCodexNativeSubAgent(uncoveredReplay);
+    let workersRepairSettled: Promise<boolean> | undefined;
+    if (hasNativeWorkers) {
+      workersRepairSettled = this.scheduleTranscriptRepairs(
+        params.threadId,
+        uncoveredReplay,
+      );
+    }
+
+    const rawReviewEntries = uncoveredReplay.entries.filter(
+      (entry): entry is AppServerThreadReviewEntry => entry.type === "review",
+    );
+    const failedReviewTurnIds = new Set<string>();
+    let failedReviewWithoutTurnId = false;
+    if (rawReviewEntries.length > 0) {
+      if (this.threadTodoHandler?.importReviews) {
+        const transcriptCards = await this.overlayStore.listThreadSubAgents({
+          backend: params.backend,
+          threadId: params.threadId,
+          excludeTokenMiser: true,
+        });
+        const replayWithReviewMetadata = this.attachReconciledReviewMetadata({
+          backend: params.backend,
+          isLatestPage: true,
+          replay: uncoveredReplay,
+          subAgents: transcriptCards,
+          threadId: params.threadId,
+        });
+        const enrichedReviews = replayWithReviewMetadata.entries.filter(
+          (entry): entry is AppServerThreadReviewEntry => entry.type === "review",
+        );
+        const failedIds = new Set(
+          this.threadTodoHandler.importReviews(
+            { backend: params.backend, threadId: params.threadId },
+            enrichedReviews,
+          ) ?? [],
+        );
+        for (const entry of enrichedReviews) {
+          if (!failedIds.has(entry.id)) continue;
+          if (entry.turn?.id) failedReviewTurnIds.add(entry.turn.id);
+          else failedReviewWithoutTurnId = true;
+        }
+      } else {
+        for (const entry of rawReviewEntries) {
+          if (entry.turn?.id) failedReviewTurnIds.add(entry.turn.id);
+          else failedReviewWithoutTurnId = true;
+        }
+      }
+    }
+
+    let usagePersisted = true;
+    const hasReplayUsageLines = uncoveredReplay.entries.some(
+      (entry) => entry.type === "activity" && Boolean(entry.usageLine),
+    );
+    if (hasReplayUsageLines) {
+      try {
+        await listingDiagnostics.trace("workflow", { query: "usage-durability" }, async () => {
+          await this.threadUsageLedger.waitForLiveThreadUsageEmitWork({
+            backend: params.backend,
+            threadId: params.threadId,
+          });
+          await this.threadUsageLedger.flushLiveThreadUsageLines({ durabilityOnly: true });
+          await this.threadUsageLedger.persistReplayUsageLines(uncoveredReplay);
+        });
+      } catch (error) {
+        usagePersisted = false;
+        backendRegistryLog.warn("failed to persist replay usage lines during completion recovery", {
+          backend: params.backend,
+          threadId: params.threadId,
+          turnId: params.turnId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    const nextCursor = computeNextCodexArtifactCursor({
+      previousCoveredTurnId,
+      coverage: delta.coverage,
+      failedReviewTurnIds,
+      failedReviewWithoutTurnId,
+      usagePersisted,
+      workersRepaired: true,
+    });
+    if (nextCursor && nextCursor !== previousCoveredTurnId) {
+      if (hasNativeWorkers && workersRepairSettled) {
+        void workersRepairSettled.then((workersRepaired) => {
+          if (workersRepaired) {
+            return this.commitCodexArtifactCursor(
+              params.threadId,
+              nextCursor,
+              cursorEpoch,
+            );
+          }
+          return undefined;
+        });
+      } else {
+        await this.commitCodexArtifactCursor(
+          params.threadId,
+          nextCursor,
+          cursorEpoch,
+        );
+      }
+    }
+
+    return delta.replay;
+  }
+
   private async emitCompletedTurnFromReplay(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -17904,14 +18241,20 @@ export class DesktopBackendRegistry {
   }): Promise<void> {
     let output: Array<{ type: "text"; text: string }> = [];
     try {
-      const replay = await this.readThread({
-        backend: params.backend,
-        threadId: params.threadId,
-      });
+      const replay = params.backend === "codex"
+        ? await this.recoverCodexCompletedTurnFromReplay({
+            backend: "codex",
+            threadId: params.threadId,
+            turnId: params.turnId,
+          })
+        : (await this.readThread({
+            backend: params.backend,
+            threadId: params.threadId,
+          })).replay;
       // A partial answer is not proof of success after a terminal failure.
       if (this.getTurnError(params.backend, params.threadId, params.turnId)
-        || replay.replay.entries.some((entry) => entry.turn?.id === params.turnId && entry.turn.status === "failed")) return;
-      output = assistantOutputForTurn(replay.replay, params.turnId);
+        || replay.entries.some((entry) => entry.turn?.id === params.turnId && entry.turn.status === "failed")) return;
+      output = assistantOutputForTurn(replay, params.turnId);
     } catch (error) {
       backendRegistryLog.warn("failed to read completed turn replay for local event", {
         backend: params.backend,
@@ -19232,6 +19575,7 @@ export class DesktopBackendRegistry {
         threadId: request.threadId,
         beforeTurnId: request.target.turnId,
       });
+      this.invalidateCodexArtifactCursor(request.threadId);
     } else {
       throw new Error("Rewind is not available for this provider");
     }
@@ -24499,6 +24843,7 @@ export class DesktopBackendRegistry {
           // The registry announces its own revert once the rewind is recorded,
           // so the marker arrives with the event.
           if (backend === "codex" && notification.method === "thread/rewound") {
+            this.invalidateCodexArtifactCursor(notification.params.threadId);
             const revert = this.codexRevertsInFlight.get(notification.params.threadId);
             if (revert) {
               revert.reported = true;

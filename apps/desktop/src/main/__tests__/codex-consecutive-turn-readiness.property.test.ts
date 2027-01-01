@@ -1,7 +1,12 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
-import type { AppServerNotification, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import type {
+  AppServerNotification,
+  AppServerThreadEntry,
+  AppServerThreadReplay,
+  AppServerThreadSummary,
+} from "@pwragent/shared/contracts/normalized-app-server";
+import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 import { waitForWorkspaceTurn } from "./helpers/model-request-workspace-turn";
 
@@ -297,6 +302,44 @@ async function runConsecutiveCodexTurnScenario(
     releaseDelayedIdleStatus?.();
     await registry.close();
   }
+}
+
+function createCompletionReplayFixture(olderEntry: AppServerThreadEntry) {
+  const target = { backend: "codex", threadId: "thread-1" } as const;
+  const latest: AppServerThreadReplay = {
+    entries: [{
+      type: "message", id: "message", role: "assistant", text: "Completed reply",
+      turn: { id: "accepted-turn", status: "completed" },
+    }],
+    messages: [{ id: "message", role: "assistant", text: "Completed reply" }],
+    pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor: "older" },
+    threadStatus: "idle",
+  };
+  const full: AppServerThreadReplay = {
+    ...latest,
+    entries: [olderEntry, ...latest.entries],
+    pagination: { supportsPagination: true, hasPreviousPage: false },
+  };
+  const codexClient = new MockBackendClient({
+    initializeResult: { methods: ["turn/start", "thread/read"] },
+  });
+  const readThread = vi.spyOn(codexClient, "readThread")
+    .mockImplementation(async (request) => request?.limit === 1 ? latest : full);
+  vi.spyOn(codexClient, "startTurn").mockResolvedValue({ threadId: target.threadId, turnId: "accepted-turn" });
+  const registry = createDesktopBackendRegistry({
+    codexClient,
+    overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+    threadTitleGenerationService: null,
+  });
+  const completed = vi.fn();
+  registry.onEvent(({ backend, notification }) => {
+    if (backend === target.backend && notification.method === "turn/completed"
+      && notification.params.threadId === target.threadId && notification.params.turnId === "accepted-turn") {
+      completed(notification.params);
+    }
+  });
+  const startTurn = () => registry.startTurn({ ...target, input: [{ type: "text", text: "Continue" }] });
+  return { registry, target, readThread, startTurn, completed };
 }
 
 describe("Codex consecutive turn readiness", () => {
@@ -1085,6 +1128,73 @@ describe("Codex consecutive turn readiness", () => {
       }
     },
   );
+
+  it("preserves older worker coverage queued behind an in-flight repair during turn acceptance", async () => {
+    const worker: AppServerThreadEntry = {
+      type: "activity", id: "worker-activity", summary: "Worker completed",
+      turn: { id: "older-turn", status: "completed" },
+      details: [{
+        id: "worker-call", kind: "command", label: "Worker completed",
+        command: {
+          displayCommand: "Worker completed",
+          subAgent: {
+            backend: "codex", origin: "codex-native", operation: "complete",
+            agents: [{ threadId: "older-worker", status: "completed" }],
+          },
+        },
+      }],
+    };
+    const { registry, target, readThread, startTurn, completed } = createCompletionReplayFixture(worker);
+    // The first repair has no worker. The selected transcript then queues the
+    // older worker while that repair is still running.
+    readThread.mockResolvedValueOnce({
+      entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false },
+    });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const modules = registryModules(registry);
+    vi.spyOn(modules.threadDirectoryService, "repairCodexThreadDirectoryRelationship").mockResolvedValue(undefined);
+    const repair = vi.spyOn(modules.subAgentMonitorService, "restoreCodexNativeSubAgentsFromReplay")
+      .mockResolvedValue(undefined)
+      .mockImplementationOnce(async () => {
+        entered.resolve();
+        await release.promise;
+      });
+    try {
+      await registry.readThread(target);
+      await entered.promise;
+      const opened = await registry.readThread(target);
+      expect(opened.replay.entries).toContainEqual(worker);
+      await startTurn();
+      await vi.waitFor(() => expect(completed).toHaveBeenCalledOnce());
+      expect(repair).toHaveBeenCalledOnce();
+      release.resolve();
+      await vi.waitFor(() => expect(repair).toHaveBeenCalledTimes(2));
+      expect(repair.mock.calls[1]?.[1].entries).toContainEqual(worker);
+    } finally {
+      release.resolve();
+      await registry.close();
+    }
+  });
+
+  it("imports a missed native review when the next Codex turn completes without a transcript open", async () => {
+    const review: AppServerThreadEntry = {
+      type: "review", id: "native-offline-review", review: "Review finished while the owner was offline.",
+      createdAt: Date.now() - 1000, turn: { id: "older-review-turn", status: "completed" },
+    };
+    const { registry, target, startTurn, completed } = createCompletionReplayFixture(review);
+    const importReviews = vi.fn();
+    registry.setPwrAgentThreadTodoHandler({
+      add: vi.fn(), update: vi.fn(), list: vi.fn(), resolve: vi.fn(), importReviews,
+    });
+    try {
+      await startTurn();
+      await vi.waitFor(() => expect(completed).toHaveBeenCalledOnce());
+      expect(importReviews).toHaveBeenCalledWith(target, [expect.objectContaining({ id: review.id })]);
+    } finally {
+      await registry.close();
+    }
+  });
 
   it("still emits replay turn/completed when the same turn remains active without a live terminal", async () => {
     const threadId = "thread-1";

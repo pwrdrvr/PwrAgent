@@ -2454,6 +2454,13 @@ export class StateDb {
       ensureThreadManagedMembershipSchema(db);
       ensureThreadUsageActivitySchema(db);
       ensureThreadUsageCheckpointSchema(db);
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS codex_artifact_cursors (
+          thread_id TEXT PRIMARY KEY,
+          covered_turn_id TEXT NOT NULL,
+          covered_at INTEGER NOT NULL
+        );
+      `);
       if (!tableColumnExists(db, "thread_usage_turns", "acp_compaction_before_tokens")) {
         db.transaction(() => {
           if (!tableColumnExists(db, "thread_usage_turns", "acp_compaction_before_tokens")) {

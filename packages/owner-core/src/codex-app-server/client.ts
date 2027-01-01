@@ -60,6 +60,27 @@ import {
   type CodexSilentWatchdogDecision,
   type CodexSilentWatchdogState,
 } from "./app-server-silent-watchdog";
+import {
+  filterUncoveredReplayEntries,
+  summarizeScannedTurnsFromReplay,
+  type CodexCompletionRecoveryRequest,
+  type CodexCompletionRecoveryResult,
+} from "./completion-recovery";
+export {
+  computeNextCodexArtifactCursor,
+  filterUncoveredReplayEntries,
+  isCodexNativeSubAgentActivityEntry,
+  isCodexTurnStatusSettled,
+  mergePendingTranscriptRepairReplay,
+  replayContainsCodexNativeSubAgent,
+  summarizeScannedTurnsFromReplay,
+  type CodexArtifactRecoveryCursor,
+  type CodexCompletionRecoveryCoverage,
+  type CodexCompletionRecoveryMetrics,
+  type CodexCompletionRecoveryRequest,
+  type CodexCompletionRecoveryResult,
+  type CodexCompletionRecoveryScannedTurn,
+} from "./completion-recovery";
 import { mkdir } from "node:fs/promises";
 import {
   checkTailBounds,
@@ -13747,6 +13768,454 @@ export class CodexAppServerClient {
     }
 
     return extractThreadReplayFromReadResult(result, { threadId: params.threadId });
+  }
+
+  /**
+   * Bounded incremental recovery for background Codex accepted-turn completion.
+   * Reads only turns strictly newer than `coveredTurnId` (plus `recoverTurnId`
+   * itself if it sits at the cursor), hydrates items selectively with deferred
+   * command output when supported, and falls back cleanly on older or
+   * capability-limited servers without ever touching Codex-owned storage.
+   */
+  async readThreadCompletionDelta(
+    params: CodexCompletionRecoveryRequest,
+  ): Promise<CodexCompletionRecoveryResult> {
+    await this.ensureInitialized();
+    const emptyResult = (
+      replay: AppServerThreadReplay = {
+        entries: [],
+        messages: [],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+      usedInlineFallback = false,
+    ): CodexCompletionRecoveryResult => ({
+      replay,
+      coverage: {
+        complete: false,
+        matchedCursor: false,
+        scannedTurns: [],
+        alreadyCoveredTurnIds: [],
+      },
+      metrics: {
+        headerTurnsRead: 0,
+        hydratedTurns: 0,
+        projectedTurns: 0,
+        usedInlineFallback,
+        usedDeferredCommandOutput: false,
+      },
+    });
+
+    if (this.threadsAwaitingFirstTurn.has(params.threadId)) {
+      return emptyResult(
+        extractThreadReplayFromReadResult(
+          this.pendingFirstTurnThreadResults.get(params.threadId),
+          { threadId: params.threadId },
+        ),
+      );
+    }
+
+    const timeoutMs = this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    const buildInlineRecovery = (
+      readResult: unknown,
+      usedInlineFallback: boolean,
+    ): CodexCompletionRecoveryResult => {
+      const record = asRecord(readResult) ?? {};
+      const thread = asRecord(record.thread) ?? {};
+      const rawTurns = Array.isArray(thread.turns) ? thread.turns : [];
+      const turnIdOf = (turn: unknown): string | undefined =>
+        pickString(asRecord(turn) ?? {}, ["id", "turnId", "turn_id", "runId", "run_id"]);
+
+      let cursorIndex = -1;
+      if (params.coveredTurnId !== undefined) {
+        for (let index = rawTurns.length - 1; index >= 0; index -= 1) {
+          if (turnIdOf(rawTurns[index]) === params.coveredTurnId) {
+            cursorIndex = index;
+            break;
+          }
+        }
+      }
+
+      const matchedCursor = cursorIndex >= 0;
+      const uncoveredRawTurns = matchedCursor
+        ? rawTurns.slice(cursorIndex + 1)
+        : rawTurns;
+      const alreadyCoveredTurnIds: string[] = [];
+      const extraRawTurns: unknown[] = [];
+
+      if (matchedCursor) {
+        const inUncovered = uncoveredRawTurns.some(
+          (turn) => turnIdOf(turn) === params.recoverTurnId,
+        );
+        if (!inUncovered) {
+          for (let index = cursorIndex; index >= 0; index -= 1) {
+            if (turnIdOf(rawTurns[index]) === params.recoverTurnId) {
+              extraRawTurns.push(rawTurns[index]);
+              alreadyCoveredTurnIds.push(params.recoverTurnId);
+              break;
+            }
+          }
+        }
+      }
+
+      const selectedRawTurns = [...extraRawTurns, ...uncoveredRawTurns];
+      const slicedResult = {
+        ...record,
+        thread: {
+          ...thread,
+          turns: selectedRawTurns,
+        },
+        supportsPagination: false,
+        hasPreviousPage: matchedCursor && cursorIndex >= 0,
+      };
+      const replay = extractThreadReplayFromReadResult(slicedResult, {
+        threadId: params.threadId,
+      });
+      const uncoveredHeaders = uncoveredRawTurns.flatMap((turn) => {
+        const turnRecord = asRecord(turn);
+        const id = turnIdOf(turn);
+        if (!turnRecord || !id) return [];
+        const rawRoot = "rootTurnId" in turnRecord
+          ? turnRecord.rootTurnId
+          : turnRecord.root_turn_id;
+        return [{
+          id,
+          status: normalizeTurnStatus(pickString(turnRecord, ["status"])),
+          ...(typeof rawRoot === "string" || rawRoot === null
+            ? { rootTurnId: rawRoot }
+            : {}),
+        }];
+      });
+      const scannedTurns = summarizeScannedTurnsFromReplay(
+        filterUncoveredReplayEntries(replay, alreadyCoveredTurnIds),
+        uncoveredHeaders,
+      );
+      return {
+        replay,
+        coverage: {
+          complete: true,
+          matchedCursor,
+          scannedTurns,
+          alreadyCoveredTurnIds,
+        },
+        metrics: {
+          headerTurnsRead: rawTurns.length,
+          hydratedTurns: 0,
+          projectedTurns: selectedRawTurns.length,
+          usedInlineFallback,
+          usedDeferredCommandOutput: false,
+        },
+      };
+    };
+
+    const readInlineFallback = async (): Promise<CodexCompletionRecoveryResult> => {
+      try {
+        const inlineResult = await requestWithThreadMetadataReadRetry(async () =>
+          await requestWithFallbacks({
+            client: this.connection,
+            methods: ["thread/read"],
+            payloads: [{ threadId: params.threadId, includeTurns: true } satisfies CodexThreadReadParams],
+            timeoutMs,
+          }),
+        );
+        return buildInlineRecovery(inlineResult, true);
+      } catch (error) {
+        if (isUnmaterializedThreadError(error)) {
+          return emptyResult(undefined, true);
+        }
+        throw error;
+      }
+    };
+
+    let metadataResult: unknown;
+    try {
+      const payload = buildThreadReadPayload({ threadId: params.threadId });
+      metadataResult = await requestWithThreadMetadataReadRetry(async () =>
+        await requestWithFallbacks({
+          client: this.connection,
+          methods: ["thread/read"],
+          payloads: [payload],
+          timeoutMs,
+        }),
+      );
+    } catch (error) {
+      if (isUnmaterializedThreadError(error)) {
+        return emptyResult();
+      }
+      throw error;
+    }
+
+    if (threadReadResultIncludesTurns(metadataResult)) {
+      return buildInlineRecovery(metadataResult, false);
+    }
+
+    const compatibility = this.getProtocolCompatibility();
+    const walkTurns = async (itemsView: "notLoaded" | "full") => {
+      const uncoveredDesc: CodexTurn[] = [];
+      const seenTurnIds = new Set<string>();
+      const seenCursors = new Set<string>();
+      let cursor: string | undefined;
+      let nextCursor: string | undefined;
+      let pageIndex = 0;
+      let headerTurnsRead = 0;
+      let matchedCursor = false;
+      let cursorTurn: CodexTurn | undefined;
+      let repeatedCursor = false;
+      let malformedPage = false;
+
+      while (true) {
+        const limit = params.coveredTurnId === undefined
+          ? CODEX_THREAD_HISTORY_PAGE_SIZE
+          : itemsView === "notLoaded" && compatibility.supportsTurnAncestry
+            ? (pageIndex === 0 ? 8 : CODEX_THREAD_HISTORY_PAGE_SIZE)
+            : (pageIndex === 0 ? 2 : pageIndex === 1 ? 16 : CODEX_THREAD_HISTORY_PAGE_SIZE);
+        const page = await requestWithThreadMetadataReadRetry(async () =>
+          await requestWithFallbacks({
+            client: this.connection,
+            methods: ["thread/turns/list"],
+            payloads: [{
+              threadId: params.threadId,
+              ...(cursor ? { cursor } : {}),
+              limit,
+              sortDirection: "desc",
+              itemsView,
+            } satisfies CodexThreadTurnsListParams],
+            timeoutMs,
+          }),
+        ) as CodexThreadTurnsListResponse;
+        pageIndex += 1;
+        if (!Array.isArray(page?.data)) {
+          malformedPage = true;
+          break;
+        }
+        headerTurnsRead += page.data.length;
+        for (const turn of page.data) {
+          if (!turn || typeof turn.id !== "string" || !turn.id || seenTurnIds.has(turn.id)) {
+            continue;
+          }
+          seenTurnIds.add(turn.id);
+          if (params.coveredTurnId !== undefined && turn.id === params.coveredTurnId) {
+            matchedCursor = true;
+            cursorTurn = turn;
+            break;
+          }
+          uncoveredDesc.push(turn);
+        }
+        nextCursor = page.nextCursor ?? undefined;
+        if (matchedCursor || !nextCursor) {
+          break;
+        }
+        if (seenCursors.has(nextCursor)) {
+          repeatedCursor = true;
+          break;
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+
+      return {
+        uncoveredAsc: uncoveredDesc.reverse(),
+        matchedCursor,
+        cursorTurn,
+        nextCursor,
+        headerTurnsRead,
+        complete: !repeatedCursor && !malformedPage,
+      };
+    };
+
+    let scan: Awaited<ReturnType<typeof walkTurns>>;
+    try {
+      // Cold scans (no cursor yet) must cover the whole history once; use bulk
+      // `itemsView: "full"` pages (O(N/100) RPCs) instead of one
+      // `thread/items/list` RPC per turn. Warm scans probe `itemsView: "notLoaded"`
+      // first so small deltas hydrate only uncovered turns with deferred outputs.
+      scan = await walkTurns(params.coveredTurnId === undefined ? "full" : "notLoaded");
+    } catch (error) {
+      if (isUnmaterializedThreadError(error)) {
+        return emptyResult();
+      }
+      if (
+        isMethodUnavailableError(error, "thread/turns/list")
+        || /ephemeral threads do not support thread\/turns\/list/i.test(String(error))
+      ) {
+        return await readInlineFallback();
+      }
+      throw error;
+    }
+
+    const buildPaginatedResult = async (
+      currentScan: Awaited<ReturnType<typeof walkTurns>>,
+      allowFullTurnsFallback: boolean,
+    ): Promise<CodexCompletionRecoveryResult> => {
+      const alreadyCoveredTurnIds: string[] = [];
+      const extraAsc: CodexTurn[] = [];
+      if (currentScan.cursorTurn && params.recoverTurnId === currentScan.cursorTurn.id) {
+        extraAsc.push(currentScan.cursorTurn);
+        alreadyCoveredTurnIds.push(currentScan.cursorTurn.id);
+      }
+
+      const selectedTurns = [...extraAsc, ...currentScan.uncoveredAsc];
+      const turnsNeedingItemHydration = selectedTurns.filter(
+        (turn) =>
+          turn.itemsView !== "full"
+          && !(
+            turn.id === params.recoverTurnId
+            && normalizeTurnStatus(turn.status) === "in_progress"
+            && !turn.rootTurnId
+          ),
+      );
+      if (allowFullTurnsFallback && turnsNeedingItemHydration.length > 8) {
+        // Large uncovered gap (for example after an offline rewind removed
+        // `coveredTurnId`): fetch bulk `itemsView: "full"` pages in O(N/100)
+        // RPCs instead of issuing one `thread/items/list` per turn.
+        const fullScan = await walkTurns("full");
+        const bulkResult = await buildPaginatedResult(fullScan, false);
+        return {
+          ...bulkResult,
+          metrics: {
+            ...bulkResult.metrics,
+            headerTurnsRead: currentScan.headerTurnsRead + bulkResult.metrics.headerTurnsRead,
+          },
+        };
+      }
+      const deferCommandOutput = compatibility.supportsDeferredCommandOutput;
+      let hydratedTurnsCount = 0;
+      let usedDeferredCommandOutput = false;
+      const hydratedTurns: Array<CodexTurn | undefined> = [];
+
+      try {
+        for await (const hydrated of new IterableMapper(
+          selectedTurns.map((turn, index) => ({ index, turn })),
+          async ({ index, turn }) => {
+            if (turn.itemsView === "full") {
+              return { index, turn, skippedInProgress: false };
+            }
+            if (
+              turn.id === params.recoverTurnId
+              && normalizeTurnStatus(turn.status) === "in_progress"
+              && !turn.rootTurnId
+            ) {
+              return { index, turn, skippedInProgress: true };
+            }
+            hydratedTurnsCount += 1;
+            if (deferCommandOutput) {
+              usedDeferredCommandOutput = true;
+            }
+            const items = await listCodexThreadItems({
+              client: this.connection,
+              threadId: params.threadId,
+              timeoutMs,
+              turnId: turn.id,
+              deferCommandOutput,
+            });
+            return {
+              index,
+              turn: {
+                ...turn,
+                items,
+                itemsView: "full" as const,
+              },
+              skippedInProgress: false,
+            };
+          },
+          {
+            concurrency: CODEX_THREAD_ITEM_HYDRATION_CONCURRENCY,
+            maxUnread: CODEX_THREAD_ITEM_HYDRATION_CONCURRENCY,
+          },
+        )) {
+          hydratedTurns[hydrated.index] = hydrated.turn;
+        }
+      } catch (error) {
+        if (isUnmaterializedThreadError(error)) {
+          return emptyResult();
+        }
+        if (
+          allowFullTurnsFallback
+          && (
+            isMethodUnavailableError(error, "thread/items/list")
+            || isMethodUnavailableError(error, "thread/turns/items/list")
+          )
+        ) {
+          const fullScan = await walkTurns("full");
+          const stillUnloaded = [
+            ...(fullScan.cursorTurn && params.recoverTurnId === fullScan.cursorTurn.id
+              ? [fullScan.cursorTurn]
+              : []),
+            ...fullScan.uncoveredAsc,
+          ].some(
+            (turn) =>
+              turn.itemsView !== "full"
+              && !(
+                turn.id === params.recoverTurnId
+                && normalizeTurnStatus(turn.status) === "in_progress"
+                && !turn.rootTurnId
+              ),
+          );
+          if (stillUnloaded) {
+            return await readInlineFallback();
+          }
+          const fallbackResult = await buildPaginatedResult(fullScan, false);
+          return {
+            ...fallbackResult,
+            metrics: {
+              ...fallbackResult.metrics,
+              headerTurnsRead: currentScan.headerTurnsRead + fallbackResult.metrics.headerTurnsRead,
+            },
+          };
+        }
+        throw error;
+      }
+
+      const orderedHydratedTurns = hydratedTurns.filter(
+        (turn): turn is CodexTurn => Boolean(turn),
+      );
+      const projectedTurns = orderedHydratedTurns.filter(
+        (turn) => turn.itemsView === "full" || (Array.isArray(turn.items) && turn.items.length > 0),
+      ).length;
+      const record = asRecord(metadataResult) ?? {};
+      const thread = asRecord(record.thread) ?? {};
+      const replay = extractThreadReplayFromReadResult(
+        {
+          ...record,
+          thread: {
+            ...thread,
+            turns: orderedHydratedTurns,
+          },
+          supportsPagination: true,
+          hasPreviousPage: currentScan.matchedCursor || Boolean(currentScan.nextCursor),
+          ...(currentScan.nextCursor ? { previousCursor: currentScan.nextCursor } : {}),
+        },
+        { threadId: params.threadId },
+      );
+
+      const uncoveredHeaders = currentScan.uncoveredAsc.map((turn) => ({
+        id: turn.id,
+        status: normalizeTurnStatus(turn.status),
+        rootTurnId: turn.rootTurnId,
+      }));
+      const scannedTurns = summarizeScannedTurnsFromReplay(
+        filterUncoveredReplayEntries(replay, alreadyCoveredTurnIds),
+        uncoveredHeaders,
+      );
+
+      return {
+        replay,
+        coverage: {
+          complete: currentScan.complete,
+          matchedCursor: currentScan.matchedCursor,
+          scannedTurns,
+          alreadyCoveredTurnIds,
+        },
+        metrics: {
+          headerTurnsRead: currentScan.headerTurnsRead,
+          hydratedTurns: hydratedTurnsCount,
+          projectedTurns,
+          usedInlineFallback: false,
+          usedDeferredCommandOutput,
+        },
+      };
+    };
+
+    return await buildPaginatedResult(scan, true);
   }
 
   /**
