@@ -17,6 +17,7 @@ import {
 import { requireSharedProjectIsolation } from "@pwragent/owner-core/factory-fleet";
 import { isFactoryProjectKey, isRemoteFactoryProjectKey, parseRemoteFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import { environmentDirectory, readVerifyEnvironment } from "./factory-verify-environment";
+import { streamDeliveryGit } from "./factory-local-delivery";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   FACTORY_POLICY_PATH,
@@ -121,25 +122,39 @@ interface TreeBlobEntry {
   size: number;
 }
 
-function parseLsTreeEntries(output: string): TreeBlobEntry[] {
-  const entries: TreeBlobEntry[] = [];
-  for (const record of output.split("\0")) {
-    if (!record) continue;
-    const tabIdx = record.indexOf("\t");
-    if (tabIdx <= 0) continue;
-    const header = record.slice(0, tabIdx);
-    const filePath = record.slice(tabIdx + 1);
-    const parts = header.trim().split(/\s+/);
-    if (parts.length < 4) continue;
-    const [mode, type, oid, rawSize] = parts;
-    if (!mode || !REGULAR_FILE_MODES.has(mode) || type !== "blob" || !oid || !isGitObjectId(oid)) {
-      continue;
+function parseTreeBlob(record: string): TreeBlobEntry | undefined {
+  const tab = record.indexOf("\t");
+  if (tab <= 0) return undefined;
+  const [mode, type, oid, rawSize] = record.slice(0, tab).trim().split(/\s+/);
+  if (!mode || !REGULAR_FILE_MODES.has(mode) || type !== "blob" || !oid || !isGitObjectId(oid)) return undefined;
+  const size = Number(rawSize);
+  if (!Number.isSafeInteger(size) || size < 0) return undefined;
+  return { path: record.slice(tab + 1), oid: oid.toLowerCase(), size };
+}
+
+// The picker is advisory. Read only immediate children and stop the stream
+// at its display limit. Resolve the actual selection separately by exact path.
+async function listVerifyEnvironments(projectDir: string, oid: string): Promise<string[]> {
+  const ids: string[] = [];
+  let pending = "";
+  const prefix = environmentDirectory + "/";
+  await streamDeliveryGit(projectDir, ["ls-tree", "-l", "-z", oid, "--", prefix], chunk => {
+    pending += chunk;
+    let start = 0;
+    for (;;) {
+      const end = pending.indexOf("\0", start);
+      if (end < 0) break;
+      const entry = parseTreeBlob(pending.slice(start, end));
+      start = end + 1;
+      if (!entry || entry.size > MAX_POLICY_BLOB_BYTES || !entry.path.startsWith(prefix) || !entry.path.endsWith(".toml")) continue;
+      const id = entry.path.slice(prefix.length, -5);
+      if (isFactoryEnvironmentId(id)) ids.push(id);
+      if (ids.length === 32) return false;
     }
-    const size = Number(rawSize);
-    if (!Number.isSafeInteger(size) || size < 0) continue;
-    entries.push({ path: filePath, oid: oid.toLowerCase(), size });
-  }
-  return entries;
+    pending = pending.slice(start);
+    return pending.length < 4096;
+  });
+  return ids;
 }
 
 async function readGitBlobsBatch(
@@ -268,13 +283,12 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
       projectDir,
       [
         "ls-tree",
-        "-r",
         "-l",
         "-z",
         resolved.oid,
         "--",
         POLICY_PATH,
-        FACTORY_WORKFLOWS_DIR,
+        FACTORY_WORKFLOWS_DIR + "/",
         environmentDirectory,
       ],
       65_536,
@@ -283,9 +297,18 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
     if (listed === undefined) {
       throw new Error("Cannot verify the default branch Factory policy.");
     }
-    const blobEntries = parseLsTreeEntries(listed);
-    const policyEntry = blobEntries.find((entry) => entry.path === POLICY_PATH);
-    const workflowEntries = blobEntries
+    const records = listed.split("\0");
+    const directories = records.filter(row => row.startsWith("040000 tree ")).map(row => row.slice(row.indexOf("\t") + 1));
+    let blobs = records.map(parseTreeBlob).filter(entry => entry !== undefined);
+    const policyEntry = blobs.find(entry => entry.path === POLICY_PATH);
+    // Keep recursive workflow discovery for repositories with subdirectories,
+    // without recursing into environment assets in the policy listing.
+    if (directories.some(dir => dir.startsWith(FACTORY_WORKFLOWS_DIR + "/"))) {
+      const workflows = await git(projectDir, ["ls-tree", "-r", "-l", "-z", resolved.oid, "--", FACTORY_WORKFLOWS_DIR], 65_536, false);
+      if (workflows === undefined) throw new Error("Cannot verify the default branch Factory workflows.");
+      blobs = workflows.split("\0").map(parseTreeBlob).filter(entry => entry !== undefined);
+    }
+    const workflowEntries = blobs
       .filter((entry) => entry.path.startsWith(`${FACTORY_WORKFLOWS_DIR}/`) && entry.path.toLowerCase().endsWith(".md"))
       .sort((a, b) => a.path.localeCompare(b.path))
       .slice(0, MAX_REPO_WORKFLOW_FILES);
@@ -361,11 +384,8 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
     }
 
     const verify = result.policy.verify;
-    verify.availableEnvironments = blobEntries.flatMap(({ path, size }) => {
-      if (!path.startsWith(environmentDirectory + "/") || !path.endsWith(".toml") || size > MAX_POLICY_BLOB_BYTES) return [];
-      const id = path.slice(environmentDirectory.length + 1, -5);
-      return isFactoryEnvironmentId(id) ? [id] : [];
-    }).slice(0, 32);
+    verify.availableEnvironments = directories.includes(environmentDirectory)
+      ? await listVerifyEnvironments(projectDir, resolved.oid) : [];
     if (verify.environment) {
       const definition = await readVerifyEnvironment(projectDir, resolved.oid, verify.environment);
       if ("error" in definition) verify.environmentError = definition.error;

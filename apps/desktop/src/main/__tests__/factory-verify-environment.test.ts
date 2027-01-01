@@ -123,3 +123,47 @@ it.each([
 ])("does not silently ignore a misplaced or ambiguous environment selector %s", value => {
   expect(parse(value).policy.verify.environmentError).toBe("invalid");
 });
+
+it("stops suggesting environments at 32 without crowding out the policy or losing a later selection", async () => {
+  const oid = "a".repeat(40);
+  const file = "b".repeat(40);
+  const policy = "---\nverify:\n  environment: selected\n---\n";
+  const directory = ".codex/environments";
+  const row = (name: string) => "100644 blob " + file + " 32\t" + name + "\0";
+  let visited = 0;
+  const spy = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (_dir, args) => {
+    let stdout = oid;
+    if (args[0] === "ls-tree") {
+      if (args.includes(directory + "/selected.toml")) stdout = row(directory + "/selected.toml");
+      else {
+        if (args.includes("-r") && args.includes(directory)) throw new Error("stdout maxBuffer exceeded");
+        stdout = "040000 tree " + oid + " -\t" + directory + "\0" + row(".pwragent/FACTORY.md");
+      }
+    }
+    if (args[0] === "cat-file") stdout = args.includes("--batch")
+      ? file + " blob " + policy.length + "\n" + policy + "\n" : "[setup]\nscript='true'";
+    return { stdout, stderr: "" };
+  });
+  const listing = vi.spyOn(gitExecutable, "streamGitCommand").mockImplementation(async (_dir, args, options) => {
+    expect(args).not.toContain("-r");
+    for (let i = 0; i < 800; i++) {
+      ++visited;
+      if (!options.onStdout(row(directory + "/ci" + i + ".toml"))) return { stopped: true };
+    }
+    return { stopped: false };
+  });
+  try {
+    const reader = createGitDefaultBranchPolicyReader();
+    const read = () => reader.readDefaultBranchPolicy("/repo", "refs/heads/main");
+    const [a, b] = await Promise.all([read(), read()]);
+    expect(b).toBe(a);
+    expect(await read()).toBe(a);
+    expect(a.policy.verify).toMatchObject({ environment: "selected", environmentName: "selected" });
+    expect(a.policy.verify.availableEnvironments).toHaveLength(32);
+    expect(visited).toBe(32);
+    expect(listing).toHaveBeenCalledTimes(1);
+  } finally {
+    listing.mockRestore();
+    spy.mockRestore();
+  }
+});
