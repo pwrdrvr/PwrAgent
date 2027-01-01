@@ -15,6 +15,7 @@ export function normalizeGithubMergeableState(mergeable: unknown, status: unknow
 }
 
 export interface FactoryProjectPeerHost {
+  tracked?: boolean;
   instanceId: string;
   instanceLabel: string;
   status?: FederationConnectionState;

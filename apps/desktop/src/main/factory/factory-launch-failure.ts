@@ -1,21 +1,9 @@
 import type { AgentReviewRefusal } from "@pwragent/owner-core/agent-review-admission";
-import { BUILTIN_PR_LATE_WORKFLOW_ID, type FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 
-// Verify appends a private evidence reference before saving the failure.
-// Share only the fixed messages with the checks that produce them.
-export const factoryVerificationFailures = {
-  environmentInvalid: "Set verify.environment to a file name from .codex/environments without .toml.",
-  environmentMissing: "The selected Verify environment is missing from the trusted base.",
-  environmentUnreadable: "The selected Verify environment must be a readable, regular TOML file up to 128 KiB.",
-  environmentEmpty: "The selected Verify environment has no setup script for this platform.",
-  environmentFailed: "The Verify environment setup failed.",
-  environmentTimeout: "The Verify environment setup timed out.",
-  environmentTools: "The Verify environment did not provide usable Node.js and pnpm tools.",
-  branchConfiguration: "This branch changes verification configuration.",
-  staleConfiguration: "The checkout lacks the trusted base's verification configuration.",
-  workingConfiguration: "Restore the trusted manifest and move ignored verification configuration outside the checkout.",
-  signature: "Every local commit ahead of the base must have a trusted, valid signature.",
-} as const;
+import { currentFactoryFailure, verifyRecovery } from "@pwragent/shared/factory-verify-recovery";
+
+export { factoryVerificationFailures } from "@pwragent/shared/factory-verify-recovery";
 
 // Only these owner decisions are definitive refusals. Never infer whether a
 // provider started from the text of a thrown error or a missing turn receipt.
@@ -42,53 +30,7 @@ export class FactoryReviewRefused extends Error {
 // even when an older owner appended instructions or Git output to a known reason.
 function recovery(kind: "review" | "verify", reason: string, label: string, head: string) {
   const retry = `In Factory, choose “Retry ${label} at ${head.slice(0, 10)}”.`;
-  if (kind === "verify") {
-    const { branchConfiguration, staleConfiguration, workingConfiguration, signature } = factoryVerificationFailures;
-    const failures = factoryVerificationFailures;
-    const config = [failures.environmentInvalid, failures.environmentMissing, failures.environmentUnreadable, failures.environmentEmpty];
-    const setup = [failures.environmentFailed, failures.environmentTimeout, failures.environmentTools];
-    const problem = [...config, ...setup].find(message => reason.startsWith(message));
-    if (problem) {
-      return {
-        explanation: problem,
-        operatorAction: config.some(message => message === problem)
-          ? "Fix the environment on the default branch, then refresh the worktree."
-          : "Inspect setup on the owner. " + retry,
-      };
-    }
-    if (reason.startsWith(staleConfiguration)) {
-      return {
-        explanation: staleConfiguration,
-        operatorAction: "Refresh the branch with a signed rebase, then let Factory reassess the new range.",
-      };
-    }
-    if (reason.startsWith(signature)) {
-      return {
-        explanation: signature,
-        operatorAction: "Sign the local commits with a trusted key, then let Factory reassess the new range.",
-      };
-    }
-    if (reason.startsWith(workingConfiguration)) {
-      return {
-        explanation: "The checkout has untrusted verification configuration.",
-        operatorAction: `${workingConfiguration} ${retry}`,
-      };
-    }
-    if (reason.startsWith(branchConfiguration)
-      || reason.startsWith("Verification configuration differs from the trusted base.")) {
-      return {
-        explanation: "Verification configuration differs from the trusted base.",
-        operatorAction: "Review the configuration changes with the owner. Update the branch to match the trusted base, "
-          + "then let Factory reassess the new range.",
-      };
-    }
-    return {
-      explanation: "Verification failed.",
-      operatorAction: reason.startsWith("Working package configuration differs from the trusted")
-        ? `Restore the trusted verification configuration in the checkout. ${retry}`
-        : `Inspect the verification failure first. ${retry}`,
-    };
-  }
+  if (kind === "verify") return verifyRecovery(reason, retry);
   if (reason.startsWith(reviewRefusals.already_reviewed)) {
     return {
       explanation: reviewRefusals.already_reviewed,
@@ -115,14 +57,10 @@ function recovery(kind: "review" | "verify", reason: string, label: string, head
 }
 
 function currentFailure(item: FactoryLocalItem) {
-  const { run, headOid, policyKey } = item;
-  const failure = run?.failed;
-  if (item.prMode !== "late" || item.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || run?.workflowId !== item.workflowId
-    || !failure || !headOid || !item.git.baseTipCommit || !policyKey
-    || failure.headOid !== headOid || failure.baseOid !== item.git.baseTipCommit || failure.policyKey !== policyKey) return;
-  const step = item.plan.find(entry => entry.step.id === failure.stepId)?.step;
-  if (!step || (step.kind !== "review" && step.kind !== "verify")) return;
-  return { step, headOid, failure, ...recovery(step.kind, failure.reason, step.label, headOid) };
+  const current = currentFactoryFailure(item);
+  if (!current) return;
+  const { step, failure, headOid } = current;
+  return { ...current, ...recovery(current.kind, failure.reason, step.label, headOid) };
 }
 
 export function factoryLaunchFailure(item: FactoryLocalItem) {

@@ -9,6 +9,30 @@ const VIEWPORTS = [
   { label: "narrow-440", width: 440, height: 860 },
 ] as const;
 
+for (const view of ["thread", "backlog"]) {
+  test("failed Verify is reachable without intake rows in " + view, async ({ page }, testInfo) => {
+    await page.goto("/factory-guided-setup.html?scene=verify-" + view);
+    if (view === "backlog") await page.getByRole("tab", { name: /^Backlog/ }).click();
+    const retry = page.getByRole("button", { name: "Retry Verify at aaaaaaaaaa" });
+    for (const width of [440, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect(retry).toBeVisible();
+      await retry.focus();
+      await expect(retry).toBeFocused();
+      await retry.click({ trial: true });
+      expect(await retry.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        return box.left >= 0 && box.right <= innerWidth && el.scrollWidth <= el.clientWidth + 1;
+      })).toBe(true);
+      if (process.env.CAPTURE_VERIFY_RECOVERY === "1") {
+        await page.screenshot({ path: testInfo.outputPath(view + "-" + width + ".png") });
+      }
+    }
+    await retry.press("Enter");
+    await expect(retry).toHaveCount(0);
+  });
+}
+
 const SCENES = [
   "setup-track",
   "setup-remote",

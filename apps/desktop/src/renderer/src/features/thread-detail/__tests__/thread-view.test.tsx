@@ -1,3 +1,5 @@
+import { ThreadVerifyRecovery } from "../../factory/FactoryVerifyRecovery";
+import { failedVerifyFixture } from "../../../test/factory-verify-fixture";
 import * as composerMentionSources from "../../composer/useComposerMentionSources";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
@@ -94,6 +96,54 @@ function ThreadView(props: Omit<ThreadViewProps, "terminals">): ReactElement {
     </>
   );
 }
+
+it("does not infer a failed Verify from a peer window refusing the read", async () => {
+  const { thread } = failedVerifyFixture();
+  const read = vi.fn(async () => { throw new Error("Factory actions require the local operator window."); });
+  const { container } = render(<ThreadVerifyRecovery thread={thread} api={{ readFactoryLocalItems: read }} active={false} />);
+  await act(async () => { await expect(read.mock.results[0]!.value).rejects.toThrow("local operator window"); });
+  expect(container).toBeEmptyDOMElement();
+});
+
+it.each([true, false])("shows only the selected owner's current failed Verify, remote=%s", async remote => {
+  const { item, thread, retry } = failedVerifyFixture(remote);
+  thread.gitWorkingState = { ...item.git, headCommit: "d".repeat(40) };
+  let current = item;
+  const read = vi.fn(async () => [current]);
+  const advance = vi.fn(async () => {
+    current = { ...item, run: undefined };
+    return { ok: true, action: "verifying" } as const;
+  });
+  const api = { readFactoryLocalItems: read, advanceFactoryLocalStep: advance };
+  const show = (activeTurnId?: string) => <ThreadView
+    addOptimisticUserMessage={() => "optimistic"} backends={[]} clearPendingRequest={() => undefined}
+    composerDisabled={false} desktopApi={{}} localDesktopApi={api} activeTurnId={activeTurnId}
+    loading={false} loadingMore={false} messageCount={0} onLoadOlder={async () => undefined}
+    removeOptimisticMessage={() => undefined} selectedThread={thread} skills={[]} transcriptEntries={[]}
+  />;
+  const view = render(show("active"));
+  expect(await screen.findByText(/Available when this turn finishes/)).toBeVisible();
+  expect(screen.queryByText(/private evidence|Retry Verify/)).toBeNull();
+  expect(read).toHaveBeenCalledWith({ projectKeys: [], verifyThread: {
+    backend: item.backend, threadId: item.threadId, instanceId: item.peer?.instanceId, repositoryKey: item.repositoryKey,
+  } });
+  view.rerender(show());
+  const button = () => screen.queryByRole("button", { name: "Retry Verify at aaaaaaaaaa" });
+  await waitFor(() => expect(button()).toBeEnabled());
+  current = { ...item, headOid: "c".repeat(40) };
+  fireEvent.focus(window);
+  await waitFor(() => expect(button()).toBeNull());
+  current = item;
+  fireEvent.focus(window);
+  await waitFor(() => expect(button()).toBeEnabled());
+  fireEvent.click(button()!);
+  await waitFor(() => expect(screen.queryByText(/Verify failed/)).toBeNull());
+  expect(advance).toHaveBeenCalledOnce();
+  expect(advance).toHaveBeenCalledWith({
+    ...retry, projectKey: item.projectKey, threadId: item.threadId, backend: item.backend,
+    ...(remote ? { instanceId: "peer", ownerProjectKey: item.ownerProjectKey } : {}),
+  });
+});
 
 it("recalls a remote thread's sent prompt when the viewer journal is empty", async () => {
   const threadId = "thread-remote-recall";

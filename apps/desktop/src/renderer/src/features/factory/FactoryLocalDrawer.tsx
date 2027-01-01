@@ -20,6 +20,7 @@ import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryActionBarHost, FactoryActionBarScope, FactoryActionBarSlot } from "./FactoryActionBar";
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
 import { isPublicationWorkflow, launchApproval } from "./factory-launch-policy";
+import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
 import { FactoryStageTrace } from "./FactoryStageTrace";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
@@ -67,6 +68,7 @@ function FactoryLocalDrawerSheet(props: {
     branchName?: string;
     draft?: boolean;
     approval?: FactoryAdvanceLocalStepRequestPayload["approval"];
+    verifyRetry?: FactoryAdvanceLocalStepRequestPayload["verifyRetry"];
     landing?: FactoryAdvanceLocalStepRequestPayload["landing"];
   }) => Promise<void> | void;
   onControlContinuation?: (params: {
@@ -111,6 +113,7 @@ function FactoryLocalDrawerSheet(props: {
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
   const decision = props.canApprove === false ? undefined : launchApproval(item);
   const approval = decision?.request.approval;
+  const recovery = factoryVerifyRecovery(item);
   const isLanding = nextStep?.step.kind === "land_local" && !pausedAfter && !item.agentRunning;
   const landingHead = item.headOid;
   const landingBase = item.git.baseTipCommit;
@@ -517,6 +520,10 @@ function FactoryLocalDrawerSheet(props: {
             head={item.headOid} base={item.git.baseTipCommit} policyKey={item.policyKey} />
         )}
         <section className="factory-decision-card" data-testid="factory-decision-card">
+          {recovery && <p role="status">
+            {recovery.explanation === "Verification failed." ? "" : recovery.explanation + " "}{recovery.detail}
+            {recovery.automatic && " If Verify passes, Factory may open the PR automatically."}
+          </p>}
           {approval && !isHeld && !stoppedTurn && (
             <p className="factory-stage-trace">
               Approve once for <code>{approval.headOid}</code> on base <code>{approval.baseOid}</code>

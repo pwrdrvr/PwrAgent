@@ -68,16 +68,18 @@ export function directorySummary(row: PeerDirectoryEntry): FederationPeerSummary
 }
 
 // A PWF3 migration freezes the original capability list. The direct peer's
-// current self row can establish fleet wire support under an existing Factory
+// current self row can establish Factory wire support under an existing Factory
 // grant. Never import permissions (including Factory v2) from the directory.
 export function factoryPeerCapabilities(
   peer: string,
   saved: readonly FederationCapability[],
   self: Pick<PeerDirectoryEntry, "peerId" | "desktop" | "statusFlags"> | undefined,
 ): readonly FederationCapability[] {
-  if (!saved.includes("factory_federation_v2") || saved.includes("factory_federation_v3")
+  if (!saved.includes("factory_federation_v2")
     || self?.peerId !== peer || !(self.statusFlags & 1) || self.desktop?.status !== "connected"
-    || self.desktop.permissionRole === "contained" || self.desktop.revokedAt !== undefined
-    || !self.desktop.capabilities.includes("factory_federation_v3")) return saved;
-  return [...saved, "factory_federation_v3"];
+    || self.desktop.permissionRole === "contained" || self.desktop.revokedAt !== undefined) return saved;
+  const advertised = self.desktop.capabilities;
+  const wire = (["factory_federation_v3", "factory_verify_retry"] as const)
+    .filter(cap => !saved.includes(cap) && advertised.includes(cap));
+  return wire.length ? [...saved, ...wire] : saved;
 }

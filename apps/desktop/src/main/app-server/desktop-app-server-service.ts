@@ -166,6 +166,7 @@ import { normalizeWorktreePathForComparison, resolveExpectedThreadBranch, resolv
 import {
   createFactoryAutomaticScheduler, type FactoryLaunchOwner, type FactoryLaunchReservation,
 } from "../factory-automatic-scheduler";
+import { factoryVerifyRecovery, isFactoryVerifyRunning } from "@pwragent/shared/factory-verify-recovery";
 import { reserveFactoryLaunchControl } from "../factory/factory-launch-controls";
 import { confirmFactoryLaunchCheckout, discoverFactoryLaunchThreads, type LaunchBase } from "../factory/factory-launch-checkout";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
@@ -198,7 +199,9 @@ import {
 import {
   matchOwnerProjectsByRepositoryKeys,
   mergeLocalAndPeerFactoryProjects,
+  MAX_REPO_KEYS_PER_REQUEST,
   remapPeerLocalItemsForViewer,
+  verifyRetryUnavailable,
   stampPeerPrStateForViewer,
 } from "../factory/factory-federation-peer";
 import {
@@ -5446,6 +5449,7 @@ class DesktopAppServerService {
     projectKeys: readonly string[],
     options?: {
       launch?: boolean;
+      selected?: AppServerThreadSummary;
       repoKeyByProjectKey?: ReadonlyMap<string, string>;
       includeLegacyFederatedPeerIds?: ReadonlySet<string>;
       effectivePoliciesByProjectKey?: ReadonlyMap<string, import("@pwragent/shared/factory-autopilot").FactoryPolicy>;
@@ -5512,7 +5516,7 @@ class DesktopAppServerService {
     return await collectFactoryLocalItems(
       {
         listThreads: async () => {
-          const localThreads = registry
+          const localThreads = options?.selected ? [options.selected] : registry
             ? await registry.listThreads({ callerReason: "factory-local-items", enrichDirectories: true })
             : [];
           const withGit = await this.hydrateFactoryLocalThreadSummaries(localThreads, registry, options?.launch);
@@ -5610,11 +5614,22 @@ class DesktopAppServerService {
     );
   }
 
+  /** Hot path for selection and turn changes. No project scan, Git or scheduler wake without a Verify row. */
+  private async readOwnedVerifyThread(ref: NonNullable<FactoryPeerLocalItemsRequest["verifyThread"]>) {
+    const run = createFactoryWorkflowRunStorage().get(ref.backend, ref.threadId);
+    if (!run || run.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID
+      || (run.failed?.stepId !== "verify" && run.running?.stepId !== "verify")) return [];
+    const selected = getDesktopBackendRegistry().getCachedNavigationThread(ref);
+    if (!selected) return [];
+    const key = normalizeFactoryLocalProjectKey(selected as NavigationThreadSummary);
+    return key ? this.readLocalOnlyFactoryItems([key], { selected }) : [];
+  }
+
   async readFactoryPeerLocalItemsForFederation(
     request: FactoryPeerLocalItemsRequest,
   ): Promise<FactoryPeerLocalItemsResponse> {
     if (!request.repositoryKeys.length) return { items: [], ...(request.deliveryOwnership ? { deliveryOwnership: {} } : {}) };
-    const projectRead = this.listLocalFactoryProjects(true);
+    const projectRead = request.verifyThread ? Promise.resolve([]) : this.listLocalFactoryProjects(true);
     const projects = await (request.deliveryOwnership ? projectRead : projectRead.catch(() => [] as FactoryProjectOption[]));
     const matched = matchOwnerProjectsByRepositoryKeys(projects, request.repositoryKeys);
     if (request.deliveryOwnership) {
@@ -5625,10 +5640,10 @@ class DesktopAppServerService {
         hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
       });
     }
-    if (matched.size === 0) return { items: [] };
-    const allItems = await this.readLocalOnlyFactoryItems([...matched.keys()], {
-      repoKeyByProjectKey: matched,
-    });
+    const allItems = request.verifyThread
+      ? (await this.readOwnedVerifyThread(request.verifyThread))
+          .filter(item => item.repositoryKey && request.repositoryKeys.includes(item.repositoryKey) && !item.peer)
+      : await this.readLocalOnlyFactoryItems([...matched.keys()], { repoKeyByProjectKey: matched });
     const truncated = allItems.length > FACTORY_PEER_LOCAL_ITEMS_LIMIT;
     // Only this machine can start the step. Peers get the reason in the row's text.
     const items = (truncated ? allItems.slice(0, FACTORY_PEER_LOCAL_ITEMS_LIMIT) : allItems).map((item) => {
@@ -5646,10 +5661,32 @@ class DesktopAppServerService {
     request: FactoryReadLocalItemsRequest,
     options?: { readOnly?: boolean },
   ): Promise<FactoryLocalItem[]> {
+    if (request?.verifyThread) {
+      const { instanceId, repositoryKey, backend, threadId } = request.verifyThread;
+      if (!isAppServerBackendKind(backend) || !threadId) throw new Error("Select a thread to inspect Verify.");
+      if (instanceId === undefined) return this.readOwnedVerifyThread({ backend, threadId });
+      const federation = existingThreadOwner();
+      const peer = federation?.connectedPeerTargets({ factory: true }).find(entry => entry.target.instanceId === instanceId);
+      if (!federation || !peer) throw new Error("Reconnect to the owning machine to refresh Verify.");
+      const repo = normalizeCanonicalRepositoryKey(repositoryKey);
+      if (!repo || !peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY)
+        || !peer.capabilities.includes("thread_navigation")) return [];
+      const label = peer.shortLabel ?? peer.label;
+      const response = await federation.remoteBackend(peer.target).readFactoryPeerLocalItems({
+        repositoryKeys: [repo],
+        ...(peer.capabilities.includes("factory_verify_retry") ? { verifyThread: { backend, threadId } } : {}),
+      }, { deadlineAt: Date.now() + 8_000 });
+      return remapPeerLocalItemsForViewer({
+        items: response.items.filter(item => !item.peer && item.backend === backend && item.threadId === threadId),
+        instanceId, instanceLabel: label, verifyRetryUnavailable: verifyRetryUnavailable(peer.capabilities, label, peer.factoryRoute),
+        viewerProjectsByRepoKey: new Map([[repo, { projectKey: `repo:${repo}`, projectLabel: repo }]]),
+      });
+    }
     const projectKeys = Array.isArray(request?.projectKeys)
       ? request.projectKeys.filter((key): key is string => typeof key === "string" && isFactoryProjectKey(key))
       : [];
-    if (projectKeys.length === 0) return [];
+    const recoveryRepos = new Set((request?.recoveryRepositories ?? []).map(normalizeCanonicalRepositoryKey).filter(Boolean));
+    if (!projectKeys.length && !recoveryRepos.size) return [];
 
     const localProjectKeys = projectKeys.filter((key) => key.startsWith("directory:"));
     const remoteProjectKeys = projectKeys.filter((key) => isRemoteFactoryProjectKey(key));
@@ -5711,7 +5748,7 @@ class DesktopAppServerService {
     }
 
     const federation = existingThreadOwner();
-    const connectedPeers = federation?.connectedPeerTargets() ?? [];
+    const connectedPeers = federation?.connectedPeerTargets({ factory: true }) ?? [];
     const factoryPeers = connectedPeers.filter(
       (peer) =>
         peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY)
@@ -5722,6 +5759,13 @@ class DesktopAppServerService {
         .filter((peer) => !peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY))
         .map((peer) => peer.target.instanceId),
     );
+    const recoveryOnly = new Set<string>();
+    for (const repo of recoveryRepos) {
+      if (!repo || viewerProjectsByRepoKey.has(repo)) continue;
+      const projectKey = "repo:" + repo;
+      recoveryOnly.add(projectKey);
+      viewerProjectsByRepoKey.set(repo, { projectKey, projectLabel: repo });
+    }
     const requestedRepoKeys = [...viewerProjectsByRepoKey.keys()];
     const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
     const effectivePolicies = await this.readEffectiveFactoryProjectPolicies(projectKeys, {
@@ -5752,12 +5796,16 @@ class DesktopAppServerService {
             try {
               const backend = federation.remoteBackend(peer.target);
               if (!backend.readFactoryPeerLocalItems) return [];
-              const response = await backend.readFactoryPeerLocalItems(
-                { repositoryKeys: requestedRepoKeys },
-                { deadlineAt: Date.now() + 8_000 },
-              );
+              const items: FactoryLocalItem[] = [];
+              const deadlineAt = Date.now() + 8_000;
+              for (let offset = 0; offset < requestedRepoKeys.length; offset += MAX_REPO_KEYS_PER_REQUEST) {
+                const repositoryKeys = requestedRepoKeys.slice(offset, offset + MAX_REPO_KEYS_PER_REQUEST);
+                const response = await backend.readFactoryPeerLocalItems({ repositoryKeys }, { deadlineAt });
+                items.push(...response.items);
+              }
               return remapPeerLocalItemsForViewer({
-                items: response.items ?? [],
+                items,
+                verifyRetryUnavailable: verifyRetryUnavailable(peer.capabilities, peer.shortLabel ?? peer.label, peer.factoryRoute),
                 instanceId: peer.target.instanceId,
                 instanceLabel: peer.shortLabel ?? peer.label,
                 peerStatus: "connected",
@@ -5780,10 +5828,10 @@ class DesktopAppServerService {
       merged.push(item);
     }
     if (!options?.readOnly) {
-      this.scheduleAutoEligibleContinuationDispatches(merged);
+      this.scheduleAutoEligibleContinuationDispatches(merged.filter(item => !recoveryOnly.has(item.projectKey)));
       this.scheduleAutomaticFactorySteps(localItems);
     }
-    return merged;
+    return merged.filter(item => !recoveryOnly.has(item.projectKey) || factoryVerifyRecovery(item) || isFactoryVerifyRunning(item));
   }
 
   private async resolveOwnedFactoryProjectContext(
@@ -5988,7 +6036,7 @@ class DesktopAppServerService {
     if (localId && instanceId === localId) {
       return undefined;
     }
-    const peer = federation.connectedPeerTargets().find((candidate) => candidate.target.instanceId === instanceId);
+    const peer = federation.connectedPeerTargets({ factory: true }).find((candidate) => candidate.target.instanceId === instanceId);
     if (!peer) {
       throw new Error("The owning machine is offline. Reconnect it to run Factory workflow actions.");
     }
@@ -6164,6 +6212,12 @@ class DesktopAppServerService {
     automatic?: { headOid: string; draft?: boolean },
   ): Promise<FactoryAdvanceLocalStepResultPayload> {
     if (request.approval) throw new Error("Only the local operator window can approve publication.");
+    if (request.verifyRetry) {
+      if (automatic || request.override !== undefined || request.landing || request.draft !== undefined
+        || request.branchName !== undefined || request.commitMessage !== undefined) throw new Error("Select only Retry Verify.");
+      const { headOid, baseOid, policyKey } = request.verifyRetry;
+      return this.approveFactoryLaunch({ ...request, approval: { headOid, baseOid, policyKey } });
+    }
     const key = buildThreadIdentityKey(request.backend, request.threadId);
     if (this.runningFactoryWorkflowSteps.has(key)) throw new Error("A Factory workflow step is already running for this thread.");
     this.runningFactoryWorkflowSteps.add(key);
@@ -6543,6 +6597,10 @@ class DesktopAppServerService {
       const remote = this.resolveRemoteFactoryPeer(request.instanceId);
       if (remote) {
         const remoteBackend = remote.federation.remoteBackend(remote.peer.target);
+        if (request.verifyRetry) {
+          const reason = verifyRetryUnavailable(remote.peer.capabilities, remote.peer.shortLabel ?? remote.peer.label, remote.peer.factoryRoute);
+          if (reason || !request.ownerProjectKey) throw new Error(reason ?? "Refresh the owning project in Factory.");
+        }
         if (!remoteBackend.advanceFactoryLocalStep) {
           throw new Error(`${remote.peer.shortLabel ?? remote.peer.label} does not support remote Factory workflow actions.`);
         }
@@ -6553,6 +6611,7 @@ class DesktopAppServerService {
         });
       }
     }
+    if (request.verifyRetry && request.instanceId !== undefined) throw new Error("The Verify owner changed. Refresh Factory.");
     const { instanceId: _ignored, ...ownerRequest } = request;
     return await this.advanceFactoryLocalStepForOwner(ownerRequest);
   }

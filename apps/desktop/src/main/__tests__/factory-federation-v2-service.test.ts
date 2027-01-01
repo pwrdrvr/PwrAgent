@@ -32,6 +32,7 @@ interface MockPeerEntry {
   backend: {
     listFactoryPeerProjects?: ReturnType<typeof vi.fn>;
     readFactoryPeerLocalItems?: ReturnType<typeof vi.fn>;
+    advanceFactoryLocalStep?: ReturnType<typeof vi.fn>;
     readFactoryPeerPolicies?: ReturnType<typeof vi.fn>;
     setFactoryPeerAutopilotMode?: ReturnType<typeof vi.fn>;
     syncFactoryRefineryAssignment?: ReturnType<typeof vi.fn>;
@@ -630,6 +631,26 @@ describe("DesktopAppServerService factory_federation_v2 integration", () => {
 
       // Untracked remote-only repo does not resolve until tracked.
       expect(await internals.resolveFactoryProject(REMOTE_ONLY_KEY)).toBeUndefined();
+
+      const ref = { backend: remoteItem.backend, threadId: remoteItem.threadId };
+      const verifyThread = { ...ref, instanceId: peer.instanceId, repositoryKey: REMOTE_ONLY_REPO };
+      const verifyRetry = { headOid: remoteItem.headOid!, baseOid: "b".repeat(40), policyKey: "c".repeat(64), failedAt: 1 };
+      const request = { ...ref, verifyRetry, instanceId: peer.instanceId, projectKey: REMOTE_ONLY_KEY,
+        ownerProjectKey: remoteItem.projectKey, stepId: "verify" };
+      peer.backend.advanceFactoryLocalStep = vi.fn(async () => ({ ok: true, action: "verifying" }));
+      await expect(appServerService.advanceFactoryLocalStep(request)).rejects.toThrow("View only");
+      peer.capabilities = [...V2_FULL_CAPS, "pending_request_control", "factory_verify_retry"];
+      const selected = await appServerService.readFactoryLocalItems({ projectKeys: [], verifyThread });
+      expect(selected[0]).toMatchObject({ ...ref, projectKey: REMOTE_ONLY_KEY, ownerProjectKey: remoteItem.projectKey });
+      expect(peer.backend.readFactoryPeerLocalItems).toHaveBeenLastCalledWith({
+        repositoryKeys: [REMOTE_ONLY_REPO], verifyThread: ref,
+      }, expect.anything());
+      await appServerService.advanceFactoryLocalStep(request);
+      expect(peer.backend.advanceFactoryLocalStep).toHaveBeenCalledOnce();
+      expect(peer.backend.advanceFactoryLocalStep).toHaveBeenCalledWith({
+        ...ref, stepId: "verify", verifyRetry, projectKey: remoteItem.projectKey, ownerProjectKey: remoteItem.projectKey,
+      });
+      expect(state.factoryConfig.tracking).toEqual({});
 
       // Track the remote-only repo -> resolves with path: "" & remoteOnly: true.
       state.factoryConfig.tracking = { [REMOTE_ONLY_KEY]: true };

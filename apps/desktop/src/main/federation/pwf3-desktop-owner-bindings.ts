@@ -1064,7 +1064,7 @@ function bindFactoryPorts(
     peerPolicies: (request, options) => requireFn(desktop.backend.readFactoryPeerPolicies)(
       validated(() => validateFactoryPeerPoliciesRequest(request)), options),
     advance: (request, options) => requireFn(desktop.backend.advanceFactoryLocalStep)(
-      validateFactoryRemoteAdvanceStepRequest(request), options),
+      validateFactoryRemoteAdvanceStepRequest(request, true), options),
     open: (request, options) => requireFn(desktop.backend.openFactoryLocalPullRequest)(
       validateFactoryRemoteOpenPrRequest(request), options),
     control: (request, options) => requireFn(desktop.backend.controlFactoryThreadContinuation)(

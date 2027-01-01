@@ -1,3 +1,4 @@
+import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
 import {
   BUILTIN_FACTORY_WORKFLOWS,
   BUILTIN_PR_LATE_WORKFLOW_ID,
@@ -141,6 +142,13 @@ export function launchApproval(item: FactoryLocalItem) {
   const run = item.run;
   const waiting = Boolean(item.disposition.stoppedTurn);
   const now = Date.now();
+  const verify = factoryVerifyRecovery(item, now);
+  if (verify && !pausedAfter && !waiting) {
+    if (!verify.retry) return;
+    const { headOid, baseOid, policyKey } = verify.retry.verifyRetry;
+    return { label: "Retry Verify at " + headOid.slice(0, 10),
+      request: { ...verify.retry, approval: { headOid, baseOid, policyKey } } };
+  }
   if (!isPublicationWorkflow(item) || item.prMode !== "late" || !headOid || !baseOid || !policyKey
     || item.peer || item.agentRunning || (run?.running && !waiting) || item.detached || !item.worktreePath
     || !item.branch || item.branch === item.baseBranch || item.continuation || item.review.status === "running"
@@ -169,7 +177,7 @@ export function launchApproval(item: FactoryLocalItem) {
   // The step keeps its own grants. This only accepts the turn that Factory is waiting on.
   if (waiting) return { label: `${run?.running ? "Continue" : "Start"} ${next.step.label} at ${short}`, request: { stepId, approval } };
   const retry = next.status === "blocked" && run?.failed?.stepId === stepId && matches(run.failed);
-  if (retry && next.step.kind !== "open_pr") {
+  if (retry && next.step.kind !== "open_pr" && next.step.kind !== "verify") {
     return { label: `Retry ${next.step.label} at ${short}`, request: { stepId, approval } };
   }
   // An older receipt marks the step stale. It can't hide a failure at this exact range.

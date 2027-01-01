@@ -130,6 +130,82 @@ it("only an exact operator decision opens a ready PR under ask authority", async
   expect(events.at(-1)?.approved).toBe(true);
 });
 
+it("binds a Verify retry to one failed attempt, even when a later attempt fails at the same range", async () => {
+  const { ports, item, identity, projectKey, activity } = automaticFixture("ask");
+  const complete = ports.owner.advance;
+  let attempts = 0;
+  ports.owner.advance = async input => {
+    if (input.step.kind !== "verify") return complete(input);
+    attempts++;
+    return attempts < 3 ? { status: "blocked", reason: "Verify failed" } : complete(input);
+  };
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  const { headOid, baseOid, policyKey, at } = item().run!.failed!;
+  const approval = { headOid: headOid!, baseOid: baseOid!, policyKey: policyKey! };
+  const request = { ...identity, projectKey, stepId: "verify", approval, verifyRetry: { ...approval, failedAt: at } };
+  activity.agentRunning = true;
+  await expect(owner.approve(request)).rejects.toThrow();
+  activity.agentRunning = false;
+  for (const field of ["headOid", "baseOid", "policyKey"]) {
+    const stale = { ...approval, [field]: "f".repeat(approval.headOid.length) };
+    await expect(owner.approve({ ...request, approval: stale, verifyRetry: { ...stale, failedAt: at } }))
+      .rejects.toThrow(/changed/);
+  }
+  expect(attempts).toBe(1);
+  // Keep the clock frozen across both failures.
+  await Promise.allSettled([owner.approve(request), owner.approve(request)]);
+  await owner.drain();
+  expect(attempts).toBe(2);
+  await expect(owner.approve(request)).rejects.toThrow(/stale|changed/);
+  expect(attempts).toBe(2);
+  const fresh = { ...request, verifyRetry: { ...approval, failedAt: item().run!.failed!.at } };
+  await expect(owner.approve(fresh)).resolves.toEqual({ ok: true, action: "verifying" });
+  await owner.drain();
+  expect(attempts).toBe(3);
+  expect(item().run?.failed).toBeUndefined();
+  expect(item().disposition.nextStep?.step.kind).toBe("open_pr");
+  owner.dispose();
+});
+
+it("admits only the displayed Verify once across competing viewers and changing grants", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), async (s, revoke) => {
+    const { ports, item, identity, projectKey, setup } = automaticFixture("ask");
+    const complete = ports.owner.advance;
+    ports.owner.advance = input => input.step.kind === "verify"
+      ? Promise.resolve({ status: "blocked", reason: "Check failed" }) : complete(input);
+    const owner = createFactoryAutomaticScheduler(ports);
+    owner.request();
+    await owner.drain();
+    const failed = item().run!.failed!;
+    const approval = { headOid: failed.headOid!, baseOid: failed.baseOid!, policyKey: failed.policyKey! };
+    const request = { ...identity, projectKey, stepId: "verify", approval, verifyRetry: { ...approval, failedAt: failed.at } };
+    let live = true;
+    let starts = 0;
+    ports.ready = () => live;
+    ports.discover = () => s.schedule(Promise.resolve([item()]), "read");
+    ports.owner.readSetup = () => s.schedule(Promise.resolve(structuredClone(setup)), "setup");
+    ports.confirm = () => s.schedule(Promise.resolve(), "checkout");
+    let unauthorized = false;
+    ports.owner.advance = async () => {
+      if (!live) unauthorized = true;
+      starts++;
+      return { status: "blocked", reason: "Still failing" };
+    };
+    const change = s.schedule(Promise.resolve(), "role change").then(() => { live = !revoke; });
+    let done = false;
+    const end = Promise.allSettled([change, owner.approve(request), owner.approve(request)])
+      .then(() => owner.drain()).then(() => { done = true; });
+    await drainSchedulerUntil(s, () => done);
+    await end;
+    expect(unauthorized).toBe(false);
+    expect(starts).toBeLessThanOrEqual(1);
+    if (!revoke) expect(starts).toBe(1);
+    owner.dispose();
+  }), { numRuns: dstRunCount(8) });
+});
+
 it("a failed verification persists across wakes and never opens a PR", async () => {
   const { ports, events, item } = automaticFixture();
   const complete = ports.owner.advance;

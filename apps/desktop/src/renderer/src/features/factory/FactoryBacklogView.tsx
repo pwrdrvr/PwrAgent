@@ -278,6 +278,7 @@ function BacklogRowMenu(props: {
 }
 
 export interface FactoryBacklogViewProps {
+  verifyRecovery?: React.ReactNode;
   scope: "all" | string;
   selectedProjectKeys?: ReadonlySet<string>;
   /** When true, `todos` are already filtered for the active project (including federated repositoryKey matches). */
@@ -1485,6 +1486,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
 
       <div className={`factory-backlog__layout${hasAside ? " factory-backlog__layout--aside" : ""}`}>
         <div className="factory-backlog__main">
+          {props.verifyRecovery}
           {adoptReceipt ? <p className="factory-banner" role="status">{adoptReceipt}</p> : null}
           {adoptTarget && adoptionSnapshot && adoptingThread && onDeliveryLoopCommand ? (
             <FactoryAdoptThreadDialog
