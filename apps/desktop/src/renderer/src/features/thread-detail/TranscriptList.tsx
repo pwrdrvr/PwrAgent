@@ -79,12 +79,9 @@ import { TranscriptRewindMarker } from "./TranscriptRewindMarker";
 import type { TurnForkControl } from "./thread-fork-from-turn";
 import {
   canNestedAncestorScrollUp,
-  INITIAL_REMOTE_TOP_BUMP_STATE,
-  REMOTE_TOP_BUMP_ARM_WINDOW_MS,
-  REMOTE_TOP_BUMP_EDGE_PX,
-  stepRemoteTopBumpWheel,
-  type RemoteTopBumpState,
-} from "./remote-top-bump";
+  LOAD_OLDER_THRESHOLD_PX,
+  wheelRequestsOlderHistory,
+} from "./older-history-scroll";
 import {
   resolveSyntheticWindowStartAt,
   type SyntheticTranscriptWindowOptions,
@@ -382,7 +379,6 @@ const BOTTOM_ROUNDING_PX = 1;
 // When a browser without `scrollend` checks a jump's landing.
 const TURN_JUMP_SETTLE_MS = 700;
 const HOLD_QUIET_FRAMES = 2;
-const LOAD_OLDER_THRESHOLD_PX = 160;
 // Callers that do not need skill links should not invalidate every memoized
 // transcript message on an unrelated live-turn render.
 const EMPTY_SKILLS: AppServerSkillSummary[] = [];
@@ -782,39 +778,16 @@ export function TranscriptList(props: TranscriptListProps) {
   const onLinkedMessageHandled = props.onLinkedMessageHandled;
   const onLoadOlder = props.onLoadOlder;
   // Short replies can underfill the viewport indefinitely. Leave network
-  // gaps explicit (arming on top-edge upward scroll bump, loading on a second
-  // bump or click), while retaining the normal expansion of local rows.
+  // gaps to the reader, who scrolls up or clicks, while retaining the normal
+  // expansion of local rows.
   const windowedHistory = props.pagination?.window;
   const explicitGap = !!windowedHistory && !props.pagination?.localHiddenCount;
-  const remoteTopBumpRef = useRef<RemoteTopBumpState>(INITIAL_REMOTE_TOP_BUMP_STATE);
-  const remoteTopBumpTimerRef = useRef<number | undefined>(undefined);
-  const [remoteTopBumpArmed, setRemoteTopBumpArmed] = useState(false);
-  const clearRemoteTopBumpTimer = useCallback(() => {
-    if (remoteTopBumpTimerRef.current !== undefined) {
-      window.clearTimeout(remoteTopBumpTimerRef.current);
-      remoteTopBumpTimerRef.current = undefined;
-    }
-  }, []);
-  const resetRemoteTopBump = useCallback(() => {
-    clearRemoteTopBumpTimer();
-    remoteTopBumpRef.current = INITIAL_REMOTE_TOP_BUMP_STATE;
-    setRemoteTopBumpArmed(false);
-  }, [clearRemoteTopBumpTimer]);
   useEffect(() => {
     olderPageRequestGenerationRef.current += 1;
     olderPageRequestPendingRef.current = false;
     lastUnderflowHistoryRequestRef.current = undefined;
     latestHydrationPendingRef.current = false;
-    resetRemoteTopBump();
-  }, [props.threadId, resetRemoteTopBump]);
-  useEffect(() => {
-    if (!explicitGap || !canLoadOlder || loading || loadingMore) {
-      resetRemoteTopBump();
-    }
-  }, [canLoadOlder, explicitGap, loading, loadingMore, resetRemoteTopBump]);
-  useEffect(() => () => {
-    clearRemoteTopBumpTimer();
-  }, [clearRemoteTopBumpTimer]);
+  }, [props.threadId]);
   useEffect(() => {
     if (!loadingMore) {
       // The parent can cancel an older-page read by starting a fresher thread
@@ -2522,6 +2495,12 @@ export function TranscriptList(props: TranscriptListProps) {
               return;
             }
             disableBottomGlue();
+            // At the top edge these keys cannot move the transcript, so no
+            // scroll event follows.
+            if (explicitGap && event.currentTarget.scrollTop <= 0
+              && !canNestedAncestorScrollUp(target, event.currentTarget)) {
+              requestOlderPage();
+            }
           }
         }}
         onTouchMove={disableBottomGlue}
@@ -2529,37 +2508,15 @@ export function TranscriptList(props: TranscriptListProps) {
           if (event.deltaY < 0) {
             disableBottomGlue();
           }
-          if (explicitGap) {
-            const step = stepRemoteTopBumpWheel(remoteTopBumpRef.current, {
+          if (
+            wheelRequestsOlderHistory({
               deltaY: event.deltaY,
               deltaX: event.deltaX,
               ctrlKey: event.ctrlKey,
               scrollTop: event.currentTarget.scrollTop,
-              nestedCanScrollUp: canNestedAncestorScrollUp(event.target, event.currentTarget),
-              canLoadOlder: canRequestOlderPage(),
-              now: Date.now(),
-            });
-            remoteTopBumpRef.current = step.state;
-            if (step.triggerLoadOlder) {
-              clearRemoteTopBumpTimer();
-              setRemoteTopBumpArmed(false);
-              requestOlderPage();
-            } else if (step.armed) {
-              setRemoteTopBumpArmed(true);
-              clearRemoteTopBumpTimer();
-              remoteTopBumpTimerRef.current = window.setTimeout(() => {
-                remoteTopBumpTimerRef.current = undefined;
-                remoteTopBumpRef.current = INITIAL_REMOTE_TOP_BUMP_STATE;
-                setRemoteTopBumpArmed(false);
-              }, REMOTE_TOP_BUMP_ARM_WINDOW_MS);
-            } else if (step.state.phase === "idle") {
-              clearRemoteTopBumpTimer();
-              setRemoteTopBumpArmed(false);
-            }
-          } else if (
-            event.deltaY < 0
+            })
             && canRequestOlderPage()
-            && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX
+            && !canNestedAncestorScrollUp(event.target, event.currentTarget)
           ) {
             requestOlderPage();
           }
@@ -2572,15 +2529,15 @@ export function TranscriptList(props: TranscriptListProps) {
             return;
           }
           if (!isGluedToBottomRef.current) readingAnchor.restore(event.currentTarget);
+          const previousScrollTop = snapshotRef.current?.scrollTop;
           syncScrollState({ fromScrollEvent: true });
-          if (
-            explicitGap
-            && event.currentTarget.scrollTop > REMOTE_TOP_BUMP_EDGE_PX
-            && remoteTopBumpRef.current.phase !== "idle"
-          ) {
-            resetRemoteTopBump();
-          }
-          if (!explicitGap && canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
+          // Keyboard, scrollbar and touch scrolling arrive only here. A remote
+          // gap also needs upward movement by a reader who left the bottom, so
+          // opening or resizing a short thread does not read from its owner.
+          const readerScrolledUp = !isGluedToBottomRef.current
+            && previousScrollTop !== undefined
+            && event.currentTarget.scrollTop < previousScrollTop;
+          if ((!explicitGap || readerScrolledUp) && canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
             requestOlderPage();
           }
         }}
@@ -2588,31 +2545,21 @@ export function TranscriptList(props: TranscriptListProps) {
         {windowedHistory && (canLoadOlder || (windowedHistory.deferred && props.onLoadDetails)) && (
           <div
             className="transcript-list__gaps"
-            data-bump-armed={remoteTopBumpArmed ? "true" : undefined}
             role="listitem"
           >
             {canLoadOlder && (
               <button
-                className={
-                  remoteTopBumpArmed
-                    ? "transcript-list__gap-action transcript-list__gap-action--armed"
-                    : "transcript-list__gap-action"
-                }
+                className="transcript-list__gap-action"
                 type="button"
                 disabled={loading || loadingMore}
-                title="Scroll up twice at the top or click to load earlier history"
+                title="Scroll up or click to load earlier history"
                 onClick={() => {
-                  resetRemoteTopBump();
                   disableBottomGlue();
                   scrollContainerRef.current?.focus({ preventScroll: true });
                   requestOlderPage();
                 }}
               >
-                {loadingMore
-                  ? "Loading earlier…"
-                  : remoteTopBumpArmed
-                    ? "Scroll up again to load earlier"
-                    : "Load earlier"}
+                {loadingMore ? "Loading earlier…" : "Load earlier"}
               </button>
             )}
             {canLoadOlder && windowedHistory.deferred && props.onLoadDetails && (

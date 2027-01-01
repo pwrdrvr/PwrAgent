@@ -7911,63 +7911,85 @@ describe("TranscriptList unified live thinking surface", () => {
     expect(screen.getByText("Rewound 2 turns")).toBeInTheDocument();
   });
 
-  it("arms on the first top-edge upward scroll bump and loads earlier on the second bump for remote windows", async () => {
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(new Date("2026-12-29T10:00:00.000Z"));
-      const onLoadOlder = vi.fn(async () => undefined);
+  it("loads earlier remote history on every upward scroll, including one unbroken run of momentum events", async () => {
+    const reads: Array<() => void> = [];
+    const onLoadOlder = vi.fn(() => new Promise<void>((resolve) => reads.push(resolve)));
+    render(
+      <TranscriptList
+        entries={[
+          { type: "message", id: "remote-msg-1", role: "assistant", text: "Latest reply", createdAt: 5_000 },
+        ]}
+        loading={false}
+        loadingMore={false}
+        pagination={{
+          supportsPagination: true,
+          hasPreviousPage: true,
+          previousCursor: "pwf3:window:older",
+          window: { membership: "now", deferred: true, fragments: [] },
+        }}
+        threadId="thread-remote-scroll"
+        onLoadDetails={async () => undefined}
+        onLoadOlder={onLoadOlder}
+      />,
+    );
+    const list = screen.getByRole("list");
 
-      render(
-        <TranscriptList
-          entries={[
-            {
-              type: "message",
-              id: "remote-msg-1",
-              role: "assistant",
-              text: "Latest reply",
-              createdAt: 5_000,
-            },
-          ]}
-          loading={false}
-          loadingMore={false}
-          pagination={{
-            supportsPagination: true,
-            hasPreviousPage: true,
-            previousCursor: "pwf3:window:older",
-            window: { membership: "now", deferred: true, fragments: [] },
-          }}
-          threadId="thread-remote-bump"
-          onLoadDetails={async () => undefined}
-          onLoadOlder={onLoadOlder}
-        />,
-      );
+    // Opening a short remote thread does not read from its owner.
+    fireEvent.scroll(list);
+    expect(onLoadOlder).not.toHaveBeenCalled();
 
-      const list = screen.getByRole("list");
+    // No event here follows a pause. Each settled page must still be followed
+    // by another, and events during a read must not start a second one.
+    for (let page = 1; page <= 4; page += 1) {
       list.scrollTop = 0;
-
-      // Opening a short remote thread does not auto-fetch.
-      expect(onLoadOlder).not.toHaveBeenCalled();
-      expect(screen.getByRole("button", { name: "Load earlier" })).toBeInTheDocument();
-
-      // First upward bump + continuous momentum tail arms the hairline cue without loading.
       fireEvent.wheel(list, { deltaY: -40 });
-      expect(onLoadOlder).not.toHaveBeenCalled();
-      expect(screen.getByRole("button", { name: "Scroll up again to load earlier" })).toBeInTheDocument();
-
-      vi.advanceTimersByTime(40);
       fireEvent.wheel(list, { deltaY: -30 });
-      expect(onLoadOlder).not.toHaveBeenCalled();
-
-      // A second distinct upward bump after pausing triggers loading once and disarms.
-      vi.advanceTimersByTime(220);
-      await act(async () => {
-        fireEvent.wheel(list, { deltaY: -24 });
-      });
-      expect(onLoadOlder).toHaveBeenCalledTimes(1);
-      expect(screen.getByRole("button", { name: "Load earlier" })).toBeInTheDocument();
-    } finally {
-      vi.useRealTimers();
+      expect(onLoadOlder).toHaveBeenCalledTimes(page);
+      await act(async () => reads[page - 1]!());
     }
+
+    // Keys at the top edge move nothing, so they have to ask directly.
+    list.scrollTop = 0;
+    fireEvent.keyDown(list, { key: "PageUp" });
+    expect(onLoadOlder).toHaveBeenCalledTimes(5);
+    await act(async () => reads[4]!());
+    fireEvent.wheel(list, { deltaY: 40 });
+    expect(onLoadOlder).toHaveBeenCalledTimes(5);
+  });
+
+  it("loads earlier remote history when the scrollbar or a key scrolls up to the top", async () => {
+    const onLoadOlder = vi.fn(async () => undefined);
+    render(
+      <TranscriptList
+        entries={[
+          { type: "message", id: "remote-msg-1", role: "assistant", text: "Latest reply", createdAt: 5_000 },
+        ]}
+        loading={false}
+        loadingMore={false}
+        pagination={{
+          supportsPagination: true,
+          hasPreviousPage: true,
+          previousCursor: "pwf3:window:older",
+          window: { membership: "now", deferred: false, fragments: [] },
+        }}
+        threadId="thread-remote-scrollbar"
+        onLoadOlder={onLoadOlder}
+      />,
+    );
+    const list = screen.getByRole("list");
+    Object.defineProperty(list, "clientHeight", { configurable: true, value: 400 });
+    Object.defineProperty(list, "scrollHeight", { configurable: true, value: 2_000 });
+    list.scrollTop = 1_600;
+    fireEvent.scroll(list);
+    fireEvent.keyDown(list, { key: "Home" });
+    list.scrollTop = 900;
+    fireEvent.scroll(list);
+    expect(onLoadOlder).not.toHaveBeenCalled();
+    await act(async () => {
+      list.scrollTop = 0;
+      fireEvent.scroll(list);
+    });
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
   });
 
   it("keeps remote gap actions accessible instead of showing an empty state when deferred items were omitted", () => {

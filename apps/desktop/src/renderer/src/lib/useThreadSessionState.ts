@@ -144,7 +144,7 @@ import {
   isTurnAnswer,
   lateWorkBelongsAboveAnswer,
 } from "../features/thread-detail/turn-answer-placement";
-import { DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT, THREAD_HISTORY_PAGE_LIMIT } from "./thread-history-limits";
+import { DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT, threadHistoryPageLimit } from "./thread-history-limits";
 import {
   appendTranscriptHistoryPage,
   combineTranscriptEntries,
@@ -11897,7 +11897,7 @@ export function useThreadSessionState(params: {
         federationTarget,
         threadId: thread.id,
         before: selectedPagination.previousCursor,
-        limit: THREAD_HISTORY_PAGE_LIMIT,
+        limit: threadHistoryPageLimit(selectedPagination),
       });
       const olderResponse = fetchedOlderResponse.display || fetchedOlderResponse.backend === "acp:antigravity"
         ? normalizeReadThreadResponse(fetchedOlderResponse)

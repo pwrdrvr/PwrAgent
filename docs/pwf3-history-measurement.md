@@ -283,6 +283,21 @@ from it can exceed the budget by less than one piece. Sending both pieces
 in one reply needs a reply shape that 1.6.47 viewers reject, and so a
 negotiated capability.
 
+## One request for earlier history
+
+One window holds at most 16 items on a desktop, every tool call is an item,
+and a Codex owner also ends a window at each turn. A single window was
+therefore one prompt and its reply, or only tool rows that the transcript
+folds into a group already on screen. The desktop viewer now joins windows
+from the owner's own cursors until the page holds five prompts. It stops
+earlier at 12 windows, at the request's item limit (128 from the transcript),
+after 3 seconds, or when the owner refuses a further window. It keeps the
+windows that arrived, and the next request resumes at their cursor.
+
+Scrolling up near the top of the transcript sends one request at a time. It
+needs no pause between gestures. Opening a thread or resizing the window does
+not read earlier history.
+
 ## Passive owner window
 
 To measure the owner independently of the wire, reserve CPU as above and run

@@ -8,7 +8,7 @@ import {
 } from "../../lib/segmented-transcript";
 import {
   DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT,
-  THREAD_HISTORY_PAGE_LIMIT,
+  threadHistoryPageLimit,
 } from "../../lib/thread-history-limits";
 
 /** The server cursor stays unchanged while this renderer reveals older entries. */
@@ -316,10 +316,11 @@ export function useTranscriptWindow<Entry>(params: {
     [limit, onLimitChange, threadKey],
   );
 
+  const pageLimit = threadHistoryPageLimit(pagination);
   const loadOlder = useCallback(async () => {
     const visibleContiguousCount = Math.max(limit, entryCount - windowStart);
     if (hiddenCount > 0) {
-      expandLimit(Math.min(entryCount, visibleContiguousCount + THREAD_HISTORY_PAGE_LIMIT));
+      expandLimit(Math.min(entryCount, visibleContiguousCount + pageLimit));
       return;
     }
     if (canLoadFromServer) {
@@ -327,7 +328,7 @@ export function useTranscriptWindow<Entry>(params: {
       // Otherwise the newly loaded entries would remain hidden behind the
       // existing tail window until a second upward scroll.
       expandLimit(
-        visibleContiguousCount + THREAD_HISTORY_PAGE_LIMIT + pinnedEntryCount,
+        visibleContiguousCount + pageLimit + pinnedEntryCount,
       );
     }
     await onLoadOlder();
@@ -338,6 +339,7 @@ export function useTranscriptWindow<Entry>(params: {
     hiddenCount,
     limit,
     onLoadOlder,
+    pageLimit,
     pinnedEntryCount,
     windowStart,
   ]);
