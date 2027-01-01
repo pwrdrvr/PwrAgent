@@ -662,7 +662,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ steps.model-runtime-path.outputs.directory }}
-          key: model-bench-v1-linux-x64-codex0.169.0-qwen0.26.1-gemini0.70.0-kimi2.1.0-grok1.0.92-opencode1.19.6-agy1.5.16-1.6.0
+          key: model-bench-v1-linux-x64-codex0.169.0-handoff0.180.0-qwen0.26.1-gemini0.70.0-kimi2.1.0-grok1.0.92-opencode1.19.6-agy1.5.16-1.6.0
 
       - name: Restore dependency-cruiser content cache
         if: steps.lint-toolchain.outcome == 'success'
@@ -685,6 +685,9 @@ jobs:
         shell: bash
         run: |
           runtime="${{ steps.model-runtime-path.outputs.directory }}"
+          # Keep the byte benchmark on its baseline. The handoff check needs
+          # a Code Mode client that negotiates the 2026-07-28 MCP contract.
+          npm install --prefix "$runtime/handoff" --no-audit --no-fund --ignore-scripts @openai/codex@0.180.0
           npm install --prefix "$runtime" --no-audit --no-fund \
             @openai/codex@0.169.0 @qwen-code/qwen-code@0.26.1 @google/gemini-cli@0.70.0 \
             @moonshot-ai/kimi-code@2.1.0 @xai-official/grok@1.0.92 opencode-ai@1.19.6

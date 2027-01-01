@@ -80,6 +80,7 @@ async function runModelBenchmark() {
   let status = 0;
   const results = [];
   for (const [label, command, args, stepEnv = env] of [
+    ["Codex Code Mode handoff compatibility", "node", ["scripts/probe-codex-handoff.mjs", `${modelRuntimeDir}/handoff/node_modules/.bin/codex`]],
     [
       "Model request Vitest budgets",
       "pnpm",
