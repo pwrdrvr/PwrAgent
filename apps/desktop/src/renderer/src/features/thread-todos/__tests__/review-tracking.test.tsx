@@ -541,13 +541,14 @@ describe("review Auto-fix status", () => {
 
   it.each([
     { armedTurnIds: ["turn-review"], label: "Auto-fix armed", button: "Don't fix or continue",
-      note: "This thread's agent settles the findings, then: Make a PR" },
-    { armedTurnIds: [], label: "Next step armed", button: "Cancel next step", note: "When the review ends: Make a PR" },
-  ])("shows a running review's next step and stops it ($label)", async ({ armedTurnIds, label, button, note }) => {
+      note: "This thread's agent settles the findings when the review ends.", step: "Then: Make a PR" },
+    { armedTurnIds: [], label: "Next step armed", button: "Cancel next step", note: undefined, step: "When the review ends: Make a PR" },
+  ])("shows a running review's next step and stops it ($label)", async ({ armedTurnIds, label, button, note, step }) => {
     const api = installAutoFix(installApi(review), { armedTurnIds, runs: {}, nextSteps: { "turn-review": "Make a PR" } });
     render(<TranscriptReview entry={runningEntry} parentThreadId="owner" />);
     await screen.findByText(label);
-    expect(screen.getByText(note)).toBeInTheDocument();
+    expect(document.querySelector('.review-status[data-status="armed"] .review-status__note')?.textContent).toBe(note);
+    expect(document.querySelector(".review-next-step")).toHaveTextContent(step);
     fireEvent.click(screen.getByRole("button", { name: button }));
     expect(api.disarmReviewAutoFix).toHaveBeenCalledWith({ backend: "codex", threadId: "owner", turnId: "turn-review", displayedStep: "Make a PR" });
     await waitFor(() => expect(screen.queryByText(label)).not.toBeInTheDocument());
@@ -605,6 +606,61 @@ describe("review Auto-fix status", () => {
     render(<ThreadTodoCard todo={threadReviewTodo(review)} running={false}
       onRun={vi.fn()} onStartReview={vi.fn()} onResolve={vi.fn()} onDoHere={vi.fn()} onSetItemChecked={vi.fn()} />);
     await waitFor(() => expect(document.querySelector(`.review-todo__auto[data-phase="${phase}"]`)).toHaveTextContent(text!));
+  });
+
+  it.each<[string, ReviewAutoFixRun]>([
+    ["running", { phase: "running", at: 1 }],
+    ["queued", { phase: "queued", at: 1 }],
+    ["held", { phase: "queued", at: 1, hold: "Held by #12: CI running" }],
+  ])("keeps a long next step out of the %s status line and opens it on request", async (_name, run) => {
+    // jsdom lays nothing out: stand in for a clamp that cut the text.
+    const height = vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(900);
+    try {
+      const step = "Settle every finding, then merge. ".repeat(60).trim();
+      installAutoFix(installApi(review, review), { armedTurnIds: [], runs: { review: run }, nextSteps: { review: step } });
+      render(<ThreadTodoCard todo={threadReviewTodo(review)} running={false}
+        onRun={vi.fn()} onStartReview={vi.fn()} onResolve={vi.fn()} onDoHere={vi.fn()} onSetItemChecked={vi.fn()} />);
+      const more = await screen.findByRole("button", { name: "Show more of the next step" });
+      expect(document.querySelector(".review-todo__auto")).not.toHaveTextContent("Settle every finding");
+      expect(screen.queryByRole("region", { name: "Next step" })).not.toBeInTheDocument();
+      fireEvent.click(more);
+      expect(screen.getByRole("region", { name: "Next step" })).toHaveTextContent(step);
+      fireEvent.click(screen.getByRole("button", { name: "Show less of the next step" }));
+      expect(screen.queryByRole("region", { name: "Next step" })).not.toBeInTheDocument();
+    } finally {
+      height.mockRestore();
+    }
+  });
+
+  it("measures a replaced next step again, and keeps it open when the fix starts", async () => {
+    const base = installApi(review, review);
+    let changed: (event: ThreadTodosChangedEvent) => void = () => {};
+    vi.mocked(base.onThreadTodosChanged!).mockImplementation((listener) => { changed = listener; return () => {}; });
+    const step = "Settle every finding, then merge. ".repeat(60).trim();
+    const api = installAutoFix(base,
+      { armedTurnIds: [], runs: { review: { phase: "queued", at: 1 } }, nextSteps: { review: "Make a PR" } });
+    const answer = (run: ReviewAutoFixRun, at: number) => {
+      vi.mocked(api.readReviewAutoFix).mockResolvedValueOnce(
+        { status: { armedTurnIds: [], runs: { review: run }, nextSteps: { review: step } } });
+      act(() => changed({ backend: "codex", threadId: "owner", at }));
+    };
+    // The clamped box keeps its size when a step that filled it grows, so no
+    // resize reports the new text.
+    const height = vi.spyOn(Element.prototype, "scrollHeight", "get")
+      .mockImplementation(function (this: Element) { return this.textContent.includes(step) ? 900 : 0; });
+    try {
+      render(<ThreadTodoCard todo={threadReviewTodo(review)} running={false}
+        onRun={vi.fn()} onStartReview={vi.fn()} onResolve={vi.fn()} onDoHere={vi.fn()} onSetItemChecked={vi.fn()} />);
+      await screen.findByText("Make a PR", { exact: false });
+      expect(screen.queryByRole("button", { name: "Show more of the next step" })).not.toBeInTheDocument();
+      answer({ phase: "queued", at: 1 }, 2);
+      fireEvent.click(await screen.findByRole("button", { name: "Show more of the next step" }));
+      answer({ phase: "running", at: 3 }, 3);
+      await screen.findByText("Auto-fixing");
+      expect(screen.getByRole("region", { name: "Next step" })).toHaveTextContent(step);
+    } finally {
+      height.mockRestore();
+    }
   });
 
   it("names the owner's stack hold on a queued Auto-fix and drops it once admission resumes", async () => {

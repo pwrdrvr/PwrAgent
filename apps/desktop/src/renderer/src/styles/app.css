@@ -77254,12 +77254,18 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
    carry the state; the glyph only marks the line. */
 .review-todo__auto {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   margin: 6px 0 0;
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.4;
+}
+
+/* Centred on the first line: a stack hold's reason can wrap. */
+.review-todo__auto > :first-child {
+  flex: none;
+  margin-top: calc((1lh - 12px) / 2);
 }
 
 .review-todo__auto svg {
@@ -77270,6 +77276,57 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .review-todo__auto strong {
   color: var(--text-primary);
   font-weight: 600;
+}
+
+/* What the agent does after the review, on the review card and the
+   transcript's armed row. A whole prompt: two lines at rest, then a box that
+   scrolls inside its cap, so it never pushes the findings out of reach. */
+.review-next-step {
+  min-width: 0;
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+/* Its own row under the armed state, its note and its button. */
+.review-status > .review-next-step {
+  flex: 0 0 100%;
+  margin-top: 0;
+}
+
+/* The note wraps before the button drops below it. */
+.review-status[data-status="armed"] > .review-status__note {
+  flex: 1 1 200px;
+}
+
+.review-next-step__text {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.review-next-step__text.is-expanded {
+  display: block;
+  /* Nine and a half lines, or fewer in a short window, never a whole number:
+     the cut line says there is more to scroll to. */
+  max-height: min(162px, calc(round(down, 30vh - 8.5px, 17px) + 8.5px));
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+.review-next-step__text:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.review-next-step__text strong {
+  color: var(--text-primary);
+  font-weight: var(--font-weight-medium);
 }
 
 .review-todo__findings {
