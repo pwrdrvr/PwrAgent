@@ -784,8 +784,13 @@ against the saved identities and its expiration time.
   images on an authorized local thread. The owner checks the command hash and binds
   delivery to the approved device key. For a thread on another computer that
   owner binds delivery to the device key and the gateway together. Lookup keeps the same durable namespace
-  across upgrades. The phone cannot choose an execution mode, submit files or paths,
-  impersonate another caller or name more than one computer behind the gateway.
+  across upgrades. CONNECT 30 adds existing-thread model/reasoning and access
+  settings through the native owner commands. It requires the separate, opt-in
+  `settings` paired-device permission as well as sending; Full Access needs an
+  explicit confirmation for the selected thread. Running changes follow the
+  provider's native live or safe-boundary policy, with saved and effective
+  settings shown separately. See the [contributor contract](../../docs/connect-thread-settings-contract.md).
+  The phone cannot impersonate another caller or migrate a thread's backend.
 * `connect.image` carries a message's images in pieces named by their SHA-256.
   The owner of the thread checks the grant, the digest, the format, the size and the
   model again when the turn arrives. The [protocol](../../docs/rfc/pwragent-federation-protocol-v3.md)
@@ -900,6 +905,16 @@ the installed app and the copied diagnostics from the clipboard, and signs out o
 made-up sign-in in the real Keychain. It cannot cover a real Cloudflare sign-in.
 `node scripts/ios-settings-geometry.mjs`, also with `--webkit`, measures
 Settings in 25 states and saves screenshots.
+
+`scripts/connect-iphone-thread-settings.test.ts` runs the real WKWebView on a
+new disposable simulator with the actual mobile bundle and synthetic owners.
+It checks model staging, Full Access confirmation focus, cancel behavior and
+draft preservation, saving native screenshots at explicit checkpoints. Run it
+with the same standalone bundling pattern above. `PHONE_RUNTIME`, `PHONE_TYPE`,
+`PHONE_JOBS` and `PHONE_SHOTS` select an installed runtime, disposable device type,
+build parallelism and evidence directory. It does not establish real-provider,
+VoiceOver speech or physical-keyboard behavior; the encrypted owner tests and
+browser geometry checks supply separate evidence.
 
 `scripts/ios-connect.test.mjs` builds `Connect.swift` for this Mac and runs it
 with the desktop's own Connect client, phone route and page client. The service is

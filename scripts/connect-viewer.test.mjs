@@ -61,7 +61,7 @@ async function handshake(grantReduced, navigation = 4, git, connect = 17) {
   expect(init.profiles.get(3)).toBe(1);
   // Every view of a paired computer offers CONNECT. A thread view that did not
   // told the reader to update a current computer to open its localhost links.
-  expect(init.profiles.get(13)).toBe(29);
+  expect(init.profiles.get(13)).toBe(30);
   expect(init.pq).toBeUndefined();
   // Default to the original navigation and thread dialect. A Git owner can
   // select an earlier Git revision independently of the viewer's offer.

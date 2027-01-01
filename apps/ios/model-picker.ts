@@ -142,9 +142,11 @@ export class ModelPicker {
       this.node.className = asks ? "model-pill lost" : "model-pill";
       const levelNode = node("span", "level");
       if (level) levelNode.append(meter(model!.efforts, level), node("span", "", shortEffort(level)));
-      this.node.replaceChildren(node("span", "name", name), ...level ? [levelNode] : [], ...asks ? [] : bolts(speed),
+      this.node.replaceChildren(node("span", "name", name), ...level ? [" ", levelNode] : [], ...asks ? [] : bolts(speed),
         icon("0 0 10 10", "m2 3.6 3 3 3-3", "chevron"));
-      this.node.setAttribute("aria-label", "Model: " + (asks ?? text ?? inWords(provider?.label, name, level, speed)));
+      this.node.setAttribute("aria-label", "Model: " + [name, level && shortEffort(level)].filter(Boolean).join(" ")
+        + (provider?.label && provider.label !== name ? " (" + provider.label + ")" : "")
+        + (!asks && speed && speed !== "standard" ? ", " + CODEX_SPEED_LABELS[speed] : ""));
     }
     this.node.hidden = !name;
     this.node.disabled = !backends.length;
@@ -157,6 +159,8 @@ export class ModelPicker {
 
   /** Words in place of a model while there is no list to choose from. */
   wait(text: string) { this.show({ backends: [], backend: "", recents: [], computer: "", text }); }
+
+  dismiss() { if (this.sheet.open) this.sheet.close(); }
 
   private open() {
     if (this.node.disabled || this.sheet.open) return;

@@ -2108,7 +2108,7 @@ export class ClaudeBackend {
     // Relaunching at the next turn applies the mode through the SDK. During a
     // live turn use its control API and wait for acknowledgement before saving.
     const live = this.sessions.get(threadId);
-    if (live && !live.query) throw new Error("Claude is starting. Wait for the turn to start before changing permissions.");
+    if (live && !live.query) throw new ClaudeTurnActiveError("Claude is starting. Wait for the turn to start before changing permissions.");
     if (live?.query) {
       const permissionMode = claudePermissionMode(mode);
       await live.query.setPermissionMode(permissionMode);

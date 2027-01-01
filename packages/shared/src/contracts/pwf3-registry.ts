@@ -3,6 +3,7 @@ import { inboxLimits } from "../action-inbox";
 import { nil } from "./pwf3-history-entry";
 import { placementReport } from "./pwf3-phone-placement";
 import { phoneExtras } from "./pwf3-phone";
+import { phoneSettingsMarker, threadSettingsRequest, threadSettingsSnapshot } from "./pwf3-thread-settings";
 import {
   richSummaryWindowReply, richWindowReply, summaryWindowReply, validWindowReply, windowCursor, windowReply,
   windowRequest, windowThread,
@@ -1893,7 +1894,7 @@ function buildCommands() {
       row({ revision, mcpSelection: opt(mcp.selection) })),
     "execution.set": manage(threadKey, row({ mode: id, acpMode: opt(row({
       source: one("configOption", "mode", "model"), optionId: id, value: id,
-    })), modeDetails: opt(lit(true)) }), modeResult),
+    })), modeDetails: opt(lit(true)), phoneSettings: opt(phoneSettingsMarker) }), modeResult),
     "execution.queue": manage(threadKey, row({ mode: id, ...expected, modeDetails: opt(lit(true)) }),
       row({ revision, queuedMode: opt(row({ backend: nativeBackend, threadId: id, queuedExecutionMode: executionMode, queuedAt: u53 })) })),
     "execution.cancel": manage(threadKey, row({ requestId: id, modeDetails: opt(lit(true)) }), modeResult),
@@ -1908,7 +1909,7 @@ function buildCommands() {
     )) }), row({ revision, memoryVersion: opt(memoryVersion) })),
     "thread.tokenMiser": manage(threadKey, row({ enabled: union(bool, lit("inherit")) })),
     "thread.jobMonitor": manage(threadKey, flag),
-    "thread.model": manage(threadKey, row({ backend: id, model: id, effort: opt(id), modelOptions: opt(row(modelOptions)) }),
+    "thread.model": manage(threadKey, row({ backend: id, model: id, effort: opt(id), modelOptions: opt(row(modelOptions)), phoneSettings: opt(phoneSettingsMarker) }),
       row({ revision, modelResult: opt(row({ backend: nativeBackend, threadId: id, ...modelOptions })) })),
     "model.record": manage(ownerTarget, union(model, row({ recentScope, recent: recentSetting }))),
     "mcp.call": operate(threadKey, row({ ...expected, appId: id, tool: id, arguments: array(setting, 64),
@@ -2210,11 +2211,13 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
   const start = tag === "thread.create";
   const asked = opt(lit(true)), steps = opt(startupStages);
   const ask = (start ? { stages: asked } : {}) as { stages: typeof asked };
+  const phoneAsk = (tag === "thread.model" || tag === "execution.set" ? { phoneSettings: asked } : {}) as { phoneSettings: typeof asked };
   const answer = (start ? { stages: steps } : {}) as { stages: typeof steps };
   const dispatch = row({
     ...identity, createdAtMs: u64, payloadHash: digest, target, typedInput: input, callerScope,
   });
-  const lookup = row({ ...identity, target, callerScope, ...ask });
+  const subscriptionLookup = row({ ...identity, target, callerScope, ...ask });
+  const lookup = row({ ...identity, target, callerScope, ...ask, ...phoneAsk });
   const receipt = refine(row({
     requestId: id, owner: peer, payloadHash: digest,
     state: one("accepted", "dispatching", "dispatched", "completed", "uncertain"),
@@ -2239,7 +2242,7 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
         || (v.outcome === (tag === "turn.start" ? "cancelled" : "failed") && typeof r.target === "object" && r.target !== null
           && "refusalReason" in r.target && (r.target as { refusalReason?: unknown }).refusalReason === true));
   });
-  return { dispatch, lookup, receipt };
+  return { dispatch, lookup, receipt, subscriptionLookup };
 }
 
 const streamId = integer(0x40000000, 0x7fffffff);
@@ -3247,6 +3250,11 @@ function buildRegistry() {
         return { profileVersion: 5, requiredGrantScopes: 7n };
       }
       if ("environmentRequest" in v.typedInput) return { profileVersion: 5 };
+      if ("phoneSettings" in v.typedInput) {
+        return { profileVersion: 2, additionalProfiles: [[ProfileId.CONNECT, Connect.threadSettings]] as const,
+          requiredGrantScopes: 15n, coreFeatureBits: CORE_NATIVE | Feature.CORE_PHONE_OPERATIONS,
+          requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+      }
       if ((tag === "runtime.option" && "source" in v.typedInput)
         || (tag === "approval.decide" && "answer" in v.typedInput)
         || (tag === "approval.guardian" && "event" in v.typedInput)
@@ -3324,7 +3332,11 @@ function buildRegistry() {
     ] : [];
     register("command.dispatch", profileId, mask, dispatch, receipt, {
       ...shared,
-      phoneRoute: tag === "todo.action" ? {
+      phoneRoute: tag === "thread.model" || tag === "execution.set" ? {
+        within: dispatchKeys.typedInput,
+        cases: [{ has: tag === "thread.model" ? recordKeys(commands["thread.model"].input, "phoneSettings").phoneSettings
+          : recordKeys(commands["execution.set"].input, "phoneSettings").phoneSettings, version: Connect.threadSettings }],
+      } : tag === "todo.action" ? {
         cases: [{ nestedHas: [dispatchKeys.typedInput, 5], version: Connect.admission }, { version: Connect.actions }],
       } : phoneVersion && inputFloors.length ? {
         within: dispatchKeys.typedInput,
@@ -3365,11 +3377,16 @@ function buildRegistry() {
           | (origin.causalMessagingSource ? Pwf3GrantScope.SCOPE_MESSAGING_MANAGE : 0n),
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, { ...shared, phoneRoute: tag === "thread.create" ? {
+    register("command.receipt", profileId, mask, lookup, receipt, { ...shared, phoneRoute: tag === "thread.model" || tag === "execution.set" ? {
+      cases: [{ has: recordKeys(lookup, "phoneSettings").phoneSettings, version: Connect.threadSettings }],
+    } : tag === "thread.create" ? {
       cases: [{ has: lookupStagesField, version: Connect.starts }, { version: phoneVersion! }],
     } : commandRoute(lookupKeys.target) }, v =>
       // An older owner refuses the field, so only ask one that can answer it.
-      "stages" in v ? { additionalProfiles: [[ProfileId.CONNECT, Connect.starts]] as const,
+      "phoneSettings" in v ? { profileVersion: 2, additionalProfiles: [[ProfileId.CONNECT, Connect.threadSettings]] as const,
+        requiredGrantScopes: 15n, coreFeatureBits: CORE_NATIVE | Feature.CORE_PHONE_OPERATIONS,
+        requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] }
+      : "stages" in v ? { additionalProfiles: [[ProfileId.CONNECT, Connect.starts]] as const,
         requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] }
       : "creationKey" in v.target ? { profileVersion: 5 }
         : "gitThread" in v.target ? { additionalProfiles: [[2, 5]] as const }
@@ -3496,6 +3513,10 @@ function buildRegistry() {
     profileVersion: Connect.phoneRelay, requiresConnectOwner: true, allowedCallerRoles: gateways,
     phoneRoute: { cases: [{ version: Connect.phoneRelay }] },
   });
+  register("connect.settings", ProfileId.CONNECT, 3n, threadSettingsRequest, threadSettingsSnapshot, {
+    profileVersion: Connect.threadSettings, phoneRoute: { cases: [{ version: Connect.threadSettings }] },
+    requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+  });
   // Only an attested phone route on a desktop link can serve this read.
   // Only ConnectDelegation handles the operation after verifying the route.
   register("connect.placement", ProfileId.CONNECT, 15n, row({}), placementReport, {
@@ -3573,7 +3594,10 @@ function buildRegistry() {
   // Subscriptions inherit the exact same access and projection as their read.
   function subscribeFamily(topic: "collection" | "command", method: string, name: string) {
     const sources = [...variants.get(method)!.values()].filter(op => op.variant !== Id.PEER_DIRECTORY);
-    const cases = sources.map(op => [op.variant!, op.requestSchema] as const);
+    // Settings recovery is one-shot. Keep the published subscription schema
+    // and its desktop receipt identities unchanged.
+    const cases = sources.map(op => [op.variant!, topic === "command" && (op.variant === "thread.model" || op.variant === "execution.set")
+      ? commandSchemas(op.variant).subscriptionLookup : op.requestSchema] as const);
     const scope = tagged(name, 1, cases);
     register("events.subscribe", 1, 1n, subscription(topic, scope), ack, {
       variant: topic, lane: 3, streaming: "server_stream",
@@ -3694,6 +3718,8 @@ export function phoneService(method: unknown, params: DetCbor | undefined) {
   if (typeof method !== "string" || !(params instanceof Map)) return;
   const spec = findOperation(method, params);
   if (!spec?.phoneRoute || !connectCallVersion(method, params)) return;
+  if (method === "connect.settings") return 3n;
+  if (spec.variant === "thread.model" || spec.variant === "execution.set") return 15n;
   if (spec.variant === "operator.respond") return 15n;
   if (!(spec.requiredGrantScopes & phoneExtras)) return;
   return 7n | (method === "domain.read" ? spec.resolve(params).requiredGrantScopes : spec.requiredGrantScopes);

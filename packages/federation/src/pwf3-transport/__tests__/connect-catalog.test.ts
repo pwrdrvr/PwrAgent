@@ -15,6 +15,8 @@ it("negotiates computer browsing independently on verified phone links", () => {
     const available = new Set(pwf3Implementations[leg]);
     const version = () => pwf3ProfileOffers(leg, available).get(Pwf3ProfileId.CONNECT);
     if (leg === "gateway" || leg === "services") {
+      expect(version()).toBe(30);
+      available.delete("threadSettings");
       expect(version()).toBe(29);
       available.delete("voiceText");
       expect(version()).toBe(28);
@@ -32,7 +34,7 @@ it("negotiates computer browsing independently on verified phone links", () => {
       available.delete("phoneReview");
       expect(version()).toBe(20);
     } else {
-      expect(version()).toBe(leg === "desktop" ? 28 : undefined);
+      expect(version()).toBe(leg === "desktop" ? 30 : undefined);
       available.delete("replyFiles");
       expect(version()).toBe(leg === "desktop" ? 26 : undefined);
       available.delete("factoryBoard");

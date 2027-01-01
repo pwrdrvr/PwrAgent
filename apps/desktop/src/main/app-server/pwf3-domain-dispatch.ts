@@ -20,6 +20,8 @@ type Progress<K extends CommandTag> = CommandProgress<Infer<(typeof commands)[K]
 type Method<K extends string> = K extends `${infer Domain}.${infer Action}` ? `${Domain}${Capitalize<Action>}` : never;
 
 export interface OwnerContext extends CommandCaller {
+  /** Only ConnectOperations stamps this after checking explicit device consent. */
+  readonly phoneSettings?: true;
   readonly route?: readonly string[];
   readonly operation?: OwnerOperationContext;
   readonly threadAuthority?: ThreadAuthority;

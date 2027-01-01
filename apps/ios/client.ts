@@ -38,6 +38,7 @@ import { reviewAccess, showPendingMerges, showReviewActions } from "./review-act
 import { phoneScope } from "../../packages/shared/src/contracts/pwf3-phone";
 import { threadTools } from "./thread-tools";
 import { pullEarlier, restAtTop } from "./pull-earlier";
+import { threadSettings } from "./thread-settings";
 import type { Asset } from "../../packages/federation/src/pwf3-client/resources";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, chooseProject, listControls, openModalDialog, reducedMotion } from "./list-controls";
@@ -4769,6 +4770,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const tools = selected && threadTools(selected, named, signal, () => ({
     session: connected && !pairing && !away ? viewer : undefined, owner: behind(), denied: denied || refused,
   }));
+  const settings = selected && threadSettings(selected, named, signal, () => ({
+    session: connected && !pairing && !away ? viewer : undefined, owner: behind(), denied: denied || refused,
+  }));
   const blockedImages = () => !shots?.count ? undefined
     : shots.stored.some(item => item.name) && !fileAccess() ? "This computer doesn’t allow attachments. Your files are still on this iPhone."
     : fileAccess() ? undefined : imagesNeedUpdate(host, viewer, remote, behind(), named())
@@ -4991,6 +4995,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function updateSend() {
     if (signal.aborted) return;
     tools?.update();
+    settings?.update();
     if (viewer) replyScope = replyable();
     const open = !denied && !!selected && !pairing && connected;
     footer.hidden = !open;
@@ -6773,6 +6778,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (update !== undefined) return;
     update = setTimeout(() => {
       update = undefined;
+      settings?.changed();
       void load();
     }, 400);
   }
@@ -6855,6 +6861,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       // Services such as a terminal can change independently of reply access.
       tools?.update();
+      settings?.update();
       if (reviewSheet && selected && viewer && reviewSheet.services !== reviewAccess(viewer, selected, behind())) dismissReview();
       if (owner?.state === "included" && !owner.access && activeDashboard?.viewer(host)?.routing) return denyRead(true);
       if (!owner || next === access && !refused) return;
@@ -6904,8 +6911,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }, { once: true });
   openView = {
     place: () => selected && !pairing && !chosen ? { thread: { host: host.id, thread: selected, returnTo: returnTo && "reviewKey" in returnTo ? savedReturn(returnTo) : undefined } } : {},
-    hide() { tools?.hide(); keepCopy(0); },
-    leave() { tools?.hide(); keepCopy(0); },
+    hide() { tools?.hide(); settings?.hide(); keepCopy(0); },
+    leave() { tools?.hide(); settings?.hide(); keepCopy(0); },
     suspend() {
       if (suspended || denied) return;
       suspended = true;
@@ -6914,6 +6921,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     },
     resume() {
       tools?.resume();
+      settings?.resume();
       if (!suspended) return wake();
       suspended = false;
       attempts = dials = 0;

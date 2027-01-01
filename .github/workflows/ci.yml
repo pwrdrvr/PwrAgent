@@ -172,6 +172,9 @@ jobs:
               || path === "scripts/connect-ios-screens.dst.property.test.mjs"
               || path === "scripts/ios-saved.test.mjs" || path === "scripts/ios-saved-fixture.mjs"
               || path === "scripts/fixtures/ios-saved-main.swift"
+              || path === "scripts/connect-ios-thread-settings.test.mjs"
+              || path === "scripts/connect-ios-thread-settings-policy.test.mjs"
+              || path === "scripts/connect-ios-thread-settings-state.property.test.mjs"
               || path === "scripts/connect-ios-settings.test.mjs"
               || path === "scripts/connect-ios-settings.dst.property.test.mjs"
               || path === "scripts/connect-iphone-settings.test.ts"
@@ -246,6 +249,7 @@ jobs:
               "packages/shared/src/contracts/pwf3-registry.ts",
               "packages/shared/src/contracts/pwf3-schema.ts",
               "packages/shared/src/contracts/pwf3-selected-detail.ts",
+              "packages/shared/src/contracts/pwf3-thread-settings.ts",
               "packages/shared/src/contracts/pwf3.ts",
               "packages/shared/src/contracts/review-continuation.ts",
               "packages/shared/src/contracts/thread-link.ts",
@@ -603,7 +607,7 @@ jobs:
           pnpm lint:codex-storage
           node node_modules/typescript-native/bin/tsc --project apps/ios
       - name: Test the iOS client and signing settings
-        run: pnpm exec vitest run --config vitest.workspace.mts scripts/connect-ios.test.mjs scripts/connect-ios.property.test.mjs scripts/connect-ios-pull.property.test.mjs scripts/connect-ios-launch.property.test.mjs scripts/connect-ios-images.test.mjs scripts/connect-ios-files.test.mjs scripts/connect-ios-workflows.test.mjs scripts/connect-ios-catalog.test.mjs scripts/connect-ios-review.test.mjs scripts/connect-ios-merge-receipts.dst.property.test.mjs scripts/connect-ios-todo-card.property.test.mjs scripts/connect-ios-gateway.dst.property.test.mjs scripts/connect-ios-seams.dst.property.test.mjs scripts/connect-ios-draft-images.dst.property.test.mjs scripts/connect-ios-inbox.test.mjs scripts/connect-ios-factory.property.test.mjs scripts/connect-ios-inbox.property.test.mjs scripts/connect-ios-inbox-detail.property.test.mjs scripts/connect-ios-transcript.property.test.mjs scripts/connect-ios-times.property.test.mjs scripts/connect-ios-saved.property.test.mjs scripts/connect-ios-saved.dst.property.test.mjs scripts/connect-ios-screens.dst.property.test.mjs scripts/ios-saved.test.mjs scripts/connect-ios-settings.test.mjs scripts/connect-ios-settings.dst.property.test.mjs scripts/connect-ios-voice.test.mjs scripts/connect-ios-voice.dst.property.test.mjs scripts/connect-ios-voice-ending.property.test.mjs scripts/connect-ios-voice-route.test.mjs scripts/connect-ios-continuity.test.mjs scripts/connect-voice-line.dst.property.test.mjs scripts/connect-ios-carriers.property.test.mjs scripts/connect-ios-recovery.dst.property.test.mjs scripts/ios-connect.test.mjs
+        run: pnpm exec vitest run --config vitest.workspace.mts scripts/connect-ios.test.mjs scripts/connect-ios.property.test.mjs scripts/connect-ios-pull.property.test.mjs scripts/connect-ios-launch.property.test.mjs scripts/connect-ios-images.test.mjs scripts/connect-ios-files.test.mjs scripts/connect-ios-workflows.test.mjs scripts/connect-ios-catalog.test.mjs scripts/connect-ios-review.test.mjs scripts/connect-ios-merge-receipts.dst.property.test.mjs scripts/connect-ios-todo-card.property.test.mjs scripts/connect-ios-gateway.dst.property.test.mjs scripts/connect-ios-seams.dst.property.test.mjs scripts/connect-ios-draft-images.dst.property.test.mjs scripts/connect-ios-inbox.test.mjs scripts/connect-ios-factory.property.test.mjs scripts/connect-ios-inbox.property.test.mjs scripts/connect-ios-inbox-detail.property.test.mjs scripts/connect-ios-transcript.property.test.mjs scripts/connect-ios-times.property.test.mjs scripts/connect-ios-saved.property.test.mjs scripts/connect-ios-saved.dst.property.test.mjs scripts/connect-ios-screens.dst.property.test.mjs scripts/ios-saved.test.mjs scripts/connect-ios-settings.test.mjs scripts/connect-ios-settings.dst.property.test.mjs scripts/connect-ios-voice.test.mjs scripts/connect-ios-voice.dst.property.test.mjs scripts/connect-ios-voice-ending.property.test.mjs scripts/connect-ios-voice-route.test.mjs scripts/connect-ios-continuity.test.mjs scripts/connect-voice-line.dst.property.test.mjs scripts/connect-ios-carriers.property.test.mjs scripts/connect-ios-recovery.dst.property.test.mjs scripts/ios-connect.test.mjs scripts/connect-ios-thread-settings.test.mjs scripts/connect-ios-thread-settings-policy.test.mjs scripts/connect-ios-thread-settings-state.property.test.mjs
       - name: Bundle the standalone simulator fixtures
         run: >-
           pnpm exec esbuild scripts/connect-iphone.test.ts scripts/connect-iphone-images.test.ts scripts/connect-iphone-files.test.ts scripts/connect-iphone-saved.test.ts

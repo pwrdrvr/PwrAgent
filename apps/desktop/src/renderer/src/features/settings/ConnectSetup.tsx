@@ -12,6 +12,7 @@ type Action = Request["action"];
 type Removal = { action: "connect-unlink" } | { action: "connect-revoke"; key: string }
   | { action: "connect-permission"; key: string; permission: PhonePermission; allow: false };
 const permissionNames: Record<PhonePermission, string> = {
+  settings: "Change thread model, reasoning and access, including Full Access",
   attachments: "Attach files to messages",
   terminal: "Terminal access (run shell commands)",
   git: "Read Git status and diffs",

@@ -70,6 +70,7 @@ async function replay(
       return resolveModelSettingsFromOptions(backend, catalog, settings);
     },
     threadHasActiveTurn: () => false,
+    getActiveTurnForThread: () => undefined,
     acpSessionPromptLocks: new PerKeyAsyncLock(),
     threadInfoStore: { getSummary: () => undefined },
   }));
