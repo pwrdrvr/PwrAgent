@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import {
+  CHECKOUT_HIBERNATION_CLAUDE_MAX_IDLE_DAYS,
   CHECKOUT_HIBERNATION_SNAPSHOT_MB_CHOICES,
   normalizeCheckoutHibernationPolicy,
   type DesktopCheckoutHibernationPolicy,
@@ -10,7 +11,12 @@ import {
   type WorktreeSnapshotSummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
-import { hibernationKeepReason, SETTLED_CHECKOUT_HIBERNATION_GRACE_MS } from "../app-server/checkout-hibernation";
+import {
+  hibernationKeepReason,
+  resolveSharedHibernationCoOwners,
+  SETTLED_CHECKOUT_HIBERNATION_GRACE_MS,
+} from "../app-server/checkout-hibernation";
+import { CheckoutPathOwners } from "../app-server/checkout-path-owners";
 import { archiveCandidateKeepReason, type ThreadArchiveCandidate } from "../app-server/thread-archive-sweeper";
 
 /**
@@ -230,6 +236,209 @@ describe("checkout hibernation keep rules", () => {
       expect(hibernationKeepReason(arbitrary.candidate, NOW, arbitrary.policy, context))
         .toBe(hibernationKeepReason(managed.candidate, NOW, managed.policy, context));
     }));
+  });
+
+  it("allows shared-checkout hibernation iff the whole non-archived group is settled past grace and unprotected", () => {
+    const coOwnerArb = fc.record({
+      source: fc.constantFrom("codex" as const, "claude" as const, "acp:kimi" as const),
+      settledFor: fc.oneof(
+        { weight: 2, arbitrary: fc.constant(undefined) },
+        { weight: 1, arbitrary: fc.constantFrom(SETTLED_CHECKOUT_HIBERNATION_GRACE_MS - 1, SETTLED_CHECKOUT_HIBERNATION_GRACE_MS) },
+        { weight: 2, arbitrary: fc.constant(2 * SETTLED_CHECKOUT_HIBERNATION_GRACE_MS) },
+      ),
+      nativeChildOfRoot: rarely,
+      pinned: rarely,
+      keepAwake: rarely,
+      busy: rarely,
+      prWatch: rarely,
+      activeSubAgent: rarely,
+      mergeHeld: rarely,
+      unreadable: rarely,
+      externalVeto: rarely,
+      archivedPending: rarely,
+      codexChatsDir: rarely,
+      activity: fc.constantFrom("recent" as const, "claudeExpired" as const, "unknown" as const),
+      threadStatus: usually<AppServerThreadSummary["threadStatus"]>("notLoaded", "idle", "active"),
+    });
+    const groupArb = fc.record({
+      worktreePath: fc.constantFrom(ROOTS.pwragent, ROOTS.codex),
+      rootSettledFor: fc.oneof(
+        { weight: 1, arbitrary: fc.constant(undefined) },
+        { weight: 1, arbitrary: fc.constant(SETTLED_CHECKOUT_HIBERNATION_GRACE_MS - 1) },
+        { weight: 3, arbitrary: fc.constant(SETTLED_CHECKOUT_HIBERNATION_GRACE_MS) },
+      ),
+      rootPinned: rarely,
+      coOwners: fc.array(coOwnerArb, { minLength: 1, maxLength: 4 }),
+    });
+
+    fc.assert(fc.property(groupArb, (input) => {
+      const { worktreePath } = input;
+      const root: ThreadArchiveCandidate = {
+        thread: {
+          id: "root",
+          source: "codex",
+          title: "Root",
+          titleSource: "explicit",
+          projectKey: worktreePath,
+          updatedAt: NOW - 10 * DAY,
+          threadStatus: "notLoaded",
+          linkedDirectories: [{ id: "wt", kind: "worktree", label: "repo", path: "/Users/fixture/repo", worktreePath }],
+          ...(input.rootPinned ? { isPinned: true } : {}),
+        },
+        overlay: {
+          backend: "codex",
+          threadId: "root",
+          executionMode: "default",
+          extraLinkedDirectories: [],
+          ...(input.rootSettledFor !== undefined ? { settledAt: NOW - input.rootSettledFor } : {}),
+        },
+      };
+      const busyKeys = new Set<string>();
+      const others: ThreadArchiveCandidate[] = input.coOwners.map((spec, index) => {
+        const id = `co-${index}`;
+        const source = spec.nativeChildOfRoot ? "codex" : spec.source;
+        if (spec.busy) busyKeys.add(`${source}:${id}`);
+        const updatedAt = spec.activity === "unknown"
+          ? undefined
+          : spec.activity === "claudeExpired"
+            ? NOW - (CHECKOUT_HIBERNATION_CLAUDE_MAX_IDLE_DAYS + 1) * DAY
+            : NOW - 10 * DAY;
+        return {
+          thread: {
+            id,
+            source,
+            title: `Co ${index}`,
+            titleSource: "explicit",
+            projectKey: worktreePath,
+            ...(updatedAt !== undefined ? { updatedAt } : {}),
+            threadStatus: spec.threadStatus,
+            linkedDirectories: [{
+              id: "wt",
+              kind: source === "claude" ? "local" : "worktree",
+              label: "repo",
+              path: source === "claude" ? worktreePath : "/Users/fixture/repo",
+              ...(source === "claude" ? {} : { worktreePath }),
+              ...(spec.externalVeto ? { worktreeOwnership: "external" as const } : {}),
+            }],
+            ...(spec.nativeChildOfRoot ? { codexNativeSubAgent: { parentThreadId: "root" } } : {}),
+            ...(spec.pinned ? { isPinned: true } : {}),
+          },
+          overlay: {
+            backend: source,
+            threadId: id,
+            executionMode: "default",
+            extraLinkedDirectories: spec.codexChatsDir
+              ? [{ id: "chats", kind: "local", label: "chats", path: "/Users/fixture/.codex/chats/chat-1" }]
+              : [],
+            ...(spec.settledFor !== undefined ? { settledAt: NOW - spec.settledFor } : {}),
+            ...(spec.keepAwake ? { keepCheckoutAwake: true } : {}),
+            ...(spec.archivedPending ? {
+              worktreeSnapshots: [{
+                id: "arch",
+                backend: source,
+                threadId: id,
+                worktreePath,
+                repositoryPath: "/Users/fixture/repo",
+                snapshotRef: "refs/pwragent/snapshots/arch",
+                snapshotCommit: "c",
+                createdAt: 1,
+                state: "archived" as const,
+                ignoredFilesExcluded: true,
+              }],
+            } : {}),
+          },
+          activePrWatch: spec.prWatch,
+          activeSubAgent: spec.activeSubAgent,
+          mergeHeld: spec.mergeHeld,
+          unreadable: spec.unreadable,
+        };
+      });
+
+      const all = [root, ...others];
+      const owners = new CheckoutPathOwners<ThreadArchiveCandidate>(all);
+      const result = resolveSharedHibernationCoOwners(
+        root,
+        worktreePath,
+        owners,
+        NOW,
+        (candidate) => busyKeys.has(`${candidate.thread.source}:${candidate.thread.id}`),
+      );
+      const rootSettled = !input.rootPinned
+        && input.rootSettledFor !== undefined
+        && input.rootSettledFor >= SETTLED_CHECKOUT_HIBERNATION_GRACE_MS;
+      const expectedAllowed = rootSettled && input.coOwners.every((spec) => {
+        const source = spec.nativeChildOfRoot ? "codex" : spec.source;
+        const ownSettled = !spec.pinned && (
+          (spec.settledFor !== undefined && spec.settledFor >= SETTLED_CHECKOUT_HIBERNATION_GRACE_MS)
+          || spec.nativeChildOfRoot
+        );
+        return ownSettled
+          && !spec.keepAwake
+          && !spec.busy
+          && !spec.prWatch
+          && !spec.activeSubAgent
+          && !spec.mergeHeld
+          && !spec.unreadable
+          && !spec.externalVeto
+          && !spec.archivedPending
+          && !spec.codexChatsDir
+          && spec.activity !== "unknown"
+          && !(source === "claude" && spec.activity === "claudeExpired")
+          && (spec.threadStatus === "idle" || spec.threadStatus === "notLoaded");
+      });
+
+      expect(result.shared).toBe(!expectedAllowed);
+      expect(result.coOwners).toHaveLength(expectedAllowed ? others.length : 0);
+    }), {
+      examples: [
+        // Regression: Claude co-owner on Codex worktree root with activeSubAgent / active status / Codex chats dir must block.
+        [{
+          worktreePath: ROOTS.codex,
+          rootSettledFor: SETTLED_CHECKOUT_HIBERNATION_GRACE_MS,
+          rootPinned: false,
+          coOwners: [{
+            source: "claude" as const, settledFor: SETTLED_CHECKOUT_HIBERNATION_GRACE_MS,
+            nativeChildOfRoot: false, pinned: false, keepAwake: false, busy: false, prWatch: false,
+            activeSubAgent: true, mergeHeld: false, unreadable: false, externalVeto: false,
+            archivedPending: false, codexChatsDir: false, activity: "recent" as const, threadStatus: "notLoaded" as const,
+          }],
+        }],
+        [{
+          worktreePath: ROOTS.codex,
+          rootSettledFor: SETTLED_CHECKOUT_HIBERNATION_GRACE_MS,
+          rootPinned: false,
+          coOwners: [{
+            source: "claude" as const, settledFor: SETTLED_CHECKOUT_HIBERNATION_GRACE_MS,
+            nativeChildOfRoot: false, pinned: false, keepAwake: false, busy: false, prWatch: false,
+            activeSubAgent: false, mergeHeld: false, unreadable: false, externalVeto: false,
+            archivedPending: false, codexChatsDir: false, activity: "recent" as const, threadStatus: "active" as const,
+          }],
+        }],
+        // Regression: expired Claude co-owner (>30d) and unknown-activity co-owner must block shared hibernation.
+        [{
+          worktreePath: ROOTS.pwragent,
+          rootSettledFor: SETTLED_CHECKOUT_HIBERNATION_GRACE_MS,
+          rootPinned: false,
+          coOwners: [{
+            source: "claude" as const, settledFor: SETTLED_CHECKOUT_HIBERNATION_GRACE_MS,
+            nativeChildOfRoot: false, pinned: false, keepAwake: false, busy: false, prWatch: false,
+            activeSubAgent: false, mergeHeld: false, unreadable: false, externalVeto: false,
+            archivedPending: false, codexChatsDir: false, activity: "claudeExpired" as const, threadStatus: "notLoaded" as const,
+          }],
+        }],
+        [{
+          worktreePath: ROOTS.pwragent,
+          rootSettledFor: SETTLED_CHECKOUT_HIBERNATION_GRACE_MS,
+          rootPinned: false,
+          coOwners: [{
+            source: "codex" as const, settledFor: SETTLED_CHECKOUT_HIBERNATION_GRACE_MS,
+            nativeChildOfRoot: false, pinned: false, keepAwake: false, busy: false, prWatch: false,
+            activeSubAgent: false, mergeHeld: false, unreadable: false, externalVeto: false,
+            archivedPending: false, codexChatsDir: false, activity: "unknown" as const, threadStatus: "notLoaded" as const,
+          }],
+        }],
+      ],
+    });
   });
 });
 

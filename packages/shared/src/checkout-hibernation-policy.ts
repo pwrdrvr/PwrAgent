@@ -54,17 +54,25 @@ export function normalizeCheckoutHibernationPolicy(
   };
 }
 
-/** Whether the thread's own worktree checkout is hibernated: its first
- * worktree directory has a hibernated snapshot, and the thread is not archived. */
+/** Whether the thread's own worktree checkout is hibernated: its primary
+ * workspace directory has a hibernated snapshot for a linked worktree, and
+ * the thread is not archived. */
 export function isThreadCheckoutHibernated(thread: {
   linkedDirectories: readonly LinkedDirectorySummary[];
   worktreeSnapshots?: readonly WorktreeSnapshotSummary[];
   archivedAt?: number;
 }): boolean {
   if (thread.archivedAt !== undefined) return false;
-  const worktreePath = thread.linkedDirectories.find((directory) => directory.kind === "worktree")?.worktreePath;
-  if (!worktreePath) return false;
+  const directory = thread.linkedDirectories.find((candidate) =>
+    candidate.id.startsWith("pwragent-handoff:") || candidate.id.startsWith("pwragnt-handoff:"))
+    ?? thread.linkedDirectories.find((candidate) => candidate.kind === "worktree")
+    ?? thread.linkedDirectories[0];
+  const worktreePath = directory?.worktreePath ?? directory?.path;
+  if (!directory || !worktreePath) return false;
   const target = canonicalizeNavigationPath(worktreePath);
   return (thread.worktreeSnapshots ?? []).some((snapshot) =>
-    snapshot.state === "hibernated" && canonicalizeNavigationPath(snapshot.worktreePath) === target);
+    snapshot.state === "hibernated"
+    && canonicalizeNavigationPath(snapshot.worktreePath) === target
+    && (directory.kind === "worktree"
+      || canonicalizeNavigationPath(snapshot.worktreePath) !== canonicalizeNavigationPath(snapshot.repositoryPath)));
 }

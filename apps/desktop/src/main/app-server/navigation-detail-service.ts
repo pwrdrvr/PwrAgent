@@ -718,7 +718,8 @@ export class NavigationDetailService {
     const activePrWatchesRead = getDesktopOverlayStore().listActiveThreadPrStatusWatches({ backend: summary.source, threadId: summary.id });
     // A hibernated checkout is not missing until a restore of it has failed.
     const checkoutHibernation = this.registry.readCheckoutHibernation({ backend: summary.source, threadId: summary.id });
-    const worktreePath = primaryThreadWorktree(thread)?.worktreePath;
+    const worktreePath = primaryThreadWorktree(thread)?.worktreePath
+      ?? describeHibernatedThreadWorkspace(thread)?.worktreePath;
     const restoringPath = checkoutHibernation.progress?.worktreePath;
     const failedRestorePath = checkoutHibernation.restoreFailure?.worktreePath;
     // A retry takes precedence over the prior refusal for the same checkout.

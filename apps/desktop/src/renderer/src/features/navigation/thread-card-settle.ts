@@ -58,6 +58,15 @@ type ThreadCardSettleDescendant = Pick<
   "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "queuedTurns"
 >;
 
+export type ThreadCardSettleGroup = {
+  /** Direct sub-threads included with the parent. */
+  childCount: number;
+  /** The parent plus every sub-thread included by Settle / Unsettle. */
+  threadCount: number;
+  /** False when unloaded sub-threads make `threadCount` a floor. */
+  exact: boolean;
+};
+
 export type ThreadCardSettleOptions = {
   /** In a remote window, whether the window's owning peer supports settle/snooze. */
   windowOwnerTakesSettle?: boolean;
@@ -67,7 +76,13 @@ export type ThreadCardSettleOptions = {
   canSnooze?: boolean;
   /** Loaded descendants of the thread, checked for in-flight tray work. */
   descendants?: Iterable<ThreadCardSettleDescendant>;
+  /** Sub-thread group counts, when this thread is a parent with sub-threads. */
+  group?: ThreadCardSettleGroup;
 };
+
+function formatGroupThreadCount(group: ThreadCardSettleGroup): string {
+  return `${group.exact ? "" : "at least "}${group.threadCount} threads`;
+}
 
 function activeStatusNote(refusal: ThreadSettleRefusal): string {
   switch (refusal) {
@@ -100,13 +115,19 @@ export function resolveThreadCardSettleButtonState(
   const snoozeSupported = canSnooze && threadSnoozeOffered(thread, options.windowOwnerTakesSettle);
   if (!settleSupported && !snoozeSupported) return undefined;
 
+  const group = options.group && options.group.childCount > 0 ? options.group : undefined;
+
   if (thread.settledAt !== undefined && !thread.pinnedRank) {
     return {
       kind: "settled",
       primaryLabel: "Unsettle",
       primaryAction: "unsettle",
       primaryDisabled: !settleSupported,
-      primaryTooltip: settleSupported ? "Move back to Unpinned" : "Unsettle is unavailable",
+      primaryTooltip: !settleSupported
+        ? "Unsettle is unavailable"
+        : group
+          ? `Unsettle thread + sub-threads (${formatGroupThreadCount(group)})`
+          : "Move back to Unpinned",
       statusNote: "Settled",
       snoozeEnabled: snoozeSupported,
       snoozeTooltip: "Snooze choices",
@@ -147,7 +168,9 @@ export function resolveThreadCardSettleButtonState(
     primaryLabel: "Settle",
     primaryAction: "settle",
     primaryDisabled: !settleSupported,
-    primaryTooltip: "Settle thread",
+    primaryTooltip: group
+      ? `Settle thread + sub-threads (${formatGroupThreadCount(group)})`
+      : "Settle thread",
     snoozeEnabled: snoozeSupported,
     snoozeTooltip: "Snooze choices",
   };

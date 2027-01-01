@@ -2430,6 +2430,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         setThreadArchiveTombstone: (...args) => overlayStore.setThreadArchiveTombstone(...args),
         setThreadKeepCheckoutAwake: (...args) => overlayStore.setThreadKeepCheckoutAwake(...args),
         upsertWorktreeSnapshot: (...args) => overlayStore.upsertWorktreeSnapshot(...args),
+        get upsertWorktreeSnapshots() { return overlayStore.upsertWorktreeSnapshots?.bind(overlayStore); },
         get forgetThreadArchiveStates() { return overlayStore.forgetThreadArchiveStates?.bind(overlayStore); },
         get getArchiveCleanupOverlayStates() { return overlayStore.getArchiveCleanupOverlayStates?.bind(overlayStore); },
         get listFinishedMonitorWorkerThreadKeys() { return overlayStore.listFinishedMonitorWorkerThreadKeys?.bind(overlayStore); },

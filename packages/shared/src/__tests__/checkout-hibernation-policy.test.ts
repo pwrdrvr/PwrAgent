@@ -17,5 +17,11 @@ describe("isThreadCheckoutHibernated", () => {
       worktreeSnapshots: [snapshot("/home/dev/.pwragent/worktrees/a/repo", "hibernated")] })).toBe(false);
     expect(isThreadCheckoutHibernated({ linkedDirectories: [{ ...linkedDirectories[0]!, kind: "local", worktreePath: undefined }],
       worktreeSnapshots: [snapshot("/repo", "hibernated")] })).toBe(false);
+    // A same-worktree child whose directory fell back to `kind: "local"` after removal
+    // still recognizes its hibernated linked worktree when worktreePath !== repositoryPath.
+    expect(isThreadCheckoutHibernated({
+      linkedDirectories: [{ id: "d", kind: "local", label: "repo", path: "/home/dev/.pwragent/worktrees/a/repo" }],
+      worktreeSnapshots: [snapshot("/home/dev/.pwragent/worktrees/a/repo", "hibernated")],
+    })).toBe(true);
   });
 });
