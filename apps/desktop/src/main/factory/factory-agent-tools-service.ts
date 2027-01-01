@@ -56,11 +56,18 @@ import type {
   FactoryProjectPullRequest,
   FactoryProjectReadRequest,
 } from "@pwragent/shared/factory-projection";
+import {
+  isValidManagedPrivatePrReview,
+  type FactoryPrivatePrReviewRecord,
+  type FactoryReviewEvidenceKind,
+} from "@pwragent/shared/factory-private-pr-review";
 import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
 import { evaluateImmediateFactoryMergeGate } from "@pwragent/owner-core/factory-conditional-merge";
 import { factoryDayBudget } from "@pwragent/owner-core/factory-day-cost";
 import { evaluateSeats, matchAlwaysHumanPaths } from "@pwragent/owner-core/factory-policy";
+import { evaluatePrivatePrReviewCoverage } from "@pwragent/owner-core/factory-private-pr-review";
 import {
+  classifyReviewEvidence,
   evaluateReviewCoverageDeterministic,
   toReviewCoverageSummary,
 } from "@pwragent/owner-core/factory-review-coverage";
@@ -88,6 +95,7 @@ import { factoryChangePaths, type GithubPrLiveSnapshot } from "./factory-autopil
 import { factoryFleetAgentView } from "./factory-fleet-agent-view";
 import { createFactoryRiskAssessor, type FactoryRiskPorts } from "./factory-risk-assessment";
 import type { ConditionalMergeCoordinator } from "./factory-conditional-merge-coordinator";
+import type { FactoryPrivatePrReviewStartResponse } from "./factory-private-pr-review";
 import { selectFactoryReviewTarget, type FactoryReviewTarget } from "./factory-review-target";
 import {
   selectReviewCoverageAnchor,
@@ -521,6 +529,10 @@ export interface FactoryAgentToolsDeps extends FactoryRiskPorts {
     prNumber: number;
     linkedThreads: readonly FactoryLinkedThreadSummary[];
   }) => ThreadReview[];
+  readPrivatePrReviewsForPr?: (params: {
+    repository: string;
+    prNumber: number;
+  }) => readonly FactoryPrivatePrReviewRecord[];
   hasLiveReviewForPr?: (params: { repository: string; prNumber: number }) => boolean;
   evaluateReviewCoverage?: EvaluateFactoryReviewCoverage;
   reviewDiffPorts?: ReviewDiffReaderPorts;
@@ -559,6 +571,13 @@ export interface FactoryAgentToolsDeps extends FactoryRiskPorts {
     prNumber: number;
     prUrl: string;
   }) => Promise<FactoryOwningThreadReviewResult>;
+  /** Starts an isolated, operator-requested private review-only run for an ownerless PR. */
+  startPrivatePrReview?: (params: {
+    projectKey: string;
+    repository: string;
+    prNumber: number;
+    expectedHeadSha?: string;
+  }) => Promise<FactoryPrivatePrReviewStartResponse>;
   conditionalMerge?: ConditionalMergeCoordinator;
   now?: () => number;
 }
@@ -649,6 +668,7 @@ export interface ResolveFactoryPrReviewCoverageInput {
   currentHeadSha?: string;
   baseSha?: string;
   reviews: readonly ThreadReview[];
+  privateReviews?: readonly FactoryPrivatePrReviewRecord[];
   run?: FactoryRun;
   githubApprovals?: ReadonlyArray<{ state?: string; commitOid?: string }>;
   linkedThreads?: readonly { threadRef: string; instanceId?: string }[];
@@ -684,6 +704,22 @@ export interface ResolvedFactoryPrReviewCoverage {
     headCommit?: string;
     fixedThroughCommit?: string;
     openFindings: number;
+    evidenceKind?: FactoryReviewEvidenceKind;
+    scope?: "owning_thread" | "private_review_only";
+  }>;
+  adHocOpinions: Array<{
+    id: string;
+    status: string;
+    headCommit?: string;
+    title?: string;
+    evidenceKind: "ad_hoc_opinion";
+  }>;
+  partialReviews: Array<{
+    id: string;
+    status: string;
+    headCommit?: string;
+    title?: string;
+    evidenceKind: "partial_or_invalid";
   }>;
 }
 
@@ -755,6 +791,8 @@ export async function resolveFactoryPrReviewCoverage(
   const baseSha = input.baseSha?.trim().toLowerCase() || undefined;
 
   const settledReviews: ResolvedFactoryPrReviewCoverage["settledReviews"] = [];
+  const adHocOpinions: ResolvedFactoryPrReviewCoverage["adHocOpinions"] = [];
+  const partialReviews: ResolvedFactoryPrReviewCoverage["partialReviews"] = [];
   const runnableReviews: ThreadReview[] = [];
   const runnableById = new Map<string, ThreadReview>();
   let openBlockers = 0;
@@ -763,8 +801,36 @@ export async function resolveFactoryPrReviewCoverage(
   let newestSettledReview: { sha: string; createdAt: number } | undefined;
 
   for (const review of input.reviews) {
-    // A managed review that could not run never covers a commit, even if dismissed/handled.
-    if (review.couldNotRun) continue;
+    const headCommit = review.context?.headCommit?.toLowerCase();
+    const evidenceKind = classifyReviewEvidence(review);
+    if (evidenceKind === "ad_hoc_opinion") {
+      // Ad hoc opinions (explicit record_review entries) never count as managed review evidence.
+      adHocOpinions.push({
+        id: review.id,
+        status: review.status,
+        ...(headCommit ? { headCommit } : {}),
+        ...(review.title ? { title: review.title } : {}),
+        evidenceKind: "ad_hoc_opinion",
+      });
+      continue;
+    }
+    if (evidenceKind === "partial_or_invalid") {
+      partialReviews.push({
+        id: review.id,
+        status: review.status,
+        ...(headCommit ? { headCommit } : {}),
+        ...(review.title ? { title: review.title } : {}),
+        evidenceKind: "partial_or_invalid",
+      });
+      if (!review.couldNotRun && review.status !== "dismissed") {
+        const openItems = review.items.filter((item) => item.status === "open").length;
+        const fixedThrough = review.fixedThroughCommit?.toLowerCase();
+        if (openItems > 0 && current && (headCommit === current || fixedThrough === current)) {
+          openBlockers += openItems;
+        }
+      }
+      continue;
+    }
     runnableReviews.push(review);
     runnableById.set(review.id, review);
     // Dismissing a review intentionally leaves individual findings `open` so
@@ -773,7 +839,6 @@ export async function resolveFactoryPrReviewCoverage(
       ? 0
       : review.items.filter((item) => item.status === "open").length;
     const open = Math.max(openFindingCount(review), openItems);
-    const headCommit = review.context?.headCommit?.toLowerCase();
     const fixedThrough = review.fixedThroughCommit?.toLowerCase();
     const effectiveSha = fixedThrough ?? headCommit;
     settledReviews.push({
@@ -782,6 +847,8 @@ export async function resolveFactoryPrReviewCoverage(
       ...(headCommit ? { headCommit } : {}),
       ...(fixedThrough ? { fixedThroughCommit: fixedThrough } : {}),
       openFindings: open,
+      evidenceKind: "managed_review",
+      scope: "owning_thread",
     });
     if (current && (headCommit === current || fixedThrough === current)) {
       openBlockers += open;
@@ -804,6 +871,35 @@ export async function resolveFactoryPrReviewCoverage(
     ) {
       newestSettledReview = { sha: effectiveSha, createdAt: review.createdAt };
     }
+  }
+
+  const privateRecords = input.privateReviews ?? [];
+  for (const record of privateRecords) {
+    if (isValidManagedPrivatePrReview(record)) {
+      settledReviews.push({
+        id: `private-pr-review:${record.id}`,
+        status: record.result === "clear" ? "handled" : "open",
+        headCommit: record.headOid.toLowerCase(),
+        openFindings: record.result === "findings" ? (record.findings?.length ?? 1) : 0,
+        evidenceKind: "managed_review",
+        scope: "private_review_only",
+      });
+    } else if (
+      record.result === "inconclusive"
+      || record.result === "failed"
+      || record.result === "cancelled"
+    ) {
+      partialReviews.push({
+        id: `private-pr-review:${record.id}`,
+        status: record.result,
+        headCommit: record.headOid.toLowerCase(),
+        evidenceKind: "partial_or_invalid",
+      });
+    }
+  }
+  const privateCoverage = evaluatePrivatePrReviewCoverage(privateRecords, current);
+  if (privateCoverage.openFindings > 0) {
+    openBlockers = Math.max(openBlockers, privateCoverage.openFindings);
   }
 
   const runReviewedHead = input.run?.review.lastReviewedHeadOid?.toLowerCase();
@@ -916,6 +1012,28 @@ export async function resolveFactoryPrReviewCoverage(
 
   let coversCurrentHead = !liveReviewRunning && openBlockers === 0 && coverage?.verdict === "covered";
 
+  if (!liveReviewRunning && openBlockers === 0 && !coversCurrentHead && privateCoverage.coversExactHead && privateCoverage.coverage) {
+    coversCurrentHead = true;
+    coverage = privateCoverage.coverage;
+    if (!anchor && privateCoverage.record) {
+      anchor = {
+        reviewId: `private-pr-review:${privateCoverage.record.id}`,
+        reviewedHead: privateCoverage.record.headOid.toLowerCase(),
+        settled: true,
+        openFindings: 0,
+        createdAt: privateCoverage.record.updatedAt,
+        findings: [],
+      };
+    }
+  } else if (
+    !liveReviewRunning
+    && !anchor
+    && privateCoverage.coverage
+    && (!coverage || coverage.reasonCode === "no_review")
+  ) {
+    coverage = privateCoverage.coverage;
+  }
+
   let githubReviewedHead: string | undefined;
   let githubApprovesExactHead = false;
   for (const gh of input.githubApprovals ?? []) {
@@ -939,6 +1057,7 @@ export async function resolveFactoryPrReviewCoverage(
     && !coversCurrentHead
     && openBlockers === 0
     && input.reviews.length === 0
+    && privateRecords.length === 0
     && !runReviewedHead
     && boardMatchesHead
     && input.boardLocalState?.managedReview === "settled"
@@ -954,6 +1073,7 @@ export async function resolveFactoryPrReviewCoverage(
   }
 
   const fallbackReviewedHeadSha = newestSettledReview?.sha
+    ?? (privateCoverage.coversExactHead ? privateCoverage.record?.headOid.toLowerCase() : undefined)
     ?? (runReviewedHead && input.run!.review.settled && input.run!.review.openBlockers === 0 ? runReviewedHead : undefined)
     ?? githubReviewedHead
     ?? boardFallbackReviewedHead;
@@ -970,6 +1090,8 @@ export async function resolveFactoryPrReviewCoverage(
     ...(coverage ? { coverage } : {}),
     ...(anchor ? { coverageAnchorReviewId: anchor.reviewId } : {}),
     settledReviews,
+    adHocOpinions,
+    partialReviews,
   };
 }
 
@@ -1027,7 +1149,10 @@ export function createFactoryAgentToolsHandler(
     policy: FactoryPolicy;
     alwaysHumanMatches: string[];
     sensitivePaths: Array<{ path: string; kind: string }>;
-    settledReviews: Array<{ id: string; status: string; headCommit?: string; fixedThroughCommit?: string; openFindings: number }>;
+    settledReviews: ResolvedFactoryPrReviewCoverage["settledReviews"];
+    adHocOpinions: ResolvedFactoryPrReviewCoverage["adHocOpinions"];
+    partialReviews: ResolvedFactoryPrReviewCoverage["partialReviews"];
+    privateReviews: readonly FactoryPrivatePrReviewRecord[];
   }> {
     const [{ projection, repository, pr }, policy, liveSnapshot] = await Promise.all([
       loadPrProjection(project, prNumber, refresh),
@@ -1042,6 +1167,9 @@ export function createFactoryAgentToolsHandler(
     const run = runs.find((candidate) => candidate.prNumber === prNumber);
     const localReviews = deps.readThreadReviewsForPr
       ? deps.readThreadReviewsForPr({ repository, prNumber, linkedThreads })
+      : [];
+    const privateReviews = deps.readPrivatePrReviewsForPr
+      ? deps.readPrivatePrReviewsForPr({ repository, prNumber })
       : [];
     const githubReviewCommits = liveSnapshot?.humanApprovals.map((approval) => ({
       state: "APPROVED",
@@ -1058,6 +1186,7 @@ export function createFactoryAgentToolsHandler(
       currentHeadSha: headSha,
       baseSha,
       reviews: localReviews,
+      privateReviews,
       run,
       githubApprovals: githubReviewCommits,
       linkedThreads,
@@ -1120,6 +1249,9 @@ export function createFactoryAgentToolsHandler(
       alwaysHumanMatches,
       sensitivePaths,
       settledReviews: reviewSummary.settledReviews,
+      adHocOpinions: reviewSummary.adHocOpinions,
+      partialReviews: reviewSummary.partialReviews,
+      privateReviews,
     };
   }
 
@@ -1507,7 +1639,7 @@ export function createFactoryAgentToolsHandler(
           url: pr?.url ?? `https://github.com/${built.repository}/pull/${prNumber}`,
           lifecycle: liveSnapshot?.lifecycle ?? pr?.lifecycle ?? "open",
           draft: liveSnapshot?.draft ?? pr?.draft ?? false,
-          firstParty: pr?.firstParty ?? true,
+          firstParty: liveSnapshot?.firstParty ?? pr?.firstParty ?? true,
           headSha: built.headSha,
           baseSha: built.baseSha,
           mergeableState: liveSnapshot?.mergeableState ?? pr?.localState?.mergeable ?? built.run?.mergeableState,
@@ -1543,6 +1675,24 @@ export function createFactoryAgentToolsHandler(
           openReviewBlockers: built.openBlockers,
           coversCurrentHead: built.coversCurrentHead,
           settledReviews: built.settledReviews,
+          ...(built.adHocOpinions.length > 0 ? { adHocOpinions: built.adHocOpinions } : {}),
+          ...(built.partialReviews.length > 0 ? { partialReviews: built.partialReviews } : {}),
+          ...(built.privateReviews.length > 0
+            ? {
+                privateReviews: built.privateReviews.map((record) => ({
+                  id: record.id,
+                  headSha: record.headOid,
+                  baseSha: record.baseOid,
+                  mergeBaseSha: record.mergeBaseOid,
+                  isFork: record.isFork,
+                  result: record.result ?? "running",
+                  ...(record.summary ? { summary: record.summary } : {}),
+                  ...(record.modelEvidence ? { modelEvidence: record.modelEvidence } : {}),
+                  findingsCount: record.findings?.length ?? 0,
+                  updatedAt: record.updatedAt,
+                })),
+              }
+            : {}),
         },
         reviewStaleness: staleness,
         ...(built.reviewCoverage ? { reviewCoverage: built.reviewCoverage } : {}),
@@ -1698,6 +1848,8 @@ export function createFactoryAgentToolsHandler(
       ok: true,
       data: {
         dispatched: true,
+        intent: "follow_up",
+        reviewAttributed: false,
         repository,
         prNumber,
         prUrl,
@@ -1709,7 +1861,7 @@ export function createFactoryAgentToolsHandler(
   }
 
   async function handleReviewPr(args: ReviewFactoryPrToolArgs): Promise<PwrAgentFactoryResponse> {
-    if (!deps.startOwningThreadReview) {
+    if (!deps.startOwningThreadReview && !deps.startPrivatePrReview) {
       return { ok: false, error: { code: "provider_unavailable", message: "Factory reviews require an active owner profile." } };
     }
     const projects = await deps.listProjects();
@@ -1757,15 +1909,96 @@ export function createFactoryAgentToolsHandler(
       };
     }
     if (selection.kind === "none") {
+      const isExternalContributorPr = pr !== undefined && pr.firstParty === false;
+      const shouldUsePrivateReviewOnly = args.privateReviewOnly === true
+        || (args.privateReviewOnly !== false && isExternalContributorPr && Boolean(deps.startPrivatePrReview));
+      if (!shouldUsePrivateReviewOnly) {
+        return {
+          ok: false,
+          error: {
+            code: "not_found",
+            message: `PR #${prNumber} is not attached to a thread on this machine or a connected peer, so no review was started. Attach the PR to the thread that owns it with attach_thread_pull_request, then ask again.`,
+          },
+        };
+      }
+      if (!deps.startPrivatePrReview) {
+        return {
+          ok: false,
+          error: {
+            code: "provider_unavailable",
+            message: "Private PR review requires an active local Factory owner profile.",
+          },
+        };
+      }
+      const privateResult = await deps.startPrivatePrReview({
+        projectKey: project.key,
+        repository,
+        prNumber,
+        ...(args.expectedHeadSha ? { expectedHeadSha: args.expectedHeadSha } : {}),
+      });
+      if (privateResult.status === "stale_head") {
+        return {
+          ok: false,
+          error: { code: "stale_head", message: privateResult.message },
+        };
+      }
+      if (privateResult.status === "held") {
+        return {
+          ok: false,
+          error: { code: "policy_blocked", message: privateResult.reason },
+        };
+      }
+      if (privateResult.status === "uncertain") {
+        return {
+          ok: false,
+          error: {
+            code: "policy_blocked",
+            message: `PR #${prNumber} has an unconfirmed private review from another runtime (${privateResult.record.id.slice(0, 12)}), so no duplicate review was started.`,
+          },
+        };
+      }
+      const { record } = privateResult;
+      const started = privateResult.status === "started";
       return {
-        ok: false,
-        error: {
-          code: "not_found",
-          message: `PR #${prNumber} is not attached to a thread on this machine or a connected peer, so no review was started. Attach the PR to the thread that owns it with attach_thread_pull_request, then ask again.`,
+        ok: true,
+        data: {
+          ...receipt,
+          headSha: record.headOid,
+          baseSha: record.baseOid,
+          mergeBaseSha: record.mergeBaseOid,
+          intent: "private_pr_review",
+          role: "review",
+          reviewMode: "private_review_only",
+          evidenceKind: "managed_review",
+          privateOnly: true,
+          repairsEnabled: false,
+          githubMutation: "none",
+          isFork: record.isFork,
+          reviewAttemptId: record.id,
+          status: privateResult.status,
+          reviewStarted: started,
+          ...(privateResult.status === "already_running" ? { alreadyRunning: true } : {}),
+          ...(privateResult.status === "already_reviewed" ? { alreadyReviewed: true } : {}),
+          ...(record.reviewerThreadId ? { reviewThreadId: record.reviewerThreadId } : {}),
+          ...(record.turnId ? { turnId: record.turnId } : {}),
+          ...(record.result ? { result: record.result } : {}),
+          ...(record.modelEvidence ? { modelEvidence: record.modelEvidence } : {}),
         },
       };
     }
 
+    if (args.privateReviewOnly === true) {
+      return {
+        ok: false,
+        error: {
+          code: "policy_blocked",
+          message: `PR #${prNumber} is already owned by thread ${selection.target.threadRef}. Run review_factory_pr without privateReviewOnly to review it in its owning thread.`,
+        },
+      };
+    }
+    if (!deps.startOwningThreadReview) {
+      return { ok: false, error: { code: "provider_unavailable", message: "Factory reviews require an active owner profile." } };
+    }
     const { target } = selection;
     const started = await deps.startOwningThreadReview({ target, repository, prNumber, prUrl });
     return {

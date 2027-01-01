@@ -18569,6 +18569,12 @@ export class DesktopBackendRegistry {
     return this.managedReviewService.startPinnedManagedBranchReview(threadId, pin);
   }
 
+  async startPinnedPrivatePrReview(
+    pin: Parameters<ManagedReviewService["startPinnedPrivatePrReview"]>[0],
+  ): Promise<{ reviewThreadId: string; turnId: string }> {
+    return this.managedReviewService.startPinnedPrivatePrReview(pin);
+  }
+
   submitReview(
     params: StartReviewRequest & {
       idempotencyKey?: string;

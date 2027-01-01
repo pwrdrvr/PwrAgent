@@ -126,13 +126,20 @@ export type ScheduleFactoryMergeAfterReadyToolArgs = {
 
 /**
  * Start a managed independent review of a Factory PR in the thread that owns
- * it, locally or on a connected peer. It never starts a new thread.
+ * it, locally or on a connected peer, or an operator-requested private
+ * review-only run for an ownerless contributor PR. Never starts an
+ * implementation thread, enables repairs, posts, approves, schedules, or merges.
  */
 export type ReviewFactoryPrToolArgs = {
   projectKey?: string;
   repository?: string;
   prNumber?: number;
   expectedHeadSha?: string;
+  /**
+   * Explicitly request a private, review-only managed review in isolation for
+   * a pull request with no owning PwrAgent thread.
+   */
+  privateReviewOnly?: boolean;
 };
 
 export type ConfigureFactoryProjectWorkflowArgs =

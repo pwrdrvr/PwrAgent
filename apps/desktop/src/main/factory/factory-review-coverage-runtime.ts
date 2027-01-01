@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  classifyReviewEvidence,
   combineModelAnswer,
   evaluateReviewCoverageDeterministic,
   reviewCoverageCacheKey,
@@ -177,9 +178,14 @@ export function selectReviewCoverageAnchor(reviews: readonly ThreadReview[]): Re
   let newestHandled: ThreadReview | undefined;
   for (const review of reviews) {
     if (review.couldNotRun || !review.context?.headCommit) continue;
+    const evidenceKind = classifyReviewEvidence(review);
+    // Ad hoc opinions (explicit record_review entries) never anchor managed review coverage.
+    if (evidenceKind === "ad_hoc_opinion") continue;
     if (review.status === "open") {
+      if (evidenceKind === "partial_or_invalid" && !review.items.some((item) => item.status === "open")) continue;
       if (!newestOpen || review.createdAt > newestOpen.createdAt) newestOpen = review;
-    } else if (review.status === "handled") {
+    } else if (review.status === "handled" && evidenceKind === "managed_review") {
+      // Partial or failed reviews never anchor settled coverage even if marked handled.
       if (!newestHandled || review.createdAt > newestHandled.createdAt) newestHandled = review;
     }
   }

@@ -125,6 +125,7 @@ import {
   registeredFactoryProject,
 } from "./factory/factory-local-authority";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
+import { createOwnerFactoryPrivatePrReview } from "./factory/factory-private-pr-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
 import { assertDesktopProviderAutomationAllowed } from "./settings/provider-automation-policy-service";
 import path from "node:path";
@@ -784,6 +785,14 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const factoryBranchReview = bootMode === "active-profile" && createOwnerFactoryBranchReview(
     registry, federationRuntime, factoryLeaseHeld,
   );
+  const factoryPrivatePrReview = bootMode === "active-profile"
+    ? createOwnerFactoryPrivatePrReview({
+      registry,
+      service,
+      settings,
+      leaseHeld: factoryLeaseHeld,
+    })
+    : undefined;
   if (resourceCheckouts) registry.setResourceCheckoutHandler(
     createResourceCheckoutToolHandler(
       resourceCheckouts,
@@ -1907,6 +1916,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     readFleet: async (repositoryKey) => await factoryFleet.snapshot([repositoryKey]),
     mcpGateway,
     factoryAutopilotLanding: factoryAutopilotLandingRef,
+    factoryPrivatePrReview,
     recordTerminalPrLifecycle,
     ownerSubscriptions,
   }).conditionalMerge;
@@ -2908,7 +2918,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   return {
     isRunning, registry, service, config, settings, embeddings, knowledge, managedEmbeddings, federationRuntime: outpost, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
-    queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
+    queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryPrivatePrReview, factoryScaling,
     factoryPublication: factoryCommands?.factoryPublication,
     factoryLanding: factoryCommands?.factoryLanding,
     factoryStanding: factoryCommands?.factoryStanding,

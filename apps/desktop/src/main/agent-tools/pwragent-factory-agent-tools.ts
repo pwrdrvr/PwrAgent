@@ -216,13 +216,13 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
     case "assess_factory_pr":
       return "Build verified owner PR evidence and run the registered factory_pr_review_v1 decision model for risk evaluation.";
     case "prepare_factory_pr":
-      return "Dispatch follow-up instructions or skills to the PR's owning thread or a new isolated worktree.";
+      return "Dispatch follow-up instructions or skills to the PR's owning thread or a new isolated worktree. Never use for PR reviews or review attribution; use review_factory_pr instead.";
     case "merge_factory_pr":
       return "Merge the focused Factory PR at expectedHeadSha after verifying focus, green CI, and settled independent review.";
     case "schedule_factory_merge_after_ready":
       return "Dispatch PR follow-up instructions or skills and arm a durable post-CI, post-review conditional merge gate.";
     case "review_factory_pr":
-      return "Start a managed review of a Factory PR in its owning thread, local or peer, updating review coverage. Never starts a thread.";
+      return "Start a managed review of a Factory PR in its owning thread, or pass privateReviewOnly=true for an isolated private read-only review of an ownerless contributor PR. Never starts an implementation thread, enables repairs, posts, approves, schedules, or merges.";
   }
 }
 
@@ -341,6 +341,10 @@ function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Recor
           repository: { type: "string" },
           prNumber: { type: "integer", minimum: 1 },
           expectedHeadSha: { type: "string", minLength: 40, maxLength: 64 },
+          privateReviewOnly: {
+            type: "boolean",
+            description: "Run an isolated private read-only managed review for an ownerless PR (such as an external contributor fork) without starting a thread, running contributor code, enabling repairs, or touching GitHub.",
+          },
         },
       };
   }
@@ -649,7 +653,7 @@ async function parseArgs(
       return { args: parsed };
     }
     case "review_factory_pr": {
-      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "prNumber", "expectedHeadSha"]);
+      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "prNumber", "expectedHeadSha", "privateReviewOnly"]);
       if (unknown) return { error: unknown };
       const projectKey = optionalText(obj.projectKey, "projectKey");
       if ("error" in projectKey) return projectKey;
@@ -662,11 +666,14 @@ async function parseArgs(
       if (expectedHeadSha.value && (!isGitObjectId(expectedHeadSha.value) || /^0+$/.test(expectedHeadSha.value))) {
         return { error: "expectedHeadSha must be a full non-zero Git commit SHA." };
       }
+      const privateReviewOnly = optionalBool(obj.privateReviewOnly, "privateReviewOnly");
+      if ("error" in privateReviewOnly) return privateReviewOnly;
       const parsed: ReviewFactoryPrToolArgs = {
         ...(projectKey.value !== undefined ? { projectKey: projectKey.value } : {}),
         ...(repository.value !== undefined ? { repository: repository.value } : {}),
         ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
         ...(expectedHeadSha.value !== undefined ? { expectedHeadSha: expectedHeadSha.value.toLowerCase() } : {}),
+        ...(privateReviewOnly.value !== undefined ? { privateReviewOnly: privateReviewOnly.value } : {}),
       };
       return { args: parsed };
     }

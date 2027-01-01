@@ -62,6 +62,11 @@ import type {
 import type { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
+  buildPrivatePrReviewTarget,
+  evaluatePrivatePrReviewTerminal,
+  validatePrivatePrReviewModelFloor,
+} from "@pwragent/owner-core/factory-private-pr-review";
+import {
   AGENT_REVIEW_LIMIT,
   canClaimAgentReview,
   requiredReviewMerges,
@@ -109,6 +114,7 @@ import type {
   ModelSettings,
   PendingReviewStartRecord,
   PinnedManagedBranchReview,
+  PinnedPrivatePrReview,
   ReviewSubAgentRecord,
   ReviewTerminal,
 } from "./backend-registry-types";
@@ -531,6 +537,26 @@ export class ManagedReviewService {
       }
     }
     if (!turnId) return;
+    if (managedReview?.privatePrReview) {
+      const turnRecord = (notification.params as { turn?: Record<string, unknown> }).turn;
+      const paramsRecord = notification.params as Record<string, unknown>;
+      const observedModel = typeof turnRecord?.model === "string"
+        ? turnRecord.model.trim()
+        : typeof paramsRecord.model === "string"
+          ? paramsRecord.model.trim()
+          : undefined;
+      const observedEffort = typeof turnRecord?.reasoningEffort === "string"
+        ? turnRecord.reasoningEffort.trim()
+        : typeof turnRecord?.effort === "string"
+          ? turnRecord.effort.trim()
+          : typeof paramsRecord.reasoningEffort === "string"
+            ? paramsRecord.reasoningEffort.trim()
+            : typeof paramsRecord.effort === "string"
+              ? paramsRecord.effort.trim()
+              : undefined;
+      if (observedModel) managedReview.reportedModel = observedModel;
+      if (observedEffort) managedReview.reportedReasoningEffort = observedEffort;
+    }
     await this.settleReviewTerminal({
       backend: event.backend,
       threadId: notification.params.threadId,
@@ -583,7 +609,9 @@ export class ManagedReviewService {
           backend: terminal.backend, threadId: terminal.threadId, turnId: terminal.turnId, error: String(error),
         });
       });
-      if (record?.mode === "managed" && ledgerSnapshot) {
+      if (record?.privatePrReview && ledgerSnapshot) {
+        await this.settlePrivatePrReviewTerminal({ ...evidence, record }, ledgerSnapshot);
+      } else if (record?.mode === "managed" && ledgerSnapshot) {
         if (arrivedBeforeStart) await this.emitManagedReviewStarted(record);
         await this.publishManagedReviewTerminal({ ...evidence, record }, ledgerSnapshot);
       }
@@ -831,6 +859,205 @@ export class ManagedReviewService {
       backend: "codex", threadId, runMode: "pwragent-sub-agent", reviewBackend: "codex",
       afterReview: "wait", target: { type: "baseBranch", branch: pin.context.baseBranch },
     }, false, undefined, undefined, pin);
+  }
+
+  /**
+   * Starts an isolated, read-only, private managed review for an ownerless PR
+   * without attaching to or creating any implementation thread, without
+   * checking out contributor code, and without enabling auto-fix/repairs.
+   */
+  async startPinnedPrivatePrReview(
+    pin: PinnedPrivatePrReview,
+  ): Promise<{ reviewThreadId: string; turnId: string }> {
+    this.host().assertThreadOwnership();
+    this.host().assertNotBootstrap("startPinnedPrivatePrReview");
+    this.assertReviewBackendSupported("codex");
+    const floor = validatePrivatePrReviewModelFloor({
+      backend: "codex",
+      model: pin.model,
+      reasoningEffort: pin.reasoningEffort,
+    });
+    if (!floor.ok) {
+      throw new Error(floor.reason);
+    }
+
+    const client = this.host().getClient("codex", "default");
+    if (!buildCapabilities((await client.getInitializeResult()).methods ?? [], "codex").reviewRunner) {
+      throw new Error("PwrAgent Sub Agent requires thread/start and turn/start support.");
+    }
+    const inheritedMcp = await client.readConfiguredMcpServerNames?.({ cwd: pin.context.repositoryPath });
+    if (!inheritedMcp || inheritedMcp.length > 100 || inheritedMcp.some((name) => name.length > 256)) {
+      throw new Error("Could not isolate the private PR reviewer from inherited MCP tools.");
+    }
+
+    const privateParentThreadId = `private-pr-review:${pin.id}`;
+    const terminals = this.context.turnState.beginReviewStart({
+      backend: "codex",
+      threadId: privateParentThreadId,
+    });
+    const candidateLedger = localMemberRole() !== "contained";
+    const dynamicTools = candidateLedger
+      ? buildManagedReviewLedgerToolRouter(this.candidateLedger).buildDynamicToolSpecs()
+      : [];
+    const modeSettings = {
+      approvalPolicy: "never" as const,
+      sandbox: "read-only" as const,
+      approvalsReviewer: undefined,
+    };
+
+    this.inFlightReviewStarts += 1;
+    let reviewChildKey: string | undefined;
+    let startedThreadId: string | undefined;
+    let startReservation: object | undefined;
+    let reviewRecord: ReviewSubAgentRecord | undefined;
+    try {
+      const thread = await this.host().withArchiveWorkspaceWrite([pin.context.repositoryPath], async () =>
+        await client.startThread({
+          cwd: pin.context.repositoryPath,
+          approvalPolicy: modeSettings.approvalPolicy,
+          ephemeral: true,
+          threadSource: "subagent" as CodexThreadSource,
+          approvalsReviewer: modeSettings.approvalsReviewer,
+          sandbox: modeSettings.sandbox,
+          model: pin.model,
+          reasoningEffort: pin.reasoningEffort,
+          config: {
+            ...buildCodexConnectionMcpConfig([], inheritedMcp, { isolateFromInherited: true }),
+            notify: [],
+            web_search: "disabled",
+            features: { hooks: false, multi_agent: false, multi_agent_v2: false, enable_fanout: false },
+          },
+          ...(dynamicTools.length > 0 ? { dynamicTools } : {}),
+        }),
+      );
+      startedThreadId = thread.threadId;
+      reviewChildKey = buildThreadIdentityKey("codex", thread.threadId);
+      this.context.turnState.linkReviewChild(reviewChildKey, {
+        parentBackend: "codex",
+        parentThreadId: privateParentThreadId,
+      });
+      if (candidateLedger) {
+        this.candidateLedger.armToolTurn({ backend: "codex", threadId: thread.threadId }, null, {
+          cwd: pin.context.repositoryPath,
+          worktreeRoot: pin.context.repositoryPath,
+          exactVerdict: true,
+        });
+      }
+      startReservation = this.context.turnState.reserveStart(thread.threadId, "worker");
+      await pin.beforeTurn();
+      const target = buildPrivatePrReviewTarget({
+        repository: pin.repository,
+        prNumber: pin.prNumber,
+        prUrl: pin.prUrl,
+        mergeBaseOid: pin.context.baseCommit,
+        headOid: pin.context.headCommit,
+        isFork: pin.isFork,
+      });
+      const turn = await this.host().threadStarts.admit({ backend: "codex", threadId: thread.threadId }, async () =>
+        await client.startTurn({
+          threadId: thread.threadId,
+          input: [{ type: "text", text: buildManagedReviewPrompt(target, { candidateLedger }) }],
+          cwd: pin.context.repositoryPath,
+          approvalPolicy: modeSettings.approvalPolicy,
+          approvalsReviewer: modeSettings.approvalsReviewer,
+          sandbox: modeSettings.sandbox,
+          model: pin.model,
+          reasoningEffort: pin.reasoningEffort,
+        }),
+        pin.context.repositoryPath,
+      );
+      const threadMeta = thread as { model?: unknown; reasoningEffort?: unknown; effort?: unknown };
+      const turnMeta = turn as { model?: unknown; reasoningEffort?: unknown; effort?: unknown };
+      const observedModel = typeof turnMeta.model === "string"
+        ? turnMeta.model.trim()
+        : typeof threadMeta.model === "string"
+          ? threadMeta.model.trim()
+          : undefined;
+      const observedEffort = typeof turnMeta.reasoningEffort === "string"
+        ? turnMeta.reasoningEffort.trim()
+        : typeof turnMeta.effort === "string"
+          ? turnMeta.effort.trim()
+          : typeof threadMeta.reasoningEffort === "string"
+            ? threadMeta.reasoningEffort.trim()
+            : typeof threadMeta.effort === "string"
+              ? threadMeta.effort.trim()
+              : undefined;
+      if (turn.threadId !== thread.threadId) {
+        const nextKey = buildThreadIdentityKey("codex", turn.threadId);
+        this.context.turnState.unlinkReviewChild(reviewChildKey);
+        this.candidateLedger.clearThread({ backend: "codex", threadId: thread.threadId });
+        reviewChildKey = nextKey;
+        this.context.turnState.linkReviewChild(reviewChildKey, {
+          parentBackend: "codex",
+          parentThreadId: privateParentThreadId,
+        });
+      }
+      const child = { backend: "codex" as const, threadId: turn.threadId, turnId: turn.turnId };
+      const reviewSubAgentKey = buildReviewSubAgentKey(child.backend, child.threadId, child.turnId);
+      const earlyTerminal = this.context.turnState.reviewStartTerminal(terminals, reviewSubAgentKey);
+      if (!earlyTerminal) {
+        if (!isPendingTurnId(child.threadId, child.turnId)) this.candidateLedger.confirmToolTurn(child);
+        this.context.turnState.registerTurn(child);
+        this.context.turnState.acceptExecution(child, "default");
+      }
+      reviewRecord = {
+        backend: "codex",
+        checkoutRoot: pin.context.repositoryPath,
+        context: pin.context,
+        createdAt: Date.now(),
+        displayText: `Private review of ${pin.repository}#${pin.prNumber}`,
+        mode: "managed",
+        model: pin.model,
+        reasoningEffort: pin.reasoningEffort,
+        ...(observedModel ? { reportedModel: observedModel } : {}),
+        ...(observedEffort ? { reportedReasoningEffort: observedEffort } : {}),
+        parentBackend: "codex",
+        parentThreadId: privateParentThreadId,
+        privatePrReview: pin,
+        reviewThreadId: turn.threadId,
+        task: `Private review of ${pin.repository}#${pin.prNumber}`,
+        turnId: turn.turnId,
+      };
+      this.context.turnState.activateReview(reviewRecord);
+      const historyOrder = this.reviewSubAgentsByReviewTurn.get(reviewSubAgentKey)?.order ?? this.reviewSubAgentsByReviewTurn.size;
+      this.reviewSubAgentsByReviewTurn.set(reviewSubAgentKey, { record: reviewRecord, order: historyOrder });
+      if (!isPendingTurnId(turn.threadId, turn.turnId)) {
+        try {
+          pin.onStarted(turn.threadId, turn.turnId, {
+            actualBackend: "codex",
+            ...(observedModel ? { actualModel: observedModel } : {}),
+            ...(observedEffort ? { actualEffort: observedEffort } : {}),
+          });
+        } catch (error) {
+          backendRegistryLog.warn("could not record private PR review start receipt", {
+            error: String(error),
+            turnId: turn.turnId,
+          });
+        }
+      }
+      if (earlyTerminal) {
+        await this.settleReviewTerminal(earlyTerminal, reviewRecord, true);
+      } else {
+        this.notifyLiveReviewChanged(reviewRecord);
+      }
+      return { reviewThreadId: turn.threadId, turnId: turn.turnId };
+    } catch (error) {
+      if (!reviewRecord) {
+        if (startedThreadId) {
+          this.candidateLedger.clearThread({ backend: "codex", threadId: startedThreadId });
+        }
+        if (reviewChildKey) {
+          this.context.turnState.unlinkReviewChild(reviewChildKey);
+        }
+      }
+      throw error;
+    } finally {
+      if (startedThreadId && startReservation) {
+        this.context.turnState.releaseStart(startedThreadId, startReservation);
+      }
+      this.inFlightReviewStarts = Math.max(0, this.inFlightReviewStarts - 1);
+      this.context.turnState.endReviewStart(terminals);
+    }
   }
 
   async startReview(
@@ -2729,6 +2956,9 @@ export class ManagedReviewService {
     this.context.turnState.unlinkReviewChild(
       buildThreadIdentityKey(record.backend, record.reviewThreadId),
     );
+    if (record.privatePrReview) {
+      return;
+    }
     const completedAt = params.completedAt ?? Date.now();
     if (params.method === "turn/completed") {
       await this.persistReviewSubAgent(record, {
@@ -2852,6 +3082,58 @@ export class ManagedReviewService {
       // Keep the ordinary findings and transcript pipeline live. The owner
       // retains the durable dispatch claim even when its receipt write fails.
       backendRegistryLog.warn("could not record pinned branch review receipt", { error: String(error), turnId: observation[1] });
+    }
+  }
+
+  private async settlePrivatePrReviewTerminal(
+    params: ReviewTerminal & { record: ReviewSubAgentRecord },
+    ledgerSnapshot: ManagedReviewCandidateListResult,
+  ): Promise<void> {
+    const pin = params.record.privatePrReview;
+    if (!pin) return;
+    const completedItemOutput = this.takeManagedReviewOutput(params.record);
+    const rawOutput = params.method === "turn/completed" && !params.submittedOutput && !params.submittedCouldNotRun
+      ? await this.readManagedReviewOutput(params.record, params.output, completedItemOutput)
+      : undefined;
+    const actualBackend = params.record.backend;
+    const actualModel = params.record.reportedModel ?? params.record.model ?? pin.model;
+    const actualEffort = params.record.reportedReasoningEffort ?? params.record.reasoningEffort ?? pin.reasoningEffort;
+    const evaluation = evaluatePrivatePrReviewTerminal({
+      method: params.method,
+      submittedOutput: params.submittedOutput,
+      submittedCouldNotRun: params.submittedCouldNotRun,
+      rawOutput,
+      ledgerCounts: ledgerSnapshot.counts,
+      errorMessage: params.errorMessage,
+      actualBackend,
+      actualModel,
+      actualEffort,
+    });
+    const base = {
+      reviewerThreadId: params.record.reviewThreadId,
+      turnId: params.record.turnId,
+      actualBackend,
+      actualModel,
+      actualEffort,
+    };
+    try {
+      if (evaluation.result === "clear") {
+        pin.onSettled({ ...base, result: "clear", summary: evaluation.summary });
+      } else if (evaluation.result === "findings") {
+        pin.onSettled({
+          ...base,
+          result: "findings",
+          summary: evaluation.summary,
+          findings: evaluation.findings,
+        });
+      } else {
+        pin.onSettled({ ...base, result: evaluation.result, reason: evaluation.reason });
+      }
+    } catch (error) {
+      backendRegistryLog.warn("could not record private PR review terminal receipt", {
+        error: String(error),
+        turnId: params.record.turnId,
+      });
     }
   }
 
@@ -3993,6 +4275,47 @@ export class ManagedReviewService {
    */
   async forwardManagedReviewActivity(event: AgentEvent): Promise<void> {
     const method = event.notification.method;
+    if (method === "turn/started") {
+      const startedParams = event.notification.params as {
+        threadId?: unknown;
+        turnId?: unknown;
+        model?: unknown;
+        effort?: unknown;
+        reasoningEffort?: unknown;
+        turn?: { id?: unknown; model?: unknown; effort?: unknown; reasoningEffort?: unknown };
+      };
+      const threadId = typeof startedParams.threadId === "string" ? startedParams.threadId : undefined;
+      if (threadId) {
+        const turnId = typeof startedParams.turn?.id === "string"
+          ? startedParams.turn.id
+          : typeof startedParams.turnId === "string"
+            ? startedParams.turnId
+            : undefined;
+        const active = this.findManagedReviewForChildRequest({
+          backend: event.backend,
+          reviewThreadId: threadId,
+          ...(turnId ? { turnId } : {}),
+        });
+        if (active?.privatePrReview) {
+          const observedModel = typeof startedParams.turn?.model === "string"
+            ? startedParams.turn.model.trim()
+            : typeof startedParams.model === "string"
+              ? startedParams.model.trim()
+              : undefined;
+          const observedEffort = typeof startedParams.turn?.reasoningEffort === "string"
+            ? startedParams.turn.reasoningEffort.trim()
+            : typeof startedParams.turn?.effort === "string"
+              ? startedParams.turn.effort.trim()
+              : typeof startedParams.reasoningEffort === "string"
+                ? startedParams.reasoningEffort.trim()
+                : typeof startedParams.effort === "string"
+                  ? startedParams.effort.trim()
+                  : undefined;
+          if (observedModel) active.reportedModel = observedModel;
+          if (observedEffort) active.reportedReasoningEffort = observedEffort;
+        }
+      }
+    }
     const isItemEnvelope =
       method === "item/started" || method === "item/completed";
     if (
@@ -4019,8 +4342,9 @@ export class ManagedReviewService {
     });
     // Only a managed review child has a record here; a normal thread's own
     // items never match, which is also what stops the forwarded copy (addressed
-    // to the parent) from being forwarded again.
-    if (!record || record.reviewThreadId === record.parentThreadId) {
+    // to the parent) from being forwarded again. Isolated private PR reviews
+    // have no owning thread and never forward activity onto any parent.
+    if (!record || record.reviewThreadId === record.parentThreadId || record.privatePrReview) {
       return;
     }
     if (isItemEnvelope) {

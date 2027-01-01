@@ -145,6 +145,7 @@ import {
 import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
 import {
   createFactoryAutopilotStorage,
+  createFactoryPrivatePrReviewStorage,
   createFactoryQueueSnoozeStorage,
   createFactoryReviewCoverageStorage,
   createFactoryThreadContinuationStorage,
@@ -1745,6 +1746,7 @@ class DesktopAppServerService {
     projectKey: string;
     prKey: string;
     prNumber: number;
+    allowWithoutRuntime?: boolean;
   }>();
   private factoryReviewCoverageNotifyQueued = false;
   private readonly pendingWakesCache = new ThreadPendingWakesCache(async (thread, options) =>
@@ -7434,6 +7436,7 @@ class DesktopAppServerService {
     } catch {
       registry = undefined;
     }
+    let privateReviewsStore: ReturnType<typeof createFactoryPrivatePrReviewStorage> | undefined;
     return collectFactoryLocalPrStates(params.repository, params.pullRequests, params.now, {
       linkedThreadKeys: (prKey) =>
         this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)),
@@ -7474,6 +7477,14 @@ class DesktopAppServerService {
         try {
           const store = params.reviewsRef.get();
           return typeof store?.iterate === "function" ? store.iterate({ ...identity, status: "all" }) : [];
+        } catch {
+          return [];
+        }
+      },
+      readPrivatePrReviews: (repository, prNumber) => {
+        try {
+          privateReviewsStore ??= createFactoryPrivatePrReviewStorage();
+          return privateReviewsStore.listForPr(`${repository.owner}/${repository.name}`, prNumber);
         } catch {
           return [];
         }
@@ -7700,21 +7711,53 @@ class DesktopAppServerService {
     return this.factoryReviewCoverageRuntime;
   }
 
-  private notifyFactoryReviewCoverageUpdated(params: {
-    projectKey: string;
-    prKey: string;
-    prNumber: number;
-  }): void {
-    if (!this.factoryReviewCoverageRuntime) return;
+  async hasFactoryOwningThreadForPr(prKey: string): Promise<boolean> {
+    const canonical = this.prRepositoryAliases.canonicalizeKey(prKey);
+    let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+    try {
+      registry = getDesktopBackendRegistry();
+    } catch {
+      registry = undefined;
+    }
+    for (const threadKey of this.primaryPrThreadsByKey.get(canonical) ?? []) {
+      const identity = parseThreadIdentityKey(threadKey);
+      if (!identity) continue;
+      if (registry?.getThreadInfo(identity)?.archived === true) continue;
+      return true;
+    }
+    const federated = await this.readFactoryFederatedThreads().catch(() => []);
+    for (const thread of federated) {
+      if (thread.archivedAt !== undefined || thread.settledAt !== undefined || !thread.prs?.length) continue;
+      if (thread.prs.some((pr) => this.prRepositoryAliases.canonicalizeKey(buildPullRequestStatusKey(pr)) === canonical)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  notifyFactoryReviewCoverageUpdated(
+    params: {
+      projectKey: string;
+      prKey: string;
+      prNumber: number;
+    },
+    options?: { allowWithoutRuntime?: boolean },
+  ): void {
+    const allowWithoutRuntime = options?.allowWithoutRuntime === true;
+    if (!allowWithoutRuntime && !this.factoryReviewCoverageRuntime) return;
     const key = `${params.projectKey}\0${params.prKey}`;
-    this.pendingFactoryReviewCoverageNotifications.set(key, params);
+    const existing = this.pendingFactoryReviewCoverageNotifications.get(key);
+    this.pendingFactoryReviewCoverageNotifications.set(key, {
+      ...params,
+      ...(allowWithoutRuntime || existing?.allowWithoutRuntime ? { allowWithoutRuntime: true } : {}),
+    });
     if (this.factoryReviewCoverageNotifyQueued) return;
     this.factoryReviewCoverageNotifyQueued = true;
     queueMicrotask(() => {
       this.factoryReviewCoverageNotifyQueued = false;
       const batch = [...this.pendingFactoryReviewCoverageNotifications.values()];
       this.pendingFactoryReviewCoverageNotifications.clear();
-      if (batch.length === 0 || !this.factoryReviewCoverageRuntime) return;
+      if (batch.length === 0) return;
       let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
       try {
         registry = getDesktopBackendRegistry();
@@ -7722,11 +7765,16 @@ class DesktopAppServerService {
         return;
       }
       for (const entry of batch) {
+        if (!entry.allowWithoutRuntime && !this.factoryReviewCoverageRuntime) continue;
         void registry.publishLocalEvent({
           backend: "codex",
           notification: {
             method: "factory/reviewCoverage/updated",
-            params: entry,
+            params: {
+              projectKey: entry.projectKey,
+              prKey: entry.prKey,
+              prNumber: entry.prNumber,
+            },
           },
         }).catch((error: unknown) => {
           appServerLog.debug("failed to publish factory review coverage update", {

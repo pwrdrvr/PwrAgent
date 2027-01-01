@@ -3281,6 +3281,30 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         ON factory_branch_reviews(approval_id) WHERE result IS NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS factory_branch_review_active_worktree
         ON factory_branch_reviews(worktree) WHERE result IS NULL;
+      CREATE TABLE IF NOT EXISTS factory_private_pr_reviews (
+        id TEXT PRIMARY KEY NOT NULL,
+        project_key TEXT NOT NULL,
+        repository TEXT NOT NULL,
+        pr_number INTEGER NOT NULL CHECK (pr_number > 0),
+        pr_url TEXT NOT NULL,
+        head_oid TEXT NOT NULL,
+        base_oid TEXT NOT NULL,
+        merge_base_oid TEXT NOT NULL,
+        is_fork INTEGER NOT NULL CHECK (is_fork IN (0, 1)),
+        runtime_id TEXT NOT NULL,
+        reviewer_thread_id TEXT,
+        turn_id TEXT,
+        result TEXT,
+        summary TEXT,
+        findings_json TEXT,
+        model_evidence_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS factory_private_pr_reviews_active_pr
+        ON factory_private_pr_reviews(repository, pr_number) WHERE result IS NULL;
+      CREATE INDEX IF NOT EXISTS factory_private_pr_reviews_repo_pr_updated
+        ON factory_private_pr_reviews(repository, pr_number, updated_at DESC);
       CREATE TABLE IF NOT EXISTS factory_publications (
         approval_id TEXT PRIMARY KEY NOT NULL,
         plan_id TEXT NOT NULL,

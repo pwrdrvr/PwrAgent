@@ -17,7 +17,10 @@ import type { OwnerHostServices } from "../owner-host";
 import { mergeFactoryGithubHead } from "./factory-pull-request-actions";
 import { getDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import { readOwnerFactoryCost } from "./factory-cost";
-import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
+import {
+  createFactoryDeliveryLoopStorage,
+  createFactoryPrivatePrReviewStorage,
+} from "../storage/factory-admission-storage";
 import {
   BUILTIN_PR_LATE_WORKFLOW_ID,
   dedupeProjectSkills,
@@ -54,6 +57,7 @@ import {
   type ConditionalMergeCoordinatorPorts,
 } from "./factory-conditional-merge-coordinator";
 import { factoryDecisionAuthority, type FactoryDecisionSpending } from "./factory-decision-authority";
+import type { FactoryPrivatePrReview } from "./factory-private-pr-review";
 import type { EvaluateFactoryReviewCoverage } from "./factory-review-coverage-runtime";
 
 const log = getMainLogger("pwragent:factory-tools");
@@ -72,6 +76,7 @@ export interface WireOwnerFactoryToolsOptions extends FactoryDecisionSpending {
   readFleet?: FactoryAgentToolsDeps["readFleet"];
   mcpGateway?: Pick<McpConnectionGatewayService, "peekConnectionDiscovery">;
   factoryAutopilotLanding?: FactoryAutopilotLanding;
+  factoryPrivatePrReview?: FactoryPrivatePrReview;
   evaluateReviewCoverage?: EvaluateFactoryReviewCoverage;
   recordTerminalPrLifecycle: (prUrl: string, lifecycle: "closed" | "merged") => void;
   ownerSubscriptions: Set<() => void>;
@@ -385,6 +390,17 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         }
       }
       return reviews;
+    } catch {
+      return [];
+    }
+  };
+
+  const readPrivatePrReviewsForPr = (params: { repository: string; prNumber: number }) => {
+    try {
+      if (options.factoryPrivatePrReview) {
+        return options.factoryPrivatePrReview.listForPr(params.repository, params.prNumber);
+      }
+      return createFactoryPrivatePrReviewStorage().listForPr(params.repository, params.prNumber);
     } catch {
       return [];
     }
@@ -866,6 +882,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       return parseGithubCompareForStaleness(raw);
     },
     readThreadReviewsForPr,
+    readPrivatePrReviewsForPr,
     hasLiveReviewForPr: ({ repository, prNumber }) => hasLiveReviewForPr(repository, prNumber),
     evaluateReviewCoverage,
     recordAssessedRisk: factoryAutopilotLanding
@@ -950,6 +967,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       ...(target.instanceId ? { instanceId: target.instanceId } : {}),
       prUrl,
     }),
+    ...(options.factoryPrivatePrReview
+      ? {
+          startPrivatePrReview: (params) => options.factoryPrivatePrReview!.start(params),
+        }
+      : {}),
   });
 
   registry.setPwrAgentFactoryHandler(factoryHandler);

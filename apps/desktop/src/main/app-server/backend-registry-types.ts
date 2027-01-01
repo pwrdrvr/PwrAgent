@@ -1,4 +1,8 @@
 import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import type {
+  FactoryPrivatePrReviewFinding,
+  FactoryPrivatePrReviewModelEvidence,
+} from "@pwragent/shared/factory-private-pr-review";
 import type { ArchiveDisplayDemand } from "./archive-display-demand";
 import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
 import type { LivePricingLines } from "./live-pricing-lines";
@@ -940,6 +944,67 @@ export type PinnedManagedBranchReview = {
   ): void;
 };
 
+export type PrivatePrReviewTerminalOutcome =
+  | {
+    result: "clear";
+    summary: string;
+    reviewerThreadId: string;
+    turnId: string;
+    actualBackend: AppServerBackendKind;
+    actualModel?: string;
+    actualEffort?: string;
+  }
+  | {
+    result: "findings";
+    summary: string;
+    findings: FactoryPrivatePrReviewFinding[];
+    reviewerThreadId: string;
+    turnId: string;
+    actualBackend: AppServerBackendKind;
+    actualModel?: string;
+    actualEffort?: string;
+  }
+  | {
+    result: "inconclusive" | "failed" | "cancelled";
+    reason?: string;
+    reviewerThreadId: string;
+    turnId: string;
+    actualBackend: AppServerBackendKind;
+    actualModel?: string;
+    actualEffort?: string;
+  };
+
+/**
+ * Local-owner-only, isolated private review of an ownerless contributor PR at
+ * its exact head commit. Never attaches to an unrelated implementation thread,
+ * never checks out contributor code, and never enables repairs or GitHub writes.
+ */
+export type PinnedPrivatePrReview = {
+  id: string;
+  repository: string;
+  prNumber: number;
+  prUrl: string;
+  isFork: boolean;
+  /** Authorized project review model and effort pinned at selection and rechecked before dispatch. */
+  model: string;
+  reasoningEffort: string;
+  modelEvidence: FactoryPrivatePrReviewModelEvidence;
+  context: AppServerReviewContext & {
+    workspacePath: string;
+    repositoryPath: string;
+    baseCommit: string;
+    headCommit: string;
+    pullRequest: NonNullable<AppServerReviewContext["pullRequest"]>;
+  };
+  beforeTurn(): Promise<void>;
+  onStarted(
+    reviewerThreadId: string,
+    turnId: string,
+    observed?: { actualBackend?: AppServerBackendKind; actualModel?: string; actualEffort?: string },
+  ): void;
+  onSettled(outcome: PrivatePrReviewTerminalOutcome): void;
+};
+
 export type ReviewSubAgentRecord = {
   /** Backend running the review child. */
   backend: AppServerBackendKind;
@@ -953,6 +1018,7 @@ export type ReviewSubAgentRecord = {
    */
   context?: AppServerReviewContext;
   pinnedBranchReview?: PinnedManagedBranchReview;
+  privatePrReview?: PinnedPrivatePrReview;
   factoryLaunchId?: string;
   createdAt: number;
   displayText: string;
@@ -962,6 +1028,8 @@ export type ReviewSubAgentRecord = {
   model?: string;
   /** Last model named by the provider for this review, independent of the requested alias. */
   reportedModel?: string;
+  /** Last reasoning effort named by the provider for this review, independent of the request. */
+  reportedReasoningEffort?: string;
   reasoningEffort?: string;
   /** Backend owning the thread being reviewed. */
   parentBackend: AppServerBackendKind;
