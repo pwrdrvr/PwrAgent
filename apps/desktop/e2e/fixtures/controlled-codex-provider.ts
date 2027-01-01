@@ -238,6 +238,7 @@ export class ControlledCodexProvider {
   private readonly sockets = new Set<net.Socket>();
   private readonly threads = new Map<string, ControlledCodexThreadSeed>();
   private readonly counts = new Map<string, number>();
+  private readonly historyLog: Array<{ seq: number; method: string; detail?: string }> = [];
   private readonly methodWaiters: MethodWaiter[] = [];
   private readonly turnStartWaiters: PendingTurnStartWaiter[] = [];
   private readonly bufferedTurnStarts: TurnStartHandle[] = [];
@@ -292,6 +293,10 @@ export class ControlledCodexProvider {
 
   methodCount(method: string): number {
     return this.counts.get(method) ?? 0;
+  }
+
+  requestLog(): ReadonlyArray<{ seq: number; method: string; detail?: string }> {
+    return [...this.historyLog];
   }
 
   waitForMethod(method: string, minCount = 1): Promise<void> {
@@ -527,6 +532,13 @@ export class ControlledCodexProvider {
     if (message.kind !== "request") return;
     const nextCount = (this.counts.get(message.method) ?? 0) + 1;
     this.counts.set(message.method, nextCount);
+    const params = message.params ?? {};
+    const detail = [
+      typeof params.threadId === "string" ? `thread=${params.threadId}` : undefined,
+      typeof params.turnId === "string" ? `turn=${params.turnId}` : undefined,
+      params.cursor !== undefined ? `cursor=${JSON.stringify(params.cursor)}` : undefined,
+    ].filter(Boolean).join(" ") || undefined;
+    this.historyLog.push({ seq: this.historyLog.length + 1, method: message.method, detail });
     for (let i = this.methodWaiters.length - 1; i >= 0; i--) {
       const waiter = this.methodWaiters[i]!;
       if (waiter.method === message.method && nextCount >= waiter.minCount) {

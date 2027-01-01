@@ -385,6 +385,25 @@ test.describe("federation live remote transcript", () => {
         );
 
         const page = viewer.window;
+        await page.evaluate(() => {
+          const log: Array<Record<string, unknown>> = [];
+          (window as unknown as { __fedLiveEvents?: Array<Record<string, unknown>> }).__fedLiveEvents = log;
+          const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
+          api.onAgentEvent?.((event) => {
+            const params = (event.notification.params ?? {}) as Record<string, unknown>;
+            log.push({
+              at: Date.now(),
+              backend: event.backend,
+              scope: event.federationTarget?.scope ?? "local",
+              instanceId: event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined,
+              method: event.notification.method,
+              threadId: typeof params.threadId === "string" ? params.threadId : undefined,
+              turnId: typeof params.turnId === "string" ? params.turnId : undefined,
+              itemId: typeof params.itemId === "string" ? params.itemId : undefined,
+              delta: typeof params.delta === "string" ? params.delta.slice(0, 60) : undefined,
+            });
+          });
+        });
         const browser = page.getByRole("region", { name: "Thread browser" });
         const transcript = page.getByRole("region", { name: "Transcript" });
 
@@ -458,6 +477,43 @@ test.describe("federation live remote transcript", () => {
         await browser.getByRole("button", { name: remoteTitle, exact: true }).click();
         await expect(transcript.getByText(expectedFinalAnswer, { exact: false })).toBeVisible({ timeout: 30_000 });
         expect(countOccurrences(await transcript.innerText(), expectedFinalAnswer)).toBe(1);
+      } catch (error) {
+        const viewerDiag = viewer
+          ? await viewer.window.evaluate(async () => {
+              const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
+              const events = (window as unknown as { __fedLiveEvents?: unknown[] }).__fedLiveEvents ?? [];
+              const health = await api.readFederationHealth?.().catch(() => null);
+              const region = document.querySelector('[role="region"][aria-label="Transcript"]');
+              return {
+                events: events.slice(-40),
+                transcriptText: region ? (region as HTMLElement).innerText.slice(0, 1200) : null,
+                peers: health?.health?.peers?.map((peer) => ({
+                  id: peer.id,
+                  status: peer.status,
+                  viaPeerId: peer.viaPeerId ?? null,
+                  transportProtocol: peer.transportProtocol ?? null,
+                })),
+              };
+            }).catch((diagErr) => ({ diagErr: String(diagErr) }))
+          : null;
+        const ownerDiag = owner
+          ? await owner.window.evaluate(async () => {
+              const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
+              const health = await api.readFederationHealth?.().catch(() => null);
+              return {
+                peers: health?.health?.peers?.map((peer) => ({
+                  id: peer.id,
+                  status: peer.status,
+                  viaPeerId: peer.viaPeerId ?? null,
+                  transportProtocol: peer.transportProtocol ?? null,
+                })),
+              };
+            }).catch((diagErr) => ({ diagErr: String(diagErr) }))
+          : null;
+        console.error(`[federation-live-transcript:${topology}] providerRequests=`, JSON.stringify(provider.requestLog()));
+        console.error(`[federation-live-transcript:${topology}] viewerDiag=`, JSON.stringify(viewerDiag));
+        console.error(`[federation-live-transcript:${topology}] ownerDiag=`, JSON.stringify(ownerDiag));
+        throw error;
       } finally {
         await viewer?.close();
         await owner?.close();
