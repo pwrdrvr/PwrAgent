@@ -74,7 +74,7 @@ import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
 import { appFacts, type PhoneApp } from "./build";
 import { failure, type ConnectAccount, type ConnectionState, type Problem, type SavedSignIn } from "./connection-facts";
-import { applyTextSize, callComputer, LaunchPermission, openingPicks, PreferenceStore, voiceApprovals } from "./preferences";
+import { applyTextSize, callComputer, LaunchPermission, openingPicks, PreferenceStore, textScale, voiceApprovals } from "./preferences";
 import { SettingsScreen, type SettingsPage, type SettingsPort } from "./settings";
 import { decodeLaunchTargets, decodeTodos, refusalText, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 import { from64, PhoneSocket, to64, ways } from "./phone-socket";
@@ -5977,6 +5977,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     hear: text => { document.getElementById("heard")!.textContent = text; },
     swift: (file, id, extra = {}) => window.webkit.messageHandlers.phone.postMessage({ file, id, ...extra }),
     base64: to64,
+    textScale: () => textScale[preferences.current.text],
   }, detailContent, chosen ? AbortSignal.any([signal, chosen.signal]) : signal);
 
   // Times and steps belong to a message but depend on its neighbors, so one

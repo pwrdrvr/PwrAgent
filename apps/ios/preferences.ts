@@ -80,7 +80,7 @@ export function callComputer<T extends { id: string; connected: boolean; voice: 
   return best;
 }
 
-const textScale: Record<Preferences["text"], number> = { system: 1, small: .88, large: 1.15, largest: 1.32 };
+export const textScale: Record<Preferences["text"], number> = { system: 1, small: .88, large: 1.15, largest: 1.32 };
 
 /**
  * Size the page's text beside the iPhone's own setting, never in place of it.

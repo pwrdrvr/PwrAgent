@@ -31,7 +31,7 @@ function thread(source = {}) {
       signal.addEventListener("abort", () => fail(signal.reason));
     }),
     swift: async (action, id, extra = {}) => { native.push({ action, id, ...extra }); return ""; },
-    base64: bytes => Buffer.from(bytes).toString("base64"), ...source,
+    base64: bytes => Buffer.from(bytes).toString("base64"), textScale: () => 1.15, ...source,
   }, surface, life.signal);
   const say = (role, text) => {
     const article = messageArticle(role, "local", text, false, () => {}, body => { if (role === "assistant") files.dress(body); });
@@ -86,6 +86,24 @@ it("stops on a second tap, and when another file or screen takes over", async ()
   expect(reads[2].signal.aborted).toBe(true);
   await settle();
   expect([native, said]).toEqual([[], []]);
+});
+
+it("opens a file at the line its link names, and asks the computer only for the file", async () => {
+  const { say, native, reads, heard } = thread();
+  const [second, ninth, whole] = say("assistant", "[a](/w/a.rs:2) [a again](/w/a.rs#L9-L12) [all](/w/a.rs)");
+  second.click();
+  // Another line of the same file is another link, not a second tap.
+  ninth.click();
+  expect(reads.map(({ path, signal }) => [path, signal.aborted])).toEqual([["/w/a.rs", true], ["/w/a.rs", false]]);
+  expect([second, ninth, whole].map(link => link.hasAttribute("data-opening"))).toEqual([false, true, false]);
+  reads[1].done(Uint8Array.of(1));
+  await vi.waitFor(() => expect(native.at(-1)).toMatchObject({ action: "show", line: "9", scale: "1.15" }));
+  await settle();
+  whole.click();
+  reads[2].done(Uint8Array.of(1));
+  await vi.waitFor(() => expect(native.filter(({ action }) => action === "show")).toHaveLength(2));
+  expect(native.at(-1)).not.toHaveProperty("line");
+  expect(heard).toEqual([]);
 });
 
 it("takes a double tap for one, and tells VoiceOver about a slow file and a stop", async () => {
@@ -144,18 +162,21 @@ it("offers only links that the computer finds in the same reply", async () => {
   const { say } = thread();
   const folders = ["/w/", "./", "src/", "../", "~/", "C:\\out\\", "C:/out/", "file:///w/", "file:///C:/out/", "https://a.test/"];
   const names = ["a.ts", "play test.pdf", "a%20b.md", "100%.md", "_r.csv", "r&d.txt", "a (1).csv", "x[1].tsx", "é.md", "a*b*.md", "Makefile"];
-  const ends = ["", ":12", "#L3", ":4:2"];
+  const ends = { "": undefined, ":12": "12", "#L3": "3", ":4:2": "4", "#L7-L9": "7" };
   const wraps = [target => `[it](<${target}>)`, target => `[it](${target})`, target => `**[\`it\`](<${target}>)**`, target => `[it](${target} "why")`,
     target => `:codex-file-citation{path="${target}" purpose="output"}`, target => `\`[it](<${target}>)\``, target => `[i*t](<${target}>)`];
   const places = [text => text, text => `- ${text}\n- done`, text => `> ${text}`, text => `# ${text}`, text => `| a |\n| - |\n| ${text} |`, text => `1. one\n\n   ${text}`];
   let offered = 0;
   fc.assert(fc.property(fc.array(fc.record({
-    folder: fc.constantFrom(...folders), name: fc.constantFrom(...names), end: fc.constantFrom(...ends),
+    folder: fc.constantFrom(...folders), name: fc.constantFrom(...names), end: fc.constantFrom(...Object.keys(ends)),
     wrap: fc.constantFrom(...wraps), place: fc.constantFrom(...places),
   }), { minLength: 1, maxLength: 3 }), links => {
     const text = links.map(({ folder, name, end, wrap, place }) => place("See " + wrap(folder + name + end) + ".")).join("\n\n");
+    const lines = links.map(({ end }) => ends[end]);
     for (const { dataset } of say("assistant", text)) {
       offered++;
+      expect(lines, text).toContain(dataset.line);
+      if (links.length === 1) expect(dataset.file, text).not.toMatch(/[:#]L?\d+$/);
       expect(repliesLink([{ role: "assistant", text }], dataset.file), text + "\n" + dataset.file).toBe(true);
     }
   }), { numRuns: Number(process.env.MBT_RUNS ?? 100) });
@@ -171,34 +192,35 @@ it("shows the last file tapped, whole, in every order of reads and Swift's answe
     let held, tapped, clock = 0;
     const files = new ReplyFiles({
       blocked: () => undefined, reason: () => undefined, announce: text => said.push(text), hear() {}, now: () => clock += 1000,
-      base64: piece => Buffer.from(piece).toString("base64"),
+      base64: piece => Buffer.from(piece).toString("base64"), textScale: () => 1,
       read: (path, signal) => schedule.schedule(Promise.resolve(), "read " + path).then(() => { signal.throwIfAborted(); return bytes[+path[3]]; }),
-      swift: (action, id, { name, data } = {}) => {
+      swift: (action, id, { name, data, line } = {}) => {
         // The bridge delivers messages in order. Only its answers wait.
         let failed = false;
         if (action === "begin") held = { id, name, data: [] };
         else if (held?.id !== id) failed = action !== "drop";
         else if (action === "write") held.data.push(Buffer.from(data, "base64"));
         else if (action === "drop") held = undefined;
-        else shown.push({ name: held.name, data: [...Buffer.concat(held.data)] });
+        else shown.push({ name: held.name, line, data: [...Buffer.concat(held.data)] });
         return schedule.schedule(Promise.resolve(), action).then(() => { if (failed) throw new Error("invalid"); return ""; });
       },
     }, surface, life.signal);
-    const article = messageArticle("assistant", "local", "[a](/w/0.a) [b](/w/1.a) [c](/w/2.a)", false, () => {}, body => files.dress(body));
+    const article = messageArticle("assistant", "local", "[a](/w/0.a:1) [b](/w/0.a:2) [c](/w/2.a)", false, () => {}, body => files.dress(body));
     surface.replaceChildren(article);
     const links = [...surface.querySelectorAll("button[data-file]")];
     // The last tap's file, or nothing when that tap stopped the one loading.
     const clicks = schedule.scheduleSequence(taps.map(n => async () => {
       // Once the viewer covers the thread, no link can be tapped.
       if (shown.length) return;
-      tapped = links[n].hasAttribute("data-opening") ? undefined : n + ".a";
+      tapped = tapped === n ? undefined : n;
       links[n].click();
     }));
     await schedule.waitIdle();
     await clicks.task;
     expect(links.some(link => link.hasAttribute("data-opening"))).toBe(false);
     expect(said).toEqual([]);
-    expect(shown.map(({ name }) => name)).toEqual(tapped ? [tapped] : []);
+    expect(shown.map(({ name, line }) => [name, line])).toEqual(
+      tapped === undefined ? [] : [[["0.a", "1"], ["0.a", "2"], ["2.a", undefined]][tapped]]);
     for (const { name, data } of shown) expect(data).toEqual([+name[0] + 1, 0, +name[0] + 1, 1]);
   }), { numRuns: Number(process.env.MBT_RUNS ?? 15) });
 });
