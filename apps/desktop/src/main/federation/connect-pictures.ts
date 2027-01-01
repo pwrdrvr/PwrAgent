@@ -8,7 +8,7 @@ import {
 import { firstPartId, type HistoryPicture } from "./connect-history";
 import { ImageRefusal } from "./connect-images";
 import { boundedText } from "./connect-inventory";
-import { repliesLink, UNREADABLE } from "./connect-reply-files";
+import { repliesLink, UNREADABLE, type Reply } from "./connect-reply-files";
 
 export type PictureThread = { backend: string; threadId: string };
 /** `reduced` says that a smaller copy was made, so the original shows more. */
@@ -25,7 +25,7 @@ export interface ConnectPicturesPort {
 }
 
 /** The replies of a thread, newest first, read only as far as someone looks. */
-export type Replies = (thread: PictureThread) => AsyncIterable<Pick<AppServerThreadMessage, "role" | "text" | "parts">[]>;
+export type Replies = (thread: PictureThread) => AsyncIterable<Reply[]>;
 
 type Prepared = { file: Promise<PictureFile & { digest: Buffer }>; bytes: number; usedAt: number };
 

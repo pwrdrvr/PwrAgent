@@ -34,6 +34,8 @@ const ways: [(file: string) => string, boolean][] = [
   [file => `\`[it](<${file}>)\``, false],
   [file => `\`\`\`\n[it](<${file}>)\n\`\`\``, false],
   [file => `\`:codex-file-citation{path="${file}"}\``, false],
+  // A follow-up that never finished reads as written.
+  [file => `Try :codex-followup[fix [x]{prompt="a"} or see [it](<${file.replaceAll("%", "%25")}>).`, true],
   // A follow-up reads as its label. Nobody sees what its prompt links.
   [file => `:codex-followup[Open it]{prompt="Read [it](<${file}>)"}`, false],
 ];
@@ -116,6 +118,10 @@ describe("where the owner looks for a link", () => {
     expect((await live.call).get(2)).toBe(1);
     expect(live.read).not.toHaveBeenCalled();
     await expect(open([["none"]], [{ kind: "thinking", text: "[x](/w/x)" }]).call).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+    // A prompt is hidden before it is finished too. The history holds what is finished.
+    const prompt = ":codex-followup[Open it]{prompt=\"Read [it](/w/x)";
+    await expect(open([["none"]], [{ kind: "message", text: prompt }]).call).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+    expect((await open([[prompt]]).call).get(2)).toBe(1);
   });
 });
 
