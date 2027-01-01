@@ -612,7 +612,7 @@ function GuidedSetupSceneApp() {
                 source: { ref: "refs/remotes/origin/trunk", path: ".pwragent/FACTORY.md", found: true, commitOid: "a".repeat(40) },
                 verify: {
                   commands: ["pnpm test"], uiPaths: [], availableEnvironments: ["ci", "linux"],
-                  ...(params.get("ready") ? { environment: "ci", environmentName: "PwrAgent" } : {}),
+                  ...(params.get("ready") ? { hasVerifyBlock: true, environment: "ci", environmentName: "PwrAgent" } : {}),
                   ...(params.get("missing") ? { environment: "stale-" + "x".repeat(120), environmentError: "missing" } : {}),
                 },
               }} />

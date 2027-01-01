@@ -121,7 +121,7 @@ Repository steps use id, kind, label, badge, gate and enabled. Kind-specific YAM
 
 Set `environment: environment` under the `verify` mapping to use `.codex/environments/environment.toml`. Choose the exact case-sensitive file stem, not the display name. The project policy and setup definition must both be on the default branch. Factory shows available IDs and the active definition in Project setup. A copied line takes effect after the repository policy change lands.
 
-PR Late and Local Delivery run the platform setup once per new Verify attempt in the worktree. Only checked tool paths and tool-home variables pass to commands. Actions, cleanup, shell profiles and cached thread variables are excluded. A missing definition, missing platform setup or failed setup holds Verify. Fix the definition on the default branch or repair the owner toolchain, then retry. Omit the key for owner tools. Update older owners before relying on the setting.
+PR Late and Local Delivery run the platform setup once per new Verify attempt in the worktree. Only checked tool paths and tool-home variables pass to commands. Actions, cleanup, shell profiles and cached thread variables are excluded. On macOS and Linux the shell loads `~/.nvm/nvm.sh` when present. For nvm installed elsewhere, load it explicitly in setup. Setup may populate the Corepack cache. The checks keep Corepack offline. A missing definition, missing platform setup or failed setup holds Verify. Fix the definition on the default branch or repair the owner toolchain, then retry. Omit the key for owner tools. Update older owners before relying on the setting.
 
 ## Enroll in dry run
 

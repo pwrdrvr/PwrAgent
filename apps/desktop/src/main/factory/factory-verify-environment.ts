@@ -29,19 +29,20 @@ export async function readVerifyEnvironment(
   if (!isFactoryEnvironmentId(id)) return { error: "invalid" };
   if (!isGitObjectId(base)) return { error: "unreadable" };
   const file = environmentDirectory + "/" + id + ".toml";
+  // Propagate transport failures so the policy reader cannot cache an outage.
+  const entry = await git(cwd, ["ls-tree", "-l", "-z", base, "--", file]);
+  if (!entry) return { error: "missing" };
+  const [header, name] = entry.split("\t");
+  const [mode, kind, oid, size] = header!.split(/\s+/);
+  if (name !== file + "\0" || (mode !== "100644" && mode !== "100755") || kind !== "blob"
+    || !oid || !isGitObjectId(oid) || !(Number(size) <= 128 * 1024)) return { error: "unreadable" };
+  const source = await git(cwd, ["cat-file", "blob", oid]);
+  if (source.includes("\ufffd") || source.includes("\0")) return { error: "unreadable" };
   try {
-    const entry = await git(cwd, ["ls-tree", "-l", "-z", base, "--", file]);
-    if (!entry) return { error: "missing" };
-    const [header, name] = entry.split("\t");
-    const [mode, kind, oid, size] = header!.split(/\s+/);
-    if (name !== file + "\0" || (mode !== "100644" && mode !== "100755") || kind !== "blob"
-      || !oid || !isGitObjectId(oid) || !(Number(size) <= 128 * 1024)) return { error: "unreadable" };
-    const source = await git(cwd, ["cat-file", "blob", oid]);
-    if (source.includes("\ufffd") || source.includes("\0")) return { error: "unreadable" };
     const parsed = parseCodexEnvironmentToml(source, file);
     const script = resolvePlatformScript(parsed.setup, platform);
     if (!script) return { error: "no_setup" };
-    return { name: parsed.name?.trim().replace(/[\x00-\x1f]/g, " ").slice(0, 100) || id, script };
+    return { name: parsed.name?.trim().replace(/\p{Cc}/gu, " ").slice(0, 100) || id, script };
   } catch {
     return { error: "unreadable" };
   }

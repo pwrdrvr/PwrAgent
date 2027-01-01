@@ -27,29 +27,35 @@ function description(verify: Verify, branch: string, commit: string) {
 
 // Draft only a repository edit. Choosing a snippet never switches the
 // running project's toolchain or writes to the worktree.
-function EnvironmentSnippet({ verify, branch }: { verify: Verify; branch: string }) {
+function EnvironmentSnippet({ verify, branch, found }: { verify: Verify; branch: string; found: boolean }) {
   const [selected, select] = useState("");
   const [feedback, report] = useState("");
   const ids = verify.availableEnvironments?.filter(id => id !== verify.environment);
   if (!ids?.length) return null;
   const id = ids.includes(selected) ? selected : ids[0]!;
   const line = "  environment: " + JSON.stringify(id);
+  const block = "verify:\n" + line;
+  const yaml = !found ? "---\n" + block + "\n---\n" : verify.hasVerifyBlock ? line : block;
+  const instruction = !found ? "Create .pwragent/FACTORY.md with this frontmatter"
+    : verify.environment || verify.environmentError ? "Replace the environment line under verify in .pwragent/FACTORY.md"
+      : verify.hasVerifyBlock ? "Add this line under verify in .pwragent/FACTORY.md"
+        : "Add this block to the frontmatter in .pwragent/FACTORY.md";
   return (
     <details>
       <summary>{verify.environment ? "Change environment" : "Use a Codex environment"}</summary>
       <div className="factory-ap-field">
         <span className="factory-ap-help">
-          Set this under <code>verify</code> in <code>.pwragent/FACTORY.md</code> on {branch}.
+          {instruction} on {branch}.
           {" "}Setup comes from <code>.codex/environments/{id}.toml</code>.
         </span>
         {ids.length > 1 && <Select aria-label="Environment for YAML" value={id}
           options={ids.map(value => ({ value, label: value + ".toml" }))}
           onChange={value => { select(value); report(""); }} />}
         <div className="factory-ap-field__head">
-          <code>{line}</code>
+          <code>{yaml}</code>
           <button type="button" className="button button--secondary"
-            onClick={() => void copyText(line).then(() => report("Copied"), () => report("Copy the line manually."))}>
-            Copy line
+            onClick={() => void copyText(yaml).then(() => report("Copied"), () => report("Copy the YAML manually."))}>
+            Copy YAML
           </button>
         </div>
         {feedback && <span role="status" className="factory-ap-help">{feedback}</span>}
@@ -68,17 +74,18 @@ export function FactoryVerifyEnvironment({ policy, pending }: {
     <section id="factory-ap-sec-verify" className="factory-ap-field factory-verify-environment" aria-label="Verify environment">
       <div className="factory-ap-field__head">
         <span className="factory-ap-field__label">Verify environment</span>
-        {verify?.environment && <span className="factory-ap-source-pill" data-source="repo">Repository</span>}
+        {verify?.environment && !verify.environmentError && <span className="factory-ap-source-pill" data-source="repo">Repository</span>}
       </div>
-      <span>{verify ? verifyEnvironmentLabel(verify) : pending ? "Checking…" : "Could not check"}</span>
+      <span className={verify?.environmentError ? "factory-ap-policy-warnings__label" : undefined}>{verify ? verifyEnvironmentLabel(verify) : pending ? "Checking…" : "Could not check"}</span>
       <span className="factory-ap-help">
+        {verify?.environmentError && "Verify is on hold. "}
         {verify ? description(verify, branch, commit.slice(0, 8)) : !pending && "Refresh to check the default branch."}
-        {verify?.environmentError && " Verify is on hold. Fix the selection on " + branch + "."}
+        {verify?.environmentError && " Fix the selection on " + branch + "."}
         {verify?.environment && !verify.environmentError && <> Remove <code>verify.environment</code> to use owner tools.</>}
         {verify?.availableEnvironments?.length === 0 && !verify.environment &&
           <> Add a setup file under <code>.codex/environments/</code> on {branch} to use a project environment.</>}
       </span>
-      {verify && <EnvironmentSnippet key={policy?.source.commitOid} verify={verify} branch={branch} />}
+      {verify && <EnvironmentSnippet key={policy?.source.commitOid} verify={verify} branch={branch} found={Boolean(policy?.source.found)} />}
     </section>
   );
 }

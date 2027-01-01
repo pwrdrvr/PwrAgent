@@ -175,6 +175,7 @@ export function FactoryLocalAutopilotPanel(props: {
   selectedProject: FactoryProjectOption;
   selectedPrNumber?: number;
   snapshot?: FactoryAutopilotProjectSnapshot;
+  policyReadPending?: boolean;
   busy?: boolean;
   ownerUnavailable?: string;
   error?: string;
@@ -777,7 +778,7 @@ export function FactoryLocalAutopilotPanel(props: {
       ) : null}
 
       <FactoryVerifyEnvironment policy={snapshot?.projectKey === selectedProject.key ? snapshot.policy : undefined}
-        pending={busy && !error} />
+        pending={props.policyReadPending} />
 
       <div id="factory-ap-sec-review" className="factory-ap-field">
         <label htmlFor={reviewPolicySelectId}>Review policy</label>

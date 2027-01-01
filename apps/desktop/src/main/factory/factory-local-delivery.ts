@@ -123,7 +123,7 @@ export async function verifyFactoryLocalDelivery(input: {
   cwd: string;
   baseRef: string;
   commands: readonly string[];
-  setup?: () => Promise<NodeJS.ProcessEnv>;
+  setup?: (authorize: () => void) => Promise<NodeJS.ProcessEnv>;
   expectedBaseOid?: string;
   expectedHeadOid?: string;
   authorize?: () => void;
@@ -139,7 +139,7 @@ export async function verifyFactoryLocalDelivery(input: {
   let env: NodeJS.ProcessEnv = gitEnv();
   if (input.setup) {
     input.authorize?.();
-    env = await input.setup();
+    env = await input.setup(() => input.authorize?.());
     await requireClean(localDeliveryGit, cwd, "The Factory worktree");
     const current = await readLocalDeliveryProof(localDeliveryGit, cwd, baseRef);
     if (current.headOid !== proof.headOid || current.baseOid !== proof.baseOid) {

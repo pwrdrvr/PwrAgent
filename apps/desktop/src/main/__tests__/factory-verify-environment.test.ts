@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import * as gitExecutable from "../app-server/git-executable";
 import { createGitDefaultBranchPolicyReader, effectiveFactoryPolicy } from "../factory/factory-autopilot-runtime";
 import { localDeliveryGit, verifyFactoryLocalDelivery } from "../factory/factory-local-delivery";
 import { factoryLaunchChecks, prepareVerifySetup } from "../factory/factory-launch-checks";
@@ -14,7 +15,7 @@ const parse = (value: string) => parseFactoryPolicy(
 );
 
 it("only opts into setup for an exact environment file stem", () => {
-  expect(parse("").policy.verify).toEqual({ commands: ["pnpm test"], uiPaths: [] });
+  expect(parse("").policy.verify).toEqual({ hasVerifyBlock: true, commands: ["pnpm test"], uiPaths: [] });
   expect(parse("  environment: build-linux").policy.verify.environment).toBe("build-linux");
 });
 
@@ -59,6 +60,7 @@ it.skipIf(process.platform === "win32")("uses the immutable base setup for both 
     await writeFile(path.join(cwd, ".pwragent/FACTORY.md"), "---\nverify:\n  environment: ci\n---\n");
     await writeFile(file, [
       'name="CI tools"', "[setup]", "script='''",
+      'test "${COREPACK_ENABLE_NETWORK:-}" != 0',
       'export JAVA_HOME="$HOME/tools" PATH="$PWD:$HOME/tools:/usr/bin:/bin"',
       'export NODE_OPTIONS=canary GITHUB_TOKEN=canary',
       'echo setup >> "$HOME/count"', "'''", "[cleanup]", "script='exit 1'",
@@ -72,7 +74,21 @@ it.skipIf(process.platform === "win32")("uses the immutable base setup for both 
     await writeFile(file, "[setup]\nscript='exit 1'");
     await commit();
     const reader = createGitDefaultBranchPolicyReader();
+    const run = gitExecutable.runGitCommand;
+    let fail = true;
+    const spy = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (dir, args, options) => {
+      if (fail && args[0] === "ls-tree" && args.includes(".codex/environments/ci.toml")) {
+        fail = false;
+        throw new Error("transient read");
+      }
+      return run(dir, args, options);
+    });
+    await expect(reader.readDefaultBranchPolicy(cwd, "refs/heads/main")).rejects.toThrow("transient read");
     const parsed = await reader.readDefaultBranchPolicy(cwd, "refs/heads/main");
+    spy.mockClear();
+    expect(await reader.readDefaultBranchPolicy(cwd, "refs/heads/main")).toBe(parsed);
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
     const { verify, source } = effectiveFactoryPolicy(parsed, { autopilotMode: "off" }).policy;
     expect(verify).toMatchObject({ environmentName: "CI tools", environment: "ci", availableEnvironments: ["ci"] });
     expect(JSON.stringify(parsed)).not.toContain("canary");
@@ -85,14 +101,23 @@ it.skipIf(process.platform === "win32")("uses the immutable base setup for both 
     });
     expect(await readFile(path.join(home, "count"), "utf8")).toBe("setup\n");
     const prepared = await setup();
+    expect(prepared.COREPACK_ENABLE_NETWORK).toBe("0");
     expect(prepared.PATH!.split(":")).not.toContain(cwd);
     const check = await factoryLaunchChecks.run(cwd, ["test"], undefined, source.commitOid, undefined, prepared);
     expect(check.stdout).toBe(bin + "---test");
     await writeFile(path.join(cwd, ".nvmrc"), "v1.2.3");
-    await expect(setup()).rejects.toThrow(/configuration/);
+    await expect(setup(() => {})).rejects.toThrow(/configuration/);
     expect(await readFile(path.join(home, "count"), "utf8")).toBe("setup\nsetup\n");
   } finally {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     await rm(home, { recursive: true, force: true });
   }
+});
+
+it.each([
+  "  codex_environment: ci", "  enviroment: ci", "  environment: one\n  environment: two",
+  "  environment: one\nverify: {environment: two}", "verify.environment: ci",
+])("does not silently ignore a misplaced or ambiguous environment selector %s", value => {
+  expect(parse(value).policy.verify.environmentError).toBe("invalid");
 });

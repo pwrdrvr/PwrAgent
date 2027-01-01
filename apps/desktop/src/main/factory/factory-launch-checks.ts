@@ -39,7 +39,7 @@ export interface FactoryCheckPorts {
   prepare: (target: FactoryCheckTarget) => Promise<{
     commands: string[][];
     environment?: string;
-    setup?: () => Promise<NodeJS.ProcessEnv>;
+    setup?: (authorize?: () => void) => Promise<NodeJS.ProcessEnv>;
     confirm: () => Promise<void>;
   }>;
   run: typeof run;
@@ -339,14 +339,20 @@ export async function prepareVerifySetup(
     : "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
   const { signal } = target;
   const env = await verificationEnv(root, await checkedSetupPath(root, initial, signal), signal);
-  return async () => {
+  return async (authorize?: () => void) => {
     try {
-      if (!target.assertClaim) await confirmSetupInputs(cwd, base);
-      const captured = await captureVerificationSetup(script, env, async launch => {
+      // Local Delivery does not have PR Late's per-command confirm() checks.
+      if (authorize) await confirmSetupInputs(cwd, base);
+      // Setup may populate the owner cache on a fresh machine. The checks
+      // themselves retain verificationEnv's offline Corepack policy.
+      const setupEnv = { ...env };
+      delete setupEnv.COREPACK_ENABLE_NETWORK;
+      const captured = await captureVerificationSetup(script, setupEnv, async launch => {
         const job = process.platform === "win32" ? wrapCommandInWindowsJob({
           ...launch, cwd, keepDrainEvidenceOnStop: true, compiledLauncher: windowsJobLauncherPath(),
         }) : undefined;
         try {
+          authorize?.();
           target.assertClaim?.();
           await runOwnedTextCommand({
             jobName: "Factory environment setup", launch: job ?? launch, windowsJob: job,
@@ -375,8 +381,10 @@ export async function prepareVerifySetup(
       if (signal?.aborted) throw new FactoryCheckError("Verification was cancelled.");
       if (error instanceof FactoryCheckError) throw error;
       // A shell error may contain the complete command, its output and secrets.
-      throw new FactoryCheckError((error as { killed?: boolean })?.killed
-        ? factoryVerificationFailures.environmentTimeout : factoryVerificationFailures.environmentFailed);
+      const failure = error as { killed?: boolean; code?: unknown };
+      const reason = failure?.killed ? factoryVerificationFailures.environmentTimeout : factoryVerificationFailures.environmentFailed;
+      const exit = typeof failure?.code === "number" ? " Exit " + failure.code + "." : "";
+      throw new FactoryCheckError(reason + " Environment " + verify.environment + "." + exit);
     }
   };
 }

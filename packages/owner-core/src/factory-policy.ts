@@ -102,6 +102,8 @@ function warnForbiddenRepoAuthorityKeys(
   }
 }
 
+class DuplicateVerifyKey extends Error {}
+
 export interface ParsedFactoryPolicy {
   policy: FactoryPolicy;
   warnings: string[];
@@ -237,6 +239,7 @@ export function parseFactoryPolicy(
     if (AUTOPILOT_MODE_RANK[base.autopilot.mode] > AUTOPILOT_MODE_RANK.observe) {
       base.autopilot.mode = "observe";
     }
+    if (error instanceof DuplicateVerifyKey) base.verify.environmentError = "invalid";
     const detail = error instanceof Error ? error.message : "malformed YAML frontmatter";
     warnings.push(`Could not parse ${FACTORY_POLICY_PATH} (${detail}); falling back to observe defaults.`);
     return { policy: base, warnings };
@@ -468,7 +471,17 @@ export function parseFactoryPolicy(
   }
 
   const verify = asMapping(root.verify);
+  if (Object.hasOwn(root, "environment") || Object.hasOwn(root, "verify.environment")
+    || Object.hasOwn(asMapping(root.autopilot) ?? {}, "environment")) {
+    base.verify.environmentError = "invalid";
+    warnings.push("Place environment under verify in the Factory policy.");
+  }
   if (verify) {
+    base.verify.hasVerifyBlock = true;
+    if (Object.keys(verify).some(key => key !== "environment" && /^(?:codex[_-]?)?env/i.test(key))) {
+      base.verify.environmentError = "invalid";
+      warnings.push("Use verify.environment under the verify mapping.");
+    }
     if (Object.hasOwn(verify, "environment")) {
       if (isFactoryEnvironmentId(verify.environment)) {
         base.verify.environment = verify.environment;
@@ -1139,6 +1152,9 @@ class FactoryYamlParser {
         throw new Error(`Expected "key: value" mapping entry on line ${line.lineNumber}`);
       }
       this.cursor += 1;
+      if ((entry.key === "verify" || entry.key === "environment") && Object.hasOwn(mapping, entry.key)) {
+        throw new DuplicateVerifyKey("Duplicate " + entry.key + " on line " + line.lineNumber);
+      }
       mapping[entry.key] = this.parseMappingValue(entry.valueText, baseIndent, line.lineNumber, depth);
     }
     return mapping;
@@ -1620,6 +1636,9 @@ class FlowYamlParser {
         throw new Error(`Expected : in flow mapping on line ${this.lineNumber}`);
       }
       this.index += 1;
+      if ((key === "verify" || key === "environment") && Object.hasOwn(obj, key)) {
+        throw new DuplicateVerifyKey("Duplicate " + key + " on line " + this.lineNumber);
+      }
       obj[assertSafeKey(key, this.lineNumber)] = this.parseValue(depth);
       this.skipWs();
       if (this.text[this.index] === ",") {

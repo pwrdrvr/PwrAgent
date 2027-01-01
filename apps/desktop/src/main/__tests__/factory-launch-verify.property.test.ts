@@ -287,6 +287,9 @@ it("runs selected setup once per claim, confirms the checkout after setup and ne
   expect(await open().advance({ ...input, resume: true })).toEqual(result);
   expect(setup).toHaveBeenCalledTimes(1);
   expect(await readFile(file, "utf8")).not.toContain("private-tool-home");
+  checks.prepare = async () => ({ commands: [["test"], ["lint"]], confirm: async () => {} });
+  expect(await open().advance({ ...input, resume: true })).toMatchObject({ status: "blocked" });
+  expect(setup).toHaveBeenCalledTimes(1);
 });
 
 it("never starts a command after the claim changes during environment setup", async () => {

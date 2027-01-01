@@ -8007,6 +8007,11 @@
   font-size: 12.5px;
 }
 
+.factory-verify-environment code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .factory-verify-environment summary {
   cursor: pointer;
   color: var(--text-secondary);
@@ -8934,6 +8939,7 @@
   font-style: italic;
 }
 
+.factory-verify-environment .select-trigger,
 .factory-ap-local .select-trigger,
 .factory-loop-card .select-trigger {
   min-height: 30px;

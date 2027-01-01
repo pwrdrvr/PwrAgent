@@ -5478,6 +5478,8 @@ function FactoryWorkspace(props: {
                 ? activeDrawerItem.row.pr?.number
                 : undefined}
               snapshot={effectiveAutopilotSnapshot}
+              policyReadPending={Boolean(props.autopilot && !effectiveAutopilotSnapshot
+                && !readHealth.sourcesById["policy:" + effectiveAutopilotProject.key])}
               ownerUnavailable={ownership.holder?.deviceName}
               busy={autopilotBusy || federationPolicyBusy}
               error={autopilotError}
