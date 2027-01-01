@@ -74,6 +74,8 @@ const scenes = {
   refusedKeyboard: { fleet: { version: 29 }, events: [...live], typing: true, keyboard: true, sendText: true, refuseText: true },
   unconfirmedKeyboard: { fleet: { version: 29 }, events: [...live], typing: true, keyboard: true, sendText: true, dropTextReply: true },
   keyboard: { fleet: { version: 29 }, events: [...live, ...talk], typing: true, keyboard: true },
+  reopenedDraft: { fleet: { version: 29 }, events: [...live], typing: true, reopen: true },
+  reopenedKeyboard: { fleet: { version: 29 }, events: [...live], typing: true, reopen: true, keyboard: true },
   typed: { fleet: { version: 29 }, events: [...live, ...talk], typing: true, sendText: true },
   approvalTyping: { fleet: { version: 29 }, events: [...live, ...talk], typing: true, later: ask() },
   muted: { events: [...live, ...talk], muted: true },
@@ -82,11 +84,13 @@ const scenes = {
   busy: { fleet: { status: { state: "busy", acts: true, detail: "Voice is in use on the computer or another phone. End it there first." } } },
   denied: { sound: { allow: "denied" } },
 };
+const selection = process.argv.indexOf("--scene");
+const selected = Object.entries(scenes).filter(([name]) => selection < 0 || name === process.argv[selection + 1]);
 const failures = [];
 const browser = await (process.argv.includes("--webkit") ? webkit : chromium).launch();
 const sizes = [[320, 568], [390, 844]];
 try {
-  const tasks = Object.entries(scenes).flatMap(([name, scene]) => (scene.keyboard ? [[320, 360], [390, 400]] : sizes).map(([width, height]) => async () => {
+  const tasks = selected.flatMap(([name, scene]) => (scene.keyboard ? [[320, 360], [390, 400]] : sizes).map(([width, height]) => async () => {
     const label = name + "-" + width;
     const expect = (ok, message) => { if (!ok) failures.push(label + ": " + message); };
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2, hasTouch: true, reducedMotion: "reduce" });
@@ -129,6 +133,14 @@ try {
         expect(await page.locator("#voice-text").evaluate(node => document.activeElement === node), "approval took text focus");
       }
     }
+    if (scene.reopen) {
+      await page.locator("#voice-text").fill("A long retained draft with several lines of plain text. ".repeat(12));
+      await page.getByRole("button", { name: "Minimize call" }).click();
+      await page.locator(".voice-back").click();
+      const draft = await page.locator("#voice-text").evaluate(node => ({ height: node.clientHeight, scroll: node.scrollHeight, overflow: getComputedStyle(node).overflowY }));
+      expect(draft.overflow === "auto", "reopened draft is not touch scrollable");
+      expect(scene.keyboard ? draft.scroll > draft.height : draft.height > 44, "reopened draft lost its readable height or scroll range");
+    }
     await page.evaluate(async () => { await document.fonts.ready; await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame); });
     await page.screenshot({ path: join(out, label + ".png") });
     const facts = await page.evaluate(() => {
@@ -166,4 +178,4 @@ try {
 if (failures.length) {
   console.error(failures.join("\n"));
   process.exitCode = 1;
-} else console.log("The voice call holds in " + Object.keys(scenes).length * sizes.length + " scenes. Screenshots: " + out);
+} else console.log("The voice call holds in " + selected.length * sizes.length + " scenes. Screenshots: " + out);

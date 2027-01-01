@@ -299,11 +299,11 @@ export class VoiceScreen {
 
   private show() {
     this.endedNotice = false;
-    grow(this.input, 96);
     this.port.returnSends?.(this.input, () => {
       if (!this.composer.querySelector<HTMLButtonElement>("[type=submit]")!.disabled) this.composer.requestSubmit();
     });
     if (!this.page.open) this.page.showModal();
+    grow(this.input, 96);
     this.strip.hidden = true;
     document.body.classList.remove("has-voice-strip");
     this.heading.focus({ preventScroll: true });
