@@ -19,7 +19,8 @@ it("replays one Codex Code Mode handoff through the same registered MCP client",
     initializeResult: { methods: ["thread/start", "thread/list", "turn/start"] },
   });
   const store = new ClaudeSessionStore(path.join(home, "sessions"));
-  const starts = [];
+  const queries = [];
+  const prompts = [];
   const registry = createDesktopBackendRegistry({
     codexClient, overlayStore: createOverlayStoreMock(), createScratchProjectDirectory: async () => nonRepositoryCwd,
     threadTitleGenerationService: null, pdfToolMcpServer: null,
@@ -28,11 +29,15 @@ it("replays one Codex Code Mode handoff through the same registered MCP client",
       getSessionInfo: async () => undefined,
       inspectInstallation: async () => ({ executable: "/fixture/claude", version: "2.1.330", authStatus: "signed-in" }),
       discoverModels: async () => [{ id: args.model, label: "Fixture", current: true, supportsReasoning: true, reasoningEfforts: ["high"] }],
-      query: ({ options }) => {
-        starts.push({ id: options.sessionId, cwd: options.cwd, model: options.model, effort: options.effort });
+      query: ({ options, prompt }) => {
+        queries.push({ id: options.sessionId, cwd: options.cwd, model: options.model, effort: options.effort });
         async function* messages() {
           yield { type: "system", subtype: "init", session_id: options.sessionId };
-          yield { type: "result", subtype: "success", is_error: false, result: "Done" };
+          // The backend releases the prompt only after SDK startup succeeds.
+          for await (const input of prompt) {
+            prompts.push(input);
+            yield { type: "result", subtype: "success", is_error: false, user_message_uuid: input.uuid, result: "Done" };
+          }
         }
         return Object.assign(messages(), {
           initializationResult: async () => ({ mcp_servers_applied: true }),
@@ -78,8 +83,11 @@ it("replays one Codex Code Mode handoff through the same registered MCP client",
       },
       started: (parent, turn) => emitStartedTurn(registry, "codex", parent, turn),
       async verify({ first, retry, changed }) {
+        expect(first).not.toHaveProperty("turnStartFailure");
+        expect(first).not.toHaveProperty("turnError");
         expect(first).toMatchObject({
           threadId: expect.any(String), handoffId: expect.any(String), backend: "claude",
+          turnId: expect.stringMatching(/\S/),
           seedMode: "clean", groupingMode: "subthread", groupedUnderThreadId: threadId,
           origin: { workspace: { mode: "same_workspace" } },
         });
@@ -87,7 +95,11 @@ it("replays one Codex Code Mode handoff through the same registered MCP client",
         expect(changed).toMatchObject({ code: "invalid_arguments", message: expect.stringMatching(/different arguments/) });
         expect(await native(args, key)).toEqual(first);
         expect(await native(keyed, "another-key")).toMatchObject({ code: "invalid_arguments" });
-        expect(starts).toEqual([{ id: expect.any(String), cwd: nonRepositoryCwd, model: "claude-opus-5-6", effort: "high" }]);
+        expect(queries).toEqual([{ id: expect.any(String), cwd: nonRepositoryCwd, model: "claude-opus-5-6", effort: "high" }]);
+        expect(prompts).toMatchObject([{
+          type: "user", uuid: first.turnId,
+          message: { role: "user", content: expect.arrayContaining([{ type: "text", text: expect.stringContaining(args.task) }]) },
+        }]);
         expect((await store.list()).map(row => row.thread.id)).toEqual([first.threadId]);
       },
     });
