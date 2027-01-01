@@ -21,10 +21,11 @@ const record = (n: number) => {
 
 class World {
   readonly sides = [0, 1].map(() => ({
-    sent: 0, received: [] as number[], broken: false, paused: false, busy: false,
+    sent: 0, received: [] as number[], broken: false, paused: false, busy: false, marked: false,
     inbox: [] as Buffer[], pacing: [] as (() => void)[], dialed: false, pipe: undefined as unknown as RecordPipe,
     stream: undefined as Duplex | undefined, wire: [] as Buffer[],
   }));
+  readonly relayed = { frames: 0, marked: new Set<number>() };
   linkLost = false;
 
   constructor() {
@@ -33,9 +34,18 @@ class World {
       side.pipe = new RecordPipe({
         first: index === 1,
         relay: (frame, done) => {
+          // A side writes no relay frame after its marker, and never overlaps an in-flight one.
+          expect(side.marked).toBe(false);
+          expect(side.pacing).toHaveLength(0);
           const copy = Buffer.from(frame);
+          const isMarker = copy.length === 1 && copy[0] === 1;
+          if (isMarker) side.marked = true;
           // Each frame waits for its share of the relay's rate before it leaves.
           side.pacing.push(() => {
+            // Once both markers have reached the relay, no further relay frames can arrive.
+            expect(this.relayed.marked.size).toBeLessThan(2);
+            this.relayed.frames++;
+            if (isMarker) this.relayed.marked.add(index);
             peer.inbox.push(copy);
             done();
           });
@@ -176,7 +186,14 @@ it("delivers every record once and in order while each direction moves to the li
   await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 20, maxLength: 120, size: "max" }), async steps => {
     const world = await run(steps);
     expect(world.sides.map(one => one.broken)).toEqual([false, false]);
-    if (world.sides.every(one => one.pipe.arrived)) moved++;
+    if (world.sides.every(one => one.pipe.arrived)) {
+      expect(world.relayed.marked.size).toBe(2);
+      const before = world.relayed.frames;
+      for (const index of [0, 1]) world.send(index);
+      await world.settle();
+      expect(world.relayed.frames).toBe(before);
+      moved++;
+    }
   }), { numRuns: 100 });
   expect(moved).toBeGreaterThan(10);
 });

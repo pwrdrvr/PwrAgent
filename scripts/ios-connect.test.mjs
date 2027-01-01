@@ -439,9 +439,17 @@ describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
       await vi.waitFor(async () => {
         await trip(gateway, viewer);
         expect(one.log.includes("direct:direct-lan")).toBe(true);
+        // Both sides send a final marker frame on the relay before moving outbound.
+        if (service.rooms) expect(service.rooms.at(-1).marked.size).toBe(2);
       }, { timeout: 15000 });
       const relayed = service.rooms?.at(-1).frames;
+      const records = () => one.log.filter(entry => entry === "record").length;
+      const before = records();
       for (let n = 0; n < 5; n++) await trip(gateway, viewer);
+      await vi.waitFor(async () => {
+        if (records() < before + 2) await trip(gateway, viewer);
+        expect(records()).toBeGreaterThanOrEqual(before + 2);
+      }, { timeout: 5000 });
       // One session, from start to end, and none of its records in the service.
       expect(service.rooms?.at(-1).frames).toBe(relayed);
       expect(gateway.sessions).toHaveLength(1);

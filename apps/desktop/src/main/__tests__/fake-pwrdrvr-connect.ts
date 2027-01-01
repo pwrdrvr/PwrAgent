@@ -17,6 +17,8 @@ interface Room {
   sockets: Map<string, WebSocket>;
   /** Binary frames that this service saw. */
   frames: number;
+  /** Devices whose direct-link handoff marker this service saw. */
+  marked: Set<string>;
 }
 
 /** What the service refuses to carry. */
@@ -110,7 +112,7 @@ export async function fakePwrDrvrConnect() {
       if (!named(capabilities)) return undefined;
       if (!view(targetDeviceId, self.id).online) return { refused: { status: 409, error: "device_offline" } };
       const room: Room = { id: randomBytes(16).toString("hex"), viewer: self.id, host: targetDeviceId, state: "pending",
-        requested: capabilities, granted: [], createdAt: Date.now(), endedReason: null, sockets: new Map(), frames: 0 };
+        requested: capabilities, granted: [], createdAt: Date.now(), endedReason: null, sockets: new Map(), frames: 0, marked: new Set() };
       rooms.set(room.id, room);
       tell(room.host, { type: "offer", session: session(room, room.host) });
       return session(room, self.id);
@@ -189,8 +191,10 @@ export async function fakePwrDrvrConnect() {
       room.sockets.set(self, connection);
       connection.on("message", (data, binary) => {
         if (binary) {
+          const bytes = data as Buffer;
           room.frames++;
-          pass(data as Buffer, true);
+          if (bytes.length === 1 && bytes[0] === 1) room.marked.add(self);
+          pass(bytes, true);
         } else connection.send("pong");
       });
       connection.on("close", () => {
