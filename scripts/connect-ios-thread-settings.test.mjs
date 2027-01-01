@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
 import { projectValue, decodeValue } from "../packages/shared/src/contracts/pwf3-schema";
@@ -16,20 +17,23 @@ async function phone(options = {}) {
   window.HTMLDialogElement.prototype.showModal = function() { this.open = true; };
   window.HTMLDialogElement.prototype.close = function() { this.open = false; this.dispatchEvent(new window.Event("close")); };
   lifetime = new window.AbortController();
-  let snapshot = settingsFixture(options), unanswered = false, ended = false, online = true, last;
+  let snapshot = settingsFixture(options), unanswered = false, ended = false, stale = false, drop = false, lookupError, online = true, last;
+  const { ReadError } = await import("../packages/federation/relay/viewer");
   const writes = [], reads = [];
   const receipt = input => ({ ...input, state: "completed", outcome: "completed", payloadHash: new Uint8Array(32), snapshot: {} });
   const client = {
     peer: "owner",
     async command(input) {
       writes.push(structuredClone(input)); last = input;
+      if (drop) { drop = false; throw { uncertain: true }; }
+      lookupError = undefined;
       if (input.tag === "execution.set") snapshot.access = { ...snapshot.access, applied: input.typedInput.mode, revision: "access-after" };
       else snapshot.model = { ...snapshot.model, revision: "model-after",
         saved: { model: input.typedInput.model, effort: input.typedInput.modelOptions.reasoningEffort } };
       if (unanswered) throw { uncertain: true };
       return receipt(input);
     },
-    async receipt() { return ended ? { ...receipt(last), state: "uncertain", acceptedAtMs: 1n, updatedAtMs: 2n } : receipt(last); },
+    async receipt() { if (lookupError) throw lookupError; return ended || stale ? { ...receipt(last), state: "uncertain", acceptedAtMs: 1n, updatedAtMs: stale ? 300001n : 2n } : receipt(last); },
   };
   const viewer = {
     connect: options.connect ?? 29, scopes: 15, operations: () => client,
@@ -54,6 +58,9 @@ async function phone(options = {}) {
     replace(value) { snapshot = value; controls.changed(); }, get snapshot() { return snapshot; },
     lose(value = true) { unanswered = value; },
     finishUncertain() { ended = true; },
+    stale() { stale = true; },
+    dropBeforeAdmission() { drop = true; },
+    lookupError(code) { lookupError = new ReadError(code); },
     disconnect() { online = false; controls.update(); },
     reconnect() { online = true; controls.update(); },
     async pick() {
@@ -191,4 +198,49 @@ it.each([100, 200, 400])("coalesces %i settings invalidations during an owner re
   held.resolve();
   await vi.waitFor(() => expect(reads).toBe(2));
   expect(p.writes).toHaveLength(0);
+});
+
+it("offers a missing request retry with the exact original identity and payload", async () => {
+  const p = await phone();
+  await p.pick(); p.dropBeforeAdmission(); p.click("Save model");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("didn’t confirm"));
+  p.lookupError(WireErrorCode.ERR_RESOURCE_NOT_FOUND); p.click("Check again");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("Send again"));
+  p.click("Send again");
+  await vi.waitFor(() => expect(p.writes).toHaveLength(2));
+  expect(p.writes[1]).toEqual(p.writes[0]);
+  expect(p.snapshot.model.saved.model).toBe("b");
+});
+
+it("resolving an access conflict keeps the independent staged model", async () => {
+  const p = await phone();
+  await p.pick(); p.click("Full Access");
+  p.replace({ ...p.snapshot, access: { ...p.snapshot.access, revision: "desktop", applied: "auto" } });
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("Changed on Studio"));
+  p.click("Use Studio’s");
+  expect(document.querySelector(".model-pill").textContent).toContain("Fixture B");
+  p.click("Save model");
+  await vi.waitFor(() => expect(p.writes).toHaveLength(1));
+  expect(p.writes[0].typedInput.model).toBe("b");
+});
+
+it("clears a finished result when reopening or staging another choice", async () => {
+  const p = await phone(); p.click("Auto"); p.click("Save access");
+  await vi.waitFor(() => expect(document.querySelector(".settings-status").textContent).toContain("Saved on Studio"));
+  p.click("Full Access");
+  expect(document.querySelector(".settings-status").textContent).not.toContain("Saved on Studio");
+  p.click("Done"); p.trigger.click();
+  expect(document.querySelector(".settings-status").textContent).not.toContain("Saved on Studio");
+});
+
+it("names unresolved access offline and lets a stale receipt be reconciled without replay", async () => {
+  const p = await phone(); p.click("Full Access"); p.click("Save access"); p.lose(); p.click("Allow Full Access");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("didn’t confirm"));
+  p.disconnect();
+  expect(document.querySelector(".thread-settings-sheet section:last-child").textContent).toContain("Full Access:");
+  p.stale(); p.reconnect();
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("Review current settings"));
+  p.click("Review current settings");
+  await vi.waitFor(() => expect(document.querySelector(".thread-settings-sheet").textContent).toContain("may still finish"));
+  expect(p.writes).toHaveLength(1);
 });

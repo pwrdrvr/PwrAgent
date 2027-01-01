@@ -15,6 +15,7 @@ function settings(kit, kind) {
   snapshot.thread.threadId = thread.id;
   if (kind === "pending") {
     snapshot.model.saved = snapshot.model.next = { model: "b", effort: "high" };
+    snapshot.model.models.find(row => row.id === "b").effort = "high";
     snapshot.model.pending = true; snapshot.access.queued = "full-access";
   }
   if (kind === "removed") {
