@@ -384,12 +384,19 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
     }
 
     const verify = result.policy.verify;
-    verify.availableEnvironments = directories.includes(environmentDirectory)
-      ? await listVerifyEnvironments(projectDir, resolved.oid) : [];
     if (verify.environment) {
       const definition = await readVerifyEnvironment(projectDir, resolved.oid, verify.environment);
       if ("error" in definition) verify.environmentError = definition.error;
       else verify.environmentName = definition.name;
+    }
+    // A failed picker must neither discard policy nor mask an explicit
+    // selection error. Skip the cache so a later refresh can recover.
+    try {
+      verify.availableEnvironments = directories.includes(environmentDirectory)
+        ? await listVerifyEnvironments(projectDir, resolved.oid) : [];
+    } catch {
+      verify.environmentListingFailed = true;
+      return result;
     }
     cache.set(projectDir, { oid: resolved.oid, ref: resolved.ref, result });
     return result;

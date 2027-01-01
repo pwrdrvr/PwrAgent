@@ -47,19 +47,27 @@ async function replay(scheduler: fc.Scheduler, revokeAt: number, fault: string, 
   }
   try {
     void verifyFactoryLocalDelivery({
-      cwd: "/work", baseRef: "refs/heads/main", commands: expected,
+      cwd: "/work",
       authorize: () => { if (revoked()) throw lost; },
-      setup: async authorize => {
-        authorize();
-        starts.push("setup");
-        await step("setup");
-        if (fault === "setup") throw new Error("setup failed");
-        return { PATH: "/prepared" };
+      prepare: async () => {
+        starts.push("prepare");
+        await step("prepare");
+        if (fault === "prepare") throw new Error("prepare failed");
+        return {
+          baseRef: "refs/heads/main", commands: expected,
+          setup: async authorize => {
+            authorize();
+            starts.push("setup");
+            await step("setup");
+            if (fault === "setup") throw new Error("setup failed");
+            return { PATH: "/prepared" };
+          },
+        };
       },
     }).then(() => settle(), settle);
     await drainSchedulerUntil(scheduler, () => done && scheduler.count() === 0);
     expect(late).toEqual([]);
-    const plan = ["setup", ...expected];
+    const plan = ["prepare", "setup", ...expected];
     expect(starts).toEqual(plan.slice(0, starts.length));
     if (lostAtSettlement) expect(result).toBe(lost);
     else if (plan.includes(fault)) {
@@ -76,14 +84,17 @@ async function replay(scheduler: fc.Scheduler, revokeAt: number, fault: string, 
   }
 }
 
+it("preserves authority loss while the environment blob read fails", () =>
+  replay(fc.schedulerFor([1, 2]), 1, "prepare", 1));
+
 it("rejects a pass when authority expires during the last check", () =>
-  replay(fc.schedulerFor([1, 2, 3, 4, 5, 6, 8, 7, 9, 10, 11, 12]), 7, "ok", 1));
+  replay(fc.schedulerFor([1, 2, 3, 4, 5, 6, 7, 9, 8, 10, 11, 12, 13]), 8, "ok", 1));
 
 it("preserves authority loss when the in-flight setup fails", () =>
-  replay(fc.schedulerFor([1, 2, 3, 4, 5]), 4, "setup", 1));
+  replay(fc.schedulerFor([1, 2, 3, 4, 5, 6]), 5, "setup", 1));
 
 it("fences Local Delivery setup and checks through proof settlement", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.integer({ min: 0, max: 15 }),
-    fc.constantFrom("ok", "setup", "check0", "check1"), fc.integer({ min: 1, max: 5 }), replay),
+    fc.constantFrom("ok", "prepare", "setup", "check0", "check1"), fc.integer({ min: 1, max: 5 }), replay),
   { numRuns: dstRunCount(5) });
 });

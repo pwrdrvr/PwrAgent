@@ -4,7 +4,7 @@ import path from "node:path";
 import * as gitExecutable from "../app-server/git-executable";
 import { createGitDefaultBranchPolicyReader, effectiveFactoryPolicy } from "../factory/factory-autopilot-runtime";
 import { localDeliveryGit, verifyFactoryLocalDelivery } from "../factory/factory-local-delivery";
-import { factoryLaunchChecks, prepareVerifySetup } from "../factory/factory-launch-checks";
+import { factoryLaunchChecks, prepareVerifySetup, readLaunchPolicy } from "../factory/factory-launch-checks";
 import { readVerifyEnvironment } from "../factory/factory-verify-environment";
 import { expect, it, vi } from "vitest";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
@@ -96,8 +96,11 @@ it.skipIf(process.platform === "win32")("uses the immutable base setup for both 
     const setup = await prepareVerifySetup(cwd, source.commitOid, verify);
     if (!setup) throw new Error("Missing setup");
     await verifyFactoryLocalDelivery({
-      cwd, baseRef: "refs/heads/main", setup,
-      commands: ['test "$(pnpm lint)" = "$HOME/tools---lint"', 'test "$JAVA_HOME" = "$HOME/tools"'],
+      cwd,
+      prepare: async () => ({
+        baseRef: "refs/heads/main", setup,
+        commands: ['test "$(pnpm lint)" = "$HOME/tools---lint"', 'test "$JAVA_HOME" = "$HOME/tools"'],
+      }),
     });
     expect(await readFile(path.join(home, "count"), "utf8")).toBe("setup\n");
     const prepared = await setup();
@@ -165,5 +168,48 @@ it("stops suggesting environments at 32 without crowding out the policy or losin
   } finally {
     listing.mockRestore();
     spy.mockRestore();
+  }
+});
+
+it("keeps leading whitespace significant for both project setup and PR Late", async () => {
+  const oid = "a".repeat(40);
+  const source = "\n---\nverify:\n  environment: ci\n---\n";
+  const ref = "refs/heads/main";
+  const spy = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (_dir, args) => ({
+    stdout: args[0] === "ls-tree" ? "100644 blob " + oid + " " + source.length + "\t.pwragent/FACTORY.md\0" : source,
+    stderr: "",
+  }));
+  try {
+    const launch = await readLaunchPolicy("/work", oid, ref);
+    expect(launch.policy.verify).toEqual(parseFactoryPolicy(source, { ref, found: true, commitOid: oid }).policy.verify);
+    expect(launch.policy.source.rawMarkdown).toBe(source);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it.each([false, true])("keeps policy when the suggestion stream fails (selection %s)", async selected => {
+  const oid = "a".repeat(40);
+  const source = "---\nverify:\n  commands: [pnpm test]\n" + (selected ? "  environment: ci\n" : "") + "---\n";
+  const spy = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (_dir, args) => {
+    const stdout = args[0] === "rev-parse" ? oid
+      : args[0] === "ls-tree" ? args.includes(".codex/environments/ci.toml") ? ""
+        : "040000 tree " + oid + " -\t.codex/environments\0" + "100644 blob " + oid + " " + source.length + "\t.pwragent/FACTORY.md\0"
+        : oid + " blob " + source.length + "\n" + source + "\n";
+    return { stdout, stderr: "" };
+  });
+  const listing = vi.spyOn(gitExecutable, "streamGitCommand")
+    .mockRejectedValueOnce(new Error("stream timed out")).mockResolvedValue({ stopped: false });
+  try {
+    const reader = createGitDefaultBranchPolicyReader();
+    const read = () => reader.readDefaultBranchPolicy("/repo", "refs/heads/main");
+    const { verify } = (await read()).policy;
+    expect(verify.commands).toEqual(["pnpm test"]);
+    expect(verify.environmentError).toBe(selected ? "missing" : undefined);
+    expect((await read()).policy.verify.availableEnvironments).toEqual([]);
+    expect(listing).toHaveBeenCalledTimes(2);
+  } finally {
+    spy.mockRestore();
+    listing.mockRestore();
   }
 });

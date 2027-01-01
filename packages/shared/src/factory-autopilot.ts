@@ -215,6 +215,7 @@ export interface FactoryPolicy {
     /** Display metadata only. Older owners omit these fields. */
     environmentName?: string;
     availableEnvironments?: string[];
+    environmentListingFailed?: boolean;
     hasVerifyBlock?: boolean;
     commands: string[];
     uiPaths: string[];

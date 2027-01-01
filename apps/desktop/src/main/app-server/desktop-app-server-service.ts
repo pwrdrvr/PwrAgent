@@ -6278,20 +6278,26 @@ class DesktopAppServerService {
           }
         } : undefined),
         verifyLocal: async (item) => {
-          const { project, baseRef } = await this.resolveFactoryLocalDelivery(ownedProjectKey, item);
-          const parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(project.path, baseRef);
-          if (parsed.policy.source.commitOid !== item.git.baseTipCommit) {
-            throw new Error("The local worktree or base moved. Refresh and run Verify again.");
-          }
+          let parsed: ParsedFactoryPolicy | undefined;
           return await verifyFactoryLocalDelivery({
-            cwd: item.worktreePath!, baseRef, commands: parsed.policy.verify.commands ?? [],
-            setup: await prepareVerifySetup(item.worktreePath!, parsed.policy.source.commitOid, parsed.policy.verify),
-            expectedBaseOid: item.git.baseTipCommit, expectedHeadOid: item.headOid,
+            cwd: item.worktreePath!, expectedBaseOid: item.git.baseTipCommit, expectedHeadOid: item.headOid,
+            prepare: async () => {
+              const { project, baseRef } = await this.resolveFactoryLocalDelivery(ownedProjectKey, item);
+              parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(project.path, baseRef);
+              if (parsed.policy.source.commitOid !== item.git.baseTipCommit) {
+                throw new Error("The local worktree or base moved. Refresh and run Verify again.");
+              }
+              return {
+                baseRef, commands: parsed.policy.verify.commands,
+                setup: await prepareVerifySetup(item.worktreePath!, parsed.policy.source.commitOid, parsed.policy.verify),
+              };
+            },
             authorize: automatic ? () => {
               const config = getExistingDesktopConfigStore()?.read("factory");
-              const { policy } = effectiveFactoryPolicy(parsed, config?.projectPolicies?.[ownedProjectKey]);
+              // The lease and grant apply even if the first policy read fails.
+              const policy = parsed && effectiveFactoryPolicy(parsed, config?.projectPolicies?.[ownedProjectKey]).policy;
               if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, config)
-                || (policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce")) {
+                || (policy && policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce")) {
                 throw new FactoryWorkflowAuthorityChanged("Factory Verify authority changed.");
               }
             } : undefined,

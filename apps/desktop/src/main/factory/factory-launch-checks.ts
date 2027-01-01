@@ -17,7 +17,7 @@ import {
   assertLaunchPaths, assertTrustedLaunchSigner, FactoryCheckError, hasIgnoredVerificationInput,
   insideDirectory, isVerificationInput, launchInputs, verificationInventory,
 } from "./factory-launch-inputs";
-import { localDeliveryGit } from "./factory-local-delivery";
+import { localDeliveryGit, rawDeliveryGit } from "./factory-local-delivery";
 
 export interface FactoryCheckTarget {
   worktreePath: string;
@@ -174,6 +174,16 @@ async function checkInventory(cwd: string, collectTests: boolean) {
   return tests;
 }
 
+export async function readLaunchPolicy(cwd: string, baseOid: string, ref: string) {
+  const policyPath = ".pwragent/FACTORY.md";
+  const found = Boolean(await localDeliveryGit(cwd, ["ls-tree", baseOid, "--", policyPath]));
+  // Leading whitespace determines whether the file starts with frontmatter.
+  const source = found ? await rawDeliveryGit(cwd, ["show", baseOid + ":" + policyPath]) : undefined;
+  return parseFactoryPolicy(source, {
+    found, ref, commitOid: baseOid,
+  });
+}
+
 // Only the immutable range, manifest and policy determine the plan. Keep it
 // local to one attempt. Receipt replay always prepares a fresh plan.
 async function prepare(target: FactoryCheckTarget) {
@@ -187,11 +197,7 @@ async function prepare(target: FactoryCheckTarget) {
   }
   const manifest = await git("show", baseOid + ":package.json");
   await checkWorkingConfiguration(cwd, manifest);
-  const policyPath = ".pwragent/FACTORY.md";
-  const found = Boolean(await git("ls-tree", baseOid, "--", policyPath));
-  const policy = parseFactoryPolicy(found ? await git("show", baseOid + ":" + policyPath) : undefined, {
-    found, ref, commitOid: baseOid,
-  });
+  const policy = await readLaunchPolicy(cwd, baseOid, ref);
   const setup = await prepareVerifySetup(cwd, baseOid, policy.policy.verify, target);
   if (policy.warnings.length) throw new FactoryCheckError("Resolve default-branch Factory policy warnings before verifying.");
   const tests = await checkInventory(cwd, true);
@@ -319,11 +325,15 @@ async function ownerExecutable(root: string, bin: string, name: string) {
 
 // A setup script can select installed tools, but cannot opt Verify into a
 // checkout binary, a shell profile, provider variables or Node preload hooks.
-async function checkedSetupPath(root: string, search: string, signal?: AbortSignal) {
+async function checkedSetupPath(root: string, search: string, signal: AbortSignal, nvmLink?: string) {
   const bins = new Set<string>();
   for (const entry of search.split(path.delimiter).slice(0, 128)) {
-    const dir = await discoveryLookup(resolveOwnerPath.bind(null, root), entry, "directory", signal);
-    if (dir && !dir.includes(path.delimiter)) bins.add(dir);
+    const file = process.platform === "win32" ? entry.replace(/^"|"$/g, "") : entry;
+    const dir = await discoveryLookup(resolveOwnerPath.bind(null, root), file, "directory", signal);
+    if (!dir || dir.includes(path.delimiter)) continue;
+    // nvm-windows retargets this junction during setup. Keep the checked
+    // alias for the shell only, then resolve it again for verification.
+    bins.add(nvmLink && path.relative(file, nvmLink) === "" ? nvmLink : dir);
   }
   return [...bins].join(path.delimiter);
 }
@@ -338,7 +348,19 @@ export async function prepareVerifySetup(
   const initial = process.platform === "win32" ? process.env.PATH ?? ""
     : "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
   const { signal } = target;
-  const env = await verificationEnv(root, await checkedSetupPath(root, initial, signal), signal);
+  const { env, manager } = await withDiscoveryDeadline(signal, async stop => {
+    const manager: NodeJS.ProcessEnv = {};
+    if (process.platform === "win32") {
+      for (const key of ["NVM_HOME", "NVM_SYMLINK"]) {
+        const file = process.env[key];
+        if (!file || file.includes(path.delimiter)) continue;
+        const dir = await discoveryLookup(resolveOwnerPath.bind(null, root), file, "directory", stop);
+        if (dir && !dir.includes(path.delimiter)) manager[key] = key === "NVM_SYMLINK" ? file : dir;
+      }
+    }
+    const search = await checkedSetupPath(root, initial, stop, manager.NVM_SYMLINK);
+    return { env: await verificationEnv(root, search, stop), manager };
+  });
   return async (authorize?: () => void) => {
     // Local Delivery does not have PR Late's per-command confirm() checks.
     // Keep the authority exception out of setup failure handling. Capture
@@ -350,7 +372,7 @@ export async function prepareVerifySetup(
     try {
       // Setup may populate the owner cache on a fresh machine. The checks
       // themselves retain verificationEnv's offline Corepack policy.
-      const setupEnv = { ...env };
+      const setupEnv = { ...env, ...manager };
       delete setupEnv.COREPACK_ENABLE_NETWORK;
       const captured = await captureVerificationSetup(script, setupEnv, async launch => {
         const job = process.platform === "win32" ? wrapCommandInWindowsJob({
@@ -366,18 +388,20 @@ export async function prepareVerifySetup(
           job?.cleanup();
         }
       });
-      const search = captured?.PATH ?? captured?.Path;
-      const PATH = search && await checkedSetupPath(root, search, signal);
-      if (!PATH) throw new FactoryCheckError(factoryVerificationFailures.environmentTools);
-      const prepared: NodeJS.ProcessEnv = { ...env, PATH };
-      for (const name of ["JAVA_HOME", "GOROOT", "GOPATH", "CARGO_HOME", "RUSTUP_HOME",
-        "VIRTUAL_ENV", "NVM_DIR", "NVM_BIN", "PNPM_HOME", "VOLTA_HOME", "FNM_DIR"]) {
-        const value = captured?.[name];
-        if (!value) continue;
-        const directory = await discoveryLookup(resolveOwnerPath.bind(null, root), value, "directory", signal);
-        if (directory) prepared[name] = directory;
-      }
-      return prepared;
+      return await withDiscoveryDeadline(signal, async stop => {
+        const search = captured?.PATH ?? captured?.Path;
+        const PATH = search && await checkedSetupPath(root, search, stop);
+        if (!PATH) throw new FactoryCheckError(factoryVerificationFailures.environmentTools);
+        const prepared: NodeJS.ProcessEnv = { ...env, PATH };
+        for (const name of ["JAVA_HOME", "GOROOT", "GOPATH", "CARGO_HOME", "RUSTUP_HOME",
+          "VIRTUAL_ENV", "NVM_DIR", "NVM_BIN", "PNPM_HOME", "VOLTA_HOME", "FNM_DIR"]) {
+          const value = captured?.[name];
+          if (!value) continue;
+          const directory = await discoveryLookup(resolveOwnerPath.bind(null, root), value, "directory", stop);
+          if (directory) prepared[name] = directory;
+        }
+        return prepared;
+      });
     } catch (error) {
       if (error instanceof OwnedCommandCleanupError) {
         throw new FactoryCheckError("Cannot confirm setup process cleanup. Preserve the worktree.");
@@ -426,6 +450,15 @@ async function posixPnpmInvocation(
     if (!bin || bin.includes(":") || !outsideCheckout(root, bin)) continue;
     const interpreter = await ownerExecutable(root, bin, "node");
     const cli = await ownerExecutable(root, bin, "pnpm");
+    if (prepared) {
+      // Match nested PATH lookup independently for each executable. Never
+      // silently skip a rejected executable that a child would still see.
+      if ((!node && interpreter === null) || (!pnpm && cli === null)) throw new FactoryCheckError(toolchainError);
+      node ??= interpreter ?? undefined;
+      pnpm ??= cli ?? undefined;
+      if (node && pnpm) break;
+      continue;
+    }
     if (interpreter === null || cli === null) continue;
     // The base's Node pin takes precedence over a co-located interpreter.
     if (dir === preferred) preferredNode = interpreter;
@@ -447,13 +480,20 @@ async function posixPnpmInvocation(
 }
 
 async function windowsLaunch(root: string, args: string[], signal?: AbortSignal, prepared?: NodeJS.ProcessEnv) {
-  const timeout = AbortSignal.timeout(10_000);
-  const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  try {
+  return withDiscoveryDeadline(signal, async stop => {
     const { searchPath, ...invocation } = await windowsPnpmInvocation(
       prepared?.PATH ?? process.env.PATH ?? "", args, resolveOwnerPath.bind(null, root), stop,
     );
     return { ...invocation, env: prepared ?? await verificationEnv(root, searchPath, stop) };
+  });
+}
+
+async function withDiscoveryDeadline<T>(signal: AbortSignal | undefined, discover: (stop: AbortSignal) => Promise<T>) {
+  const timeout = AbortSignal.timeout(10_000);
+  const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  try {
+    stop.throwIfAborted();
+    return await discover(stop);
   } catch (error) {
     if (timeout.aborted) {
       throw new FactoryCheckError("Tool discovery timed out. Check the owner's PATH for unavailable drives and retry Verify.", { cause: error });

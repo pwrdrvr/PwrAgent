@@ -119,11 +119,15 @@ export async function readLocalDeliveryTargetWarning(projectPath: string, baseRe
   }
 }
 
-interface LocalVerificationInput {
-  cwd: string;
+interface LocalVerificationPlan {
   baseRef: string;
   commands: readonly string[];
   setup?: (authorize: () => void) => Promise<NodeJS.ProcessEnv>;
+}
+
+interface LocalVerificationInput {
+  cwd: string;
+  prepare: () => Promise<LocalVerificationPlan>;
   expectedBaseOid?: string;
   expectedHeadOid?: string;
   authorize?: () => void;
@@ -131,7 +135,10 @@ interface LocalVerificationInput {
 
 export async function verifyFactoryLocalDelivery(input: LocalVerificationInput) {
   try {
-    return await runLocalVerification(input);
+    input.authorize?.();
+    const plan = await input.prepare();
+    input.authorize?.();
+    return await runLocalVerification(input, plan);
   } finally {
     // The workflow records both success and failure. A lost grant must
     // supersede either outcome, including a failure inside setup.
@@ -139,8 +146,9 @@ export async function verifyFactoryLocalDelivery(input: LocalVerificationInput) 
   }
 }
 
-async function runLocalVerification(input: LocalVerificationInput) {
-  const { cwd, baseRef, commands } = input;
+async function runLocalVerification(input: LocalVerificationInput, plan: LocalVerificationPlan) {
+  const { cwd } = input;
+  const { baseRef, commands, setup } = plan;
   if (commands.length === 0) throw new Error("Set verify.commands in .pwragent/FACTORY.md on the local base branch.");
   const proof = await readLocalDeliveryProof(localDeliveryGit, cwd, baseRef);
   if ((input.expectedBaseOid && proof.baseOid !== input.expectedBaseOid)
@@ -149,9 +157,9 @@ async function runLocalVerification(input: LocalVerificationInput) {
   }
   await requireClean(localDeliveryGit, cwd, "The Factory worktree");
   let env: NodeJS.ProcessEnv = gitEnv();
-  if (input.setup) {
+  if (setup) {
     input.authorize?.();
-    env = await input.setup(() => input.authorize?.());
+    env = await setup(() => input.authorize?.());
     await requireClean(localDeliveryGit, cwd, "The Factory worktree");
     const current = await readLocalDeliveryProof(localDeliveryGit, cwd, baseRef);
     if (current.headOid !== proof.headOid || current.baseOid !== proof.baseOid) {
