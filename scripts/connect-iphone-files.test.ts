@@ -76,17 +76,18 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
 
   const out = join(dir, "out"), work = join(dir, "work");
   for (const folder of [out, work]) mkdirSync(folder);
-  const report = join(out, "checkout playtest.pdf"), source = join(work, "retry.rs"), script = join(work, "client.ts"), gone = join(out, "old notes.md");
+  const report = join(out, "checkout playtest.pdf"), source = join(work, "retry.rs"), script = join(work, "client.ts"), page = join(work, "receipt.html"), gone = join(out, "old notes.md");
   writeFileSync(report, pdf("Checkout playtest"));
   writeFileSync(source, rust());
   writeFileSync(script, "// Uses the longer wait.\nexport const wait = (attempt: number) => 250 << Math.min(attempt, 6);\n");
+  writeFileSync(page, "<!doctype html>\n<p>" + "Thank you for your order. ".repeat(900) + "</p>\n");
   const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
   const id = randomUUID(), identity = Pwf3IdentityKeyStore.fromPem(id, generateFederationIdentityKeyPair().privateKeyPem);
   const messages = [
     { id: "ask", role: "user", text: "Play through checkout and write up what you find. Start from `[plan](/plan.md)` and [plan.md](/plan.md)." },
     { id: "answer", role: "assistant", text: "I played through checkout and wrote the report. One retry waited too long, so I changed "
-      + `[retry.rs](<${source}:${LINE}>). The two before it are [first.rs](/gone/first.rs) and\n[second.rs](/gone/second.rs)\n[third.rs](/gone/third.rs).\n\n:codex-file-citation{path="${report}" purpose="output"}\n\n[client.ts](<${script}>) uses it. The earlier notes were in [old notes.md](<${gone}>).` },
+      + `[retry.rs](<${source}:${LINE}>). The two before it are [first.rs](/gone/first.rs) and\n[second.rs](/gone/second.rs)\n[third.rs](/gone/third.rs).\n\n:codex-file-citation{path="${report}" purpose="output"}\n\n[client.ts](<${script}>) uses it, and [receipt.html](<${page}:2>) says so. The earlier notes were in [old notes.md](<${gone}>).` },
   ];
   const opened: string[] = [];
   const reads = new ConnectReads({
@@ -328,6 +329,9 @@ extension TextPage {
         });
         // iOS takes this extension for a video. Without a line it opens at the top.
         await open("client.ts", "${digest(readFileSync(script))}", file => check("Is not at the top", file.first === 1 && !file.marked.length, file));
+        // Quick Look draws a page, but a link to its line means the source. This line is longer than the screen.
+        await open("receipt.html", "${digest(readFileSync(page))}", file =>
+          check("Is not at the start of line 2", file.first === 1 && file.last === 2 && file.marked[0].startsWith("<p>"), file));
         link("old notes.md").click();
         await until("the reason", () => document.body.innerText.includes("Couldn’t open old notes.md. It may have moved"));
         await tell("shot-missing");
@@ -348,7 +352,7 @@ extension TextPage {
   clearTimeout(timer);
   if (result !== "done") sim("io", device, "screenshot", join(shots, "failure.png"));
   assert.equal(result, "done");
-  assert.deepEqual([...new Set(opened)], [report, source, script, gone]);
+  assert.deepEqual([...new Set(opened)], [report, source, script, page, gone]);
   const left = join(sim("get_app_container", device, bundle, "data"), "tmp/ReplyFiles");
   assert.deepEqual(existsSync(left) ? readdirSync(left) : [], []);
 });

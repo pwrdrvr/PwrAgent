@@ -167,7 +167,8 @@ final class TextPage: UIViewController {
     self.target = nil
     // Half a screen below the text lets any line, even the last, come to the middle.
     reader.contentInset.bottom = reader.bounds.height / 2
-    reader.scrollRangeToVisible(target)
+    // Only to its start: a line of a minified file is longer than the screen.
+    reader.scrollRangeToVisible(NSRange(location: target.location, length: 0))
   }
 
   /// Lines end as editors count them: LF, CR LF or CR. A line past the end is none.
