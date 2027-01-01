@@ -244,7 +244,7 @@ test.describe("federation live remote transcript", () => {
         if (topology === "relayed") {
           gateway = await launchElectronApp({
             fixturePath: gatewayFixture!.fixturePath,
-            secretStorage: "memory",
+            secretStorage: "file-key",
             preLaunchHook: async (homeRoot) => {
               const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
               await mkdir(profile, { recursive: true });
@@ -270,7 +270,7 @@ test.describe("federation live remote transcript", () => {
         // (no replay fixture — real CodexAppServerClient & real PWF3 thread.window).
         owner = await launchElectronApp({
           requiresReplayDriver: false,
-          secretStorage: "memory",
+          secretStorage: "file-key",
           preLaunchHook: async (homeRoot) => {
             const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
             await mkdir(profile, { recursive: true });
@@ -314,7 +314,7 @@ test.describe("federation live remote transcript", () => {
 
         viewer = await launchElectronApp({
           fixturePath: viewerFixture.fixturePath,
-          secretStorage: "memory",
+          secretStorage: "file-key",
         });
         await restoreFederationIdentity({ page: viewer.window });
 

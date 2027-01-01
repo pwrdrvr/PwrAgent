@@ -215,6 +215,12 @@ These variables are for development only.
 - Signed release builds do not have this problem.
 - After development, enter the secrets again in **Settings → Models** on a signed build.
 
+`PWRAGENT_E2E_FILE_KEY_SECRET_STORAGE=1`
+
+- E2E-only (`PWRAGENT_E2E=1`, unpackaged builds only): back desktop secret storage with the profile-local AES-256-GCM `file-key` encryptor (`state/headless-secret.key`) instead of OS `safeStorage`.
+- Lets unsigned Electron E2E specs exercise encrypted production paths such as shipping PWF3 Federation without triggering macOS Keychain prompts.
+- Packaged builds refuse, log, and unset this variable at startup.
+
 `PWRAGENT_DEV_SQLITE_WRITE_METRICS=1`
 
 - Count committed WAL frames and bytes, prepared DML attempts, and the logical

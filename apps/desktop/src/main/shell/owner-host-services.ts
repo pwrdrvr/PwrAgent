@@ -1,4 +1,7 @@
 import { forkOwnerWorker } from "../node-worker-process";
+import { createFileKeyEncryption } from "../headless/file-key-encryption";
+import { resolveActiveProfilePath } from "../profile";
+import { isE2eFileKeySecretStorageEnabled } from "../settings/desktop-secret-store";
 import { tagSecretEncryption } from "../settings/secret-encryption-envelope";
 import { broadcastInboundPreview } from "./ipc/messaging-status";
 import { broadcastManagedRuntimeProgress } from "./managed-runtime-progress-broadcast";
@@ -59,7 +62,9 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       relaunch: relaunchDesktop,
       quit: () => app.quit(),
     },
-    secrets: tagSecretEncryption(safeStorage, "desktop-safe-storage"),
+    secrets: isE2eFileKeySecretStorageEnabled(process.env, app.isPackaged)
+      ? createFileKeyEncryption(resolveActiveProfilePath("state"))
+      : tagSecretEncryption(safeStorage, "desktop-safe-storage"),
     links: {
       openExternal: (url) => openExternal(url),
       openPath,

@@ -32,6 +32,15 @@ export const SECRET_STORAGE_DISABLED_ENV =
 export const E2E_MEMORY_SECRET_STORAGE_ENV =
   "PWRAGENT_E2E_MEMORY_SECRET_STORAGE";
 
+/**
+ * E2E-only AES-256-GCM file-key secret-store mode. Lets unsigned Electron E2E
+ * specs exercise encrypted production paths (such as PWF3 identity/pin stores)
+ * without touching OS safeStorage or macOS Keychain prompts. Honored only when
+ * unpackaged and PWRAGENT_E2E=1 is also present.
+ */
+export const E2E_FILE_KEY_SECRET_STORAGE_ENV =
+  "PWRAGENT_E2E_FILE_KEY_SECRET_STORAGE";
+
 export function isSecretStorageDisabledByEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
@@ -47,6 +56,17 @@ export function isE2eMemorySecretStorageEnabled(
     return false;
   }
   const raw = env[E2E_MEMORY_SECRET_STORAGE_ENV]?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
+export function isE2eFileKeySecretStorageEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+  isPackaged = false,
+): boolean {
+  if (isPackaged || env.PWRAGENT_E2E !== "1") {
+    return false;
+  }
+  const raw = env[E2E_FILE_KEY_SECRET_STORAGE_ENV]?.trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes";
 }
 

@@ -296,6 +296,9 @@ import {
 import { isBootstrapProfile } from "../profile-service";
 import { importOnboardingProjectSeed } from "../onboarding/onboarding-project-seed";
 import {
+  E2E_FILE_KEY_SECRET_STORAGE_ENV,
+  E2E_MEMORY_SECRET_STORAGE_ENV,
+  isE2eFileKeySecretStorageEnabled,
   isSecretStorageDisabledByEnv,
   SECRET_STORAGE_DISABLED_ENV,
 } from "../settings/desktop-secret-store";
@@ -1350,6 +1353,8 @@ function rejectDevOnlyEnvVarsInProduction(): void {
   if (!app.isPackaged) return;
   const devOnlyVars = [
     E2E_ACP_DISCOVERY_ROOT_ENV,
+    E2E_FILE_KEY_SECRET_STORAGE_ENV,
+    E2E_MEMORY_SECRET_STORAGE_ENV,
     PWRAGENT_PROFILE_AUTO_CREATE_ENV,
     SECRET_STORAGE_DISABLED_ENV,
     SQLITE_WRITE_METRICS_ENV,
@@ -1723,7 +1728,7 @@ export function bootstrapApp(): void {
       // running-thread confirmation. before-quit still drains resources.
       appQuitManager.allowImmediateQuit();
     });
-    if (linuxPasswordStoreRoot && relaunchForLinuxSecretStore({
+    if (linuxPasswordStoreRoot && !isE2eFileKeySecretStorageEnabled(process.env, app.isPackaged) && relaunchForLinuxSecretStore({
       platform: process.platform,
       argv: process.argv,
       env: process.env,
