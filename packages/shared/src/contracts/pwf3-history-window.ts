@@ -52,6 +52,31 @@ const FORWARDED_WINDOW_MESSAGE_ORIGIN_KEYS = (
   Object.keys(WINDOW_MESSAGE_ORIGIN_POLICY) as Array<keyof typeof WINDOW_MESSAGE_ORIGIN_POLICY>
 ).filter((key) => WINDOW_MESSAGE_ORIGIN_POLICY[key] === "forward");
 
+const MAX_WINDOW_MESSAGE_ORIGIN_DEPTH = 16;
+
+const WINDOW_MESSAGE_ORIGIN_KIND_VALUES = [
+  "agent",
+  "automation",
+  "messaging",
+  "pwragent",
+  "sub-agent",
+  "thinking",
+] as const;
+
+const WINDOW_MESSAGE_ORIGIN_KIND_SET = new Set<string>(WINDOW_MESSAGE_ORIGIN_KIND_VALUES);
+
+/**
+ * Validates that an origin kind belongs to the closed `WindowMessage.origin`
+ * wire enum so corrupt or future persisted records never fail CBOR encoding.
+ */
+export function validWindowMessageOriginKind(
+  kind: unknown,
+): (typeof WINDOW_MESSAGE_ORIGIN_KIND_VALUES)[number] | undefined {
+  return typeof kind === "string" && WINDOW_MESSAGE_ORIGIN_KIND_SET.has(kind)
+    ? (kind as (typeof WINDOW_MESSAGE_ORIGIN_KIND_VALUES)[number])
+    : undefined;
+}
+
 /**
  * Projects an `AppServerThreadMessageOrigin` through the exhaustive wire
  * policy, stripping local-only admission flags (recursively inside
@@ -59,17 +84,29 @@ const FORWARDED_WINDOW_MESSAGE_ORIGIN_KEYS = (
  */
 export function pickWindowMessageOrigin(
   origin: AppServerThreadMessageOrigin,
+  depth = 0,
 ): ForwardedWindowMessageOrigin {
+  if (depth > MAX_WINDOW_MESSAGE_ORIGIN_DEPTH) {
+    throw new RangeError("Message origin nesting depth exceeded");
+  }
+  if (!origin || typeof origin !== "object" || Array.isArray(origin)) {
+    throw new TypeError("Message origin must be a plain object");
+  }
   const picked: Record<string, unknown> = {};
   for (const key of FORWARDED_WINDOW_MESSAGE_ORIGIN_KEYS) {
     const value = origin[key];
     if (value === undefined) continue;
     if (key === "deliveredMessages" && Array.isArray(value)) {
-      picked[key] = value.map((item) => ({
-        origin: pickWindowMessageOrigin(item.origin),
-        receivedAt: item.receivedAt,
-        inputItemCount: item.inputItemCount,
-      }));
+      picked[key] = value.map((item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          throw new TypeError("Delivered message origin entry must be an object");
+        }
+        return {
+          origin: pickWindowMessageOrigin(item.origin, depth + 1),
+          receivedAt: item.receivedAt,
+          inputItemCount: item.inputItemCount,
+        };
+      });
       continue;
     }
     picked[key] = value;
@@ -81,14 +118,14 @@ export function pickWindowMessageOrigin(
  * Projects an `AppServerThreadMessageOrigin` through both the compile-time
  * exhaustive wire policy and the closed CBOR `messageOrigin` schema. Strips
  * local-only fields and unknown nested properties, returning `undefined` when
- * a persisted origin cannot be wire-encoded so bounded windows degrade cleanly
- * to bare `origin: kind` instead of failing the RPC.
+ * a persisted origin is malformed or cannot be wire-encoded so bounded windows
+ * degrade cleanly instead of failing the RPC.
  */
 export function sanitizeWindowMessageOrigin(
-  origin: AppServerThreadMessageOrigin,
+  origin: unknown,
 ): ForwardedWindowMessageOrigin | undefined {
-  const picked = pickWindowMessageOrigin(origin);
   try {
+    const picked = pickWindowMessageOrigin(origin as AppServerThreadMessageOrigin);
     return projectValue(messageOrigin, picked).value as ForwardedWindowMessageOrigin;
   } catch {
     return undefined;
@@ -127,7 +164,7 @@ const messageFields = {
   phase: opt(one("commentary", "partial", "final")), attachments: opt(one("deferred", "unknown")),
   key: digest, digest, bytes: integer(0, historyPieceSize), trailingBytes: u53,
   partial: opt(literal(true)), kept: opt(integer(1, historyPieceSize)), body: opt(text(historyPieceSize, 1)),
-  origin: opt(one("agent", "automation", "messaging", "pwragent", "sub-agent", "thinking")),
+  origin: opt(one(...WINDOW_MESSAGE_ORIGIN_KIND_VALUES)),
   liveEnd: opt(u53), savedKey: opt(digest),
 };
 const message = row(messageFields);

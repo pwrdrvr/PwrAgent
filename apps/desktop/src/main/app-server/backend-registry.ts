@@ -1,7 +1,10 @@
 import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadAttachments, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { checkTailBounds, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
-import { sanitizeWindowMessageOrigin } from "@pwragent/shared/contracts/pwf3-history-window";
+import {
+  sanitizeWindowMessageOrigin,
+  validWindowMessageOriginKind,
+} from "@pwragent/shared/contracts/pwf3-history-window";
 import {
   latestRecordedFailure, latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
 } from "@pwragent/shared/turn-error";
@@ -10706,14 +10709,14 @@ export class DesktopBackendRegistry {
     } else {
       result = await this.claudeBackend.readHistoryTail(request);
     }
-    return this.attachTailMessageOrigins(backend, threadId, result, request.signal);
+    return this.attachTailMessageOrigins(backend, threadId, request, result);
   }
 
   private async attachTailMessageOrigins(
     backend: AppServerBackendKind,
     threadId: string,
+    request: TailRequest,
     result: TailResult,
-    signal: AbortSignal,
   ): Promise<TailResult> {
     if (
       result.kind !== "page"
@@ -10721,13 +10724,29 @@ export class DesktopBackendRegistry {
     ) {
       return result;
     }
+    const { signal } = request;
+    const firstEntryTurnId = result.entries[0]?.turnId;
+    const firstTurnMayHaveEarlierItems =
+      Boolean(request.at)
+      || (result.firstTurnIncomplete ?? Boolean(
+        result.before && (
+          result.before.turnId === undefined || result.before.turnId === firstEntryTurnId
+        ),
+      ));
+    const startsAtThreadBeginning =
+      result.startsAtThreadBeginning ?? (!request.at && !result.before && result.entries.length > 0);
     const messageIdSet = new Set<string>();
     let firstUserEntry: Extract<TailResult, { kind: "page" }>["entries"][number] | undefined;
     for (const entry of result.entries) {
       if (entry.type !== "message" || entry.role !== "user") continue;
       if (!firstUserEntry) firstUserEntry = entry;
       messageIdSet.add(entry.id);
-      if (entry.turnId) messageIdSet.add(buildTurnUserMessageOriginId(entry.turnId));
+      if (
+        entry.turnId
+        && !(entry.turnId === firstEntryTurnId && firstTurnMayHaveEarlierItems)
+      ) {
+        messageIdSet.add(buildTurnUserMessageOriginId(entry.turnId));
+      }
     }
     if (messageIdSet.size === 0) return result;
     const persistedOrigins = await this.overlayStore.readThreadMessageOrigins({
@@ -10737,11 +10756,17 @@ export class DesktopBackendRegistry {
     });
     signal.throwIfAborted();
     let origins = persistedOrigins;
+    const firstUserTurnFallbackId =
+      firstUserEntry?.type === "message"
+      && firstUserEntry.turnId
+      && !(firstUserEntry.turnId === firstEntryTurnId && firstTurnMayHaveEarlierItems)
+        ? buildTurnUserMessageOriginId(firstUserEntry.turnId)
+        : undefined;
     if (
-      !result.before
+      startsAtThreadBeginning
       && firstUserEntry?.type === "message"
       && !origins[firstUserEntry.id]
-      && !(firstUserEntry.turnId && origins[buildTurnUserMessageOriginId(firstUserEntry.turnId)])
+      && !(firstUserTurnFallbackId && origins[firstUserTurnFallbackId])
       && typeof this.overlayStore.getThreadOverlayState === "function"
     ) {
       const overlay = await this.overlayStore.getThreadOverlayState({ backend, threadId });
@@ -10768,18 +10793,25 @@ export class DesktopBackendRegistry {
     const entries = result.entries.map((entry) => {
       if (entry.type !== "message" || entry.role !== "user") return entry;
       const firstId = entry.turnId ? firstUserMessageByTurn.get(entry.turnId) : undefined;
-      const isFirstForTurn = Boolean(entry.turnId && (firstId === undefined || firstId === entry.id));
+      const isFirstInPageForTurn = Boolean(entry.turnId && (firstId === undefined || firstId === entry.id));
       if (entry.turnId && firstId === undefined) firstUserMessageByTurn.set(entry.turnId, entry.id);
+      const allowTurnFallback =
+        isFirstInPageForTurn
+        && !(entry.turnId === firstEntryTurnId && firstTurnMayHaveEarlierItems);
       const resolved =
         origins[entry.id]
-        ?? (isFirstForTurn ? origins[buildTurnUserMessageOriginId(entry.turnId)] : undefined);
+        ?? (allowTurnFallback ? origins[buildTurnUserMessageOriginId(entry.turnId)] : undefined);
       if (!resolved) return entry;
       const sanitized = sanitizeWindowMessageOrigin(resolved);
+      const fallbackKind = sanitized?.kind ?? validWindowMessageOriginKind(
+        resolved && typeof resolved === "object" ? (resolved as { kind?: unknown }).kind : undefined,
+      );
+      if (!sanitized && !fallbackKind) return entry;
       changed = true;
       return Object.freeze({
         ...entry,
-        origin: sanitized?.kind ?? resolved.kind,
-        messageOrigin: sanitized,
+        ...(fallbackKind ? { origin: fallbackKind } : {}),
+        ...(sanitized ? { messageOrigin: sanitized } : {}),
       });
     });
     return changed ? Object.freeze({ ...result, entries: Object.freeze(entries) }) : result;

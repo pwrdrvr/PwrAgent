@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
-  historyPieceSize, historySummaryBytes, sanitizeWindowMessageOrigin, type WindowAddress,
+  historyPieceSize, historySummaryBytes, sanitizeWindowMessageOrigin,
+  validWindowMessageOriginKind, type WindowAddress,
 } from "@pwragent/shared/contracts/pwf3-history-window";
 import type {
   AppServerBackendKind, AppServerThreadEntry, AppServerThreadMessageOrigin,
@@ -84,6 +85,10 @@ export type TailResult =
     /** Private bounded re-seek hints parallel to entries, never projected. */
     readonly positions?: readonly (TailPosition | undefined)[];
     readonly before?: TailPosition;
+    /** True when `entries[0]` is the first entry of the thread (even when `before.partial` points to its earlier slice). */
+    readonly startsAtThreadBeginning?: boolean;
+    /** True when `entries[0]` may have earlier items in the same turn before this page (mid-turn split or point read). */
+    readonly firstTurnIncomplete?: boolean;
     readonly visited: number;
     readonly textBytes: number;
   };
@@ -163,8 +168,11 @@ export function tailCandidate(row: AppServerThreadEntry): TailCandidate {
   const attachments = row.parts && row.parts.length > tailMaxItems ? "unknown"
     : row.parts?.some(part => part.type !== "text") ? "deferred" : undefined;
   const sanitizedOrigin = row.origin ? sanitizeWindowMessageOrigin(row.origin) : undefined;
+  const originKind = sanitizedOrigin?.kind ?? validWindowMessageOriginKind(
+    row.origin && typeof row.origin === "object" ? (row.origin as { kind?: unknown }).kind : undefined,
+  );
   return { ...id, type: "message", role: row.role, text: row.text, ...(row.phase && { phase: row.phase }),
-    ...(attachments && { attachments }), ...(row.origin && { origin: row.origin.kind }),
+    ...(attachments && { attachments }), ...(originKind && { origin: originKind }),
     ...(sanitizedOrigin && { messageOrigin: sanitizedOrigin }) };
 }
 
@@ -202,6 +210,8 @@ type TailSourcePage = {
   length: number;
   at(index: number): TailCandidate | undefined;
   before(index: number, last?: TailRow): TailPosition | undefined;
+  /** Optional turn ID of the entry immediately preceding index `index - 1`, when available in O(1). */
+  earlierTurnId?(index: number): string | undefined;
 };
 
 export function selectTail(request: TailRequest, page: TailSourcePage): TailResult {
@@ -275,10 +285,31 @@ export function selectTail(request: TailRequest, page: TailSourcePage): TailResu
     }
     if (textBytes === budget) break;
   }
-  next ??= page.before(entries.length, entries.at(-1));
+  const oldest = entries.at(-1);
+  const beforeOldest = entries.length ? page.before(entries.length, oldest) : page.before(0);
+  next ??= beforeOldest;
+  const startsAtThreadBeginning = !request.at && entries.length > 0 && beforeOldest === undefined;
+  const firstTurnIncomplete = Boolean(request.at) || (
+    beforeOldest !== undefined
+    && oldest !== undefined
+    && (
+      beforeOldest.turnId !== undefined
+        ? beforeOldest.turnId === oldest.turnId
+        : page.source === "items"
+          ? false
+          : page.earlierTurnId !== undefined
+            ? (() => {
+              const prevTurn = page.earlierTurnId(entries.length);
+              return prevTurn === undefined || prevTurn === oldest.turnId;
+            })()
+            : true
+    )
+  );
   return Object.freeze({
     kind: "page", source: page.source, entries: Object.freeze(entries.reverse()), visited, textBytes,
     positions: Object.freeze(positions.reverse()),
+    startsAtThreadBeginning,
+    firstTurnIncomplete,
     ...(next && { before: Object.freeze(next) }),
   });
 }

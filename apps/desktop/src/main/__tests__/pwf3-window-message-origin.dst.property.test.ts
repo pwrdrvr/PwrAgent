@@ -13,6 +13,7 @@ import {
   historyPieceSize,
   historyWindowOriginBudget,
   richSummaryWindowReply,
+  sanitizeWindowMessageOrigin,
   validWindowReply,
   windowBounds,
   windowReply,
@@ -181,6 +182,69 @@ it("sanitizes extra nested fields and degrades unencodable persisted messageOrig
   if (phonePage.kind === "page") {
     for (const row of phonePage.entries) {
       if (row.type === "message") expect(row.messageOrigin).toBeUndefined();
+    }
+  }
+});
+
+it("absorbs null, non-object, cyclic, over-deep, and unknown-kind origins without throwing TypeError or SchemaError", async () => {
+  // Finding 1: non-object, malformed deliveredMessages, cyclic, and over-deep inputs must return undefined.
+  expect(sanitizeWindowMessageOrigin(null)).toBeUndefined();
+  expect(sanitizeWindowMessageOrigin(undefined)).toBeUndefined();
+  expect(sanitizeWindowMessageOrigin("corrupt")).toBeUndefined();
+  expect(sanitizeWindowMessageOrigin(42)).toBeUndefined();
+  expect(sanitizeWindowMessageOrigin([])).toBeUndefined();
+  expect(sanitizeWindowMessageOrigin({ kind: "pwragent", deliveredMessages: [null] })).toBeUndefined();
+  expect(sanitizeWindowMessageOrigin({ kind: "pwragent", deliveredMessages: [{ origin: null, receivedAt: 1, inputItemCount: 1 }] })).toBeUndefined();
+
+  const cyclic: Record<string, unknown> = { kind: "pwragent" };
+  cyclic.deliveredMessages = [{ origin: cyclic, receivedAt: 1, inputItemCount: 1 }];
+  expect(sanitizeWindowMessageOrigin(cyclic)).toBeUndefined();
+
+  let deep: Record<string, unknown> = { kind: "agent" };
+  for (let i = 0; i < 20; i++) {
+    deep = { kind: "pwragent", deliveredMessages: [{ origin: deep, receivedAt: i, inputItemCount: 1 }] };
+  }
+  expect(sanitizeWindowMessageOrigin(deep)).toBeUndefined();
+
+  // Finding 2: unknown or corrupt origin.kind must be omitted so CBOR wire encoding succeeds.
+  const source: AppServerThreadEntry[] = [
+    {
+      type: "message",
+      role: "user",
+      id: "u-unknown-kind",
+      text: "Unknown kind",
+      turn: { id: "turn-uk", status: "completed" },
+      origin: { kind: "future-origin-kind" } as unknown as AppServerThreadMessageOrigin,
+    },
+    {
+      type: "message",
+      role: "user",
+      id: "u-non-object-origin",
+      text: "Non-object origin",
+      turn: { id: "turn-no", status: "completed" },
+      origin: "corrupt-origin" as unknown as AppServerThreadMessageOrigin,
+    },
+  ];
+  const index = new OwnerTailIndex(new OwnerHistoryTail({
+    async readHistoryTail(request) {
+      return replayTail(request, source);
+    },
+  }));
+  const signal = new AbortController().signal;
+  const scope = {
+    session: signal,
+    current: () => ({ subject: identity.viewer, generation: "one", projection: "transcript" as const, revision: "cut-2" }),
+  };
+  const page = await index.open({ ...target, signal, items: 16, bytes: 96 * 1024 }, scope);
+  expect(page.kind).toBe("page");
+  if (page.kind !== "page") return;
+  const request: WindowRequest = { thread: target, screen: "wide", messageOrigins: true };
+  const reply = projectHistoryWindow(request, page, live);
+  const { decoded } = encodeAndDecodeReply(request, reply);
+  for (const item of decoded.entries) {
+    if (item.type === "message") {
+      expect(item.origin).toBeUndefined();
+      expect(item.messageOrigin).toBeUndefined();
     }
   }
 });

@@ -543,3 +543,160 @@ it("synthesizes overlay handoffOrigin on the first tail page, deduplicates origi
     await registry.close();
   }
 });
+
+it("avoids misattributing turn-level origins on mid-turn splits or point reads, handles >16 KiB handoff prompts, and drops corrupt kinds", async () => {
+  const { overlayStore } = profile();
+  const midTurnThreadId = "mid-turn-steer-thread";
+  const longHandoffThreadId = "long-handoff-thread";
+  const badKindThreadId = "bad-kind-thread";
+
+  const watchOrigin: AppServerThreadMessageOrigin = {
+    kind: "pwragent",
+    prAutomation: { kind: "watch", prKey: "pwrdrvr/PwrAgent#88", prNumber: 88, headSha: "1234abcd", outcome: "success" },
+  };
+  await overlayStore.upsertThreadMessageOrigin({
+    backend: "codex",
+    threadId: midTurnThreadId,
+    messageId: "user:turn-mid",
+    origin: watchOrigin,
+  });
+  await overlayStore.setThreadHandoffOrigin({
+    backend: "codex",
+    threadId: longHandoffThreadId,
+    handoffOrigin: {
+      sourceBackend: "acp:kimi",
+      sourceThreadId: "parent-long-1",
+      sourceTitle: "Long handoff parent",
+      seedMode: "clean",
+      groupingMode: "subthread",
+      createdAt: 1,
+      workspace: {
+        mode: "none",
+        git: { kind: "none", worktreeCreationAvailable: false, unavailableReason: "no-git" },
+      },
+    },
+  });
+  await overlayStore.upsertThreadMessageOrigin({
+    backend: "codex",
+    threadId: badKindThreadId,
+    messageId: "msg-unknown-kind",
+    origin: { kind: "future-unrecognized-kind" } as unknown as AppServerThreadMessageOrigin,
+  });
+  await overlayStore.upsertThreadMessageOrigin({
+    backend: "codex",
+    threadId: badKindThreadId,
+    messageId: "msg-null-delivered",
+    origin: { kind: "pwragent", deliveredMessages: [null] } as unknown as AppServerThreadMessageOrigin,
+  });
+
+  const longPromptText = "h".repeat(20_000);
+  const midTurnRows = [
+    { type: "message" as const, id: "msg-init", role: "user" as const, text: "Automated watch prompt", turn: { id: "turn-mid", status: "completed" as const } },
+    { type: "message" as const, id: "msg-reply-1", role: "assistant" as const, text: "Working", turn: { id: "turn-mid", status: "completed" as const } },
+    { type: "message" as const, id: "msg-steer", role: "user" as const, text: "Human steer in same turn", turn: { id: "turn-mid", status: "completed" as const } },
+    { type: "message" as const, id: "msg-reply-2", role: "assistant" as const, text: "Steered reply", turn: { id: "turn-mid", status: "completed" as const } },
+  ];
+  const codexClient = Object.assign(new MockBackendClient({ threads: [] }), {
+    readHistoryTail: vi.fn(async (request: TailRequest) => {
+      if (request.threadId === midTurnThreadId) {
+        if (request.at) {
+          const hit = midTurnRows.find((r) => r.id === request.at!.id && r.turn.id === request.at!.turnId);
+          return replayTail(request, hit ? [hit] : []);
+        }
+        return replayTail(request, midTurnRows);
+      }
+      if (request.threadId === longHandoffThreadId) {
+        return replayTail(request, [
+          { type: "message", id: "msg-long-handoff", role: "user", text: longPromptText, turn: { id: "turn-lh1", status: "completed" } },
+        ]);
+      }
+      return replayTail(request, [
+        { type: "message", id: "msg-unknown-kind", role: "user", text: "Unknown kind", turn: { id: "turn-uk", status: "completed" } },
+        { type: "message", id: "msg-null-delivered", role: "user", text: "Null delivered", turn: { id: "turn-nd", status: "completed" } },
+      ]);
+    }),
+  });
+  const registry = createTestDesktopBackendRegistry({ codexClient, overlayStore });
+  try {
+    // 1. Mid-turn split head page: steered human message must NOT inherit turn-level PR watch origin.
+    const headMid = await registry.readHistoryTail({
+      backend: "codex", threadId: midTurnThreadId, items: 2, bytes: 4096, signal: params.signal,
+    });
+    expect(headMid.kind).toBe("page");
+    if (headMid.kind === "page") {
+      expect(headMid.entries.map((e) => e.id)).toEqual(["msg-steer", "msg-reply-2"]);
+      const steered = headMid.entries[0];
+      expect(steered?.type === "message" ? { origin: steered.origin, messageOrigin: steered.messageOrigin } : "wrong")
+        .toEqual({ origin: undefined, messageOrigin: undefined });
+
+      // Earlier page starts at the beginning of turn-mid: initial prompt MUST receive PR watch origin.
+      const earlierMid = await registry.readHistoryTail({
+        backend: "codex", threadId: midTurnThreadId, items: 2, bytes: 4096, before: headMid.before, signal: params.signal,
+      });
+      expect(earlierMid.kind).toBe("page");
+      if (earlierMid.kind === "page") {
+        expect(earlierMid.entries[0]).toMatchObject({ id: "msg-init", origin: "pwragent", messageOrigin: watchOrigin });
+      }
+    }
+
+    // 2. Point read on steered user message must NOT inherit turn-level PR watch origin.
+    const pointSteer = await registry.readHistoryTail({
+      backend: "codex",
+      threadId: midTurnThreadId,
+      items: 1,
+      bytes: 4096,
+      at: { turnId: "turn-mid", id: "msg-steer" },
+      signal: params.signal,
+    });
+    expect(pointSteer.kind).toBe("page");
+    if (pointSteer.kind === "page") {
+      const steered = pointSteer.entries[0];
+      expect(steered?.type === "message" ? { origin: steered.origin, messageOrigin: steered.messageOrigin } : "wrong")
+        .toEqual({ origin: undefined, messageOrigin: undefined });
+    }
+
+    // 3. >16 KiB handoff prompt: both tail slice (with before.partial) and prefix slice receive handoffOrigin.
+    const expectedHandoff = {
+      kind: "agent",
+      sourceThread: { backend: "acp:kimi", threadId: "parent-long-1", title: "Long handoff parent" },
+    };
+    const longTail = await registry.readHistoryTail({
+      backend: "codex", threadId: longHandoffThreadId, items: 16, bytes: 96 * 1024, signal: params.signal,
+    });
+    expect(longTail.kind).toBe("page");
+    if (longTail.kind === "page") {
+      expect(longTail.before?.partial).toBeDefined();
+      expect(longTail.entries[0]).toMatchObject({
+        id: "msg-long-handoff",
+        origin: "agent",
+        messageOrigin: expectedHandoff,
+      });
+      const longPrefix = await registry.readHistoryTail({
+        backend: "codex", threadId: longHandoffThreadId, items: 16, bytes: 96 * 1024, before: longTail.before, signal: params.signal,
+      });
+      expect(longPrefix.kind).toBe("page");
+      if (longPrefix.kind === "page") {
+        expect(longPrefix.entries[0]).toMatchObject({
+          id: "msg-long-handoff",
+          origin: "agent",
+          messageOrigin: expectedHandoff,
+        });
+      }
+    }
+
+    // 4. Corrupt persisted origins: unknown kind omits origin; null deliveredMessages degrades cleanly to valid kind.
+    const badPage = await registry.readHistoryTail({
+      backend: "codex", threadId: badKindThreadId, items: 8, bytes: 4096, signal: params.signal,
+    });
+    expect(badPage.kind).toBe("page");
+    if (badPage.kind === "page") {
+      const [uk, nd] = badPage.entries;
+      expect(uk?.type === "message" ? { origin: uk.origin, messageOrigin: uk.messageOrigin } : "wrong")
+        .toEqual({ origin: undefined, messageOrigin: undefined });
+      expect(nd?.type === "message" ? { origin: nd.origin, messageOrigin: nd.messageOrigin } : "wrong")
+        .toEqual({ origin: "pwragent", messageOrigin: undefined });
+    }
+  } finally {
+    await registry.close();
+  }
+});
