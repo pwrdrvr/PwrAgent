@@ -31,6 +31,7 @@ const execFileAsync = promisify(execFile);
 export type GhRunResult = { stdout: string; stderr: string; exitCode: number };
 export type GhRunner = (args: string[], options: {
   cwd?: string; signal?: AbortSignal; timeoutMs: number; beforeDispatch?: () => void;
+  createRepository?: ForgeRepository;
 }) => Promise<GhRunResult>;
 
 const object = (value: unknown) => payloadObject(value, "GitHub");
@@ -139,11 +140,24 @@ export function parseGhPrArtifactPublishOutput(stdout: string): GhPrArtifactPubl
 }
 
 async function defaultGhRunner(args: string[], options: Parameters<GhRunner>[1]): Promise<GhRunResult> {
-  const discovery = await discoverGhCommands({ configuredCommand: getDesktopSettingsService().resolveGhCommandPreference() });
+  const creating = options.createRepository;
+  let discovery;
+  try {
+    discovery = await discoverGhCommands({ configuredCommand: getDesktopSettingsService().resolveGhCommandPreference() });
+  } catch (error) {
+    if (!creating) throw error;
+    throw new ForgeReadError("unavailable", "PR creation stopped before dispatch. Check the GitHub CLI selection in Settings → Git.");
+  }
   if (!discovery.selectedCommand) throw new ForgeReadError("unavailable", "Install GitHub CLI or select its path in Settings → Git.");
   options.beforeDispatch?.();
   try {
-    const { stdout, stderr } = await execFileAsync(discovery.selectedCommand, args, {
+    // A configured relative path was probed from the app's cwd, not the staging directory.
+    const selected = discovery.selectedCommand;
+    // Keep symlink/.. traversal identical to the discovery probe.
+    const command = creating && !path.isAbsolute(selected) && path.basename(selected) !== selected
+      ? `${process.cwd()}${path.sep}${selected}`
+      : selected;
+    const { stdout, stderr } = await execFileAsync(command, args, {
       ...(options.cwd ? { cwd: options.cwd } : {}),
       env: { ...buildPwrAgentChildProcessEnv(process.env), GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" },
       encoding: "utf8", timeout: options.timeoutMs, maxBuffer: 4 * 1024 * 1024,
@@ -151,10 +165,51 @@ async function defaultGhRunner(args: string[], options: Parameters<GhRunner>[1])
     });
     return { stdout, stderr, exitCode: 0 };
   } catch (error) {
-    if (options.signal?.aborted) throw new ForgeReadError("cancelled", "GitHub request cancelled.");
     const failure = error as { stdout?: string; stderr?: string; code?: unknown };
+    if (options.signal?.aborted) {
+      // execFile can receive the receipt before an abort. A final partial
+      // line could end halfway through the number of a different PR.
+      const output = failure.stdout ?? "";
+      const receipt = creating && createdPullUrl(output.slice(0, output.lastIndexOf("\n") + 1), creating);
+      if (receipt) return { stdout: receipt, stderr: "", exitCode: 1 };
+      throw new ForgeReadError("cancelled", "GitHub request cancelled.");
+    }
+    if (creating && (failure.code === "ENOENT" || failure.code === "EACCES" || failure.code === "ENOTDIR")) {
+      throw new ForgeReadError("unavailable", "GitHub CLI could not start. Check its executable path and permissions in Settings → Git.");
+    }
     return { stdout: failure.stdout ?? "", stderr: failure.stderr ?? "", exitCode: typeof failure.code === "number" ? failure.code : 1 };
   }
+}
+
+// Only a canonical PR URL for the requested repository confirms publication.
+// Never send follow-up writes to a number taken from arbitrary command output.
+function createdPullUrl(stdout: string, repository: ForgeRepository): string | undefined {
+  const prefix = `${repositoryUrl(repository)}/pull/`;
+  for (const line of stdout.split("\n").reverse()) {
+    const value = line.trim();
+    if (!value.toLowerCase().startsWith(prefix.toLowerCase())) continue;
+    const number = value.slice(prefix.length);
+    if (/^[1-9]\d*$/.test(number) && Number.isSafeInteger(Number(number))) return prefix + number;
+  }
+  return undefined;
+}
+
+function stagingFailure(error: unknown): ForgeReadError {
+  const code = error instanceof ForgeReadError ? error.code : "unavailable";
+  const advice = code === "forbidden" || code === "invalid_arguments"
+    ? "Check attachment types, sizes and access within this thread's directories or the temp folder."
+    : "Check attachment readability, temporary folder permissions and free space.";
+  return new ForgeReadError(code, `PR creation stopped before dispatch while staging attachments. ${advice}`);
+}
+
+// Match the original body once. A filename can itself contain a shorter
+// target's closing parenthesis, so match longer literals first.
+function stageBodyReferences(body: string, targets: Map<string, string>): string {
+  if (!targets.size || !body) return body;
+  const literals = [...targets.keys()]
+    .sort((a, b) => b.length - a.length)
+    .map((target) => target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return body.replace(new RegExp(literals.join("|"), "g"), (match) => targets.get(match)!);
 }
 
 function firstLine(value: string): string {
@@ -508,43 +563,76 @@ export class GithubPrToolClient {
     const runGhWithBody = async (
       ghArgs: string[], body: string, attachments: ForgeAttachment[], createHead?: string,
     ): Promise<{ url: string; warning?: string }> => {
-      const validated = await validateForgeAttachments(attachments, { directories: ctx.directories, privateRoots: ctx.privateRoots, ...(this.options.tempRoots ? { tempRoots: this.options.tempRoots } : {}) });
-      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pwragent-gh-"));
+      let dir: string | undefined;
+      let staged = false;
       try {
+        const validated = await validateForgeAttachments(attachments, { directories: ctx.directories, privateRoots: ctx.privateRoots, ...(this.options.tempRoots ? { tempRoots: this.options.tempRoots } : {}) });
+        dir = await fs.mkdtemp(path.resolve(os.tmpdir(), "pwragent-gh-"));
         // gh reads private copies of the checked bytes, so a path swapped after
         // validation cannot publish another file. It rewrites a body reference
         // only when it equals the --attach path byte-for-byte, so references
         // move to the copy.
         const attachArgs: string[] = [];
+        const targets = new Map<string, string>();
         for (const [index, attachment] of validated.entries()) {
           const copyDir = path.join(dir, String(index));
           await fs.mkdir(copyDir, { mode: 0o700 });
           const copy = path.join(copyDir, path.basename(attachment.path));
           await fs.writeFile(copy, await readValidatedAttachment(attachment), { mode: 0o600 });
-          body = body.split(`](${attachment.path})`).join(`](${copy})`);
+          const target = `](${attachment.path})`;
+          if (!targets.has(target)) targets.set(target, `](${copy})`);
           attachArgs.push("--attach", attachment.alt ? `${copy}#${attachment.alt}` : copy);
         }
         const bodyFile = path.join(dir, "body.md");
-        await fs.writeFile(bodyFile, body, { encoding: "utf8", mode: 0o600 });
+        await fs.writeFile(bodyFile, stageBodyReferences(body, targets), { encoding: "utf8", mode: 0o600 });
         const repoSpec = r.host === "github.com" ? `${r.owner}/${r.repo}` : `${r.host}/${r.owner}/${r.repo}`;
         const run = this.options.runGh ?? defaultGhRunner;
+        // With an explicit repo and pushed head, create needs no local Git
+        // checkout. The first linked directory may be unrelated or gone.
+        const cwd = createHead ? dir : ctx.directories[0] ?? dir;
+        staged = true;
         providerRequests++;
         const result = await this.options.ci.withGithubAdmission(r, ctx.signal, async () => {
-          const beforeDispatch = createHead ? await ctx.prepareCreate?.(r, createHead) : undefined;
+          const check = createHead ? await ctx.prepareCreate?.(r, createHead) : undefined;
+          // Both enrollment and CLI discovery may outlive the request.
+          const beforeDispatch = createHead ? () => {
+            ctx.signal?.throwIfAborted();
+            check?.();
+          } : undefined;
           beforeDispatch?.();
           return await run([...ghArgs, "-R", repoSpec, "--body-file", bodyFile, ...attachArgs], {
-            cwd: ctx.directories[0] ?? dir, signal: ctx.signal, timeoutMs: 120_000, beforeDispatch,
+            cwd, signal: ctx.signal, timeoutMs: 120_000, beforeDispatch,
+            createRepository: createHead ? r : undefined,
           });
         });
-        const url = lastUrl(result.stdout, r.host);
+        const url = createHead ? createdPullUrl(result.stdout, r) : lastUrl(result.stdout, r.host);
         if (!url && /unknown flag:? --attach/i.test(result.stderr)) {
           throw new ForgeReadError("unavailable", "Attaching files needs GitHub CLI 2.99 or later. Update gh (Settings → Git shows its version), or call again without attachments.");
+        }
+        if (createHead) {
+          if (!url) {
+            throw new ForgeReadError("provider_error",
+              `GitHub CLI did not confirm PR creation (exit ${result.exitCode}). Check open PRs for this head and base before retrying.`);
+          }
+          return result.exitCode === 0 ? { url } : { url, warning: "PR created. Check the published body for missing attachments. Do not retry creation." };
         }
         if (!url) throw new ForgeReadError("provider_error", `gh ${ghArgs.slice(0, 2).join(" ")} failed: ${firstLine(result.stderr) || `exit ${result.exitCode}`}`);
         // gh still prints the URL when some attachments failed to upload.
         return { url, ...(result.exitCode !== 0 ? { warning: `Some attachments did not upload: ${firstLine(result.stderr)}` } : {}) };
+      } catch (error) {
+        if (createHead && !staged) throw stagingFailure(error);
+        throw error;
       } finally {
-        await fs.rm(dir, { recursive: true, force: true });
+        if (dir) {
+          const cleanup = fs.rm(dir, { recursive: true, force: true });
+          if (createHead) {
+            await cleanup.catch(() => {
+              followUps.push("Could not remove temporary PR attachment files. Check temporary folder permissions.");
+            });
+          } else {
+            await cleanup;
+          }
+        }
       }
     };
     const runGhPrArtifactPublish = async (
@@ -997,7 +1085,25 @@ export class GithubPrToolClient {
           number = positive(created.number, "pull request number");
         }
         await applyLabelsAndReviewers(number, true);
-        const rawPr = await readPullRequest(number, false);
+        let rawPr;
+        try {
+          rawPr = await readPullRequest(number, false);
+          if (args.attachments?.length && (rawPr.number !== number
+            || rawPr.url.toLowerCase() !== `${repositoryUrl(r)}/pull/${number}`.toLowerCase())) {
+            throw new ForgeReadError("invalid_response", "GitHub returned a different pull request.");
+          }
+        } catch (error) {
+          if (!args.attachments?.length) throw error;
+          const url = `${repositoryUrl(r)}/pull/${number}`;
+          followUps.push("PR created, but its details could not be read. Use get_pull_request to verify it. Do not retry creation.");
+          return writeResult({
+            created: true, pullRequest: { number, url }, url,
+            ...(args.base !== undefined && args.registerStack !== false ? {
+              stackWarning: "Automatic stack registration was not attempted. If the base is another open PR’s branch, use create_pull_request_stack with the existing PR numbers in bottom-first order.",
+            } : {}),
+            ...(warning ? { attachmentWarning: warning } : {}),
+          });
+        }
         const pr = withoutNode(rawPr);
         const stackResult = args.base !== undefined
           ? await autoRegisterGithubStack(number, pr.base.ref ?? base, pr.state, {
