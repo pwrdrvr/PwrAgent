@@ -34,6 +34,8 @@ const ways: [(file: string) => string, boolean][] = [
   [file => `\`[it](<${file}>)\``, false],
   [file => `\`\`\`\n[it](<${file}>)\n\`\`\``, false],
   [file => `\`:codex-file-citation{path="${file}"}\``, false],
+  // A follow-up reads as its label. Nobody sees what its prompt links.
+  [file => `:codex-followup[Open it]{prompt="Read [it](<${file}>)"}`, false],
 ];
 
 it("opens exactly the files that an assistant's reply links", async () => {

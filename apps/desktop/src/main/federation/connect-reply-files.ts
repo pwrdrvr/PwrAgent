@@ -2,7 +2,7 @@ import { realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { renderCodexFileCitations } from "@pwragent/shared/codex-file-citations";
+import { codexAssistantMarkdown } from "@pwragent/shared/codex-inline-directives";
 import type { AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
 import { extractInlineMarkdownDestination } from "@pwragent/shared/path-display";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -29,7 +29,7 @@ export function repliesLink(messages: readonly Pick<AppServerThreadMessage, "rol
 }
 
 function links(written: string, file: string) {
-  const text = renderCodexFileCitations(written);
+  const text = codexAssistantMarkdown(written);
   // Every inline link has this. Most replies have none to read.
   if (!text.includes("](")) return false;
   const named = (node: Node): boolean => {
