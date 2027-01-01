@@ -34,6 +34,33 @@ it.each(["restart", "review auto-fix"] as const)("holds an auto-compaction steer
   expect(trace).toEqual([]);
 });
 
+it.each(["restart", "review auto-fix", "quota", "compaction"] as const)("drops a Job Monitor suggestion held by %s, and never a queued entry", async (gate) => {
+  const queued: unknown[] = [];
+  let dispatching = false;
+  const submission = new ThreadSteerSubmissionLifecycle({
+    assertUnlocked: async () => undefined,
+    isQueueDispatch: () => dispatching,
+    isRestartGateClosed: () => gate === "restart",
+    isReviewAutoFixActive: () => gate === "review auto-fix",
+    canDeferForQuota: () => true,
+    isQuotaHeld: () => gate === "quota",
+    isSteerTargetCompacting: () => gate === "compaction",
+    queue: async (_request, origin) => { queued.push(origin); return { id: "queue-entry", createdAt: 1 }; },
+    prepareInput: async () => { throw new Error("The provider must not be reached"); },
+  });
+  const request: SteerTurnRequest = { backend: "codex", threadId: "builder", expectedTurnId: "live", requestId: "suggestion", input: [] };
+  const suggestion: AppServerThreadMessageOrigin = { kind: "pwragent", systemReason: "monitor-job-suggestion" };
+  expect((await submission.submit(request, suggestion)).response.disposition).toBe("held");
+  expect(queued).toEqual([]);
+  // Real traffic still waits in the queue.
+  const wake: AppServerThreadMessageOrigin = { kind: "pwragent", dependencyId: "checkout" };
+  expect((await submission.submit(request, wake)).response.disposition).toBe("queued");
+  expect(queued).toEqual([wake]);
+  // A suggestion an earlier version queued keeps its place; the queue owns it.
+  dispatching = true;
+  await expect(submission.submit(request, suggestion)).rejects.toThrow();
+});
+
 it.each(["restart", "review"] as const)("a %s gate racing a claimed steer must restore the original, never enqueue a copy", async gate => {
   const submission = new ThreadSteerSubmissionLifecycle({
     assertUnlocked: async () => undefined,

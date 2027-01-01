@@ -5,7 +5,6 @@ import {
 } from "@pwragent/federation/thread-instance-handoff-service";
 import type {
   AppServerBackendKind,
-  AppServerThreadMessageOrigin,
   AppServerThreadReplay,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { SetThreadSettledRequest, SetThreadSettledResponse } from "@pwragent/shared/contracts/thread-settle";
@@ -17,6 +16,7 @@ import {
   THREAD_HANDOFF_WRAP_UP_STEER_TEXT,
 } from "@pwragent/shared/thread-handoff-continuation";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { HANDOFF_ORIGIN } from "../app-server/host-notice-steer-origins";
 import { buildWorktreeLinkedDirectory } from "../app-server/linked-directory-identity";
 
 /** How long a running turn gets to wrap up, or end, before it is stopped. */
@@ -27,8 +27,6 @@ export const HANDOFF_SUMMARY_TIMEOUT_MS = 180_000;
 const HANDOFF_STOP_GRACE_MS = 15_000;
 /** Pause between checks when a wait ends while a queued turn takes its place. */
 const HANDOFF_IDLE_POLL_MS = 250;
-
-const HANDOFF_ORIGIN: AppServerThreadMessageOrigin = Object.freeze({ kind: "pwragent", systemReason: "thread-handoff" });
 
 export type ContinuationHandoffRegistry = Pick<DesktopBackendRegistry,
   | "withThreadHandoff" | "resolveHandoffSourceCwd" | "readThread" | "getCachedThreadSummary"

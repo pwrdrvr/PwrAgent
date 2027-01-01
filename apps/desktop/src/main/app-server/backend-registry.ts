@@ -268,6 +268,7 @@ import type { StackThreadRef } from "@pwragent/owner-core/stacks/stack-coordinat
 import type { StackThreadActivity } from "../stacks/stack-reader";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
 import { mergeCausalMessagingContext } from "./causal-messaging-context";
+import { isHostNoticeSteer, QUIET_RESTART_STEER_ORIGIN } from "./host-notice-steer-origins";
 import { rememberBoundedMap } from "../bounded-map";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -1212,9 +1213,6 @@ import {
 
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 const backendLifecycleLog = getMainLogger("pwragent:backend-lifecycle");
-// Only the local quieting path holds this origin object. Display metadata
-// with the same fields cannot opt a steer out of the authority merge.
-const QUIET_RESTART_STEER_ORIGIN: AppServerThreadMessageOrigin = Object.freeze({ kind: "pwragent", systemReason: "app-restart" });
 
 function logBackendLifecycleNotification(
   backend: AppServerBackendKind,
@@ -19685,7 +19683,7 @@ export class DesktopBackendRegistry {
       if (!this.threadTurnQueue.isAdmittedEntry(params.requestId)) this.threadTurnQueue.scheduleThreadDrain(params);
       await this.threadGoals.messageAccepted(params.threadId);
     }
-    if (result.disposition === "steered" && messageOrigin) {
+    if (result.disposition === "steered" && messageOrigin && !isHostNoticeSteer(messageOrigin)) {
       const turn = { backend: params.backend, threadId: params.threadId, turnId: result.turnId };
       // Read-modify-write: overlapping steers must merge, not overwrite.
       await this.turnCausalContextLocks.run(`${turn.backend}:${turn.threadId}:${turn.turnId}`, async () => {
