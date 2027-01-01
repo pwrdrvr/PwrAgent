@@ -622,6 +622,40 @@ it("reconciles a planning receipt after restart and accepts a standalone clearan
   expect(ports.reserveSpend).toHaveBeenCalledOnce();
 });
 
+// Oracle: the repository workflow. Claude designs its own UI work, so only an
+// explicit required policy asks a Claude thread for a separate design child.
+it("requires a design child by backend, policy and changed paths", async () => {
+  const { input, commit, ports } = uxFixture();
+  const failures: string[] = [];
+  for (const [path, ui] of [["src/server.ts", false], ["src/view.tsx", true]] as const) {
+    commit(path, "change");
+    for (const backend of ["claude", "codex", "acp:kimi"] as const) {
+      for (const uxReview of [undefined, "auto", "required", "off"] as const) {
+        const step = { id: "investigate", kind: "prompt" as const, gate: "auto" as const, label: "Investigate", uxReview };
+        const plan = [{ step, auto: true }] as unknown as FactoryLocalItem["plan"];
+        const target = { ...input, backend, item: { ...input.item, backend, plan } };
+        const expected = uxReview === "required" || (uxReview !== "off" && ui && backend !== "claude");
+        const held = await ports.ux!(target).then(() => false, error => {
+          if (!/Missing upfront UX design/.test(String(error))) throw error;
+          return true;
+        });
+        if (held !== expected) failures.push([backend, uxReview ?? "default", path, held ? "held" : "passed"].join(" "));
+      }
+    }
+  }
+  expect(failures).toEqual([]);
+});
+
+it.each(["claude", "codex"] as const)("leaves an unreceipted design marker to a %s thread only when it designs its own UI", async backend => {
+  const { input, commit, ports, owner } = uxFixture();
+  const clear = ports.clear = vi.fn(async () => {});
+  input.backend = backend;
+  commit(backend === "claude" ? "src/view.tsx" : "src/server.ts", "change");
+  expect(await owner().advance(input)).toMatchObject({ status: "running" });
+  const cleared = clear.mock.calls.some(call => (call as unknown[])[1]?.toString().includes("🔭"));
+  expect(cleared).toBe(backend !== "claude");
+});
+
 it("accepts automatic UX planning after multiple backend-only commits", async () => {
   const { input, commit, finish, ports } = uxFixture();
   commit("src/server.ts", "server");

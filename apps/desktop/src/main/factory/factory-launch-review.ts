@@ -222,7 +222,8 @@ async function checkUx(ports: LaunchReviewPorts, input: FactoryLaunchInput, proj
   }
   if (project) {
     if (ux) await ports.mark?.(input, "🔭", ux.reviewTurnId);
-    else await ports.clear?.(input, ["🔭"]);
+    // Without a receipt, a Claude thread owns the marker for its own design work.
+    else if (input.backend !== "claude") await ports.clear?.(input, ["🔭"]);
   }
   return ux;
 }

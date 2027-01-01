@@ -147,7 +147,8 @@ export function factoryLaunchUx(directory: string, readCompleted: (child: Child)
 
   async function ux(input: FactoryLaunchInput) {
     const policy = input.item.plan.find(row => row.step.id === "investigate")?.step.uxReview ?? "auto";
-    if (policy === "off") return;
+    // Claude designs its own UI work. Only an explicit "required" asks it for a separate review.
+    if (policy === "off" || (policy === "auto" && input.backend === "claude")) return;
     const cwd = input.worktreePath;
     const fork = await launchFork(cwd, input);
     const changes = await launchDelta(cwd, fork, input.headOid);

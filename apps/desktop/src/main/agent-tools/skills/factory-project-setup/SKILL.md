@@ -14,9 +14,9 @@ Inspect repository instructions, CI workflow triggers and job names, package scr
 
 ## PR Late design and review
 
-Check the project's actual PR Late requirements before editing. For a required UX review, get operator authority for a Claude `handoff_task` titled exactly `Factory UX design` with model `opus[1m]`, high effort, a subthread in `same_workspace`, and environment `none`. Start with a clean work branch. Ask for the workflow and design first, ending with `FACTORY_UX_DESIGN <full HEAD>`. Wait for completion before editing. After implementation, return to the same child for review. Address findings and have it verify the clean result and end with `FACTORY_UX_CLEAR <full HEAD>`. Replace each placeholder with the full commit ID at that stage.
+Check the project's actual PR Late requirements before editing. Under the default `auto` UX policy, Claude threads design and implement UI work themselves and need no child. Other agents need a UX review for UI changes. `uxReview: required` asks every thread for one, including Claude, and `off` asks none. For a UX review, get operator authority for a Claude `handoff_task` titled exactly `Factory UX design` with model `opus[1m]`, high effort, a subthread in `same_workspace`, and environment `none`. Start with a clean work branch. Ask for the workflow and design first, ending with `FACTORY_UX_DESIGN <full HEAD>`. Wait for completion before editing. After implementation, return to the same child for review. Address findings and have it verify the clean result and end with `FACTORY_UX_CLEAR <full HEAD>`. Replace each placeholder with the full commit ID at that stage.
 
-Use the repository's audit skills when available. 👀 records the start of all three audits, 🚀 a review run with automatic fixes, and 🔭 the design and completed UX follow-up. A marker alone cannot satisfy a missing receipt. Follow operator overrides and check which steps a substantive change invalidates.
+Use the repository's audit skills when available. 👀 records the start of all three audits, 🚀 a review run with automatic fixes, and 🔭 the design and completed UX follow-up. A Claude thread that designs its own UI work adds 🔭 itself. A marker alone cannot satisfy a missing receipt. Follow operator overrides and check which steps a substantive change invalidates.
 
 ## Dreaming and shared knowledge
 
