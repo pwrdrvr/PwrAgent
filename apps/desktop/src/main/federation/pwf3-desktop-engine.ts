@@ -3936,10 +3936,17 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           const probedLatest = firstPage && canProbeLatestTurn;
           const requestLimit = probedLatest ? 1 : limit - rawTurns.length;
           firstPage = false;
-          const page = unwrap(await readPage({
+          const pageResult = await readPage({
             thread, limit: requestLimit, desktop: true,
             ...(before ? { beforeTurnId: before } : confirmsEarlier && { earlierRevision: true as const }),
-          }));
+          });
+          // A continuation page anchors on a turn returned by an earlier page
+          // of this read. If a rewind removes that turn mid-read, treat it like
+          // any other expired multi-page snapshot and restart from the caller's start.
+          if (!pageResult.ok && snapshot && pageResult.error.code === E.ERR_ANCHOR_NOT_FOUND) {
+            throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          }
+          const page = unwrap(pageResult);
           assertLive?.();
           if (snapshot && (snapshot.epoch !== page.snapshot.epoch || snapshot.seq !== page.snapshot.seq)) {
             throw new CommandError(E.ERR_CURSOR_EXPIRED);

@@ -552,16 +552,58 @@ it("dst: scheduled interleavings of streaming deltas, turn completion, and remot
 });
 
 it("never retries non-retryable history read errors", async () => {
-  for (const code of [E.ERR_ITEM_TOO_LARGE, E.ERR_PROTOCOL_VIOLATION, E.ERR_SCOPE_DENIED, E.ERR_RESOURCE_NOT_FOUND]) {
+  for (const code of [E.ERR_ITEM_TOO_LARGE, E.ERR_PROTOCOL_VIOLATION, E.ERR_SCOPE_DENIED, E.ERR_RESOURCE_NOT_FOUND, E.ERR_ANCHOR_NOT_FOUND]) {
     const stack = createInMemoryStack({
       entries: () => [makeMessage("m1", "t1", "hello")],
       cursor: () => ({ epoch: 1n, seq: 1n }),
       activeTurnId: () => undefined,
       interceptHistoryRead: async () => failure(code),
     });
-    await expect(stack.backend.readThread({ ...thread, limit: 10 })).rejects.toMatchObject({ code });
+    await expect(stack.backend.readThread({
+      ...thread, limit: 10, ...(code === E.ERR_ANCHOR_NOT_FOUND && { before: "pwf3:turn:gone" }),
+    })).rejects.toMatchObject({ code });
     expect(stack.historyReadCalls).toBe(1);
   }
+});
+
+it("treats a missing internal continuation anchor on page 2 as ERR_CURSOR_EXPIRED", async () => {
+  let persistent = false;
+  const run = async () => {
+    const entries: AppServerThreadEntry[] = [
+      makeMessage("m0", "t0", "a".repeat(140_000)),
+      makeMessage("m1", "t1", "b".repeat(140_000)),
+    ];
+    const cursor = { epoch: 1n, seq: 1n };
+    let rewound = false;
+    const stack = createInMemoryStack({
+      entries: () => entries,
+      cursor: () => cursor,
+      activeTurnId: () => undefined,
+      interceptHistoryRead: async (_callIndex, request, next) => {
+        if (request.beforeTurnId) {
+          if (persistent) return failure(E.ERR_ANCHOR_NOT_FOUND);
+          if (!rewound) {
+            rewound = true;
+            entries.pop();
+            cursor.seq++;
+          }
+        }
+        return next();
+      },
+    });
+    return { stack, result: stack.backend.readThread({ ...thread, limit: 2 }) };
+  };
+
+  // Single rewind between page 1 and page 2: retries cleanly and returns the remaining turn.
+  const recovered = await run();
+  expect((await recovered.result).replay.entries.map(entry => entry.id)).toEqual(["m0"]);
+  expect(recovered.stack.historyReadCalls).toBe(3);
+
+  // Persistent continuation anchor loss exhausts retries and surfaces ERR_CURSOR_EXPIRED.
+  persistent = true;
+  const exhausted = await run();
+  await expect(exhausted.result).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(exhausted.stack.historyReadCalls).toBe(8);
 });
 
 it("handles live streaming deltas and concurrent user messages over the full PWF3 desktop engine", async () => {
