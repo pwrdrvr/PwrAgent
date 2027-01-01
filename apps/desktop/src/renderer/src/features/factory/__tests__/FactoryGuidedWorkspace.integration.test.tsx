@@ -355,6 +355,49 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     await waitFor(() => expect(advanceFactoryLocalStep).toHaveBeenCalledWith(expect.objectContaining({ stepId: "verify" })));
   });
 
+  it("compares a budget hold in the Queue with the title bar's budget, then reads again when the hold ends", async () => {
+    const until = Date.UTC(2026, 11, 27);
+    const at = Date.UTC(2026, 11, 26, 0, 5);
+    vi.useFakeTimers({ toFake: ["Date"], now: until - 400 });
+    try {
+      const item = makeLocalPrePrItem({ workflowId: "pr-late", prMode: "late" });
+      item.disposition = { ...item.disposition, reasonLine: "Held by the daily budget until 00:00 UTC", nextStep: {
+        status: "current", phase: "pre_pr", step: { kind: "prompt", id: "investigate", label: "Investigate", gate: "auto" } } };
+      item.plan = [item.disposition.nextStep!];
+      item.run = { backend: "codex", threadId: item.threadId, workflowId: "pr-late", done: [], resumedGates: [], updatedAt: at, heldUntil: until,
+        log: [{ stepId: "investigate", stepLabel: "Investigate", event: "note", at, detail: "Needs $35.00; $25.00 left of $60.00 (PwrAgent’s default). "
+          + "Held until 00:00 UTC, or set autopilot.daily_spend_usd in .pwragent/FACTORY.md, then resume." }] };
+      const released = { ...item, run: { ...item.run, heldUntil: undefined },
+        disposition: { ...item.disposition, reasonLine: "Next: Investigate" } };
+      const readFactoryLocalItems = vi.fn(async () => [Date.now() < until ? item : released]);
+      const limits = [{ source: "setup" as const, usd: 500 }, { source: "repository" as const, usd: 500 }];
+      vi.stubGlobal("pwragent", {
+        listFactoryProjects: vi.fn(async () => [LOCAL_PROJECT]),
+        readFactoryProject: vi.fn(async () => makeEmptyProjection(LOCAL_PROJECT.key)),
+        readFactoryLocalItems,
+        factoryAutopilot: vi.fn(async () => ({ ...makeAutopilotSnapshot(LOCAL_PROJECT.key, "semi_auto"), observedAt: Date.now(),
+          todaySpendUsd: 35, dailySpendCapUsd: 500,
+          budget: { day: "2026-12-26", spentUsd: 0, heldUsd: 35, usedUsd: 35, limitUsd: 500, remainingUsd: 465, limits } })),
+        openFactoryThread: vi.fn(async () => undefined),
+        readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+        onAgentEvent: vi.fn(() => () => undefined),
+      });
+      render(<FactoryWindow />);
+      const row = await screen.findByText("Budget has room now: $465.00 left of $500.00 · resume or wait until 00:00 UTC");
+      expect(row).toHaveClass("factory-rail-row__reason");
+      expect(row.textContent).not.toContain("$60");
+      expect(screen.getByTestId("factory-budget-hold")).toHaveTextContent("Refused 2026-12-26 00:05 UTC: needed $35.00");
+      const reads = readFactoryLocalItems.mock.calls.length;
+      // Nothing else asks for a read. The window's own timer does when the hold ends.
+      vi.setSystemTime(until);
+      expect(await screen.findByText("Next: Investigate", { selector: ".factory-rail-row__reason" }, { timeout: 3_000 })).toBeVisible();
+      expect(readFactoryLocalItems.mock.calls.length).toBeGreaterThan(reads);
+      expect(screen.queryByTestId("factory-budget-hold")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   async function approveReadyPr(
     currentHead: () => string,
     advanceFactoryLocalStep: () => Promise<unknown>,

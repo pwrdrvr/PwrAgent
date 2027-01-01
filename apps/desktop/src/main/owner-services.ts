@@ -2503,6 +2503,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         polling: key => settings.isForgeEnabled("github") && service.factoryAllowsBackgroundPolling(key),
         delivery: key => deliveryLoopStore.readConfig(key),
         runs: (key, limit) => factoryAutopilot.engine.listRuns(key, limit),
+        budget: key => factoryAutopilot.currentBudget(key),
       }));
     }
     const { pool, recoverPool, unsubscribe } = wireFactoryWorktreePool({

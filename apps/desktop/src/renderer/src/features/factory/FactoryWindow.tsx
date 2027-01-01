@@ -78,7 +78,9 @@ import {
   type FactoryProjectSkill,
   type FactoryWorkflowLibrarySnapshot,
   type FactoryWorkflowStep,
+  withCurrentFactoryBudgetHold,
 } from "@pwragent/shared/factory-workflow";
+import type { FactoryBudgetHoldContext } from "@pwragent/shared/factory-budget-hold";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import type { NativeVoiceApi } from "../../../../shared/native-voice";
 import { copyText } from "../../lib/copy-text";
@@ -877,11 +879,33 @@ function FactoryWorkspace(props: {
   const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
   const [workflowLibraryRefreshNonce, setWorkflowLibraryRefreshNonce] = useState(0);
   const [prePrReadState, setPrePrReadState] = useState(INITIAL_PREPR_READ_STATE);
-  const localItems = prePrReadState.items;
   const prePrRequestSeqRef = useRef(0);
   const [localRefreshNonce, setLocalRefreshNonce] = useState(0);
   const [acceptedActionReceipt, setAcceptedActionReceipt] = useState<FactoryAcceptedActionReceipt | undefined>(undefined);
   const [workflowLibrary, setWorkflowLibrary] = useState<FactoryWorkflowLibrarySnapshot | undefined>(undefined);
+  /** The budget that the title bar shows. A budget hold is compared with it, never with the amounts it was refused at. */
+  const budgetHoldContext = useCallback((projectKey: string): FactoryBudgetHoldContext => {
+    const snapshot = autopilotSnapshots[projectKey];
+    return { budget: snapshot?.budget, budgetReadAt: snapshot?.observedAt, assignment: workflowLibrary?.assignments?.[projectKey] };
+  }, [autopilotSnapshots, workflowLibrary]);
+  const localItems = useMemo(() => {
+    const now = Date.now();
+    const current = prePrReadState.items.map((item) => withCurrentFactoryBudgetHold(item, budgetHoldContext(item.projectKey), now));
+    return current.some((item, index) => item !== prePrReadState.items[index]) ? current : prePrReadState.items;
+  }, [budgetHoldContext, prePrReadState.items]);
+  // Read the work and its budget again when the next hold ends, so an open window shows no hold from the day before.
+  const nextHoldEnd = useMemo(() => {
+    const now = Date.now();
+    return Math.min(...prePrReadState.items.map(({ run }) => run?.heldUntil && run.heldUntil > now ? run.heldUntil : Infinity));
+  }, [prePrReadState.items]);
+  useEffect(() => {
+    if (!Number.isFinite(nextHoldEnd)) return undefined;
+    const timer = window.setTimeout(() => {
+      setLocalRefreshNonce((n) => n + 1);
+      setAutopilotRefreshNonce((n) => n + 1);
+    }, Math.min(Math.max(50, nextHoldEnd - Date.now() + 50), 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [nextHoldEnd]);
   const [skillsByProject, setSkillsByProject] = useState<Record<string, FactoryProjectSkill[] | undefined>>({});
   const [localStepBusy, setLocalStepBusy] = useState(false);
   const [localStepError, setLocalStepError] = useState<string | undefined>(undefined);
@@ -3872,6 +3896,7 @@ function FactoryWorkspace(props: {
         <FactoryLocalDrawer
           key={item.id}
           item={localItem}
+          budgetContext={budgetHoldContext(item.projectKey)}
           showRepo={hasMultipleVisibleRepos}
           closable={closable}
           autopilotOff={itemAutopilotOff}

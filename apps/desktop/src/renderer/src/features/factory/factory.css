@@ -9417,6 +9417,20 @@
   justify-content: space-between;
 }
 
+.factory-budget-hold {
+  display: grid;
+  gap: 4px;
+}
+
+.factory-budget-hold p {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.factory-budget-hold .factory-budget-hold__recorded {
+  color: var(--text-muted);
+}
+
 .factory-local-commit-box {
   display: grid;
   gap: 8px;

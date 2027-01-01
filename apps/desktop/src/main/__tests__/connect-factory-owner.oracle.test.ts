@@ -41,9 +41,11 @@ it("links a real owner notice to its exact Inbox item, withholds project-only li
   }
   const card = host.todos.list({ status: "open" }).find(todo => todo.threadId === work.threadId)!;
   const until = Date.now() + 30_000;
+  const refusal = "Needs $35.00; $25.00 left of $60.00 (PwrAgent’s default). Held until 00:00 UTC, "
+    + "or set autopilot.daily_spend_usd in .pwragent/FACTORY.md, then resume.";
   createFactoryWorkflowRunStorage(host.db).upsert({
     ...work, workflowId: "pr-late", updatedAt: 12, done: [], resumedGates: [], heldUntil: until,
-    log: [{ at: 12, event: "note", stepId: "review", stepLabel: "Review", detail: "Private budget accounting" }],
+    log: [{ at: 12, event: "note", stepId: "review", stepLabel: "Review", detail: refusal }],
   });
   const lease = () => "home";
   const checks = new FactoryBoardChecks(lease);
@@ -51,6 +53,8 @@ it("links a real owner notice to its exact Inbox item, withholds project-only li
   checks.begin(projectKey, "inventory", 120_000)("clear");
   onTestFinished(installFactoryBoardSource({
     checks, lease, config: () => ({ tracking: { [projectKey]: true } }), polling: () => true,
+    budget: () => ({ day: new Date().toISOString().slice(0, 10), spentUsd: 0, heldUsd: 35, usedUsd: 35, limitUsd: 500, remainingUsd: 465,
+      limits: [{ source: "setup", usd: 500 }, { source: "repository", usd: 500 }] }),
     delivery: () => undefined, runs: () => [], activeTurnId: () => undefined,
   }));
   const port = connectOwnerPort({ onEvent: () => () => {} } as unknown as Parameters<typeof connectOwnerPort>[0],
@@ -82,7 +86,7 @@ it("links a real owner notice to its exact Inbox item, withholds project-only li
   const rows = (raw.get(6) as unknown[]).map(row => decodeValue(connectFactoryBoardRow, row));
   expect(JSON.stringify(rows)).not.toMatch(/private|confidential/i);
   expect(rows.find(row => row.kind === "workflow")).toMatchObject({
-    state: "held", detail: "Waiting for budget. Check the project limit on this computer.", until,
+    state: "held", detail: expect.stringContaining("The budget now has $465.00 left of $500.00 (repository policy)"), until,
   });
   expect(rows.filter(row => row.kind === "notice")).toHaveLength(2);
   expect(rows.find(row => row.kind === "notice" && !row.todoId)?.thread).toBeUndefined();
@@ -93,7 +97,8 @@ it("links a real owner notice to its exact Inbox item, withholds project-only li
   expect(result.value.items.filter((row: { inboxKey?: string }) => row.inboxKey)).toEqual([
     expect.objectContaining({ instanceId: m2, inboxKey: key, threadId: work.threadId }),
   ]);
-  expect(result.value.items).toContainEqual(expect.objectContaining({ state: "held", retryAtMs: until, latestStep: "Review" }));
+  expect(result.value.items).toContainEqual(expect.objectContaining({ state: "held", retryAtMs: until, latestStep: "Review",
+    detail: expect.stringMatching(/\$465\.00 left of \$500\.00.*Resume for this thread in Factory on this computer/) }));
   const detail = await voice.tool("read_waiting", { instanceId: m2, key });
   expect(detail.ok).toBe(true);
   expect(JSON.stringify(detail.value)).toContain("Merged linked");

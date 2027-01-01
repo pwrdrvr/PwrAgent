@@ -520,6 +520,8 @@ export interface FactoryAutopilotRuntime {
   readPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
   /** Today's cost against the limit in force, as the title bar and every cap read it. It changes nothing. */
   readBudget(projectKey: string): Promise<FactoryDayBudget>;
+  /** The same budget from the newest policy already read, or undefined before the first read. It never waits for Git. */
+  currentBudget(projectKey: string): FactoryDayBudget | undefined;
   engine: FactoryAutopilotEngine;
 }
 
@@ -1326,6 +1328,10 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     // Reads can finish out of order. An older one must not bring back an older limit.
     if (read > (policyReads.get(projectKey)?.read ?? 0)) policyReads.set(projectKey, { read, policy: result.policy, repositoryKey });
     return { local, result: shared ? { ...result, policy: requireSharedProjectIsolation(result.policy) } : result };
+  }
+
+  function currentBudget(projectKey: string): FactoryDayBudget | undefined {
+    return policyReads.has(projectKey) ? factoryDayBudget(engine.readDayCost(projectKey), dailyLimits(projectKey)) : undefined;
   }
 
   async function readBudget(projectKey: string): Promise<FactoryDayBudget> {
@@ -2266,7 +2272,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     });
   }
 
-  return { command, syncInventory, observePrStatusTransition, readPolicy, readBudget, engine };
+  return { command, syncInventory, observePrStatusTransition, readPolicy, readBudget, currentBudget, engine };
 }
 
 export type { FactoryPolicy };
