@@ -1417,7 +1417,7 @@ describe("DesktopBackendRegistry", () => {
     } finally { await registry.close(); }
   });
 
-  it("gives a phone’s Director only its own tools, ordinary access and no approval of its own", async () => {
+  it.each([false, true])("keeps the phone Director sandboxed and approval-free with Full Access launches set to %s", async fullLaunch => {
     let receive!: Parameters<CodexAppServerClient["startDirectorWorker"]>[1];
     const threadId = "phone-director";
     const startDirectorWorker = vi.fn(async (
@@ -1437,12 +1437,18 @@ describe("DesktopBackendRegistry", () => {
     const call = vi.fn(async () => ({ success: true, contentItems: [] }));
     try {
       const voice = await registry.acquireDirectorVoiceBackend(emit, {
-        instructions: phoneDirectorInstructions(true), tools: phoneDirectorTools(true), spec: phoneDirectorSpec(true), label: PHONE_VOICE_LABEL, call,
+        instructions: phoneDirectorInstructions(true, false, false, fullLaunch), tools: phoneDirectorTools(true), spec: phoneDirectorSpec(true), label: PHONE_VOICE_LABEL, call, fullLaunch,
       });
       const settings = startDirectorWorker.mock.calls[0]![0];
       // This computer starts threads with Full Access. A phone's voice does not.
       expect(settings).toMatchObject({ toolsOnly: true, sandbox: "workspace-write", defaultModeRequestUserInput: false });
       expect(pwragentDynamicTools(settings.dynamicTools).map(({ name }) => name).sort()).toEqual([...phoneDirectorTools(true)].sort());
+      const advertised = pwragentDynamicTools(settings.dynamicTools);
+      const settle = advertised.find(tool => tool.name === "mutate_thread")!;
+      expect(Object.keys((settle.inputSchema as { properties: object }).properties).sort()).toEqual(["backend", "instanceId", "settled", "threadId"]);
+      const create = advertised.find(tool => tool.name === "create_instance_thread")!;
+      expect(create.description).not.toContain("handoff_task");
+      expect(create.inputSchema).toMatchObject({ properties: { executionMode: { enum: fullLaunch ? ["default", "full-access"] : ["default"] } } });
       expect(settings.dynamicTools?.at(-1)).toMatchObject({ name: "phone" });
       const turnId = "turn";
       const tool = (namespace: string, name: string, turn = turnId) => receive.request({ method: "item/tool/call",

@@ -4,6 +4,7 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
 import {
+  antigravityTranscriptId,
   claudeSubAgentTranscriptThreadIdForMonitor,
   hasDurableSubAgentTranscript,
   isAcpNativeSubAgent,
@@ -79,12 +80,13 @@ export function SubAgentDetailsModal(props: SubAgentDetailsModalProps) {
     origin: isCodexNativeSubAgent(subAgent) ? "codex-native" : "pwragent",
   });
   // A Claude sub-agent has no thread of its own; its transcript is read
-  // from its parent's session by the task id. ACP native sub-agents do not
-  // expose a separate reloadable transcript window.
+  // from its parent's session by the task id.
   const transcriptThreadId = isClaudeNativeSubAgent(subAgent)
     ? claudeSubAgentTranscriptThreadIdForMonitor(subAgent.monitorId, props.parentThreadId)
     : isAcpNativeSubAgent(subAgent)
-      ? undefined
+      ? props.federationTarget?.scope === "remote" && !subAgent.monitorThreadId
+        ? undefined
+        : antigravityTranscriptId(subAgent.backend ?? props.defaultBackend, props.parentThreadId, subAgent.monitorId)
       : hasDurableTranscript &&
         subAgent.monitorThreadId &&
         subAgent.monitorThreadId !== props.parentThreadId
@@ -175,7 +177,7 @@ export function SubAgentDetailsModal(props: SubAgentDetailsModalProps) {
                     // A Claude agent name is its type, the same for most of them.
                     title: isClaudeNativeSubAgent(subAgent)
                       ? subAgent.task
-                      : subAgent.agentName ?? subAgent.task,
+                      : subAgent.displayTitle ?? subAgent.agentName ?? subAgent.task,
                   });
                   props.onClose();
                 }}

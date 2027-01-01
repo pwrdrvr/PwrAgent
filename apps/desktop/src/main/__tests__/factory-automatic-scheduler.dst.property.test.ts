@@ -3,11 +3,42 @@ import { expect, it } from "vitest";
 import type { FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import { createFactoryAutomaticScheduler, type FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { factoryLaunchStages } from "../factory-launch-owner";
+import { runFactoryChecks } from "../factory/factory-launch-verify";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 
 const sequence = ["investigate", "review", "rebase", "verify", "open_pr"];
 const ids = (events: FactoryLaunchInput[]) => events.map((event) => event.step.id);
+
+it.each(["dispose", "pause"])("stops verification on scheduler %s during checkout confirmation", async reason => {
+  const { ports, item } = automaticFixture();
+  const owner = createFactoryAutomaticScheduler(ports);
+  const advance = ports.owner.advance;
+  let confirmations = 0;
+  let starts = 0;
+  ports.owner.advance = async input => {
+    if (input.step.kind !== "verify") return advance(input);
+    await runFactoryChecks(input, {
+      prepare: async () => ({
+        commands: [["test"]],
+        async confirm() {
+          confirmations++;
+          if (reason === "dispose") owner.dispose();
+          else {
+            const run = item().run!;
+            ports.store.compareAndSet(run, { ...run, heldUntil: 10000 });
+          }
+        },
+      }),
+      async run() { starts++; return { exitCode: 0, stdout: "", stderr: "" }; },
+    }, () => {}).catch(() => {});
+    return { status: "blocked", reason: "interrupted" };
+  };
+  owner.request();
+  await owner.drain();
+  owner.dispose();
+  expect({ confirmations, starts }).toEqual({ confirmations: 1, starts: 0 });
+});
 
 it("runs the saved gates in order, and only once across duplicate observations and restart", async () => {
   const { ports, errors, events } = automaticFixture();

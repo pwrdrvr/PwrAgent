@@ -142,10 +142,11 @@ running, adding, or changing a README or docs-site capture, read
 
 ## Capturing Agent Protocol Traffic
 
-Answer agent wire-behavior questions with a capture, not source reading or the
-committed `*-build.json` fixtures. Keep raw account captures under `.local/` and
-never commit them. Before capturing ACP or Codex account protocol, or changing
-ACP session lifetime, read [docs/protocol-captures.md](docs/protocol-captures.md).
+Use captures for wire questions, not source or the committed `*-build.json`
+fixtures. Never commit raw account captures. Keep them in `.local/`. Read
+[capture rules](docs/protocol-captures.md) before ACP or Codex account captures
+or ACP lifetime changes. Never probe a live Antigravity session with a separate
+`session/load`.
 
 ## Thread Row Density and X-ray
 

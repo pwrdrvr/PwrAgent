@@ -9,6 +9,7 @@ export const Pwf3ConnectVersion = {
   threads: 5, actions: 7, link: 8, images: 9, launch: 10, inbox: 11, steer: 12, pictures: 13, activity: 14, voice: 15, reopen: 16,
   viewer: 17, starts: 18, voiceEnding: 19, factoryFeed: 20, review: 21, admission: 22, phoneRelay: 23, placement: 24, computers: 25,
   factoryBoard: 26,
+  voiceLaunch: 27,
 } as const;
 export const PWF3_CONNECT_NAVIGATION_VERSION = 5;
 export const PWF3_GIT_WORKSPACE_VERSION = 2;
@@ -27,6 +28,7 @@ export const PWF3_WINDOW_SUMMARY_VERSION = 20;
 export const PWF3_VISUALIZATION_PREVIEW_VERSION = 21;
 export const PWF3_VISUALIZATION_SNAPSHOT_VERSION = 22;
 export const PWF3_USAGE_TIMELINE_VERSION = 23;
+export const PWF3_MCP_EVENT_DISCOVERY_VERSION = 24;
 export const PWF3_LINK_REFUSAL_VERSION = 4;
 
 // A scope names the legs on which the requirement applies. In particular,
@@ -77,6 +79,7 @@ export const pwf3ProfileHistory = {
     [PWF3_VISUALIZATION_PREVIEW_VERSION, "desktop", "visualizationPreview"],
     [PWF3_VISUALIZATION_SNAPSHOT_VERSION, "desktop", "visualizationSnapshot"],
     [PWF3_USAGE_TIMELINE_VERSION, "desktop", "usageTimeline"],
+    [PWF3_MCP_EVENT_DISCOVERY_VERSION, "desktop", "mcpEventDiscovery"],
   ],
   THREAD_TODOS: [[1, "todos", "threadTodos"]],
   THREAD_DEPENDENCIES: [[1, "desktop", "dependencies"]],
@@ -124,6 +127,7 @@ export const pwf3ProfileHistory = {
     [C.placement, "desktop", "placement"],
     [C.computers, "gateway", "computerCatalog"],
     [C.factoryBoard, "routed", "factoryBoard"],
+    [C.voiceLaunch, "gateway", "voiceLaunch"],
   ],
 } as const satisfies Record<keyof typeof Pwf3ProfileId, readonly Revision[]>;
 
@@ -137,7 +141,7 @@ const routed = [
   "inbox", "steer", "pictures", "pictureDownload", "activity", "steps", "reopen", "phoneOperations", "stagedStarts", "factoryFeed", "phoneReview",
   "factoryBoard",
 ];
-const gateway = [...local, ...routed, "partialCoverage", "preview", "voice", "voiceEnding", "computerCatalog"];
+const gateway = [...local, ...routed, "partialCoverage", "preview", "voice", "voiceEnding", "computerCatalog", "voiceLaunch"];
 export const pwf3Implementations: Record<Leg, readonly string[]> = {
   viewer, relay, local, gateway,
   services: [...gateway, "resources", "git", "selectedWorkspace", "mergeProposal", "voiceMergeCard", "attachedReview", "pty"],
@@ -149,7 +153,7 @@ export const pwf3Implementations: Record<Leg, readonly string[]> = {
     "windowSummary",
     "visualizationPreview",
     "visualizationSnapshot", "voiceStart", "phoneRelay", "placement",
-    "usageTimeline",
+    "usageTimeline", "mcpEventDiscovery",
     "threadTodos", "dependencies", "git", "selectedWorkspace", "mergeProposal", "voiceMergeCard", "attachedReview",
     "schedules", "messaging", "destinationLookup", "unbind", "factory",
     "research", "pty", "tcp", "declareLink", "threadServices", "servers", "stopServer", "linkRefusal", "checkouts",

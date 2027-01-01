@@ -10,11 +10,16 @@ import { createFactoryLaunchVerify } from "../factory/factory-launch-verify";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 
 const refusal = "PwrAgent does not automatically schedule another review after a review-fix or merge-conflict repair turn.";
-const mismatch = "Verification configuration differs from the trusted base.";
+const legacyMismatch = "Verification configuration differs from the trusted base.";
+const mismatch = "This branch changes verification configuration.";
 
 // A status question changes only turn eligibility. A failure belongs to the exact
 // head, base and policy, even while the first visible plan step is Commit.
-it.each(["review", "verify"])("retains the %s failure through a busy turn and notifies the owner once", async stepId => {
+it.each([
+  ["review", refusal],
+  ["verify", mismatch],
+  ["verify", legacyMismatch],
+])("retains the %s failure through a busy turn and notifies the owner once (%s)", async (stepId, expectedReason) => {
   const { ports, item, setup, identity, projectKey, activity, errors, git, checkout } = automaticFixture();
   const original = structuredClone(setup);
   const evidenceDir = mkdtempSync(join(tmpdir(), "launch-failure-"));
@@ -22,9 +27,12 @@ it.each(["review", "verify"])("retains the %s failure through a busy turn and no
   mkdirSync(checkout.worktreePath);
   const run = vi.fn();
   const verify = createFactoryLaunchVerify({ evidenceDir, checks: {
-    inspect: async () => factoryLaunchCommands({
-      test: "test", lint: "lint", typecheck: "types", "lint:boundaries": "check",
-    }, ["nested/package.json"], [], []),
+    prepare: async () => ({
+      commands: factoryLaunchCommands({
+        test: "test", lint: "lint", typecheck: "types", "lint:boundaries": "check",
+      }, ["nested/package.json"], [], []),
+      confirm: async () => {},
+    }),
     run,
   } });
   const complete = ports.owner.advance;
@@ -32,6 +40,7 @@ it.each(["review", "verify"])("retains the %s failure through a busy turn and no
   ports.owner.advance = async input => {
     if (input.step.kind !== stepId) return complete(input);
     attempt();
+    if (expectedReason === legacyMismatch) return { status: "blocked", reason: legacyMismatch };
     return stepId === "review" ? { status: "blocked", reason: refusal } : verify.advance(input);
   };
   const notify = vi.fn();
@@ -54,10 +63,14 @@ it.each(["review", "verify"])("retains the %s failure through a busy turn and no
     owner.request();
     await owner.drain();
     const reason = item().run?.failed?.reason;
-    expect(reason).toContain(stepId === "review" ? refusal : mismatch);
+    expect(reason).toContain(expectedReason);
     const step = stepId === "review" ? "/review" : "Verify";
-    const operatorAction = expect.stringContaining(stepId === "review" ? "request /review" : "Retry Verify at aaaaaaaaaa");
-    const failure = { stepId, step, reason, operatorAction };
+    const operatorAction = stepId === "review"
+      ? "Only the operator can request /review again. Once a non-repair operator turn finishes in the implementing thread, "
+        + "check that the head still matches. In Factory, choose “Retry /review at aaaaaaaaaa”. Never retry automatically."
+      : "Compare the verification configuration with the trusted base and resolve the difference before retrying. "
+        + "In Factory, choose “Retry Verify at aaaaaaaaaa”.";
+    const failure = { stepId, step, reason, operatorAction, headSha: checkout.headOid, baseSha: git.baseTipCommit };
     activity.agentRunning = true;
     owner.request();
     await owner.drain();
@@ -74,11 +87,7 @@ it.each(["review", "verify"])("retains the %s failure through a busy turn and no
       agentRunning: false, failure, reason, nextStep: { id: stepId, status: "blocked" },
     });
     expect(notify).toHaveBeenCalledOnce();
-    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ owner: identity, detail: operatorAction }));
-    const detail = notify.mock.calls[0]![0].detail;
-    expect(detail).toContain(reason);
-    expect(detail).toContain(`Retry ${step} at aaaaaaaaaa`);
-    if (stepId === "review") expect(detail).toContain("Never retry automatically");
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ owner: identity, detail: `${reason}\n${operatorAction}` }));
     expect(attempt).toHaveBeenCalledOnce();
     expect(run).not.toHaveBeenCalled();
     expect(external).not.toHaveBeenCalled();

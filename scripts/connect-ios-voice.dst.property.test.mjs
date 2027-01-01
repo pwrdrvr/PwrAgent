@@ -10,11 +10,12 @@ afterEach(() => { vi.useRealTimers(); });
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 const studio = "00000000-0000-4000-8000-000000000001";
 
-function rig({ fleet: options, sound: heard, approvals = true } = {}) {
+function rig({ fleet: options, sound: heard, approvals = true, alwaysLaunch = false } = {}) {
   const fleet = voiceFleet([{ id: studio, name: "Studio" }], options), sound = phoneSound(heard);
   const state = { tones: [], hidden: false, approvals, blocked: undefined, dials: 0, opened: [], sockets: [], views: 0, wrong: undefined };
   const call = new PhoneCall({
     ...sound.platform, tones: notes => state.tones.push(notes), hidden: () => state.hidden, approvals: () => state.approvals, now: () => performance.now(),
+    alwaysLaunch: () => alwaysLaunch,
     async dial(signal, lost) {
       state.dials++;
       await state.slow;
@@ -751,6 +752,80 @@ it("replays cancellation if the line breaks before the gateway sees resume", asy
   await tick(500);
   expect(state.dials).toBe(3);
   expect(line.resumed).toEqual([request]);
+  call.end();
+});
+
+// A real listen remains outstanding while both ordinary sends are delayed.
+async function busyLaunch(alwaysLaunch = false) {
+  const it = await running({ fleet: { version: 27 }, alwaysLaunch });
+  const { call, line } = it, gate = Promise.withResolvers();
+  const sent = [];
+  line.hold = request => {
+    if (request.tag === "push" && request.dismiss) return gate.promise;
+    if (request.tag === "push") sent.push(request.visible);
+    if (request.tag === "decideLaunch") sent.push(request.allow ? "allow" : "deny");
+  };
+  call.dismiss(1);
+  call.dismiss(2);
+  line.launch = { use: 1, request: "request-1", computer: "Studio", project: "Checkout" };
+  line.tell({ kind: "tool", tool: "create_instance_thread", use: 1, state: "running" });
+  return { ...it, gate, sent };
+}
+
+it("puts a brief lock ahead of a delayed automatic launch decision", async () => {
+  const { call, line, gate, sent } = await busyLaunch(true);
+  call.visible(false);
+  call.visible(true);
+  await tick();
+  expect(sent).toEqual([]);
+  gate.resolve();
+  await tick();
+  expect(sent[0]).toBe(false);
+  expect(line.decisions.map(answer => answer.allow)).toEqual([false]);
+  call.end();
+});
+
+it("waits for a lock already in flight before rejecting a delayed launch", async () => {
+  const { call, line } = await running({ fleet: { version: 27 }, alwaysLaunch: true });
+  const lock = Promise.withResolvers();
+  line.hold = request => request.visible === false ? lock.promise : undefined;
+  call.visible(false);
+  call.visible(true);
+  line.launch = { use: 1, request: "request-1", computer: "Studio", project: "Checkout" };
+  line.tell({ kind: "tool", tool: "create_instance_thread", use: 1, state: "running" });
+  await tick();
+  expect(line.decisions).toEqual([]);
+  lock.resolve();
+  await tick();
+  expect(line.decisions.map(answer => answer.allow)).toEqual([false]);
+  call.end();
+});
+
+it("keeps a slot for End and discards an unsent launch answer when the call ends", async () => {
+  const { call, line, gate, sent } = await busyLaunch();
+  await tick();
+  expect(call.view.launch).toEqual(line.launch);
+  call.decideLaunch(call.view.launch, "once");
+  call.end();
+  gate.resolve();
+  await tick();
+  expect(line.ended).toBe(true);
+  expect(line.maxCalls).toBe(4);
+  expect(sent).toEqual([]);
+});
+
+it.each(["send", "lock", "disconnect"])("rechecks queued launch answers before sending (%s)", async action => {
+  const { call, line, gate, sent } = await busyLaunch();
+  await tick();
+  expect(call.view.launch).toEqual(line.launch);
+  call.decideLaunch(call.view.launch, "call");
+  if (action === "lock") { call.visible(false); call.visible(true); }
+  if (action === "disconnect") line.cut();
+  expect(sent).toEqual([]);
+  gate.resolve();
+  await tick(500);
+  expect(line.decisions.map(answer => answer.allow)).toEqual(action === "disconnect" ? [] : [action === "send"]);
+  expect(!!call.view.launchForCall).toBe(action === "send");
   call.end();
 });
 

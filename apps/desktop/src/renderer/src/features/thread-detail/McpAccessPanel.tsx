@@ -74,12 +74,29 @@ export function formatMcpConnectionState(
   return "Ready";
 }
 
+function delayedEventSessions(report: DescribeThreadMcpConnectionsResponse | undefined) {
+  const details = new Map<string, { where: string; native: boolean }>();
+  for (const { connectionId, sessions, eventDiscovery } of report?.connections ?? []) {
+    if (!eventDiscovery) continue;
+    const missing = (["native", "gateway"] as const).filter((route) =>
+      sessions?.[route] === "ready" && !(report?.managedConnectionsViaGateway && route === "native")
+      && eventDiscovery[route] === "late");
+    if (!missing.length) continue;
+    const where = report?.managedConnectionsViaGateway
+      ? "this thread"
+      : missing.map((route) => route === "native" ? "native MCP" : "tool search").join(" and ");
+    details.set(connectionId, { where, native: missing.includes("native") });
+  }
+  return details;
+}
+
 export function McpAccessPanel(props: McpAccessPanelProps) {
   const [connections, setConnections] = useState<McpConnectionStatus[]>();
   const [error, setError] = useState<string>();
   const [busyId, setBusyId] = useState<string>();
-  const [reconnect, setReconnect] = useState<{ id: string; error?: string }>();
+  const [reconnect, setReconnect] = useState<{ id: string; error?: string; notice?: string }>();
   const verification = useThreadMcpVerification(props);
+  const delayed = delayedEventSessions(verification.report);
   const bodyId = useId();
   const backendSupported = backendLoadsMcpConnections(props.backend);
   // Only Codex can suppress the servers the agent loads for itself, so the
@@ -125,7 +142,14 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
   ): Promise<void> => {
     if (busy) return;
     setBusyId(busyKey);
-    setReconnect(reconnectConnectionId === undefined ? undefined : { id: reconnectConnectionId });
+    const retry = reconnectConnectionId && delayed.get(reconnectConnectionId);
+    const notice = !retry ? "Session reset. Ask the agent to search for tools again to reconnect."
+      : retry.native && mcpSelectionApplyTiming(props.backend) === "next_session_load"
+        ? "Session reset. Tool search can reconnect now. Native MCP returns when the session next loads."
+        : retry.native
+          ? "Session reset. Send a message that uses this server, then reopen this panel to check MCP Events."
+          : "Session reset. Ask the agent to search for MCP Events, then reopen this panel to check.";
+    setReconnect(reconnectConnectionId === undefined ? undefined : { id: reconnectConnectionId, notice });
     setError(undefined);
     try {
       const next = update(props.selection);
@@ -231,6 +255,7 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
                 !needsSignIn
                 && connection.state !== "temporarily_unavailable";
               const checked = selectedIds.has(connection.id);
+              const delay = checked && connection.kind === "stdio" && delayed.get(connection.id);
               // A signed-in connection can be selected while its server is
               // away, just as it can on the PwrSuite tile. An expired selected
               // connection keeps its switch so it can still be dropped.
@@ -279,6 +304,11 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
                           : "Local command · runs on this computer"}
                       </span>
                     ) : null}
+                    {delay && busyId !== connection.id ? (
+                      <span className="mcp-access-panel__detail">
+                        MCP Events is missing from {delay.where}. The server answered too late. Reconnect to try again.
+                      </span>
+                    ) : null}
                     {reconnect?.id === connection.id && checked ? (
                       <span
                         className="mcp-access-panel__detail"
@@ -288,7 +318,7 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
                           ? `Reconnect failed. ${reconnect.error}`
                           : busyId === connection.id
                             ? "Resetting thread session…"
-                            : "Session reset. Ask the agent to search for tools again to reconnect."}
+                            : reconnect.notice}
                       </span>
                     ) : null}
                   </div>
@@ -300,7 +330,9 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
                           className="button button--ghost"
                           type="button"
                           disabled={!backendSupported || busy}
-                          title="Open its desktop app independently first, if needed. Reconnect ends this thread's sessions and approvals. Search tools again and reread skills; do not replay an operation."
+                          title={delay
+                            ? "Ends this thread’s sessions and approvals for this server. The command starts again on next use."
+                            : "Open its desktop app independently first, if needed. Reconnect ends this thread's sessions and approvals. Search tools again and reread skills; do not replay an operation."}
                           onClick={() => { void apply((current) => current, connection.id, connection.id); }}
                         >
                           Reconnect

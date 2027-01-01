@@ -511,7 +511,7 @@ describe("SubAgentsPanel", () => {
     }
   });
 
-  it("renders Antigravity and Grok ACP native sub-agents in the Harness lens without Stop or transcript buttons", () => {
+  it("opens Antigravity and keeps Grok static in the Harness lens without Stop buttons", () => {
     const openSubAgentTranscriptWindow = vi.fn(async () => ({ opened: true as const }));
     Object.defineProperty(window, "pwragent", {
       configurable: true,
@@ -562,7 +562,14 @@ describe("SubAgentsPanel", () => {
       fireEvent.click(screen.getAllByRole("button", { name: "Details" })[1]!);
       const dialog = screen.getByRole("dialog");
       expect(dialog).toHaveTextContent("PwrAgent Transcript Auditor");
-      expect(within(dialog).queryByRole("button", { name: "Open transcript" })).not.toBeInTheDocument();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Open transcript" }));
+      expect(openSubAgentTranscriptWindow).toHaveBeenCalledWith(expect.objectContaining({
+        backend: "acp:antigravity",
+        threadId: "antigravity-subagent:acp-parent:call_1",
+        title: "PwrAgent Transcript Auditor",
+      }));
+      fireEvent.click(screen.getAllByRole("button", { name: "Details" })[0]!);
+      expect(within(screen.getByRole("dialog")).queryByRole("button", { name: "Open transcript" })).not.toBeInTheDocument();
     } finally {
       delete (window as Window & { pwragent?: unknown }).pwragent;
     }

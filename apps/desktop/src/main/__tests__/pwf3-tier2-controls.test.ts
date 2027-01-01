@@ -508,6 +508,29 @@ it.each([
   expect(legacy).not.toHaveBeenCalled();
 });
 
+it.each([
+  { routed: false, version: 23 }, { routed: true, version: 23 },
+  { routed: false, version: 24 }, { routed: true, version: 24 },
+])("negotiates MCP Events session outcomes on THREADS_CORE v$version (routed $routed)", async ({ routed, version }) => {
+  const { owner, viewer, gateway, backend, legacy } = await network(routed, false, undefined, undefined, version);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_mcp_connections");
+  const thread = { backend: "codex", threadId: "worker" } as const;
+  const before = {
+    connectionId: "game", displayName: "Game", state: "ready", enabled: true, configured: true,
+    sessions: { native: "ready", gateway: "ready" }, toolCount: 1,
+  };
+  const live = { ...before, eventDiscovery: { native: "late", gateway: "available" } };
+  const report = { ...thread, providerServersEnabled: true, appliesAt: "next_turn", agentInventoryAvailable: true, connections: [live] };
+  Object.assign(owner.desktop.registry, { describeThreadMcpConnections: async () => report });
+  const older = await backend.readDesktop({
+    tag: "mcp.describe", selector: { thread, mcpDetails: true, mcpAuthorizationFailures: true },
+  });
+  expect(older.mcpReport?.connections).toEqual([before]);
+  expect(await backend.describeThreadMcpConnections(thread)).toEqual(version >= 24 ? report : { ...report, connections: [before] });
+  expect(report.connections[0].eventDiscovery).toEqual({ native: "late", gateway: "available" });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("keeps owner MCP state, redaction and invocation data (routed %s)", async routed => {
   const { owner, viewer, gateway, backend, legacy } = await network(routed);
   for (const node of [owner, viewer, gateway]) node?.caps.push("thread_mcp_connections");

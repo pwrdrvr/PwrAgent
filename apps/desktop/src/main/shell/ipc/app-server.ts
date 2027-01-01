@@ -93,6 +93,8 @@ import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/con
 import type { MarkNavigationDirectorySeenRequest } from "@pwragent/shared/contracts/navigation";
 import type { RemoveNavigationDirectoryRequest } from "@pwragent/shared/contracts/navigation";
 import { BrowserWindow, ipcMain } from "electron";
+import { parseAntigravityTranscriptId } from "@pwragent/shared/subagent-kind";
+import { localAntigravityTranscriptView } from "../subagent-transcript-window";
 import type { IpcMainInvokeEvent } from "electron";
 import { openPath } from "../open-external";
 import {
@@ -779,7 +781,14 @@ export function registerAppServerIpcHandlers(
             backend: request.backend,
             threadId: request.threadId,
           },
-          operation: async () => await appServerService.readThread(request),
+          operation: async () => {
+            if (request.backend === "acp:antigravity" && request.federationTarget?.scope !== "remote"
+              && parseAntigravityTranscriptId(request.threadId)) {
+              const view = localAntigravityTranscriptView(_event.sender, request.threadId);
+              if (view) return appServerService.readThread(request, view);
+            }
+            return appServerService.readThread(request);
+          },
         });
       } catch (error) {
         // Electron drops custom Error fields. Preserve a remote owner's

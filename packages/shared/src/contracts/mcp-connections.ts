@@ -1246,6 +1246,8 @@ export type McpConnectionAccess =
   };
 
 export type ListMcpConnectionToolsResponse = {
+  /** Only for the opted-in local command session used to read this inventory. */
+  eventDiscovery?: McpStdioEventDiscovery;
   /** Durable script pins. An older broker may supply only tool names. */
   scriptPins?: { toolName: string; schemaRevision: string }[];
   connectionId: McpConnectionId;
@@ -1856,6 +1858,9 @@ export type McpStdioTestProblem =
   /** The managed gateway is off, so PwrAgent starts no servers. */
   | "gateway_off";
 
+/** A late Events offer is evidence for a retry. The session stays on initialize. */
+export type McpStdioEventDiscovery = "legacy" | "unavailable" | "available" | "timed_out" | "late";
+
 export type TestMcpStdioConnectionResponse =
   | {
       ok: true;
@@ -1865,6 +1870,8 @@ export type TestMcpStdioConnectionResponse =
       serverVersion?: string;
       /** Only present when the local command test opted into discovery. */
       eventDiscovery?: "legacy" | "unavailable" | "available";
+      /** Older viewers still see "legacy" when the discovery deadline elapsed. */
+      eventDiscoveryDelay?: "timed_out" | "late";
       toolCount: number;
       elapsedMs: number;
     }
@@ -2016,6 +2023,8 @@ export type McpThreadSessionStates = {
   gateway: McpThreadSessionState;
 };
 
+export type McpThreadEventDiscovery = Partial<Record<keyof McpThreadSessionStates, McpStdioEventDiscovery>>;
+
 /** What a thread's managed selection actually became inside the agent. */
 export type ThreadMcpConnectionReport = {
   connectionId: McpConnectionId;
@@ -2035,6 +2044,8 @@ export type ThreadMcpConnectionReport = {
   enabled: boolean;
   /** Owner-observed sessions, independent of a successful Settings test. */
   sessions?: McpThreadSessionStates;
+  /** Present only for ready, opted-in local command sessions. */
+  eventDiscovery?: McpThreadEventDiscovery;
   /** Absent until the agent reports its inventory. */
   toolCount?: number;
 };

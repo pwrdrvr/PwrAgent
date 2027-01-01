@@ -553,6 +553,71 @@ describe("thread verification", () => {
     expect(screen.queryByText(/not passed|session next loads|session loads/i)).toBeNull();
   });
 
+  it.each([
+    ["late", "available", "native MCP"],
+    ["available", "late", "tool search"],
+    ["late", "late", "native MCP and tool search"],
+  ] as const)("shows missing Events for only the affected session (%s, %s) until reset", async (native, gateway, where) => {
+    const local = connection({ id: "game", displayName: "Game", kind: "stdio", authMode: "none" });
+    const selection = { connectionIds: [local.id], providerServersEnabled: true };
+    const setThreadMcpConnections = vi.fn(async () => selection);
+    let reads = 0;
+    render(
+      <ThreadMcpAccessPanel
+        backend="codex"
+        threadId="fixture-thread"
+        desktopApi={{
+          listMcpConnections: async () => ({ connections: [local] }),
+          readThreadMcpConnections: async () => selection,
+          describeThreadMcpConnections: async () => ++reads > 1 ? new Promise<never>(() => {}) : ({
+            backend: "codex", threadId: "fixture-thread", providerServersEnabled: true,
+            appliesAt: "next_turn", agentInventoryAvailable: true,
+            connections: [{ connectionId: local.id, displayName: local.displayName, configured: true, enabled: true,
+              state: "ready", sessions: { native: "ready", gateway: "ready" }, eventDiscovery: { native, gateway } }],
+          }),
+          setThreadMcpConnections,
+        }}
+        onDismiss={vi.fn()}
+      />,
+    );
+    const detail = await screen.findByText(/MCP Events is missing/);
+    expect(detail.textContent).toContain(`from ${where}.`);
+    expect(detail.textContent).toContain("Reconnect");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(setThreadMcpConnections).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(await screen.findByText(/Session reset.*reopen/i)).toBeTruthy();
+    expect(screen.queryByText(/MCP Events is missing/)).toBeNull();
+    expect(setThreadMcpConnections).toHaveBeenCalledOnce();
+  });
+
+  it("keeps unanswered probes quiet and distinguishes a native ACP retry from tool search", async () => {
+    const local = connection({ id: "game", displayName: "Game", kind: "stdio", authMode: "none" });
+    const selection = { connectionIds: [local.id], providerServersEnabled: true };
+    const api = {
+      listMcpConnections: async () => ({ connections: [local] }),
+      readThreadMcpConnections: async () => selection,
+      describeThreadMcpConnections: async ({ threadId }: { threadId: string }) => ({
+        backend: "acp:fixture" as const, threadId, providerServersEnabled: true,
+        appliesAt: "next_session_load" as const, agentInventoryAvailable: false,
+        connections: [{ connectionId: local.id, displayName: local.displayName, configured: true, enabled: true,
+          state: "ready" as const, sessions: { native: "ready" as const, gateway: "ready" as const },
+          eventDiscovery: { native: threadId === "earlier" ? "timed_out" as const : "late" as const, gateway: "available" as const } }],
+      }),
+      setThreadMcpConnections: async () => selection,
+    };
+    const panel = (threadId: string) => (
+      <ThreadMcpAccessPanel backend="acp:fixture" threadId={threadId} desktopApi={api} onDismiss={vi.fn()} />
+    );
+    const { rerender } = render(panel("earlier"));
+    await screen.findByText("Handed to this session");
+    expect(screen.queryByText(/MCP Events is missing/)).toBeNull();
+    rerender(panel("delayed"));
+    await screen.findByText(/MCP Events is missing from native MCP/);
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(await screen.findByText(/Native MCP returns when the session next loads/)).toBeTruthy();
+  });
+
   it("shows an ended thread despite Settings readiness and reconnects only on an operator click", async () => {
     const local = connection({ id: "pwrdisk", displayName: "PwrDisk", kind: "stdio", authMode: "none" });
     const setThreadMcpConnections = vi.fn(async () => ({ connectionIds: [local.id], providerServersEnabled: true }));

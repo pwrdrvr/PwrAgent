@@ -183,7 +183,7 @@ import {
 import { supportsNativeVoice, type NativeVoiceBackend, type NativeVoiceToolCall } from "../codex-app-server/native-voice-protocol";
 import type { DirectorVoiceBackend, NativeVoiceEventPayload } from "../codex-app-server/native-voice-session";
 import { launchOperation } from "../federation/connect-start-admission";
-import type { PhoneDirector } from "../native-voice/phone-director";
+import { phoneToolSpec, type PhoneDirector } from "../native-voice/phone-director";
 import { DirectorVoiceTurn, retireLegacyVoiceManager, VOICE_MANAGER_AGENT_INSTRUCTIONS } from "../native-voice/voice-manager-thread";
 import type { NativeVoiceCapability } from "../../shared/native-voice";
 import { analyzeUsageActivity, usageAnalysisModelBackend } from "./usage-activity-analysis";
@@ -532,7 +532,8 @@ import { materializeNavigationThreads, mergeThreadLinkedDirectories } from "@pwr
 import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
-import { isTokenMiserSubAgent, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
+import { isTokenMiserSubAgent, parseAntigravityTranscriptId, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
+import { AntigravityPeerSnapshots, type AntigravityTranscriptView } from "../acp/antigravity-subagent-transcript";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { type FederationInstanceId, federatedThreadIdentityKey, isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
@@ -1462,6 +1463,7 @@ export class DesktopBackendRegistry {
   private readonly worktreeArchiveService: WorktreeArchiveService;
   private readonly worktreeRecoveryService: WorktreeRecoveryService;
   private readonly acpBackend: AcpBackendAdapter;
+  private readonly antigravityPeerSnapshots = new AntigravityPeerSnapshots();
   private readonly acpSessionRuntimeOptions: AcpSessionRuntimeOptions;
   private readonly threadModelSettings: ThreadModelSettings;
   private readonly claudeBackend: ClaudeBackend;
@@ -8709,10 +8711,39 @@ export class DesktopBackendRegistry {
     return thread.linkedDirectories;
   }
 
+  async readAntigravityTranscript(
+    request: AppServerReadThreadRequest,
+    view?: AntigravityTranscriptView,
+  ): Promise<AppServerReadThreadResponse> {
+    this.assertNotBootstrap("readThread");
+    const backend = "acp:antigravity";
+    const target = parseAntigravityTranscriptId(request.threadId);
+    if (request.backend !== backend || !target || request.allowProviderWake === false || request.includeTurns === false) {
+      throw new Error("Antigravity transcripts require an explicit history read.");
+    }
+    const { parentThreadId, monitorId, launch } = target;
+    this.assertOrdinaryThread(backend, parentThreadId);
+    const card = await this.overlayStore.getThreadSubAgent({ backend, threadId: parentThreadId, monitorId });
+    if (!card || card.backend !== backend) throw new Error("This Antigravity sub-agent is unavailable.");
+    const load = () => this.acpBackend.readAntigravitySubAgent(parentThreadId, launch, card, view);
+    const older = request.before !== undefined;
+    const snapshot = await (view
+      ? view.read(older, load)
+      : this.antigravityPeerSnapshots.read(request.threadId, older, load));
+    const replay = pageNormalizedReplay({
+      ...snapshot,
+      threadStatus: card.status === "running" ? "active" : "idle",
+    }, { ...request, backend });
+    return { backend, threadId: request.threadId, fetchedAt: Date.now(), replay, threadStatus: replay.threadStatus };
+  }
+
   private async readAcpThread(
     request: AppServerReadThreadRequest,
     backend: AcpBackendId,
   ): Promise<AppServerReadThreadResponse> {
+    if (backend === "acp:antigravity" && parseAntigravityTranscriptId(request.threadId)) {
+      return this.readAntigravityTranscript(request);
+    }
     const session = this.acpBackend.getSession(backend, request.threadId);
     if (!session) {
       throw new Error(`ACP session not found: ${request.threadId}`);
@@ -10659,6 +10690,9 @@ export class DesktopBackendRegistry {
       if (!this.codexClient.readHistoryTail) return { kind: "unavailable", reason: "unsupported" };
       return withCodexRequestActivity({ countsAsActivity: false }, () => this.codexClient.readHistoryTail!(request));
     }
+    if (backend === "acp:antigravity" && parseAntigravityTranscriptId(threadId)) {
+      return { kind: "unavailable", reason: "unsupported" };
+    }
     if (isAcpBackendId(backend)) return this.acpBackend.readHistoryTail(backend, request);
     // A subagent transcript may need a separate SDK reader process. It
     // remains on its existing explicit read path.
@@ -11073,6 +11107,9 @@ export class DesktopBackendRegistry {
         ...(last && !request.before ? { lastError: recordedTurnError(last) } : {}),
         pendingRequest, threadStatus: replay.threadStatus,
         ...tokenMiserState, ...(pricing ? { pricing } : {}), ...(toolAccounting ? { toolAccounting } : {}) };
+    }
+    if (backend === "acp:antigravity" && parseAntigravityTranscriptId(request.threadId)) {
+      return this.readAntigravityTranscript(request);
     }
     if (isAcpBackendId(backend)) {
       const response = await this.readAcpThread(request, backend);
@@ -26135,7 +26172,7 @@ export class DesktopBackendRegistry {
       if (!client.startDirectorWorker) throw new Error("This backend does not support Director voice.");
       await this.migrateLegacyVoiceManager();
       const defaults = await this.overlayStore.getLaunchpadDefaults();
-      // A phone's voice starts work with ordinary access, whatever this computer's default is.
+      // A phone's tools-only worker stays sandboxed even when the operator authorized new Full Access threads.
       const mode = phone ? "default" : defaults.executionMode ?? "default";
       const settings = await this.resolveModelSettings("codex", defaults.backend === "codex" ? defaults : {});
       const cwd = resolveActiveProfilePath("director-voice");
@@ -26148,7 +26185,12 @@ export class DesktopBackendRegistry {
         jobMonitorCreationEnabled: false,
         tokenMiserOverride: false,
       }));
-      if (phone) dynamicTools.push(phone.spec);
+      if (phone) {
+        for (const entry of dynamicTools) {
+          if (entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE) entry.tools = entry.tools.map(spec => phoneToolSpec(spec, phone.fullLaunch));
+        }
+        dynamicTools.push(phone.spec);
+      }
       const turn = new DirectorVoiceTurn(emit);
       const handle = await client.startDirectorWorker({
         ...settings,

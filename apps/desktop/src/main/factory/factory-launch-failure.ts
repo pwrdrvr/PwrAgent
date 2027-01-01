@@ -23,7 +23,7 @@ export class FactoryReviewRefused extends Error {
 function operatorAction(kind: string, reason: string, label: string, head: string) {
   const retry = `In Factory, choose “Retry ${label} at ${head.slice(0, 10)}”.`;
   if (kind === "verify") {
-    return reason.includes("differs from the trusted")
+    return reason.includes("differs from the trusted") || reason.startsWith("This branch changes verification configuration.")
       ? `Compare the verification configuration with the trusted base and resolve the difference before retrying. ${retry}`
       : `Inspect the verification failure first. ${retry}`;
   }

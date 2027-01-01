@@ -179,7 +179,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       await startRoute(gateway, phone, id).verify();
       return session() === phone;
     },
-    prepareStart: (id, owner, operation, live) => {
+    prepareStart: (id, owner, operation, live, fullLaunch) => {
       if (!starts) denyStart();
       const phone = session();
       const destination = startRoute(gateway, phone, id);
@@ -190,7 +190,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
         source?.check();
         destination.check();
         live();
-      });
+      }, fullLaunch);
     },
     candidates: () => [{ label: name() }, ...[...gateway.labels?.() ?? []].map(([owner, label]) => ({ owner, label }))],
     sendSibling: async (owner, target, prompt, join, key, current) => {

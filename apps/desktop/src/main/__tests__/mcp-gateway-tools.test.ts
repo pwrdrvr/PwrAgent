@@ -113,6 +113,79 @@ describe("fixed MCP gateway tools", () => {
     expect(await search(false)).toEqual({ tools: [], unavailable: [] });
   });
 
+  it("offers Events recovery only for proven delays on visible, still selected routes", async () => {
+    let selected = true;
+    let allow = true;
+    let deselect = false;
+    let tools = [tool()];
+    let eventDiscovery: "late" | "timed_out" | "unavailable" = "late";
+    const service = new McpGatewayToolService({
+      selectedConnections: async () => selected ? ["one"] : [],
+      connections: { requestGatewayToolOperation: async (request) => {
+        expect(request.skills).toBeUndefined();
+        if (deselect) selected = false;
+        return { tools, serverName: "one", ...(request.eventDiscovery ? { eventDiscovery } : {}) };
+      } },
+      approve: async () => false,
+      toolAllowed: () => allow,
+    });
+    const search = async (query = "events") => (await service.search({ query }, { ...context, backend: "acp:fixture" })).unavailable;
+    expect(await search("look")).toEqual([]);
+    expect(await search()).toEqual([{
+      connectionId: "one", toolName: "pwragent_events_list", message: expect.stringMatching(/Reconnect.*PwrAgent MCPs/),
+    }]);
+    allow = false;
+    expect(await search()).toEqual([]);
+    allow = true;
+    tools = [tool("one", "pwragent_events_list")];
+    expect(await search("pwragent_events_list")).toEqual([]);
+    tools = [];
+    eventDiscovery = "timed_out";
+    expect(await search()).toMatchObject([{ message: expect.stringMatching(/did not answer/) }]);
+    eventDiscovery = "unavailable";
+    expect(await search()).toMatchObject([{ message: expect.stringMatching(/did not offer/) }]);
+    deselect = true;
+    expect(await search()).toEqual([{ connectionId: "one", message: expect.stringContaining("no longer selected") }]);
+  });
+
+  it("keeps shortened Events notices scoped to the missing tool at maximum fan-out", async () => {
+    const ids = Array.from({ length: 64 }, (_, i) => String(i).padStart(64, "a"));
+    const service = new McpGatewayToolService({
+      selectedConnections: async () => ids,
+      connections: { requestGatewayToolOperation: async () => ({
+        eventDiscovery: "late" as const, serverName: "Game", tools: [],
+      }) },
+      approve: async () => false,
+    });
+    const result = await service.search({ query: "events" }, context);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(24_000);
+    expect(result.unavailable.map((item) => item.connectionId)).toEqual(ids);
+    expect(result.unavailable.every((item) => item.toolName === "pwragent_events_list")).toBe(true);
+  });
+
+  it("keeps real failures and exact schema retries ahead of optional Events notices", async () => {
+    const ids = Array.from({ length: 64 }, (_, i) => String(i).padStart(64, "b"));
+    const failures = new Set(ids.slice(-13));
+    const tools = Array.from({ length: 5 }, (_, i) => {
+      const entry = tool(ids[0], `events${i}${"\u0001".repeat(493)}`);
+      return { ...entry, definition: { ...entry.definition, description: "x".repeat(25_000) } };
+    });
+    const service = new McpGatewayToolService({
+      selectedConnections: async () => ids,
+      connections: { requestGatewayToolOperation: async ({ connectionId }) => {
+        if (failures.has(connectionId)) throw new Error("Offline.");
+        if (connectionId === ids[0]) return tools;
+        return { eventDiscovery: "late" as const, serverName: "Game", tools: [] };
+      } },
+      approve: async () => false,
+    });
+    const result = await service.search({ query: "events", limit: 5 }, { ...context, backend: "acp:antigravity" });
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(24_000);
+    const errors = result.unavailable.filter((item) => !item.toolName);
+    expect(errors.map((item) => item.connectionId)).toEqual([...failures]);
+    expect(result.unavailable.slice(-5).map((item) => item.toolName)).toEqual(tools.map((item) => item.toolName));
+  });
+
   it("drops resource routes when selection changes during discovery", async () => {
     const f = fixture();
     const serverNameInAgent = vi.fn(() => "pwragent_one_native");

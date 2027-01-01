@@ -30,10 +30,16 @@ vi.mock("../apps/desktop/src/main/storage/desktop-overlay-store", () => ({ getDe
 // Swift, the image codec and the model provider are stand-ins.
 const boxId = "00000000-0000-4000-8000-000000000001";
 vi.setConfig({ testTimeout: 20000 });
-let dom;
-// A page's timers end with it. Its globals stay until the next page replaces
-// them, because an answer can still be on its way.
-function quit() {
+let dom, endPage;
+async function quit() {
+  // Close this phone's sessions on its own clock, even when the next launch
+  // uses a different network. Otherwise teardown can schedule a real reconnect
+  // that draws into the next page's document.
+  if (endPage) {
+    endPage();
+    endPage = undefined;
+    await pass(100);
+  }
   vi.useRealTimers();
   dom?.window.close();
   dom = undefined;
@@ -175,12 +181,7 @@ async function network({ box = 14, attachments = false, shells = false, git = fa
 
 /** The page, on one launch of the app. Swift's storage outlives it. */
 async function launch(net, { frame, version, now } = {}) {
-  // iOS closes the connection of an app it ends. The computer clears up on this clock.
-  if (net.ended) {
-    net.ended();
-    await pass(100);
-  }
-  quit();
+  await quit();
   const timers = ["setTimeout", "clearTimeout", "setInterval", "clearInterval"];
   vi.useFakeTimers({ now, toFake: now === undefined ? timers : [...timers, "Date"] });
   const source = path => readFileSync(new URL("../apps/ios/" + path, import.meta.url), "utf8");
@@ -217,6 +218,11 @@ async function launch(net, { frame, version, now } = {}) {
   };
   const life = new AbortController();
   const sockets = new Map();
+  const drop = () => { for (const socket of sockets.values()) socket.session.close(); };
+  // A retry can fire on the computer's cleanup tick. The terminated phone
+  // must be unable to open another socket, even if this network is reused.
+  endPage = () => { life.abort(); drop(); };
+  net.ended = endPage;
   const host = { id: gatewayId, hostname: "studio.example.com", label: "Studio", team: "team.cloudflareaccess.com",
     key: Buffer.from(net.gateway.identity.key).toString("base64url"), device: net.user.key.toString("base64url"), protocol: 3, provisioned: true };
   const { keychain, files, user } = net;
@@ -302,14 +308,13 @@ async function launch(net, { frame, version, now } = {}) {
     return "";
   }
   window.webkit = { messageHandlers: { phone: { postMessage: native } } };
-  onTestFinished(() => life.abort());
   await import("../apps/ios/client");
   const $ = selector => window.document.querySelector(selector);
   const $$ = selector => [...window.document.querySelectorAll(selector)];
   const page = {
     $, $$, posted, urls, blobs, window,
     dials: () => sockets.size,
-    drop() { for (const socket of sockets.values()) socket.session.close(); },
+    drop,
     refresh: () => { for (const socket of sockets.values()) socket.session.refresh(); },
     /** What WebKit dispatches: one file per clipboard item, then its text. */
     paste(target, { files = [], text = "", uri = "" }) {
@@ -392,12 +397,6 @@ async function launch(net, { frame, version, now } = {}) {
       await vi.waitFor(() => expect($(".model-pill .name").textContent).not.toMatch(/^(Loading models…|—)?$/), 3000);
       return $("#new-thread-form textarea");
     },
-  };
-  // During the computer's cleanup tick an old retry timer can still fire.
-  // A terminated app no longer has a native bridge to open a new socket.
-  net.ended = () => {
-    life.abort();
-    page.drop();
   };
   return page;
 }
@@ -1255,9 +1254,9 @@ const catalog = [
   { id: "claude", label: "Claude", defaultModel: "calm", models: [{ id: "calm", label: "Calm one" }] },
 ];
 const sheetShows = page => Object.fromEntries(["Model", "Reasoning", "Speed", "Access", "Workspace"].map(name => [name, page.shown(name)]));
-async function launchSheet(net, { computer, version } = {}) {
+async function launchSheet(net, { computer, version, now } = {}) {
   for (const desk of [net.studio, net.box]) desk.backends = catalog;
-  const page = await launch(net, { version });
+  const page = await launch(net, { version, now });
   await page.newThread(computer);
   await page.pick("Project", [...page.menu("Project").options].find(option => option.text === "App").value);
   return { page, desk: computer ? net.box : net.studio };
@@ -2107,11 +2106,42 @@ it.each(["still going", "over"])("comes back to a start that is %s after iOS end
   expect(desk.turns).toHaveLength(1);
 });
 
+it("closes the previous phone's connection when switching networks and before restoring real timers", async () => {
+  const closed = [];
+  const connect = async phone => {
+    let link;
+    const page = await launch(await network(), { frame: socket => { link = socket; } });
+    await soon(() => expect(page.$("#main").textContent).toContain("same on " + gatewayId));
+    expect(link.closed).toBe(false);
+    link.session.signal.addEventListener("abort", () => closed.push({ phone, simulated: vi.isFakeTimers() }));
+  };
+  await connect(1);
+  await connect(2);
+  expect(closed).toEqual([{ phone: 1, simulated: true }]);
+  await quit();
+  expect(closed).toEqual([{ phone: 1, simulated: true }, { phone: 2, simulated: true }]);
+});
+
+it("reuses the filters when a computer goes offline during startup", async () => {
+  const { page } = await slowStart(await network());
+  page.$("#back").click();
+  const filters = page.$$("#filters button");
+  expect(filters.length).toBeGreaterThan(0);
+  const drawn = vi.spyOn(page.window.document, "createElement");
+  page.drop();
+  await soon(() => expect(page.$("#main .thread.offline")).toBeTruthy());
+  const retained = page.$$("#filters button");
+  expect(retained).toHaveLength(filters.length);
+  filters.forEach((button, i) => expect(retained[i]).toBe(button));
+  expect(drawn).not.toHaveBeenCalledWith("button");
+});
+
 it.each(["as they began", "after a restart"])("does the same small work for each slow start while it runs, %s", async when => {
   const work = [];
   for (const count of [1, 2, 4]) {
     const net = await network();
-    let { page, desk, setup } = await slowStart(net);
+    // Advance the row clocks along with the polling timers, including across a restart.
+    let { page, desk, setup } = await slowStart(net, { now: Date.UTC(2026, 11, 30, 12) });
     for (let i = 1; i < count; i++) {
       page.$("#back").click();
       page.type(await page.newThread(), "Fix " + i);
@@ -2119,10 +2149,13 @@ it.each(["as they began", "after a restart"])("does the same small work for each
       await soon(() => expect(state(page)).toContain("Setting up on"));
     }
     page.$("#back").click();
-    if (when !== "as they began") page = await launch(net);
+    if (when !== "as they began") page = await launch(net, { now: Date.now() });
     await soon(() => expect(starting(page).filter(row => row.textContent.includes("Setting up"))).toHaveLength(count));
     // Past the first seconds, in which it asks more often.
     await pass(20_000);
+    const ages = () => starting(page).map(row => row.querySelector(".row-age").textContent);
+    const beforeTick = ages();
+    expect(beforeTick).toEqual(Array(count).fill(expect.stringMatching(/^0:\d\d$/)));
     const { posted } = page, looked = desk.looked, before = posted.length;
     let rebuilt = 0;
     const observer = new page.window.MutationObserver(changes => { for (const { addedNodes } of changes) rebuilt += [...addedNodes].filter(node => node.nodeType === 1).length; });
@@ -2131,6 +2164,7 @@ it.each(["as they began", "after a restart"])("does the same small work for each
     setup.steps(["worktree", 9, 4], ["setup", 4]);
     await pass(60_000);
     observer.disconnect();
+    expect(ages()).toEqual(beforeTick.map(age => "1:" + age.slice(2)));
     work.push({ asks: desk.looked - looked, rebuilt, drawn: drawn.mock.calls.length, writes: posted.slice(before).filter(({ action }) => action === "writeLocal").length });
   }
   for (const [i, { asks, drawn, ...rest }] of work.entries()) {

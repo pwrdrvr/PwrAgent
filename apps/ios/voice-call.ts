@@ -9,6 +9,7 @@ export type VoiceLine = {
   /** Whether that computer knows voice at all. */
   readonly voice: boolean;
   readonly canEnd?: boolean;
+  readonly canLaunchFull?: boolean;
   way?(): Way;
   call<K extends VoiceCall["tag"]>(call: Extract<VoiceCall, { tag: K }>): Promise<VoiceReply<K>>;
   /** The same reads and answers as the inbox on this phone. */
@@ -33,6 +34,9 @@ export type VoicePlatform = {
   meter(stream: MediaStream): { read(): number; close(): void } | undefined;
   hidden(): boolean;
   approvals(): boolean;
+  alwaysLaunch?(): boolean;
+  /** Whether it was saved. */
+  rememberLaunch?(): Promise<boolean>;
   now(): number;
 };
 
@@ -55,7 +59,18 @@ export type VoiceView = {
   /** The sound broke in a running call. A new call can carry on. */
   dropped?: boolean;
   acts?: boolean;
+  /** Whether this call can ask for Full Access at all. */
+  launches?: boolean;
+  launch?: VoiceReply<"listenLaunch">["launch"];
+  launchForCall?: boolean;
+  /** What became of the last request for Full Access. */
+  launchNote?: string;
 };
+type Launch = NonNullable<VoiceView["launch"]>;
+type LaunchAnswer = { launch: Launch; choice: "deny" | "closed" | "automatic" | "once" | "call" | "always"; turn: number };
+
+const launchNote = ({ project, computer }: Launch, text: string) => project + " on " + computer + ": " + text;
+const LAUNCH_CLOSED = "the request closed, so nothing was allowed.";
 
 const ANSWER_MS = 25_000, ICE_MS = 1_500, SOUNDLESS_MS = 15_000, END_MS = 2_000, DIAL_MS = 6_000;
 /** The computer keeps a call this long without its phone. */
@@ -91,6 +106,11 @@ export class PhoneCall {
   view: VoiceView = { state: "connecting", microphone: "off", muted: false, words: [] };
   private readonly ending = new VoiceEnding();
   private playback = false;
+  private launchCapable = false;
+  /** A lock, interruption or revocation invalidates any outstanding request to remember a choice. */
+  private launchTurn = 0;
+  /** The gateway has one pending launch at a time. Its answer never moves to a new line. */
+  private launchAnswer?: LaunchAnswer;
   private cueing = false;
   private resumeRequest?: number;
   private resuming?: VoiceLine;
@@ -126,6 +146,7 @@ export class PhoneCall {
   private place: VoicePlace = {};
   private readonly changes: Change[] = [];
   private sending = 0;
+  private locksInFlight = 0;
   private thinking = false;
   private readonly tools = new Map<number, NonNullable<VoiceView["tool"]>>();
   /** Who holds the sound instead: a phone call, or whatever took the audio. */
@@ -168,12 +189,13 @@ export class PhoneCall {
       const status = await line.call({ tag: "status" });
       if (this.over) return;
       if (status.state !== "ready") return this.finish(status.detail ?? "Voice isn’t available on that computer.");
-      this.publish({ acts: status.acts === true });
+      this.launchCapable = !!line.canLaunchFull && status.acts === true;
+      this.publish({ acts: status.acts === true, launches: this.launchCapable });
       // Gather fresh candidates after a replacement actually has a network.
       const sdp = await (offered ?? this.offer());
       if (this.over) return;
       this.playback = !!line.canEnd;
-      await line.call({ tag: this.playback ? "startPlayback" : "start", call: this.id, sdp, ...(this.facts.approvals ? { approvals: true as const } : {}) });
+      await line.call({ tag: this.launchCapable ? "startLaunch" : this.playback ? "startPlayback" : "start", call: this.id, sdp, ...(this.facts.approvals ? { approvals: true as const } : {}) });
       if (this.over) return;
       this.timer(() => { if (!this.attached) this.finish("Voice didn’t connect. Check the phone’s connection and try again."); }, ANSWER_MS);
       this.sample();
@@ -233,6 +255,7 @@ export class PhoneCall {
     this.quietSince = this.platform.now();
     this.applyMicrophone();
     if (on) {
+      this.closeLaunch();
       this.cancelEnding();
       this.heardAt.hearing = this.heardAt.speaking = -Infinity;
       this.sound("hearing", false);
@@ -249,6 +272,7 @@ export class PhoneCall {
     if (this.over || this.facts.visible === visible) return;
     if (!visible && this.replacement) return this.finish("The call dropped. Tap to talk again.");
     this.facts.visible = visible;
+    if (!visible) this.closeLaunch();
     this.push({ visible });
   }
 
@@ -308,6 +332,7 @@ export class PhoneCall {
     const { line } = this;
     this.route.remember(line?.way?.());
     this.line = undefined;
+    this.launchAnswer = undefined;
     // The computer also ends a call whose phone stays away.
     void Promise.race([line?.call({ tag: "end", call: this.id }).catch(() => {}), pause(END_MS, this.wire.signal)]).finally(() => {
       line?.close();
@@ -316,7 +341,7 @@ export class PhoneCall {
     void this.platform.native("end").catch(() => {});
     this.tools.clear();
     const { ask } = this.view;
-    this.view = { ...this.view, microphone: "off", tool: undefined, ...(ask && !settled(ask) ? { ask: undefined } : {}),
+    this.view = { ...this.view, microphone: "off", tool: undefined, launch: undefined, launchForCall: false, launchNote: undefined, ...(ask && !settled(ask) ? { ask: undefined } : {}),
       ...(reason ? { reason } : {}), ...why };
     this.publish({});
   }
@@ -587,6 +612,9 @@ export class PhoneCall {
     if (this.over || this.line !== line) return;
     this.route.remember(line.way?.());
     this.line = undefined;
+    this.launchAnswer = undefined;
+    const { launch } = this.view;
+    if (launch) this.publish({ launch: undefined, launchNote: launchNote(launch, LAUNCH_CLOSED) });
     line.close();
     if (this.ending.armed || this.cueing) {
       if (this.confirmBy) this.cancel(this.confirmBy);
@@ -648,8 +676,13 @@ export class PhoneCall {
     this.listening = true;
     while (!this.over && line === this.line) {
       let events: VoiceReply<"listen">["events"];
-      try { ({ events } = await line.call({ tag: line.canEnd ? "listen" : "pull", call: this.id, line: this.dials, after: this.after })); }
-      catch (error) {
+      let launch: VoiceView["launch"];
+      try {
+        const tag = this.launchCapable && line.canLaunchFull ? "listenLaunch" : line.canEnd ? "listen" : "pull";
+        const response = await line.call({ tag, call: this.id, line: this.dials, after: this.after });
+        events = response.events;
+        if ("launch" in response) launch = response.launch;
+      } catch (error) {
         if (this.over || line !== this.line) return;
         if (error instanceof VoiceRefused) {
           if (this.replaying) return this.disconnected(error.message);
@@ -663,6 +696,13 @@ export class PhoneCall {
         if (seq <= this.after) continue;
         this.after = seq;
         await this.apply(event);
+        if (launch && event.kind === "tool" && event.tool === "create_instance_thread" && event.state === "running"
+          && event.use === launch.use && !this.over && line === this.line && !this.replaying) {
+          this.view.launch = launch;
+          if (!this.canAnswerLaunch()) this.decideLaunch(launch, "closed");
+          else if (this.view.launchForCall || this.platform.alwaysLaunch?.()) this.decideLaunch(launch, "automatic");
+          else this.publish({ launch, launchNote: undefined });
+        }
       }
       // Any reply confirms the line. Only an empty pull confirms that no
       // later replay batch holds the end of this call.
@@ -675,6 +715,62 @@ export class PhoneCall {
         }
       }
     }
+  }
+
+  private canAnswerLaunch() {
+    return this.facts.visible && !this.platform.hidden() && !this.interrupted && !this.soundless && !this.replaying;
+  }
+
+  private closeLaunch() {
+    this.launchTurn++;
+    if (this.view.launch) this.decideLaunch(this.view.launch, "closed");
+  }
+
+  /** The person wants to be asked again. The caller deletes a permission that was saved. */
+  askLaunch() {
+    this.launchTurn++;
+    if (!this.over) this.publish({ launchForCall: false, launchNote: undefined });
+  }
+
+  /**
+   * Send only a one-use answer. Neither the gateway nor the model stores the
+   * preference. `closed` and `automatic` are answers that nobody tapped.
+   */
+  decideLaunch(launch: Launch, choice: LaunchAnswer["choice"]) {
+    if (this.over || !this.line || this.view.launch !== launch) return;
+    // A delayed prompt can arrive after unlock but before we have sent the lock.
+    if (!this.canAnswerLaunch() || this.locksInFlight || this.changes.some(change => change.visible === false)) choice = "closed";
+    this.launchAnswer = { launch, choice, turn: this.launchTurn };
+    const message = choice === "deny" ? "not allowed." : choice === "closed" ? LAUNCH_CLOSED : undefined;
+    this.publish({ launch: undefined, launchNote: message && launchNote(launch, message) });
+    this.flush();
+  }
+
+  private sendLaunch(line: VoiceLine, { launch, choice, turn }: LaunchAnswer) {
+    const note = (text: string) => { if (!this.over) this.publish({ launchNote: launchNote(launch, text) }); };
+    const positive = choice !== "deny" && choice !== "closed";
+    const allow = positive && turn === this.launchTurn && this.canAnswerLaunch();
+    if (positive && !allow) note(LAUNCH_CLOSED);
+    return line.call({ tag: "decideLaunch", call: this.id, line: this.dials, request: launch.request, allow }).then(async ({ accepted }) => {
+      if (!allow || this.over) return;
+      if (!accepted) return note(LAUNCH_CLOSED);
+      if (choice === "automatic") return note("Full Access allowed without asking.");
+      if (choice === "once") return note("allowed once.");
+      // A lock, a new line or a change in Settings since the tap leaves only this launch.
+      const once = "allowed once. The longer choice wasn’t kept.";
+      if (line !== this.line || turn !== this.launchTurn || !this.canAnswerLaunch()) return note(once);
+      if (choice === "call") {
+        this.publish({ launchForCall: true });
+        return note("allowed, and for the rest of this call.");
+      }
+      const saved = await this.platform.rememberLaunch?.();
+      note(saved ? "allowed. Always is on for all computers this iPhone can manage."
+        : turn !== this.launchTurn ? once : "allowed once. This iPhone couldn’t save Always, so voice asks again.");
+    }).catch(() => {
+      // Never send a decision twice. An unanswered request expires at the gateway.
+      if (allow) note("the computer didn’t confirm your answer. Check before asking again.");
+      if (!this.over && line === this.line) this.lostLine(line);
+    });
   }
 
   private async apply(event: VoiceEvent) {
@@ -709,7 +805,18 @@ export class PhoneCall {
         return this.publish({});
       case "tool":
         if (event.state === "running") this.tools.set(event.use, { name: event.tool, ...(event.target ? { target: event.target } : {}), ...(event.computer ? { computer: event.computer } : {}) });
-        else this.tools.delete(event.use);
+        else {
+          this.tools.delete(event.use);
+          const { launch } = this.view;
+          if (this.launchAnswer?.launch.use === event.use) {
+            this.view.launchNote = launchNote(this.launchAnswer.launch, LAUNCH_CLOSED);
+            this.launchAnswer = undefined;
+          }
+          if (launch?.use === event.use) {
+            this.view.launch = undefined;
+            this.view.launchNote = launchNote(launch, LAUNCH_CLOSED);
+          }
+        }
         return this.publish({});
       case "threads": return this.publish({ threads: { title: event.title, rows: event.threads, more: event.more === true } });
       case "open": return this.open(event.thread);
@@ -762,8 +869,8 @@ export class PhoneCall {
   private flush() {
     const { line } = this;
     if (!line || !this.listening) return;
-    // Reserve one slot each for listen and end. A cancellation shares two slots
-    // with pushes and survives a broken line until its own acknowledgement.
+    // Reserve one slot each for listen and end. Pushes, launch answers and
+    // cancellation share the other two slots. Launch answers never retry.
     const slots = 2;
     if (line.canEnd && this.sending < slots && this.resumeRequest && this.resuming !== line) {
       const request = this.resumeRequest;
@@ -783,6 +890,7 @@ export class PhoneCall {
     }
     while (line === this.line && this.sending < slots && this.changes.length) {
       const change = this.changes.shift()!;
+      if (change.visible === false) this.locksInFlight++;
       this.sending++;
       void line.call({ tag: "push", call: this.id, line: this.dials, ...change }).catch((error: unknown) => {
         if (this.over || error instanceof VoiceRefused) return;
@@ -790,6 +898,16 @@ export class PhoneCall {
         if (change.dismiss !== undefined) this.changes.push(change);
         if (line === this.line) this.lostLine(line);
       }).finally(() => {
+        if (change.visible === false) this.locksInFlight--;
+        this.sending--;
+        this.flush();
+      });
+    }
+    if (line === this.line && this.sending < slots && !this.locksInFlight && this.launchAnswer) {
+      const answer = this.launchAnswer;
+      this.launchAnswer = undefined;
+      this.sending++;
+      void this.sendLaunch(line, answer).finally(() => {
         this.sending--;
         this.flush();
       });

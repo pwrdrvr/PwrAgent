@@ -62,7 +62,7 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
   const created: string[] = [], dismissed: string[] = [];
   // Answering another computer's requests is a permission of its own on a link.
   const state = { terminals: undefined as FederationPtyService | undefined, text: "Hello from " + id, listed: true, decides: true,
-    launch: false, files: false, git: false, changed: () => {}, indexed: async () => {} };
+    launch: false, files: false, git: false, search: false, changed: () => {}, indexed: async () => {} };
   const owner: ConnectThreadOwner & ConnectActionsPort = {
     async index() {
       await state.indexed();
@@ -133,6 +133,7 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
         ...(grant === 7 && state.launch ? ["launchpad_metadata", "remote_project_management_v1"] : []),
         ...(grant === 7 && state.files ? ["turn_input_blobs"] : []),
         ...(grant === 7 && state.git ? ["thread_git_actions_v1", "thread_pull_request_merge_v1"] : []),
+        ...(grant >= 3 && state.search ? ["federated_search"] : []),
         ...(grant === 7 && permissions.remoteShells ? ["remote_pty"] : []),
         ...(preview && grant === 7 ? ["service_forward_v1", "service_forward_v2"] : [])];
     },

@@ -16,6 +16,16 @@ it.each([
   expect(screen.getByRole("status")).toHaveTextContent(message);
 });
 
+it.each([
+  ["late", "The server offered MCP Events too late for this session. Test again."],
+  ["timed_out", "The MCP Events check timed out."],
+] as const)("distinguishes %s from an explicit earlier version", (eventDiscoveryDelay, message) => {
+  render(<LocalCommandTestResult result={{
+    ok: true, command: "/server", elapsedMs: 3_000, toolCount: 1, eventDiscovery: "legacy", eventDiscoveryDelay,
+  }} />);
+  expect(screen.getByRole("status")).toHaveTextContent(message);
+});
+
 it("keeps MCP Events off by default and round-trips the switch without changing the command", () => {
   const saved = { command: "/server", args: ["--stdio"], env: [] };
   const change = vi.fn<(draft: LocalCommandDraft) => void>();

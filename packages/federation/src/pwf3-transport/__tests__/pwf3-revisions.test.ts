@@ -117,6 +117,9 @@ const windowReplyPlain = tuple("replace", windowDigest, undefined, tuple(1, 2), 
 const windowReplySummary = tuple("replace", windowDigest, undefined, tuple(1, 2), [windowDeferredSummary]);
 const preview = { change: "visualizationPreview", profile: 2, floor: 21, grant: 259n, method: "resource.prepare" };
 const snapshot = { ...preview, change: "visualizationSnapshot", floor: 22 };
+const mcpEventDiscovery = { change: "mcpEventDiscovery", profile: 2, floor: 24, grant: 3n, method: "domain.read" };
+const mcpConnection = tuple("game", "Game", undefined, "ready", true, true, tuple("ready", "ready"), 1);
+const mcpReply = (entry: DetCbor) => tuple([]).set(3, tuple(true, "next_turn", undefined, undefined, true, [entry]));
 const previewTarget = tuple("thread", thread);
 const previewReply = tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "text/plain", "owner", 30000, "preview"),
   tuple("prepared", 0));
@@ -166,6 +169,10 @@ const witnesses: Witness[] = [
   { ...snapshot, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html").set(9, "message").set(10, "turn")),
     reply: tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "application/vnd.pwragent.visualization+html", "owner", 30000, "preview"),
       tuple("prepared", 0)) },
+  { ...mcpEventDiscovery, request: decode(conditional["domain.read/mcp.describe"][1]!), reply: tuple([]), plain: true },
+  { ...mcpEventDiscovery, request: decode(conditional["domain.read/mcp.describe"][4]!), reply: tuple([]) },
+  { ...mcpEventDiscovery, request: tuple("mcp.describe", tuple(thread).set(4, true).set(5, true).set(6, true)),
+    reply: mcpReply(new Map(mcpConnection).set(9, tuple("late", "available"))) },
   voiceMerge(false), voiceMerge(true),
   { change: "placement", profile: 13, floor: 24, grant: 15n, method: "connect.placement",
     features: Pwf3CoreFeature.CORE_PHONE_OPERATIONS, request: tuple(), reply: tuple(1, tuple(8, 3, 1), "draining", "wifi") },
@@ -183,6 +190,10 @@ const witnesses: Witness[] = [
   { ...phone, change: "pictureDownload", floor: 13, method: "connect.image", request: download, reply: piece },
   { ...phone, change: "activity", floor: 14, request: activity, reply: live },
   { ...phone, change: "steps", floor: 14, request: tuple(thread, 1, "earlier").set(11, true), reply: steps },
+  { ...phone, grant: 15n, change: "voiceLaunch", floor: 27, method: "connect.voice", request: tuple("startLaunch", "xxxxxxxx", "x"), reply: tuple() },
+  { ...phone, grant: 15n, change: "voiceLaunch", floor: 27, method: "connect.voice", request: tuple("listenLaunch", "xxxxxxxx", 0, 0),
+    reply: tuple([tuple(1, tuple("tool", 1, "create_instance_thread", "running"))], tuple(1, "yyyyyyyy", "Studio", "Checkout")) },
+  { ...phone, grant: 15n, change: "voiceLaunch", floor: 27, method: "connect.voice", request: tuple("decideLaunch", "xxxxxxxx", 0, "xxxxxxxx", false), reply: tuple(true) },
   { ...phone, change: "voiceEnding", floor: 19, method: "connect.voice", request: tuple("startPlayback", "xxxxxxxx", "x"), reply: tuple() },
   { ...phone, change: "voiceEnding", floor: 19, method: "connect.voice", request: tuple("resume", "xxxxxxxx", 0, 1), reply: tuple() },
   { ...phone, change: "voiceEnding", floor: 19, method: "connect.voice", request: tuple("listen", "xxxxxxxx", 0, 0),

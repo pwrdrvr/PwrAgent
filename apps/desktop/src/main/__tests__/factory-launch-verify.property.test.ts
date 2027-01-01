@@ -9,6 +9,7 @@ import { factoryLaunchStages } from "../factory-launch-owner";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { factoryLaunchCommands, type FactoryCheckPorts } from "../factory/factory-launch-checks";
+import { launchInputs } from "../factory/factory-launch-inputs";
 import { createFactoryLaunchVerify } from "../factory/factory-launch-verify";
 
 const roots: string[] = [];
@@ -45,7 +46,7 @@ async function fixture() {
     },
   };
   const checks: FactoryCheckPorts = {
-    inspect: async () => [["test"], ["lint"], ["build"]],
+    prepare: async () => ({ commands: [["test"], ["lint"], ["build"]], confirm: async () => {} }),
     run: vi.fn(async () => ({ exitCode: 0, stdout: "Passed", stderr: "" })),
   };
   const file = path.join(evidenceDir, "verify", createHash("sha256").update(input.claimId).digest("hex"), "result.json");
@@ -53,6 +54,32 @@ async function fixture() {
 }
 
 const scripts = { test: "test", lint: "pnpm typecheck && pnpm lint:boundaries", typecheck: "types", "lint:boundaries": "check", build: "build" };
+
+it("keeps protected paths on either side out of automatic script execution and selects tests from the branch alone", async () => {
+  const target = { worktreePath: "/fixture", headOid: "b".repeat(40), baseOid: "c".repeat(40) };
+  const fork = "a".repeat(40);
+  const source = "src/a.ts";
+  for (const file of ["package.json", "app/package.json", "pnpm-lock.yaml", "scripts/check.js", "vitest.workspace.mts", ".npmrc"]) {
+    for (const branchOwns of [false, true]) {
+      for (const baseOwns of [false, true]) {
+        const inputs = launchInputs(target, async (_, args) => {
+          if (args[0] === "merge-base") return fork;
+          const head = args.at(-2) === target.headOid;
+          const paths = [head ? source : "unrelated.md"];
+          if (head ? branchOwns : baseOwns) paths.push(file);
+          return paths.map(path => `M\0${path}\0`).join("");
+        });
+        if (branchOwns) {
+          await expect(inputs).rejects.toThrow("branch changes verification");
+        } else {
+          const result = await inputs;
+          expect(result).toEqual({ changed: [source], overlap: false, staleConfiguration: baseOwns, additions: [] });
+          expect(factoryLaunchCommands(scripts, result.changed, ["src/a.test.ts"], [])[0]).toEqual(["test", "src/a.test.ts"]);
+        }
+      }
+    }
+  }
+});
 
 it("selects matching tests, widens on incomplete coverage and runs missing lint components separately", () => {
   expect(factoryLaunchCommands(scripts, ["src/a.ts"], ["src/a.test.ts"], []))
@@ -152,7 +179,7 @@ it("resolves the Windows pnpm shim to a trusted Node entry point without a shell
 
 it("does not send inspection stderr into the scheduler or SQLite on failure", async () => {
   const { input, checks, open, file } = await fixture();
-  checks.inspect = async () => { throw new Error("Command failed: git show\nprivate fixture stderr"); };
+  checks.prepare = async () => { throw new Error("Command failed: git show\nprivate fixture stderr"); };
   const result = await open().advance(input);
   expect(result.status).toBe("blocked");
   expect(JSON.stringify(result)).not.toContain("private fixture");
@@ -178,12 +205,15 @@ it.each([0, 1, 3])("dismissal after %i checks prevents further commands and a Ve
   const { owner } = automaticFixture().ports;
   let dismissed = false;
   const ran: string[] = [];
-  checks.inspect = async () => {
-    if (ran.length === after) dismissed = true;
-    return [["test"], ["lint"], ["build"]];
+  const prepare = checks.prepare;
+  checks.prepare = async target => {
+    const plan = await prepare(target);
+    if (after === 0) dismissed = true;
+    return plan;
   };
   checks.run = async (_cwd, args) => {
     ran.push(args[0]!);
+    if (ran.length === after) dismissed = true;
     return { exitCode: 0, stdout: "Passed", stderr: "" };
   };
   const validated: (string | undefined)[] = [];

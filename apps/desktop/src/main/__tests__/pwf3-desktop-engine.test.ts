@@ -15,7 +15,7 @@ import fc from "fast-check";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import * as navigation from "../app-server/navigation-query-source";
-import { PWF3_USAGE_TIMELINE_VERSION, Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3GrantScope, Pwf3ProfileId, pwf3ProfileOffers, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
@@ -1158,6 +1158,29 @@ it("gives a turn start the owner's full launch budget", async () => {
   expect(dispatch.mock.calls[0][1]).toBe(START_TURN_TIMEOUT_MS);
 });
 
+it("allows corrections after refused preparation and replays a receipt after a caller rename", async () => {
+  const { owner, backend } = await network(false);
+  owner.caps.push("launchpad_metadata");
+  const create = vi.fn(async () => ({ ...thread, threadId: "new", executionMode: "default", workMode: "local" }));
+  Object.assign(owner.desktop.backend, { materializeDirectoryLaunchpad: create });
+  const request = { directoryKey: "dir", operationId: "create-instance-thread:retry" };
+  const onDispatch = vi.fn();
+  const submit = (text: string, title: string, beforeDispatch?: () => Promise<void>) =>
+    backend.materializeDirectoryLaunchpad({ ...request, input: [{ type: "text", text }] }, {
+      messageOrigin: { kind: "agent", sourceThread: { ...thread, title } }, beforeDispatch, onDispatch,
+    });
+  await expect(submit("original", "Source", async () => { throw new Error("Revoked"); })).rejects.toThrow("Revoked");
+  expect(onDispatch).not.toHaveBeenCalled();
+  expect(create).not.toHaveBeenCalled();
+  const result = await submit("corrected", "Source");
+  expect(result.threadId).toBe("new");
+  await expect(submit("corrected", "Renamed", async () => { throw new Error("Revoked"); })).rejects.toThrow("Revoked");
+  expect(await submit("corrected", "Renamed")).toEqual(result);
+  await expect(submit("changed", "Renamed")).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  expect(onDispatch).toHaveBeenCalledOnce();
+  expect(create).toHaveBeenCalledOnce();
+});
+
 it("returns only schedule metadata for a deferred launchpad", async () => {
   const { owner, backend, last } = await network(false);
   owner.caps.push("launchpad_metadata", "scheduled_actions");
@@ -1850,7 +1873,7 @@ it.each([
   { routed: false, version: undefined }, { routed: true, version: undefined }, { routed: false, version: 15 }, { routed: true, version: 15 },
 ])("rereads one turn mid-turn and still shows a late edit to a settled one (gateway $routed, owner version $version)", async ({ routed, version }) => {
   const { openBackend, owner, client } = await network(routed, false, undefined, undefined, version);
-  expect(client.threadsVersion).toBe(version ?? PWF3_USAGE_TIMELINE_VERSION);
+  expect(client.threadsVersion).toBe(version ?? pwf3ProfileOffers("desktop").get(Pwf3ProfileId.THREADS_CORE));
   const row = (turnId: string, id: string, label: string, status: "completed" | "in_progress") => ({
     type: "activity", id, summary: "work", status: "completed", turn: { id: turnId, status },
     details: [{ kind: "command", id, label, status: "completed" }],

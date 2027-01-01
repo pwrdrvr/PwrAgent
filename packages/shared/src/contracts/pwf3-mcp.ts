@@ -35,12 +35,24 @@ type Report = Omit<DescribeThreadMcpConnectionsResponse, "backend" | "threadId">
 const failure = row({
   connectionId: id, displayName: label, route: one("native", "gateway"), reason: lit("not_selected"), session,
 } satisfies Record<keyof NonNullable<Report["authorizationFailures"]>[number], Schema>);
-export const report = row({
+const sessionOutcome = one("legacy", "unavailable", "available", "timed_out", "late");
+const connection = {
+  connectionId: id, displayName: label, serverNameInAgent: opt(id), state, configured: bool, enabled: bool,
+  sessions: opt(row({ native: session, gateway: session })), toolCount: opt(u32),
+};
+const baseReport = {
   providerServersEnabled: bool, appliesAt: one("next_turn", "next_session_load"), managedConnectionsViaGateway: opt(lit(true)),
   handedOverAt: opt(u53), agentInventoryAvailable: bool,
-  connections: array(row({ connectionId: id, displayName: label, serverNameInAgent: opt(id), state, configured: bool, enabled: bool,
-    sessions: opt(row({ native: session, gateway: session })), toolCount: opt(u32) }), 100),
+  connections: array(row(connection), 100),
   authorizationFailures: opt(array(failure, 200)),
+};
+export const previousReport = row(baseReport);
+export const report = row({
+  ...baseReport,
+  connections: array(row({
+    ...connection,
+    eventDiscovery: opt(row({ native: opt(sessionOutcome), gateway: opt(sessionOutcome) })),
+  } satisfies Record<keyof Report["connections"][number], Schema>), 100),
 } satisfies Record<keyof Report, Schema>);
 export const detail = one("toolsAndAuthOnly", "full");
 export const servers = row({

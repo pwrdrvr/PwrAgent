@@ -144,6 +144,25 @@ const MCP_TOOLS_REQUIRING_RECEIPT = new Set([
   "start_review",
 ]);
 
+// Code Mode exposes a single arguments object. Keep this alternative to
+// request metadata out of the shared domain schemas and legacy sessions.
+function withMcpReceiptKey(tool: AgentMcpTool): AgentMcpTool {
+  if (!MCP_TOOLS_REQUIRING_RECEIPT.has(tool.name)) return tool;
+  return {
+    ...tool,
+    inputSchema: {
+      ...tool.inputSchema,
+      properties: {
+        ...tool.inputSchema.properties as Record<string, unknown>,
+        idempotencyKey: {
+          type: "string", minLength: 1, maxLength: 256, pattern: "\\S",
+          description: "Use a unique nonblank key per operation. Reuse it only for retries with the same arguments in this turn. Omit only if supplied in MCP request metadata.",
+        },
+      },
+    },
+  };
+}
+
 /**
  * How often a running tool call reports progress.
  *
@@ -800,7 +819,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           ...(toolNames.includes(READ_TOOL_GUIDE) ? { extensions: { [PWRAGENT_SKILLS_EXTENSION]: {} } } : {}),
         },
         instructions: instructions + (receiptTools.length
-          ? ` For ${receiptTools.join(", ")}, set params._meta["${MCP_IDEMPOTENCY_KEY}"] to a unique string of up to 256 characters. Reuse it only for retries of that operation in this turn.`
+          ? ` For ${receiptTools.join(", ")}, pass idempotencyKey in the tool arguments or set params._meta["${MCP_IDEMPOTENCY_KEY}"]. Use a unique nonblank string of up to 256 characters. Reuse it only for retries of that operation in this turn.`
           : ""),
       });
     });
@@ -852,7 +871,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       const discoveryTools = await this.resolveAcpDiscoveryTools(current, catalog);
       // A cancelled request or retired stream cannot acknowledge a listing.
       extra.signal.throwIfAborted();
-      if (usesModernMcp(request)) checkRegistration(current);
+      const modern = usesModernMcp(request);
+      if (modern) checkRegistration(current);
       else if (params.isAuthorized?.() === false) return { tools: [] };
       const deferTools = canDeferAcpTools(discoveryTools);
       // Only defer tools if the agent may invoke them through the dispatcher.
@@ -860,7 +880,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         ...catalog.filter(({ name }) => deferTools
           ? directAcpTool(current, name)
           : !current.stdioFallback || !ORIENTED_PWRAGENT_TOOLS.has(name))
-          .map((tool) => {
+          .map((entry) => {
+            const tool = modern ? withMcpReceiptKey(entry) : entry;
             const backend = current.backend;
             if (tool.name === FILE_OUTLINE && (backend === "claude" || backend === "acp:antigravity")) {
               return {
@@ -1185,7 +1206,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         const catalog = await this.resolveMcpTools(clientContext);
         if (isAuthorized?.() === false) return forbiddenMcpResponse("The MCP registration has ended.");
         const scoped = visible ? catalog.filter(tool => visible?.has(tool.name)) : catalog;
-        return toMcpToolResponse(searchPwrAgentMcpTools(scoped, args ?? {}));
+        return toMcpToolResponse(searchPwrAgentMcpTools(modern ? scoped.map(withMcpReceiptKey) : scoped, args ?? {}));
       }
       if (name === CALL_PWRAGENT_TOOL) {
         if (!target) {
@@ -1217,25 +1238,40 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       }
       return unsupportedMcpTool();
     }
+    const needsReceipt = MCP_TOOLS_REQUIRING_RECEIPT.has(name);
+    let key = request.params._meta?.[MCP_IDEMPOTENCY_KEY];
+    let conflictingKeys = false;
+    if (modern && needsReceipt && args && Object.hasOwn(args, "idempotencyKey")) {
+      const { idempotencyKey, ...toolArgs } = args;
+      args = toolArgs;
+      conflictingKeys = key !== undefined && key !== idempotencyKey;
+      key = idempotencyKey;
+    }
     const denial = await this.toolPermissionDenial(callContext, name, args, catalog.id);
     if (denial) return denial;
-    const needsReceipt = MCP_TOOLS_REQUIRING_RECEIPT.has(name);
-    const key = request.params._meta?.[MCP_IDEMPOTENCY_KEY];
+    if (conflictingKeys) return invalidMcpArguments("idempotencyKey conflicts with the MCP request metadata.");
+    if (modern && needsReceipt && args && Object.hasOwn(args, "_meta")) {
+      return invalidMcpArguments(`Invalid arguments for ${name}: pass idempotencyKey directly in the tool arguments without _meta.`);
+    }
     // A message redirected by operator policy uses the call ID to identify
     // its To-do card. Unkeyed messages remain independent sends.
     const useRetryKey = needsReceipt || (name === "send_message_to_thread" && key !== undefined);
-    if (modern && useRetryKey && (typeof key !== "string" || !key.trim() || key.length > 256)) {
-      // A deferred call can have both invalid arguments and no retry key.
-      // Report the authorized target's input error without dispatching it.
+    const invalidRetryKey = modern && useRetryKey && (typeof key !== "string" || !key.trim() || key.length > 256);
+    // Validate the authorized operation after removing the transport key.
+    // A client can skip local validation, and normalization can drop unknown
+    // fields before the owner compares a retry with its original operation.
+    if ((modern && needsReceipt) || invalidRetryKey) {
       const [tool] = catalog.router.buildMcpTools(new Set([name]));
       if (tool) {
         const validate = await prepareJsonSchemaValidator(tool.inputSchema);
         const problem = validate(args ?? {});
         if (problem) return invalidMcpArguments(`Invalid arguments for ${name}: ${problem}`);
       }
+    }
+    if (invalidRetryKey) {
+      const field = `params._meta["${MCP_IDEMPOTENCY_KEY}"]`;
       return forbiddenMcpResponse(
-        "This tool needs a unique params._meta[" + JSON.stringify(MCP_IDEMPOTENCY_KEY)
-          + "] string of up to 256 characters. Reuse it only to retry the same operation.",
+        `Pass a unique nonblank string of up to 256 characters in ${needsReceipt ? "the idempotencyKey argument or " : ""}${field}. Reuse it only to retry the same operation.`,
       );
     }
     if (!modern && !sessionNonce && needsReceipt) {

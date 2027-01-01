@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
@@ -7,6 +7,10 @@ import { OwnedCommandCleanupError, runOwnedTextCommand } from "../owned-text-com
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { readFactoryDeliveryRemote } from "./factory-branch-evidence";
+import {
+  assertLaunchPaths, assertTrustedLaunchSigner, FactoryCheckError, hasIgnoredVerificationInput,
+  isVerificationInput, launchInputs, verificationInventory,
+} from "./factory-launch-inputs";
 import { localDeliveryGit } from "./factory-local-delivery";
 
 export interface FactoryCheckTarget {
@@ -16,6 +20,7 @@ export interface FactoryCheckTarget {
   baseBranch: string;
   baseOid: string;
   signal?: AbortSignal;
+  assertClaim?: () => void;
 }
 
 export interface FactoryCheckOutput {
@@ -25,16 +30,15 @@ export interface FactoryCheckOutput {
 }
 
 export interface FactoryCheckPorts {
-  inspect: (target: FactoryCheckTarget) => Promise<string[][]>;
+  prepare: (target: FactoryCheckTarget) => Promise<{
+    commands: string[][];
+    confirm: () => Promise<void>;
+  }>;
   run: (cwd: string, args: string[], signal?: AbortSignal) => Promise<FactoryCheckOutput>;
 }
 
-/** These messages are metadata suitable for the workflow log. */
-export class FactoryCheckError extends Error {}
-
 const testFile = /(?:^|\/)[\w.-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const safeTestPath = /^[\w][\w./-]*$/;
-const executionConfig = /(?:^|\/)(?:\.dependency-cruiser\.[cm]?js|\.oxlintrc\.[\w.]+|oxlint\.[\w.]+|package\.json|pnpm-(?:workspace|lock)\.yaml|\.npmrc|\.?pnpmfile\.[cm]?js|\.yarnrc.*|\.env(?:\..+)?|(?:[\w.-]+\.)?(?:config|workspace)\.[\w.]+|tsconfig[\w.-]*\.json|scripts\/.*)$/i;
 
 function selectsTest(file: string): boolean {
   return testFile.test(file) && safeTestPath.test(file) && !file.split("/").includes("..");
@@ -52,10 +56,7 @@ export function factoryLaunchCommands(
     const script = scripts[name];
     if (typeof script !== "string" || !script.trim()) throw new FactoryCheckError(`Missing trusted pnpm ${name} script on the default branch.`);
   }
-  if (!changed.length) throw new FactoryCheckError("No changed paths to verify.");
-  if (changed.some((file) => executionConfig.test(file))) {
-    throw new FactoryCheckError("Verification configuration differs from the trusted base. Review the change before running it.");
-  }
+  assertLaunchPaths(changed);
   const requested = new Set<string>();
   let full = false;
   for (const command of configured) {
@@ -106,22 +107,9 @@ export function factoryLaunchCommands(
   return checks;
 }
 
-export function insideDirectory(root: string, file: string): boolean {
-  const relative = path.relative(root, file);
-  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
-}
-
 async function verifySignatures(target: FactoryCheckTarget) {
   const { worktreePath: cwd, headOid, baseOid } = target;
-  // A project-supplied allowed-signers file would let the candidate establish its own trust.
-  const signer = await localDeliveryGit(cwd, ["config", "--path", "--get", "gpg.ssh.allowedSignersFile"])
-    .catch((error) => {
-      if (error.code === 1) return "";
-      throw error;
-    });
-  if (signer && (!path.isAbsolute(signer) || insideDirectory(await realpath(cwd), await realpath(signer)))) {
-    throw new FactoryCheckError("Use a trusted SSH allowed-signers file outside the candidate checkout.");
-  }
+  await assertTrustedLaunchSigner(cwd);
   const signatures = await localDeliveryGit(cwd, ["log", "--no-show-signature", "--format=%H %G?", `${baseOid}..${headOid}`, "--"]);
   const rows = signatures.split(/\r?\n/);
   if (!rows.includes(headOid + " G") || rows.some((line) => !line.endsWith(" G") || !isGitObjectId(line.slice(0, -2)))) {
@@ -129,7 +117,7 @@ async function verifySignatures(target: FactoryCheckTarget) {
   }
 }
 
-async function inspect(target: FactoryCheckTarget): Promise<string[][]> {
+async function confirmCheckout(target: FactoryCheckTarget) {
   const { worktreePath: cwd, headOid, baseOid, branch, baseBranch } = target;
   const git = (...args: string[]) => localDeliveryGit(cwd, args);
   if (!isGitObjectId(headOid) || !isGitObjectId(baseOid) || headOid === baseOid) {
@@ -153,24 +141,63 @@ async function inspect(target: FactoryCheckTarget): Promise<string[][]> {
   if (await git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")) {
     throw new FactoryCheckError("Verification needs a clean worktree. Unfinished edits were left in place.");
   }
-  await verifySignatures(target);
-  const manifest = await git("show", baseOid + ":package.json");
+  return ref;
+}
+
+async function checkWorkingConfiguration(cwd: string, manifest: string) {
   const file = path.join(cwd, "package.json");
   if (!(await lstat(file)).isFile() || (await readFile(file, "utf8")).trim() !== manifest
-    || await git("ls-files", "--others", "--ignored", "--exclude-standard", "--",
-      ".npmrc", "pnpm-workspace.yaml", ".pnpmfile.cjs", "pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.mjs")) {
-    throw new FactoryCheckError("Working package configuration differs from the trusted default branch.");
+    || await hasIgnoredVerificationInput(cwd)) {
+    throw new FactoryCheckError("Restore the trusted manifest and move ignored verification configuration outside the checkout.");
   }
+}
+
+async function checkInventory(cwd: string, collectTests: boolean) {
+  // Status omits assume-unchanged (lowercase) and skip-worktree (S) entries.
+  const tests: string[] = [];
+  for (const entry of await verificationInventory(cwd)) {
+    const name = entry.slice(2);
+    const test = testFile.test(name);
+    if (!entry.startsWith("H ") && (test || isVerificationInput(name))) {
+      throw new FactoryCheckError("Git skips tests or verification configuration. Restore a full checkout and clear assume-unchanged flags before verifying.");
+    }
+    if (collectTests && test) tests.push(name);
+  }
+  return tests;
+}
+
+// Only the immutable range, manifest and policy determine the plan. Keep it
+// local to one attempt. Receipt replay always prepares a fresh plan.
+async function prepare(target: FactoryCheckTarget) {
+  const { worktreePath: cwd, baseOid } = target;
+  const git = (...args: string[]) => localDeliveryGit(cwd, args);
+  const ref = await confirmCheckout(target);
+  await verifySignatures(target);
+  const { changed, staleConfiguration } = await launchInputs(target);
+  if (staleConfiguration) {
+    throw new FactoryCheckError("The checkout lacks the trusted base's verification configuration. Refresh the branch with a signed rebase and repeat Verify.");
+  }
+  const manifest = await git("show", baseOid + ":package.json");
+  await checkWorkingConfiguration(cwd, manifest);
   const policyPath = ".pwragent/FACTORY.md";
   const found = Boolean(await git("ls-tree", baseOid, "--", policyPath));
   const policy = parseFactoryPolicy(found ? await git("show", baseOid + ":" + policyPath) : undefined, {
     found, ref, commitOid: baseOid,
   });
   if (policy.warnings.length) throw new FactoryCheckError("Resolve default-branch Factory policy warnings before verifying.");
-  const changed = (await git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
-    baseOid, headOid, "--")).split("\0").filter(Boolean);
-  const tests = (await git("ls-files", "-z", "--", "*.test.*", "*.spec.*")).split("\0");
-  return factoryLaunchCommands(JSON.parse(manifest).scripts ?? {}, changed, tests, policy.policy.verify.commands ?? []);
+  const tests = await checkInventory(cwd, true);
+  const commands = factoryLaunchCommands(JSON.parse(manifest).scripts ?? {}, changed, tests, policy.policy.verify.commands ?? []);
+  return {
+    commands,
+    async confirm() {
+      await verifySignatures(target);
+      await checkWorkingConfiguration(cwd, manifest);
+      await checkInventory(cwd, false);
+      if (await confirmCheckout(target) !== ref) {
+        throw new FactoryCheckError("The trusted delivery ref changed. Refresh before verifying.");
+      }
+    },
+  };
 }
 
 /** Never pass a .cmd file or command string to a shell. Resolve the
@@ -223,4 +250,9 @@ async function run(cwd: string, args: string[], signal?: AbortSignal): Promise<F
   }
 }
 
-export const factoryLaunchChecks: FactoryCheckPorts = { inspect, run };
+export const factoryLaunchChecks = {
+  prepare, run,
+  async inspect(target: FactoryCheckTarget) {
+    return (await prepare(target)).commands;
+  },
+};

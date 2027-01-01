@@ -45,11 +45,28 @@ Seven mutations require a stable call ID for admission or receipts. They are
 
 - **2026-07-28** allows JSON-RPC IDs to be reused after a reply. For these
   mutations, give each operation a unique nonblank string of up to 256
-  characters in `params._meta["com.pwrdrvr.pwragent/idempotencyKey"]`.
-  This PwrAgent convention also applies to calls through `call_pwragent_tool`.
-  Reuse the key only for a retry of the same operation on the same registration,
-  thread and turn. A new request ID is fine. There is no MCP session header.
-  This field is optional for `send_message_to_thread`. If operator policy
+  characters in `params._meta["com.pwrdrvr.pwragent/idempotencyKey"]` or the
+  tool's top-level `idempotencyKey` argument. Clients that only control the
+  arguments can use the field advertised by `tools/list`. For example, a
+  `handoff_task` arguments object can be
+  `{"task":"Inspect the mobile layout","idempotencyKey":"mobile-layout-1"}`.
+  Put the key alongside `instanceId` and `projectKey` for `create_instance_thread`
+  or alongside `target` for `start_review`. For calls through
+  `call_pwragent_tool`, put the argument inside the target's `arguments` object.
+  If both forms are present, their values must match. The server removes the
+  argument before authorizing and dispatching the target tool.
+  Retry with the same arguments and key on the same registration, thread and
+  turn. A new request ID is fine. Choose a new key for each independent call,
+  even when its arguments are identical. There is no MCP session header.
+  For `create_instance_thread`, the sending handler binds the operation to
+  the normalized launch arguments and caller attribution before routing.
+  Changing the prompt or destination on a retry returns `invalid_arguments`.
+  After dispatch, even a lost reply retains that binding in memory for 24 hours
+  for a local launch or seven days for a remote command. Changing a thread's
+  display title does not change its identity. Matching retries still require
+  permission, including a live grant for phone requests.
+  The metadata key is optional for `send_message_to_thread`, which does not
+  expose the argument. If operator policy
   redirects the message to a To-do card, a keyed retry updates the same open card.
   Each unkeyed send is independent. Direct delivery has no deduplication
   guarantee.
@@ -57,6 +74,37 @@ Seven mutations require a stable call ID for admission or receipts. They are
   existing stdio session. Reuse that session and the original JSON-RPC ID
   within the same turn to preserve the call identity.
 - **Codex dynamic tools** supply their own call IDs.
+
+### Codex Code Mode retries
+
+The 256-character retry rule applies only to the seven mutations listed above.
+For those tools, check `tools/list` for `idempotencyKey` and pass it alongside
+the other arguments in the single object that Code Mode forwards. Use the
+tool names returned by tool search, including any connector prefix.
+
+```js
+const child = { task: "Check the parser tests", idempotencyKey: "parser-check-1" };
+await tools.handoff_task(child);
+// If the reply was lost in this turn, retry with the same child object.
+
+await tools.start_review({
+  target: { type: "uncommittedChanges" },
+  idempotencyKey: "parser-review-1",
+});
+```
+
+Code Mode does not forward a second metadata argument. An `_meta` property
+inside the tool input fails schema validation. The Codex MCP server removes
+only `idempotencyKey` before checking permissions and validating the operation.
+It uses the same receipt identity as the envelope key. If both are present,
+they must match exactly. Keep the tool, arguments, registration, thread and
+turn unchanged on retry. A new key does not override tool-specific limits
+such as one managed review per turn.
+
+Other tools define their own use of `idempotencyKey`. For example,
+`resource_checkout_status` looks up an existing receipt using the original
+request's `resourceId` and `idempotencyKey`. Checkout keys are limited to
+160 characters.
 
 ## Frozen Legacy Dynamic Namespaces
 

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { lock } from "proper-lockfile";
@@ -174,7 +174,14 @@ function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: Fa
       await release().catch(() => undefined);
     }
   };
-  return { identity, pushOwner, prior, reserve, generation, deliver };
+  const reserveRefresh = async () => {
+    const effect = `rebase-${input.headOid}-${input.baseOid}`;
+    await reserve(effect);
+    return async () => {
+      if (await prior(effect) === identity) await unlink(path(effect));
+    };
+  };
+  return { identity, pushOwner, prior, reserve, reserveRefresh, generation, deliver };
 }
 
 async function publishFactoryLaunch(
@@ -340,7 +347,7 @@ export function createFactoryLaunchPublisher(ports: PublisherPorts) {
         await ports.validateReview(input);
         if (await findFactoryLaunchPull(target, ports.requestGithub)) throw new Error("A PR appeared before the local rebase.");
         await input.authorize();
-        await publicationReceipts(ports.evidenceDir, target, input).reserve(`rebase-${input.headOid}-${input.baseOid}`);
+        return publicationReceipts(ports.evidenceDir, target, input).reserveRefresh();
       });
       const changed = headOid !== input.headOid || baseOid !== input.baseOid;
       return completed(input, changed ? "Branch or base changed. Compare paid evidence and verify the new range." : "Base refreshed.", headOid, baseOid);

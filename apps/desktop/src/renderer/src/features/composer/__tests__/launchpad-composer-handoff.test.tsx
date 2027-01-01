@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { DesktopApi } from "../../../lib/desktop-api";
-import { beginLaunchpadComposition, getLaunchpadComposerDestination, handoffLaunchpadComposer, resolveLaunchpadComposerScope } from "../launchpad-composer-handoff";
+import { beginLaunchpadComposition, getLaunchpadComposerDestination, handoffLaunchpadComposer, resolveLaunchpadComposerScope, startLaunchpadComposer } from "../launchpad-composer-handoff";
 import { getNextReleasableQueuedTurn, useComposerDraftStore } from "../useComposerDraftStore";
 
 const thread: NavigationThreadSummary = {
@@ -34,6 +34,29 @@ const queued = (text: string) => ({
 });
 
 describe("launchpad composer handoff", () => {
+  it("keeps pending attachments and queued edits with one start across both handoffs", () => {
+    const { result } = renderHook(useComposerDraftStore);
+    const store = result.current;
+    const starting = "launchpad:starting:1:project";
+    const destination = getLaunchpadComposerDestination(store, source);
+    destination.submitting = true;
+    store.pushDraft(source, draft("Earlier project draft"));
+    store.pushDraft(source, draft("Parked project draft"));
+    store.set(source, draft("Typed after Send"));
+    store.setQueuedTurns(source, [queued("While preparing")]);
+    startLaunchpadComposer(store, source, starting);
+    expect(destination.scopeKey).toBe(starting);
+    expect(store.get(source)?.draft).toBe("Parked project draft");
+    expect(store.getQueuedTurns(source)).toEqual([]);
+    beginLaunchpadComposition(store, source);
+    handoffLaunchpadComposer(store, starting, thread);
+    expect(destination.scopeKey).toBe(target);
+    expect(store.get(target)?.draft).toBe("Typed after Send");
+    expect(store.getQueuedTurns(target).map((item) => item.text)).toEqual(["While preparing"]);
+    expect(store.popDraft(target)).toBeUndefined();
+    expect(store.popDraft(source)?.draft).toBe("Earlier project draft");
+  });
+
   it("moves the latest draft, parked drafts, and ordered follow-ups before selecting the thread", () => {
     const { result } = renderHook(useComposerDraftStore);
     const store = result.current;
