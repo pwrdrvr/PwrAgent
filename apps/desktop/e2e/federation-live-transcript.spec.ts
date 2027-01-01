@@ -251,7 +251,7 @@ test.describe("federation live remote transcript", () => {
         if (topology === "relayed") {
           gateway = await launchElectronApp({
             fixturePath: gatewayFixture!.fixturePath,
-            secretStorage: "file-key",
+            secretStorage: "ephemeral",
             preLaunchHook: async (homeRoot) => {
               const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
               await mkdir(profile, { recursive: true });
@@ -279,7 +279,7 @@ test.describe("federation live remote transcript", () => {
         // and unmoderated live PWF3 Lane 3 item/agentMessage/delta streaming).
         owner = await launchElectronApp({
           requiresReplayDriver: false,
-          secretStorage: "file-key",
+          secretStorage: "ephemeral",
           preLaunchHook: async (homeRoot) => {
             const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
             await mkdir(profile, { recursive: true });
@@ -325,7 +325,7 @@ test.describe("federation live remote transcript", () => {
 
         viewer = await launchElectronApp({
           fixturePath: viewerFixture.fixturePath,
-          secretStorage: "file-key",
+          secretStorage: "ephemeral",
           preLaunchHook: async (homeRoot) => {
             const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
             await mkdir(profile, { recursive: true });
@@ -607,7 +607,7 @@ test.describe("federation live remote transcript", () => {
       });
       gateway = await launchElectronApp({
         fixturePath: gatewayFixture.fixturePath,
-        secretStorage: "file-key",
+        secretStorage: "ephemeral",
         preLaunchHook: async (homeRoot) => {
           const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
           await mkdir(profile, { recursive: true });
@@ -631,7 +631,7 @@ test.describe("federation live remote transcript", () => {
 
       owner = await launchElectronApp({
         requiresReplayDriver: false,
-        secretStorage: "file-key",
+        secretStorage: "ephemeral",
         preLaunchHook: async (homeRoot) => {
           const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
           await mkdir(profile, { recursive: true });
@@ -658,7 +658,7 @@ test.describe("federation live remote transcript", () => {
 
       viewer = await launchElectronApp({
         fixturePath: viewerFixture.fixturePath,
-        secretStorage: "file-key",
+        secretStorage: "ephemeral",
         preLaunchHook: async (homeRoot) => {
           const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
           await mkdir(profile, { recursive: true });

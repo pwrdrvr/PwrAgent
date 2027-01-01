@@ -1,4 +1,8 @@
-import type { SettingsSecretStorage } from "@pwragent/owner-core/settings-secret-storage";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import type {
+  SettingsSecretEncryption,
+  SettingsSecretStorage,
+} from "@pwragent/owner-core/settings-secret-storage";
 import type {
   DesktopSettingsSecretName,
   DesktopSettingsSecretStorageState,
@@ -33,13 +37,15 @@ export const E2E_MEMORY_SECRET_STORAGE_ENV =
   "PWRAGENT_E2E_MEMORY_SECRET_STORAGE";
 
 /**
- * E2E-only AES-256-GCM file-key secret-store mode. Lets unsigned Electron E2E
- * specs exercise encrypted production paths (such as PWF3 identity/pin stores)
+ * E2E-only process-ephemeral AES-256-GCM secret-store mode. Keeps a random
+ * 32-byte key strictly in process memory (never written to disk, and without
+ * bundling the headless file-key encryptor into desktop) so unsigned Electron
+ * E2E specs can exercise encrypted production paths such as PWF3 Federation
  * without touching OS safeStorage or macOS Keychain prompts. Honored only when
  * unpackaged and PWRAGENT_E2E=1 is also present.
  */
-export const E2E_FILE_KEY_SECRET_STORAGE_ENV =
-  "PWRAGENT_E2E_FILE_KEY_SECRET_STORAGE";
+export const E2E_EPHEMERAL_SECRET_STORAGE_ENV =
+  "PWRAGENT_E2E_EPHEMERAL_SECRET_STORAGE";
 
 export function isSecretStorageDisabledByEnv(
   env: NodeJS.ProcessEnv = process.env,
@@ -59,15 +65,40 @@ export function isE2eMemorySecretStorageEnabled(
   return raw === "1" || raw === "true" || raw === "yes";
 }
 
-export function isE2eFileKeySecretStorageEnabled(
+export function isE2eEphemeralSecretStorageEnabled(
   env: NodeJS.ProcessEnv = process.env,
   isPackaged = false,
 ): boolean {
   if (isPackaged || env.PWRAGENT_E2E !== "1") {
     return false;
   }
-  const raw = env[E2E_FILE_KEY_SECRET_STORAGE_ENV]?.trim().toLowerCase();
+  const raw = env[E2E_EPHEMERAL_SECRET_STORAGE_ENV]?.trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes";
+}
+
+export function createE2eEphemeralSecretEncryption(): SettingsSecretEncryption<Buffer> {
+  const key = randomBytes(32);
+  const aad = Buffer.from("PwrAgent e2e ephemeral safeStorage v1");
+  return {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => "e2e-ephemeral",
+    encryptString(value) {
+      const nonce = randomBytes(12);
+      const cipher = createCipheriv("aes-256-gcm", key, nonce);
+      cipher.setAAD(aad);
+      const ciphertext = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+      return Buffer.concat([Buffer.from([1]), nonce, cipher.getAuthTag(), ciphertext]);
+    },
+    decryptString(value) {
+      if (value.length < 29 || value[0] !== 1) {
+        throw new Error("Invalid E2E ephemeral secret ciphertext");
+      }
+      const decipher = createDecipheriv("aes-256-gcm", key, value.subarray(1, 13));
+      decipher.setAAD(aad);
+      decipher.setAuthTag(value.subarray(13, 29));
+      return Buffer.concat([decipher.update(value.subarray(29)), decipher.final()]).toString("utf8");
+    },
+  };
 }
 
 export type DesktopSecretStore = SettingsSecretStorage;
