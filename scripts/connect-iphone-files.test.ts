@@ -163,6 +163,9 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
     }
     var facts: [String: Any] = ["name": file.lastPathComponent, "digest": SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
       "covers": viewer.view.convert(viewer.view.bounds, to: window).minY <= 0]
+    if action == "leave" { NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil) }
+    facts["hidden"] = viewer.view.subviews.last?.backgroundColor == .black
+    if action == "return" { NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil) }
     if let page = (viewer as? UINavigationController)?.topViewController as? TextPage {
       facts.merge(page.facts) { $1 }
       if action == "close" { TextPage.press(page.navigationItem.rightBarButtonItem) }
@@ -196,12 +199,15 @@ extension TextPage {
       let at = text.closestPosition(to: CGPoint(x: text.textContainerInset.left + 6, y: text.contentOffset.y + y))!
       return Self.split(all.substring(to: text.offset(from: text.beginningOfDocument, to: at))).count
     }
-    var marked: [String] = []
+    var marked: [String] = [], height = -1.0
     text.textStorage.enumerateAttribute(.backgroundColor, in: NSRange(location: 0, length: all.length)) { value, range, _ in
-      if value != nil { marked.append(all.substring(with: range)) }
+      guard value != nil else { return }
+      marked.append(all.substring(with: range))
+      // How far down the sheet the mark starts, from 0 to 1.
+      height = (text.caretRect(for: text.position(from: text.beginningOfDocument, offset: range.location)!).minY - text.contentOffset.y) / text.bounds.height
     }
     let font = text.font!, wide = { (s: String) in (s as NSString).size(withAttributes: [.font: font]).width }
-    return ["text": true, "first": line(text.safeAreaInsets.top + 4), "last": line(text.bounds.height - 8), "marked": marked, "size": font.pointSize,
+    return ["text": true, "first": line(text.safeAreaInsets.top + 4), "last": line(text.bounds.height - 8), "marked": marked, "height": height, "size": font.pointSize,
       "fixed": abs(wide("iiii") - wide("WWWW")) < 0.01, "title": title ?? "", "sharing": presentedViewController is UIActivityViewController,
       "finding": text.findInteraction?.isFindNavigatorVisible ?? false,
       "linesAgree": Self.linesAgree]
@@ -270,6 +276,10 @@ extension TextPage {
         check("Shows another file", file.name === name && file.digest === digest, file);
         check("Covers the whole screen", !file.covers, file);
         check("Is in the other viewer", !!file.text === !!look, file);
+        // The app switcher takes its picture when the person leaves.
+        check("Stays in view for the app switcher", JSON.parse(await shown("leave")).hidden, file);
+        await shown("return");
+        check("Stays covered", !(await facts()).hidden, file);
         // A file that has been handed over is no longer loading.
         if (link(name).hasAttribute("data-opening")) throw Error("Still loading " + name);
         await sleep(1200);
@@ -307,8 +317,8 @@ extension TextPage {
         await open("checkout playtest.pdf", "${digest(readFileSync(report))}");
         // Quick Look has no type for Rust.
         await open("retry.rs", "${digest(readFileSync(source))}", async file => {
-          check("Marks another line", JSON.stringify(file.marked) === ${JSON.stringify(JSON.stringify([rust().split("\n")[LINE - 1]]))}, file);
-          check("Is not at line ${LINE}", file.first < ${LINE - 3} && file.last > ${LINE + 3}, file);
+          check("Marks another line", JSON.stringify(file.marked) === ${JSON.stringify(JSON.stringify([rust().split("\n")[LINE - 1] + "\n"]))}, file);
+          check("Is not at line ${LINE}", file.first < ${LINE - 3} && file.last > ${LINE + 3} && Math.abs(file.height - 1 / 3) < 0.05, file);
           await shown("share");
           await until("the share sheet", async () => (await facts()).sharing);
           await sleep(1500);

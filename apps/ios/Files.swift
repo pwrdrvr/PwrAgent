@@ -3,9 +3,9 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// One file that a reply links, in the iPhone's own viewer or, for text, in
-/// `TextPage`. Both can also share it or save it. The client writes the bytes it read. They stay in a
-/// temporary folder, encrypted while the iPhone is locked, until the viewer
-/// closes.
+/// `TextPage`. Both can also share it or save it. The client writes the bytes
+/// it read. They stay in a temporary folder, encrypted while the iPhone is
+/// locked, until the viewer closes.
 @MainActor
 final class ReplyFile: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate, UIAdaptivePresentationControllerDelegate {
   enum Failure: Error { case invalid }
@@ -17,12 +17,29 @@ final class ReplyFile: NSObject, QLPreviewControllerDataSource, QLPreviewControl
   private var file: URL?
   private var size = 0
   private weak var viewer: UIViewController?
+  private weak var cover: UIView?
 
   override init() {
     super.init()
     // The app can end while a file is open.
     try? FileManager.default.removeItem(at: Self.folder)
+    for (name, action) in [(UIApplication.willResignActiveNotification, #selector(hide)),
+      (UIApplication.didBecomeActiveNotification, #selector(unhide))] {
+      NotificationCenter.default.addObserver(self, selector: action, name: name, object: nil)
+    }
   }
+
+  // The app switcher must not keep a picture of the file.
+  @objc private func hide() {
+    guard cover == nil, let view = viewer?.viewIfLoaded else { return }
+    let black = UIView(frame: view.bounds)
+    black.backgroundColor = .black
+    black.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    view.addSubview(black)
+    cover = black
+  }
+
+  @objc private func unhide() { cover?.removeFromSuperview() }
 
   func handle(_ action: String, _ input: [String: String], over window: UIWindow) throws {
     guard let id = input["id"], UUID(uuidString: id) != nil else { throw Failure.invalid }
@@ -115,11 +132,15 @@ final class ReplyFile: NSObject, QLPreviewControllerDataSource, QLPreviewControl
 /// Source code and other plain text in a fixed-width font, at the line that
 /// the link names.
 @MainActor
-final class TextPage: UIViewController {
+final class TextPage: UIViewController, UITextViewDelegate {
   /// Without TextKit 2, which can miss a line far down a long file.
   private let reader = UITextView(usingTextLayoutManager: false)
   private let file: URL
   private var target: NSRange?
+  /// Where the line starts, while the page still scrolls to it.
+  private var goal: Int?
+  /// What VoiceOver says in place of the mark.
+  private var heard = ""
 
   init(_ text: String, of file: URL, line: Int?, scale: Double, close: @escaping () -> Void) {
     self.file = file
@@ -130,9 +151,15 @@ final class TextPage: UIViewController {
     let shown = NSMutableAttributedString(string: text, attributes: [
       .font: UIFontMetrics(forTextStyle: .body).scaledFont(for: font), .foregroundColor: UIColor.label,
     ])
-    if let target { shown.addAttribute(.backgroundColor, value: Self.accent.withAlphaComponent(0.3), range: target) }
+    if let target, let line {
+      // With the line's end, so that an empty line has a mark too.
+      let marked = NSRange(target.location..<min(NSMaxRange(target) + 1, shown.length))
+      shown.addAttribute(.backgroundColor, value: Self.accent.withAlphaComponent(0.3), range: marked)
+      heard = "Line \(line). " + (text as NSString).substring(with: target).prefix(200)
+    }
     reader.attributedText = shown
     reader.adjustsFontForContentSizeCategory = true
+    reader.delegate = self
     reader.isEditable = false
     reader.alwaysBounceVertical = true
     reader.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
@@ -168,8 +195,23 @@ final class TextPage: UIViewController {
     // Half a screen below the text lets any line, even the last, come to the middle.
     reader.contentInset.bottom = reader.bounds.height / 2
     // Only to its start: a line of a minified file is longer than the screen.
+    goal = target.location
     reader.scrollRangeToVisible(NSRange(location: target.location, length: 0))
+    UIAccessibility.post(notification: .announcement, argument: NSAttributedString(string: heard, attributes: [
+      .accessibilitySpeechAnnouncementPriority: UIAccessibilityPriority.high,
+    ]))
   }
+
+  /// The scroll went by guessed heights. UIKit has now measured the text, so
+  /// put the line where it belongs, a third of the way down.
+  func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+    guard let goal, let start = reader.position(from: reader.beginningOfDocument, offset: goal) else { return }
+    self.goal = nil
+    let y = reader.caretRect(for: start).minY - reader.bounds.height / 3
+    reader.setContentOffset(CGPoint(x: 0, y: max(y, -reader.adjustedContentInset.top)), animated: false)
+  }
+
+  func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { goal = nil }
 
   /// Lines end as editors count them: LF, CR LF or CR. A line past the end is none.
   static func range(ofLine line: Int, in text: String) -> NSRange? {
