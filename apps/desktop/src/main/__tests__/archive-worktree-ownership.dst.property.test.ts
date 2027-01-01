@@ -1,8 +1,10 @@
 import fc from "fast-check";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import { ArchiveCleanupInventory } from "../app-server/archive-cleanup-inventory";
+import type { ArchiveCleanupContext } from "../app-server/archive-cleanup-queue";
 import {
   ArchiveWorkspaceAdmission,
   ArchiveWorkspaceOwnership,
@@ -13,6 +15,10 @@ import {
   lookupCanonicalArchiveOwnership,
 } from "../app-server/thread-archive-helpers";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+
+vi.mock("../log", () => ({
+  getMainLogger: () => ({ debug() {}, info() {}, warn() {}, error() {} }),
+}));
 
 const realpathMock = vi.hoisted(() => ({
   aliases: new Map<string, string>(),
@@ -376,6 +382,325 @@ describe("archive workspace admission & reference release (DST)", () => {
         expect(localRefs.readyIntents()).toEqual([]);
         expect(localRefs.hasReference("codex:blocker")).toBe(true);
       }),
+      { numRuns: dstRunCount(20) },
+    );
+  });
+
+  it("never admits removal when an external restore, Codex user, overlay attach, or Claude session lands before admission completes under scheduler interleavings", async () => {
+    realpathMock.aliases.clear();
+    type ConcurrentEvent =
+      | "external-restore"
+      | "external-codex-user"
+      | "external-overlay-attach"
+      | "external-claude-user"
+      | "unrelated-activity";
+    const eventArb = fc.constantFrom<ConcurrentEvent>(
+      "external-restore",
+      "external-codex-user",
+      "external-overlay-attach",
+      "external-claude-user",
+      "unrelated-activity",
+    );
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.array(eventArb, { minLength: 1, maxLength: 5 }),
+        async (scheduler, events) => {
+          const targetWt = "/dst-model/wt-target";
+          let clock = 2_000;
+          let overlayToken = "ov-0";
+          let claudeToken = "cl-0";
+          const codexRows = new Map<string, { thread: AppServerThreadSummary; archived: boolean; updatedAt: number }>([
+            ["target", {
+              thread: makeThread("target", { projectKey: targetWt }),
+              archived: true,
+              updatedAt: 1_000,
+            }],
+            ["unrelated-0", {
+              thread: makeThread("unrelated-0", { projectKey: "/dst-model/unrelated-0" }),
+              archived: false,
+              updatedAt: 1_001,
+            }],
+          ]);
+          const overlays = new Map<string, ThreadOverlayState>();
+          const claudeActive: AppServerThreadSummary[] = [];
+
+          // Track per-source mutation sequences, per-source final admission checks,
+          // and the last pacing/enrichment boundary during admission.
+          let opSeq = 0;
+          let codexBlockingSeq: number | undefined;
+          let overlayBlockingSeq: number | undefined;
+          let claudeBlockingSeq: number | undefined;
+          let lastCodexCheckSeq = 0;
+          let lastOverlayCheckSeq = 0;
+          let lastClaudeCheckSeq = 0;
+          let lastPacingOrEnrichSeq = 0;
+          let inAdmission = false;
+
+          const markCodexBlocking = () => {
+            opSeq += 1;
+            if (codexBlockingSeq === undefined) codexBlockingSeq = opSeq;
+          };
+          const markOverlayBlocking = () => {
+            opSeq += 1;
+            if (overlayBlockingSeq === undefined) overlayBlockingSeq = opSeq;
+          };
+          const markClaudeBlocking = () => {
+            opSeq += 1;
+            if (claudeBlockingSeq === undefined) claudeBlockingSeq = opSeq;
+          };
+          const markCodexCheck = () => {
+            opSeq += 1;
+            if (inAdmission) lastCodexCheckSeq = opSeq;
+          };
+          const markOverlayCheck = () => {
+            opSeq += 1;
+            if (inAdmission) lastOverlayCheckSeq = opSeq;
+          };
+          const markClaudeCheck = () => {
+            opSeq += 1;
+            if (inAdmission) lastClaudeCheckSeq = opSeq;
+          };
+          const markPacingOrEnrich = () => {
+            opSeq += 1;
+            if (inAdmission) lastPacingOrEnrichSeq = opSeq;
+          };
+
+          const inventory = new ArchiveCleanupInventory(
+            {
+              providers: {
+                codex: {
+                  archiveCleanupRecencyReads: true,
+                  listArchiveCleanupThreadsPage: async (params: {
+                    archived: boolean;
+                    cwd?: string;
+                    cursor?: string;
+                    limit: number;
+                    sortKey?: "created_at" | "updated_at";
+                  }) => {
+                    await scheduler.schedule(Promise.resolve(), `codex:list:${params.archived}:${params.sortKey ?? "created"}`);
+                    markCodexCheck();
+                    const all = [...codexRows.values()]
+                      .filter((row) => row.archived === params.archived && (!params.cwd || row.thread.projectKey === params.cwd))
+                      .sort((left, right) => params.sortKey === "updated_at" ? right.updatedAt - left.updatedAt : 0);
+                    const offset = Number(params.cursor ?? 0);
+                    const slice = all.slice(offset, offset + params.limit);
+                    return {
+                      threads: slice.map((row) => ({ ...row.thread, updatedAt: row.updatedAt })),
+                      nextCursor: offset + slice.length < all.length ? String(offset + slice.length) : undefined,
+                    };
+                  },
+                  enrichArchiveCleanupThreads: async (
+                    threads: AppServerThreadSummary[],
+                    params: { directoryFilter?: (cwd: string | undefined) => Promise<boolean> },
+                  ) => {
+                    await scheduler.schedule(Promise.resolve(), "codex:enrich");
+                    markPacingOrEnrich();
+                    return await Promise.all(threads.map(async (row) => {
+                      if (!row.projectKey || (params.directoryFilter && !await params.directoryFilter(row.projectKey))) {
+                        return row;
+                      }
+                      return {
+                        ...row,
+                        linkedDirectories: row.projectKey === targetWt
+                          ? [{ id: targetWt, kind: "worktree" as const, label: "repo", path: "/dst-model/repo", worktreePath: targetWt }]
+                          : row.linkedDirectories,
+                      };
+                    }));
+                  },
+                  readArchiveCleanupThreadSummary: async (threadId: string) => {
+                    await scheduler.schedule(Promise.resolve(), `codex:read:${threadId}`);
+                    const row = codexRows.get(threadId);
+                    if (!row) throw new Error("missing");
+                    return { ...row.thread, updatedAt: row.updatedAt };
+                  },
+                },
+                acp: {
+                  archiveCleanupBackendIds: async () => [],
+                  listArchiveCleanupSessionsPage: () => ({ sessions: [], nextCursor: undefined }),
+                  sessionToThreadSummary: (session: unknown) => session as AppServerThreadSummary,
+                  getSession: () => undefined,
+                },
+                claude: {
+                  archiveCleanupChangeToken: async () => {
+                    markClaudeCheck();
+                    return claudeToken;
+                  },
+                  listThreads: async ({ archived }: { archived: boolean }) => {
+                    await scheduler.schedule(Promise.resolve(), `claude:list:${archived}`);
+                    markClaudeCheck();
+                    return archived ? [] : [...claudeActive];
+                  },
+                  readListedThreadSummary: async () => undefined,
+                },
+              },
+              stores: {
+                archive: {
+                  readArchiveCleanupChangeToken: () => {
+                    markOverlayCheck();
+                    return overlayToken;
+                  },
+                  getArchiveCleanupOverlayStates: async ({ threadIds }: { threadIds: string[] }) => {
+                    await scheduler.schedule(Promise.resolve(), "overlay:read");
+                    return Object.fromEntries(threadIds.map((id) => [id, overlays.get(id)]));
+                  },
+                },
+                threads: {
+                  getThreadOverlayStates: async ({ threadIds }: { threadIds: string[] }) => {
+                    await scheduler.schedule(Promise.resolve(), "overlay:read-fallback");
+                    return Object.fromEntries(threadIds.map((id) => [id, overlays.get(id)]));
+                  },
+                },
+              },
+            } as never,
+            () => ({
+              acpWorktreeRepositoryResolver: async (cwd) =>
+                cwd === targetWt
+                  ? { id: targetWt, kind: "worktree", label: "repo", path: "/dst-model/repo", worktreePath: targetWt }
+                  : undefined,
+              isBootstrapModeFn: () => false,
+              isCodexBootstrapDeferredFn: () => false,
+              pendingStartedThreads: new Map(),
+              runtimeInstanceId: "dst-instance",
+              listThreads: async () => [],
+              invalidateThreadListCache: () => {},
+              withPendingStartedThreads: (_backend, threads) => threads,
+            }),
+            () => 1,
+          );
+
+          const batch = {};
+          const context: ArchiveCleanupContext = {
+            batch,
+            assertCurrent() {},
+            checkpoint: async () => {
+              await scheduler.schedule(Promise.resolve(), "cleanup:checkpoint");
+              markPacingOrEnrich();
+            },
+            settleCheckpoint: async () => {},
+          };
+
+          // Build the batch fleet index with target archived (preliminary discovery).
+          let preDone = false;
+          const prePromise = inventory.findThreadForArchiveCleanup({
+            backend: "codex",
+            threadId: "target",
+            context,
+          }).finally(() => { preDone = true; });
+          await drainSchedulerUntil(scheduler, () => preDone);
+          await prePromise;
+
+          // Now run removal admission concurrently with scheduler-interleaved external events.
+          inAdmission = true;
+          let admissionDone = false;
+          let eventsDone = 0;
+          let admissionError: unknown;
+          let admissionResult: Awaited<ReturnType<ArchiveCleanupInventory["findThreadForArchiveCleanup"]>> | undefined;
+
+          const scope = new ArchiveWorkspaceAdmission("codex:target", targetWt);
+          const admissionPromise = inventory.findThreadForArchiveCleanup({
+            backend: "codex",
+            threadId: "target",
+            context,
+            ownershipScope: targetWt,
+            removalAdmission: scope,
+          }).then(
+            (res) => { admissionResult = res; },
+            (err) => { admissionError = err; },
+          ).finally(() => { admissionDone = true; });
+
+          const eventPromises = events.map((event, index) =>
+            scheduler.schedule(Promise.resolve(), `event:${index}:${event}`).then(() => {
+              if (event === "external-restore") {
+                const row = codexRows.get("target")!;
+                row.archived = false;
+                row.updatedAt = ++clock;
+                markCodexBlocking();
+              } else if (event === "external-codex-user") {
+                const id = `ext-codex-${index}`;
+                codexRows.set(id, {
+                  thread: makeThread(id, { projectKey: targetWt }),
+                  archived: false,
+                  updatedAt: ++clock,
+                });
+                markCodexBlocking();
+              } else if (event === "external-overlay-attach") {
+                overlays.set("unrelated-0", {
+                  backend: "codex",
+                  threadId: "unrelated-0",
+                  extraLinkedDirectories: [{
+                    id: targetWt,
+                    kind: "worktree",
+                    label: "repo",
+                    path: "/dst-model/repo",
+                    worktreePath: targetWt,
+                  }],
+                });
+                overlayToken = `ov-${++clock}`;
+                markOverlayBlocking();
+              } else if (event === "external-claude-user") {
+                claudeActive.push({
+                  ...makeThread(`ext-claude-${index}`, { projectKey: targetWt }),
+                  source: "claude",
+                });
+                claudeToken = `cl-${++clock}`;
+                markClaudeBlocking();
+              } else {
+                const id = `unrelated-extra-${index}`;
+                codexRows.set(id, {
+                  thread: makeThread(id, { projectKey: `/dst-model/unrelated-${index + 10}` }),
+                  archived: false,
+                  updatedAt: ++clock,
+                });
+                inventory.noteArchiveFleetChange({ backend: "codex", threadId: id }, "provider", "unrelated");
+              }
+            }).finally(() => { eventsDone += 1; }),
+          );
+
+          await drainSchedulerUntil(scheduler, () => admissionDone && eventsDone === events.length);
+          await Promise.all([admissionPromise, ...eventPromises]);
+
+          const hasBlockingEvent = events.some((event) => event !== "unrelated-activity");
+          if (!admissionError) {
+            // Whenever admission returns without error, its final Codex, overlay,
+            // and Claude checks must all follow the last pacing checkpoint and
+            // Git enrichment boundary.
+            expect(lastCodexCheckSeq, "final Codex check must follow pacing/enrichment").toBeGreaterThan(lastPacingOrEnrichSeq);
+            expect(lastOverlayCheckSeq, "final overlay check must follow pacing/enrichment").toBeGreaterThan(lastPacingOrEnrichSeq);
+            expect(lastClaudeCheckSeq, "final Claude check must follow pacing/enrichment").toBeGreaterThan(lastPacingOrEnrichSeq);
+          }
+
+          if (!hasBlockingEvent) {
+            expect(admissionError).toBeUndefined();
+            expect(admissionResult?.thread.id).toBe("target");
+            const activeOnTarget = (admissionResult?.activeThreads ?? []).filter(
+              (thread) =>
+                thread.projectKey === targetWt
+                || thread.linkedDirectories.some((dir) => (dir.worktreePath ?? dir.path) === targetWt),
+            );
+            expect(activeOnTarget).toEqual([]);
+          } else {
+            // Check each source against its own final admission check sequence so
+            // mutations landing after a source's final read cannot cause false
+            // failures while any earlier blocking event must be detected.
+            const codexBeforeFinalCheck = codexBlockingSeq !== undefined && codexBlockingSeq < lastCodexCheckSeq;
+            const overlayBeforeFinalCheck = overlayBlockingSeq !== undefined && overlayBlockingSeq < lastOverlayCheckSeq;
+            const claudeBeforeFinalCheck = claudeBlockingSeq !== undefined && claudeBlockingSeq < lastClaudeCheckSeq;
+            if ((codexBeforeFinalCheck || overlayBeforeFinalCheck || claudeBeforeFinalCheck) && !admissionError) {
+              const activeOnTarget = (admissionResult?.activeThreads ?? []).filter(
+                (thread) =>
+                  thread.projectKey === targetWt
+                  || thread.linkedDirectories.some((dir) => (dir.worktreePath ?? dir.path) === targetWt),
+              );
+              expect(
+                activeOnTarget.length,
+                `admission missed blocking event before final check (${events.join(", ")})`,
+              ).toBeGreaterThan(0);
+            }
+          }
+        },
+      ),
       { numRuns: dstRunCount(20) },
     );
   });

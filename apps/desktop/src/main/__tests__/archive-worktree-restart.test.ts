@@ -1082,7 +1082,8 @@ describe("archive worktrees across a desktop restart", () => {
     const instance = fixture.reopen();
     const result = await registryModules(instance.registry).threadArchiveCoordinator.repairArchivedThreadWorktrees();
     expect(result.cleanup[0]?.removedWorktree).toBe(false);
-    expect(activeReads).toBe(2);
+    // Repair discovery + admission fleet rebuild + post-buildLists Codex recency delta.
+    expect(activeReads).toBe(3);
     expect((await stat(fixture.worktree)).isDirectory()).toBe(true);
   });
 
@@ -1390,7 +1391,8 @@ describe("archive worktrees across a desktop restart", () => {
 
     const result = await instance.registry.archiveThread({ backend: "codex", threadId: "old-target" });
 
-    expect(activeReads).toBe(2);
+    // Preliminary discovery + Pass 1 admission delta (observes active Guardian) + Pass 2 trailing delta.
+    expect(activeReads).toBe(3);
     expect(result.cleanup[0]?.removedWorktree).toBe(false);
     expect(result.cleanup[0]?.error).toContain("Worktree is still used by another active thread");
     expect((await stat(fixture.worktree)).isDirectory()).toBe(true);

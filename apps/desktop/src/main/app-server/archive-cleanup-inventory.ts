@@ -29,6 +29,33 @@ import type { ThreadDirectoryEnrichment } from "./thread-directory-enricher";
 
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 
+function fleetRowOwnershipChanged(prior: FleetRow, next: FleetRow): boolean {
+  if (
+    prior.archived !== next.archived
+    || prior.unknownWorkspace !== next.unknownWorkspace
+    || prior.paths.length !== next.paths.length
+    || prior.externalPaths.length !== next.externalPaths.length
+    || prior.base.projectKey !== next.base.projectKey
+    || prior.base.linkedDirectories.length !== next.base.linkedDirectories.length
+  ) {
+    return true;
+  }
+  for (let index = 0; index < prior.paths.length; index += 1) {
+    if (prior.paths[index] !== next.paths[index]) return true;
+  }
+  for (let index = 0; index < prior.externalPaths.length; index += 1) {
+    if (prior.externalPaths[index] !== next.externalPaths[index]) return true;
+  }
+  if (
+    prior.base.linkedDirectories !== next.base.linkedDirectories
+    && JSON.stringify(prior.base.linkedDirectories) !== JSON.stringify(next.base.linkedDirectories)
+  ) {
+    return true;
+  }
+  return prior.overlay !== next.overlay
+    && JSON.stringify(prior.overlay) !== JSON.stringify(next.overlay);
+}
+
 export interface ArchiveCleanupInventoryHost extends Pick<RegistryHostPorts, "listThreads" | "invalidateThreadListCache"> {
   readonly acpWorktreeRepositoryResolver: (
     cwd: string,
@@ -432,8 +459,16 @@ export class ArchiveCleanupInventory {
     };
   }
 
+  private readOverlayArchiveCleanupChangeToken(): string | undefined {
+    const token = this.context.stores.archive.readArchiveCleanupChangeToken?.();
+    return typeof token === "string" ? token : undefined;
+  }
+
   private async readClaudeArchiveCleanupChangeToken(): Promise<string | undefined> {
-    try { return await this.context.providers.claude.archiveCleanupChangeToken?.(); } catch { return undefined; }
+    try {
+      const token = await this.context.providers.claude.archiveCleanupChangeToken?.();
+      return typeof token === "string" ? token : undefined;
+    } catch { return undefined; }
   }
 
   /** A foreign Claude write changes only Claude's ownership evidence. Read
@@ -485,7 +520,7 @@ export class ArchiveCleanupInventory {
     const startedAt = Date.now();
     // Observe change tokens before the read, so a write during it forces the
     // next admission to read again rather than trust this result.
-    const overlayToken = this.context.stores.archive.readArchiveCleanupChangeToken?.();
+    const overlayToken = this.readOverlayArchiveCleanupChangeToken();
     const claudeToken = await this.readClaudeArchiveCleanupChangeToken();
     const fleetRows: NonNullable<ArchiveCleanupDiscoveryRequest["fleetRows"]> = [];
     const inventory = await this.readPacedArchiveCleanupInventory({ backend: "codex", threadId: "", context, identityOnly: true, fleetRows });
@@ -708,17 +743,22 @@ export class ArchiveCleanupInventory {
     index: ArchiveFleetIndex,
     context: ArchiveCleanupContext | undefined,
     directoryFilter?: (cwd: string | undefined) => Promise<boolean>,
-  ): Promise<void> {
+    skipTiedWatermark = false,
+  ): Promise<{ changedKeys: Set<string>; overflowed: boolean }> {
     const watermark = index.codexWatermark!;
     let newest = watermark;
     const changed: AppServerThreadSummary[] = [];
+    const page0UpdatedAt = new Map<string, number>();
     const cursors = new Set<string>();
     const directoryObservations = new Map<string, Promise<ThreadDirectoryEnrichment>>();
     let cursor: string | undefined;
-    for (let pages = 0; ; pages += 1) {
+    let pages = 0;
+    const isOlderThanWatermark = (updatedAt: number): boolean =>
+      skipTiedWatermark ? updatedAt <= watermark : updatedAt < watermark;
+    for (; ; pages += 1) {
       if (pages >= ARCHIVE_FLEET_DELTA_PAGES) {
         index.requestRebuild("provider changes exceeded the incremental read");
-        return;
+        return { changedKeys: new Set(), overflowed: true };
       }
       await context?.checkpoint();
       const page = await this.context.providers.codex.listArchiveCleanupThreadsPage!({
@@ -729,11 +769,13 @@ export class ArchiveCleanupInventory {
       for (const row of page.threads) {
         if (typeof row.updatedAt !== "number") {
           index.requestRebuild("provider row without updatedAt");
-          return;
+          return { changedKeys: new Set(), overflowed: false };
         }
+        if (pages === 0) page0UpdatedAt.set(row.id, row.updatedAt);
         // Rows at the watermark itself are read again: a timestamp tie cannot
-        // prove the row predates the complete read.
-        if (row.updatedAt < watermark) {
+        // prove the row predates the complete read (except after a tied-watermark
+        // overflow already triggered a fresh rebuild).
+        if (isOlderThanWatermark(row.updatedAt)) {
           reachedOlder = true;
           continue;
         }
@@ -744,33 +786,93 @@ export class ArchiveCleanupInventory {
       if (reachedOlder || !cursor) break;
       if (cursors.has(cursor)) {
         index.requestRebuild("provider recency cursor repeated");
-        return;
+        return { changedKeys: new Set(), overflowed: false };
       }
       cursors.add(cursor);
     }
+    if (pages > 0) {
+      // A multi-page recency read yielded at pacing checkpoints between pages,
+      // so a newer external restore could have moved ahead of page 0's cursor.
+      // Recheck page 0 once without trailing checkpoints; if >=5 newer updates
+      // pushed past the original page-0 boundary, fail closed to a rebuild
+      // without advancing codexWatermark.
+      context?.assertCurrent();
+      const head = await this.context.providers.codex.listArchiveCleanupThreadsPage!({
+        archived: false, limit: ARCHIVE_FLEET_DELTA_PAGE_SIZE, sortKey: "updated_at",
+        checkpoint: async () => { context?.assertCurrent(); }, directoryObservations, directoryFilter,
+      });
+      let headReachedOlder = false;
+      let headOverlappedPage0 = false;
+      const headRows: AppServerThreadSummary[] = [];
+      for (const row of head.threads) {
+        if (typeof row.updatedAt !== "number") {
+          index.requestRebuild("provider row without updatedAt");
+          return { changedKeys: new Set(), overflowed: false };
+        }
+        if (page0UpdatedAt.get(row.id) === row.updatedAt) headOverlappedPage0 = true;
+        if (isOlderThanWatermark(row.updatedAt)) {
+          headReachedOlder = true;
+          continue;
+        }
+        headRows.push(row);
+      }
+      if (head.nextCursor?.trim() && !headReachedOlder && !headOverlappedPage0) {
+        index.requestRebuild("provider changes overflowed recency head recheck");
+        return { changedKeys: new Set(), overflowed: false };
+      }
+      const changedIndexById = new Map(changed.map((row, idx) => [row.id, idx]));
+      for (const row of headRows) {
+        newest = Math.max(newest, row.updatedAt!);
+        const existingIndex = changedIndexById.get(row.id);
+        if (existingIndex !== undefined) changed[existingIndex] = row;
+        else {
+          changedIndexById.set(row.id, changed.length);
+          changed.push(row);
+        }
+      }
+    }
     const unseen = changed.filter((row) => !index.get(buildThreadIdentityKey("codex", row.id)))
       .map((row) => ({ key: buildThreadIdentityKey("codex", row.id), backend: "codex" as const, threadId: row.id }));
-    const overlays = await this.readArchiveFleetOverlays(unseen, context);
+    // Avoid pacing checkpoints after the final provider page read so an
+    // external restore cannot slip between this recency check and admission.
+    context?.assertCurrent();
+    const overlays = unseen.length
+      ? await this.readArchiveFleetOverlays(unseen)
+      : new Map<string, ThreadOverlayState | undefined>();
+    context?.assertCurrent();
+    const changedKeys = new Set<string>();
     for (const row of changed) {
       const key = buildThreadIdentityKey("codex", row.id);
-      const overlay = overlays.has(key) ? overlays.get(key) : index.get(key)?.overlay;
+      const prior = index.get(key);
+      const overlay = overlays.has(key) ? overlays.get(key) : prior?.overlay;
       if (overlay?.archiveTombstonedAt !== undefined) continue;
-      await index.upsert(this.archiveFleetRow("codex", row, overlay, false));
+      index.reconcileProviderActive(key);
+      const next = this.archiveFleetRow("codex", row, overlay, false);
+      if (!prior || fleetRowOwnershipChanged(prior, next)) {
+        changedKeys.add(key);
+        await index.upsert(next);
+      }
     }
     index.codexWatermark = newest;
+    return { changedKeys, overflowed: false };
   }
 
   /**
-   * Fresh evidence for one removal, bounded by what changed: identities that
-   * PwrAgent's writers and notifications marked, provider rows changed since
-   * the watermark, and the overlays of every related identity. Without a
-   * provider recency read or after another process wrote the overlay store,
-   * admission reads the complete fleet again. Foreign Claude writes refresh
-   * that provider's membership without discarding the other providers.
+   * Prepare the fleet index before admission reads overlays and enriches
+   * related rows: refresh identities marked by PwrAgent's writers and
+   * notifications, refresh foreign Claude writes, or rebuild after a foreign
+   * overlay write or unavailable recency reads. When the fleet stays current,
+   * the Codex recency delta runs afterward in `readFleetAdmissionInventory` so
+   * pacing checkpoints and Git enrichment cannot open a window after the final
+   * provider read.
    */
-  private async verifyArchiveFleetForAdmission(index: ArchiveFleetIndex, scopePath: string, params: ArchiveCleanupDiscoveryRequest): Promise<void> {
+  private async prepareArchiveFleetForAdmission(
+    index: ArchiveFleetIndex,
+    scopePath: string,
+    params: ArchiveCleanupDiscoveryRequest,
+  ): Promise<"rebuilt" | "current"> {
     if (!index.needsRebuild) {
-      const overlayToken = this.context.stores.archive.readArchiveCleanupChangeToken?.();
+      const overlayToken = this.readOverlayArchiveCleanupChangeToken();
       if (overlayToken === undefined || overlayToken !== index.overlayToken) index.requestRebuild("overlay store changed or has no change token");
       const claudeToken = await this.readClaudeArchiveCleanupChangeToken();
       if (claudeToken === undefined) index.requestRebuild("Claude sessions have no change token");
@@ -782,21 +884,16 @@ export class ArchiveCleanupInventory {
         await this.refreshArchiveFleetClaudeRows(index, claudeToken, params.context);
       }
     }
-    if (await this.refreshArchiveFleet(index, params.context) === "rebuilt") return;
-    // The delta feeds identity-only rows into the fleet index; admission
-    // enriches only related scopes in `buildArchiveFleetLists`.
-    const deltaFilter = this.context.providers.codex.enrichArchiveCleanupThreads
-      ? async () => false
-      : (params.removalAdmission?.directoryFilter ?? archiveCleanupWorkspaceFilter(scopePath));
-    await this.readArchiveFleetCodexDelta(index, params.context, deltaFilter);
-    if (await this.refreshArchiveFleet(index, params.context) === "rebuilt") return;
-    if (params.verifyArchivedTarget) await this.verifyArchiveFleetArchivedTarget(index, params);
+    return await this.refreshArchiveFleet(index, params.context);
   }
 
-  private async verifyArchiveFleetArchivedTarget(index: ArchiveFleetIndex, params: ArchiveCleanupDiscoveryRequest): Promise<void> {
+  private async verifyArchiveFleetArchivedTarget(
+    index: ArchiveFleetIndex,
+    params: ArchiveCleanupDiscoveryRequest,
+  ): Promise<"rebuilt" | "current"> {
     const key = buildThreadIdentityKey(params.backend, params.threadId);
     const current = index.get(key);
-    if (!current?.archived) return;
+    if (!current?.archived) return "current";
     const checkpoint = async () => { await params.context?.checkpoint(); };
     let archived: AppServerThreadSummary | undefined;
     if (params.backend === "codex") {
@@ -815,8 +912,7 @@ export class ArchiveCleanupInventory {
       }
       if (!archived) {
         index.requestRebuild("archived target outside the bounded workspace read");
-        await this.refreshArchiveFleet(index, params.context);
-        return;
+        return await this.refreshArchiveFleet(index, params.context);
       }
     } else if (params.backend === "claude") {
       const thread = await this.context.providers.claude.readListedThreadSummary(params.threadId);
@@ -827,6 +923,7 @@ export class ArchiveCleanupInventory {
     }
     if (!archived) throw new Error("Archived thread metadata was not found; the container was kept.");
     await index.upsert(this.archiveFleetRow(params.backend, archived, current.overlay, true));
+    return "current";
   }
 
   /** Git and cwd enrichment for related rows only, as the complete read did. */
@@ -931,6 +1028,98 @@ export class ArchiveCleanupInventory {
     return { activeThreads, archivedThreads, byKey, worktreeEvidence, ownershipPaths, unknownWorkspaceThreadKeys };
   }
 
+  private async readFleetAdmissionInventory(
+    index: ArchiveFleetIndex,
+    scope: string,
+    key: string,
+    params: ArchiveCleanupDiscoveryRequest,
+  ): Promise<Awaited<ReturnType<ArchiveCleanupInventory["buildArchiveFleetLists"]>>> {
+    const directoryFilter = params.removalAdmission?.directoryFilter ?? archiveCleanupWorkspaceFilter(scope);
+    const deltaFilter = this.context.providers.codex.enrichArchiveCleanupThreads
+      ? async () => false
+      : directoryFilter;
+    const buildLists = async () => {
+      await this.refreshArchiveFleetOverlays(index, await index.related(scope), params.context);
+      const keys = await index.related(scope);
+      if (index.get(key)) keys.add(key);
+      if (params.removalAdmission) this.archiveFleetAdmissionKeys.set(params.removalAdmission, keys);
+      const lists = await this.buildArchiveFleetLists(
+        index, keys, [scope], directoryFilter, params.context, params.removalAdmission,
+      );
+      return { keys, lists };
+    };
+    let skipTiedWatermark = false;
+    let archivedTargetVerified = false;
+    const maxAdmissionPasses = 4;
+    for (let pass = 0; pass < maxAdmissionPasses; pass += 1) {
+      const status = await this.prepareArchiveFleetForAdmission(index, scope, params);
+      params.context?.assertCurrent();
+      if (status === "rebuilt") {
+        archivedTargetVerified = true;
+      } else if (params.verifyArchivedTarget && !archivedTargetVerified) {
+        // Verify archived target membership before buildLists and the final
+        // Codex recency delta so its checkpoint never follows the delta, and
+        // any rebuild it triggers still passes post-buildLists checks.
+        await this.verifyArchiveFleetArchivedTarget(index, params);
+        params.context?.assertCurrent();
+        archivedTargetVerified = true;
+      }
+      const { keys, lists } = await buildLists();
+      params.context?.assertCurrent();
+
+      // Run the provider recency check after paced overlay reads and Git
+      // enrichment — including after a full rebuild — whenever Codex recency
+      // reads are available, so an external restore or new checkout user
+      // during rebuild or buildLists checkpoints cannot slip past admission.
+      const canReadCodexDelta =
+        this.context.providers.codex.archiveCleanupRecencyReads === true
+        && index.codexWatermark !== undefined
+        && !this.host().isCodexBootstrapDeferredFn();
+      let delta: { changedKeys: Set<string>; overflowed: boolean } = { changedKeys: new Set(), overflowed: false };
+      if (canReadCodexDelta) {
+        delta = await this.readArchiveFleetCodexDelta(index, params.context, deltaFilter, skipTiedWatermark);
+        params.context?.assertCurrent();
+        if (delta.overflowed) skipTiedWatermark = true;
+        if (index.needsRebuild) continue;
+      }
+
+      const overlayChanged = this.readOverlayArchiveCleanupChangeToken() !== index.overlayToken;
+      const claudeChanged = await this.readClaudeArchiveCleanupChangeToken() !== index.claudeToken;
+      const pathWriteChanged = await index.pathWriteRelates(scope);
+      const ownerObservedActive = index.hasDirtyChange(key, "observed-active");
+      let relatedChanged = false;
+      if (delta.changedKeys.size > 0) {
+        for (const changedKey of delta.changedKeys) {
+          if (keys.has(changedKey) || changedKey === key) {
+            relatedChanged = true;
+            break;
+          }
+        }
+        if (!relatedChanged) {
+          const nextRelated = await index.related(scope);
+          for (const relatedKey of nextRelated) {
+            if (!keys.has(relatedKey)) {
+              relatedChanged = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (
+        !index.needsRebuild
+        && !overlayChanged
+        && !claudeChanged
+        && !pathWriteChanged
+        && !ownerObservedActive
+        && !relatedChanged
+      ) {
+        return lists;
+      }
+    }
+    throw new Error("Workspace ownership kept changing during archive verification; the worktree was kept.");
+  }
+
   /**
    * Discovery and admission from the batch's fleet index. The returned lists
    * hold only identities related to the candidate scopes, plus every identity
@@ -943,19 +1132,12 @@ export class ArchiveCleanupInventory {
     const revision = this.readWorkspaceRevision();
     const key = buildThreadIdentityKey(params.backend, params.threadId);
     const scope = params.ownershipScope ?? params.removalAdmission?.scopePath;
-    if (scope) await this.verifyArchiveFleetForAdmission(index, scope, params);
-    else await this.refreshArchiveFleet(index, params.context);
-    params.context?.assertCurrent();
     let lists: Awaited<ReturnType<ArchiveCleanupInventory["buildArchiveFleetLists"]>>;
     if (scope) {
-      // Admission: fresh overlays for every related identity, then fresh lists.
-      await this.refreshArchiveFleetOverlays(index, await index.related(scope), params.context);
-      const keys = await index.related(scope);
-      if (index.get(key)) keys.add(key);
-      if (params.removalAdmission) this.archiveFleetAdmissionKeys.set(params.removalAdmission, keys);
-      lists = await this.buildArchiveFleetLists(index, keys, [scope], params.removalAdmission?.directoryFilter ?? archiveCleanupWorkspaceFilter(scope),
-        params.context, params.removalAdmission);
+      lists = await this.readFleetAdmissionInventory(index, scope, key, params);
     } else {
+      await this.refreshArchiveFleet(index, params.context);
+      params.context?.assertCurrent();
       // Only the target's own checkouts can become candidates.
       const targetRow = index.get(key);
       // One job's observations: the target's checkout is enriched once.

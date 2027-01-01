@@ -155,10 +155,27 @@ export class ArchiveFleetIndex {
     return dirty !== undefined && dirty.epoch > epoch;
   }
 
+  /** True when `key` currently has a pending dirty mark of kind `change`. */
+  hasDirtyChange(key: string, change: FleetChange): boolean {
+    return this.dirty.get(key)?.changes.has(change) === true;
+  }
+
   /** Clears a mark only when no newer change arrived during the read. */
   settle(key: string, epoch: number): void {
     const dirty = this.dirty.get(key);
     if (dirty && dirty.epoch <= epoch) this.dirty.delete(key);
+  }
+
+  /**
+   * When an incremental provider active-listing read observes `key` active while
+   * an archive mark is still pending, require provider verification before any
+   * later dirty refresh can flip the row back to archived.
+   */
+  reconcileProviderActive(key: string): void {
+    const dirty = this.dirty.get(key);
+    if (dirty?.membership === "archived") {
+      dirty.changes.add("observed-active");
+    }
   }
 
   /** Replace every row from one complete read that began at `epoch`. */
