@@ -15,6 +15,7 @@ import { placementReply } from "./connect-placement";
 import { ownerSummaries } from "./connect-inventory";
 import { createCollectionService } from "../app-server/pwf3-collection-service";
 import { ConnectActions, deniedSources, type ConnectActionsPort } from "./connect-actions";
+import { ConnectSettingsRefusal, readConnectThreadSettings } from "./connect-thread-settings";
 import { viewerService, type ConnectOperations } from "./connect-operations";
 import { viewerCommand } from "./viewer-command";
 import { ConnectFeed, ConnectReaders } from "./connect-feed";
@@ -183,6 +184,11 @@ export class ConnectDelegation {
         };
       }
       const caller: ConnectCaller = {
+        // CONNECT 29's single authenticated gateway attests its explicit
+        // device policy. The owner independently checks its live link rights.
+        settingsAllowed: () => !relayed && connectVersion(session) >= Pwf3ConnectVersion.threadSettings && principal.grants() === 15n,
+        settingsWritable: () => !relayed && !session.signal.aborted && connectVersion(session) >= Pwf3ConnectVersion.threadSettings
+          && (BigInt(this.port.grant(session)) & session.receiveScopes & session.peerReceiveScopes & 7n) === 7n,
         owner: session.localId, origin: principal.gateway,
         bindStart: ref => {
           if (!this.port.starts || ref.gateway !== principal.gateway || "phone:" + ref.device !== principal.caller) throw refusal(E.ERR_SCOPE_DENIED);
@@ -202,6 +208,11 @@ export class ConnectDelegation {
         return true;
       }
       if (method === "collection.read") return await this.read(frame, envelope, signal, session, caller, relayed);
+      if (method === "connect.settings") {
+        if (relayed) throw refusal(E.ERR_SCOPE_DENIED);
+        reply(2, fields(await readConnectThreadSettings(this.port.threads, envelope.get(3)!, caller, signal)));
+        return true;
+      }
       if (viewerService(method, envelope.get(3)) && typeof method === "string") {
         const operations = this.port.operations?.();
         if (!operations) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
@@ -256,7 +267,7 @@ export class ConnectDelegation {
     } catch (error) {
       selection?.abandon(signal);
       const code = refusalCode(error);
-      reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...((error instanceof ImageRefusal || error instanceof InboxRefusal) && { message: error.message }) }));
+      reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...((error instanceof ImageRefusal || error instanceof InboxRefusal || error instanceof ConnectSettingsRefusal) && { message: error.message }) }));
     } finally {
       this.active--;
     }

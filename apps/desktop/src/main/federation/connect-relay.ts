@@ -10,6 +10,7 @@ import { Pwf3ConnectVersion, WireErrorCode as E, wireRetryable, type DetCbor, ty
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { isResourceMethod, phoneService, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { phoneGit, phoneMerge, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
+import { threadSettingsSnapshot } from "@pwragent/shared/contracts/pwf3-thread-settings";
 import type { ConnectOperations } from "./connect-operations";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
@@ -31,6 +32,7 @@ export class ConnectRelay {
     admit?(phone: Session, owner: string): (() => boolean) | undefined;
     resources?(): import("./pwf3-resource-rpc").ResourceRpc | undefined;
     operations?(): ConnectOperations | undefined;
+    settingsAllowed?(phone: Session): boolean;
   }) {}
 
   private live(phone: Session, owner: string, voice = false) {
@@ -68,6 +70,9 @@ export class ConnectRelay {
     const method = envelope.get(1);
     const params = envelope.get(3)!;
     const version = connectCallVersion(method, params);
+    const settingsWrite = (method === "command.dispatch" || method === "command.receipt") && params instanceof Map
+      && (params.get(1) === "thread.model" || params.get(1) === "execution.set");
+    if (settingsWrite && this.port.settingsAllowed?.(phone) !== true) return failure(E.ERR_SCOPE_DENIED);
     const caller = phone.peer && deviceCallerNamespace(phone.peer);
     const local = this.port.local();
     if (typeof method !== "string" || !version || !caller || !local) return failure(E.ERR_SCOPE_DENIED);
@@ -109,6 +114,7 @@ export class ConnectRelay {
       let currentGrant = owner.currentGrant;
       const currentOwner = () => {
         phone.refresh();
+        if (settingsWrite && this.port.settingsAllowed?.(phone) !== true) return E.ERR_SCOPE_DENIED;
         if (selected && !selected()) return E.ERR_PEER_OFFLINE;
         const grant = currentGrant?.();
         if (grant !== undefined) {
@@ -160,9 +166,16 @@ export class ConnectRelay {
         const refusal = failure(code);
         return message === undefined || (method !== "command.dispatch" && method !== "connect.image" && method !== "connect.inbox") ? refusal : { ok: false, error: { ...refusal.error, message } };
       }
+      let value = reply.value;
+      if (method === "connect.settings" && (this.port.settingsAllowed?.(phone) !== true || (phone.scopes & 15n) !== 15n)) {
+        const snapshot = decodeValue(threadSettingsSnapshot, reply.value);
+        value = encodeValue(threadSettingsSnapshot, { ...snapshot, writable: false,
+          reason: (phone.scopes & 15n) !== 15n ? "This iPhone is paired as read only."
+            : "Allow thread settings for this iPhone on the paired computer to change these settings." });
+      }
       // The link checked this against the same contract. Check it again as
       // this phone negotiated it before passing it on unchanged.
-      const checked = decodeNativeResponse(call.value, reply.value, false);
+      const checked = decodeNativeResponse(call.value, value, false);
       return checked.ok ? reply : checked;
     } finally {
       const left = this.active.get(destination)! - 1;

@@ -24,6 +24,8 @@ import type { ConnectLive, LiveText } from "./connect-live";
 import type { ConnectPictures, ConnectPicturesPort, PictureThread, Replies } from "./connect-pictures";
 
 export interface ConnectThreadOwner {
+  settings?(thread: { backend: NonNullable<AppServerReadThreadRequest["backend"]>; threadId: string }, owner: string):
+    Promise<import("@pwragent/shared/contracts/pwf3-thread-settings").ThreadSettingsSnapshot>;
   placement?: {
     read: (signal: AbortSignal) => Promise<import("@pwragent/shared/contracts/pwf3-phone-placement").PlacementReport>;
     consent(): { sharePhoneCapacity?: boolean; sharePhoneConnection?: boolean };
@@ -48,6 +50,10 @@ export interface ConnectThreadOwner {
 
 /** The authenticated phone behind one call, however it reached this owner. */
 export interface ConnectCaller {
+  /** Explicit device policy, independent of the legacy sending/manage mask. */
+  settingsAllowed?(): boolean;
+  /** Capability prediction for a read; never used to admit a mutation. */
+  settingsWritable?(): boolean;
   bindStart?(ref: import("@pwragent/shared/contracts/pwf3-registry").VoiceStart): import("./connect-start-admission").PhoneStart;
   /** The owner identity this caller must name in every command. */
   owner: string;

@@ -1,4 +1,7 @@
 import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadAttachments, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
+import { checkThreadSettingsRevision, threadAccessRevision, threadModelRevision,
+  type ThreadSettingsMutationGuard, type ThreadSettingsState } from "./thread-settings-state";
+import { resolveProviderAccessControl } from "@pwragent/shared/provider-access-mode";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { checkTailBounds, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
 import {
@@ -2906,6 +2909,7 @@ export class DesktopBackendRegistry {
 
   /** Drops the per-turn checkout and job-monitor state of a turn that ended. */
   private forgetUnregisteredTurn(key: string): void {
+    this.threadModelSettings?.forgetPendingManualSettings(key);
     this.jobMonitorCreationDeferredTurns.delete(key);
     this.codexCheckoutDeclarations.delete(key);
     this.blockingCheckoutTurns.get(key)?.abort();
@@ -17151,7 +17155,10 @@ export class DesktopBackendRegistry {
             }
           }
         },
-        bindOrigin: (origin, result) => this.bindStartingTurnOrigin(origin, result),
+        bindOrigin: (origin, result) => {
+          this.context.turnState.recordDispatchedModel(result, modelSettings);
+          return this.bindStartingTurnOrigin(origin, result);
+        },
         persistOrigin: (origin) => this.persistStartingTurnOrigin(origin),
         ...(!factoryPin && hasExplicitModelSettings
           ? {
@@ -17311,7 +17318,10 @@ export class DesktopBackendRegistry {
           reasoningEffort: modelSettings.reasoningEffort,
           ...(acpCompactTurn ? { isCompactCommand: true } : {}),
         }, { executionMode: params.executionMode, report: params }),
-        bindOrigin: (origin, result) => this.bindStartingTurnOrigin(origin, result),
+        bindOrigin: (origin, result) => {
+          this.context.turnState.recordDispatchedModel({ ...identity, ...result }, modelSettings);
+          return this.bindStartingTurnOrigin(origin, result);
+        },
         consumeReviewContexts: () => this.overlayStore.consumeManagedReviewContexts({
           ...identity, entryIds: legacyReviewContextEntryIds,
         }),
@@ -17782,7 +17792,10 @@ export class DesktopBackendRegistry {
     if (!retryTerminalObserved()) this.bindCodexTurnToolAvailability(result.threadId, result.turnId);
     const accepted = await this.threadStarts.finalizeCodex({
       identity: params, turn: result, settings: preferenceSettings, executionMode: factoryBuilder ? undefined : params.executionMode,
-      bindOrigin: () => this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved()),
+      bindOrigin: () => {
+        this.context.turnState.recordDispatchedModel({ backend: params.backend, ...result }, turnParams);
+        return this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved());
+      },
       bindRetry: () => {
         if (retryableCodexTurnStart) this.codexRuntimeSupervisor.bindCodexTurnResponse(retryableCodexTurnStart, result.turnId);
       },
@@ -20293,22 +20306,34 @@ export class DesktopBackendRegistry {
    * full transition table.
    */
   async setThreadExecutionMode(
-    params: SetThreadExecutionModeRequest
+    params: SetThreadExecutionModeRequest,
+    guard?: ThreadSettingsMutationGuard,
   ): Promise<SetThreadExecutionModeResponse> {
     this.assertOrdinaryThread(params.backend, params.threadId);
     const locks = this.usesMultiSlotAcpExecutionModes(params.backend)
       ? this.acpSessionPromptLocks : this.executionModeSelectionLocks;
     return await locks.run(
       executionModeQueueKey(params.backend, params.threadId),
-      () => this.setThreadExecutionModeOnce(params),
+      async () => {
+        await this.queuedExecutionModeFlushes.get(executionModeQueueKey(params.backend, params.threadId));
+        if (guard) {
+          guard.authorize();
+          const state = await this.readThreadSettingsState(params);
+          checkThreadSettingsRevision(guard.expectedRevision, threadAccessRevision(state));
+          guard.authorize();
+        }
+        return this.setThreadExecutionModeOnce(params, guard && (() => guard.authorize()));
+      },
     );
   }
 
   private async setThreadExecutionModeOnce(
     params: SetThreadExecutionModeRequest,
+    authorize?: () => void,
   ): Promise<SetThreadExecutionModeResponse> {
     if (params.backend === "claude") {
       if (await this.claudeBackend.executionMode(params.threadId) === params.executionMode) return params;
+      authorize?.();
       await this.claudeBackend.setExecutionMode(params.threadId, params.executionMode);
       await this.overlayStore.setThreadExecutionMode(params);
       await this.emit({ backend: "claude", notification: { method: "thread/executionMode/updated", params } });
@@ -20334,7 +20359,7 @@ export class DesktopBackendRegistry {
         return await this.setQueuedAcpExecutionMode({
           ...params,
           backend: params.backend,
-        });
+        }, authorize);
       }
       // ACP backends without a slash-driven approval-policy toggle (e.g.
       // Gemini today) currently no-op on execution mode — no overlay
@@ -20364,6 +20389,7 @@ export class DesktopBackendRegistry {
       backend: "codex",
       threadId: params.threadId,
     });
+    authorize?.();
     const currentApplied = overlay?.executionMode ?? "default";
     const hasActiveTurn = this.threadHasActiveTurn(params.threadId, "codex");
     const queueKey = executionModeQueueKey("codex", params.threadId);
@@ -20387,6 +20413,25 @@ export class DesktopBackendRegistry {
     if (hasActiveTurn && params.executionMode === currentApplied) {
       return { backend: "codex", threadId: params.threadId, executionMode: currentApplied };
     }
+    const active = this.liveCodexAccessChange(params, currentApplied);
+    if (active) {
+      const applying = this.applyThreadExecutionMode(params, { activeTurnId: active.turnId, authorize });
+      const settled = applying.then(() => undefined, () => undefined);
+      this.queuedExecutionModeFlushes.set(queueKey, settled);
+      try {
+        return await applying;
+      } finally {
+        if (this.queuedExecutionModeFlushes.get(queueKey) === settled) this.queuedExecutionModeFlushes.delete(queueKey);
+      }
+    }
+    if (hasActiveTurn && params.executionMode !== currentApplied) {
+      const queued = await this.queueThreadExecutionMode(params, authorize);
+      return { backend: "codex", threadId: params.threadId, executionMode: queued.queuedExecutionMode };
+    }
+    return await this.applyThreadExecutionMode(params, { authorize });
+  }
+
+  private liveCodexAccessChange(params: SetThreadExecutionModeRequest, currentApplied: ThreadExecutionMode) {
     const active = this.getActiveTurnForThread(params);
     // A review registers its child's turn on the parent to hold the
     // parent's queue. That synthetic pairing is not a live Codex turn target.
@@ -20409,52 +20454,23 @@ export class DesktopBackendRegistry {
       && params.executionMode !== "full-access"
       && currentApplied !== "full-access"
     ) {
-      const applying = this.applyThreadExecutionMode(params, { activeTurnId: active.turnId });
-      // Turn completion and a following start must observe the saved reviewer.
-      // The requester receives errors; later turns continue with the old mode.
-      const settled = applying.then(() => undefined, () => undefined);
-      this.queuedExecutionModeFlushes.set(queueKey, settled);
-      try {
-        return await applying;
-      } finally {
-        if (this.queuedExecutionModeFlushes.get(queueKey) === settled) {
-          this.queuedExecutionModeFlushes.delete(queueKey);
-        }
-      }
+      return active;
     }
-
-    // Reviews, sandbox changes, and starts without a turn id must wait.
-    // Active turn → queue. No codex call, no overlay executionMode flip.
-    if (hasActiveTurn && params.executionMode !== currentApplied) {
-      const queued = await this.queueThreadExecutionMode(params);
-      // The user-facing setThreadExecutionMode response shape is
-      // SetThreadExecutionModeResponse — we report the queued mode as
-      // the "executionMode" so callers see the thing they intended,
-      // even though it isn't applied yet. The queued state is also
-      // surfaced via the `thread/executionMode/queued` bus event for
-      // surfaces that need to render the pending-state distinct from
-      // the applied state.
-      return {
-        backend: "codex",
-        threadId: params.threadId,
-        executionMode: queued.queuedExecutionMode,
-      };
-    }
-
-    // No active turn → apply immediately.
-    return await this.applyThreadExecutionMode(params);
+    return undefined;
   }
 
   private async setQueuedAcpExecutionMode(
     params: SetThreadExecutionModeRequest & { backend: AcpBackendId },
+    authorize?: () => void,
   ): Promise<SetThreadExecutionModeResponse> {
     if (params.backend === "acp:antigravity") {
-      return await this.setAntigravityAccessMode(params);
+      return await this.setAntigravityAccessMode(params, authorize);
     }
     const currentApplied = await this.readAppliedExecutionMode(
       params.backend,
       params.threadId,
     );
+    authorize?.();
     const hasActiveTurn = this.threadHasActiveTurn(params.threadId, params.backend);
     const queueKey = executionModeQueueKey(params.backend, params.threadId);
     const existingQueue = this.queuedExecutionModes.get(queueKey);
@@ -20488,7 +20504,7 @@ export class DesktopBackendRegistry {
           executionMode: existingQueue.mode,
         };
       }
-      const queued = await this.queueThreadExecutionMode(params);
+      const queued = await this.queueThreadExecutionMode(params, authorize);
       return {
         backend: params.backend,
         threadId: params.threadId,
@@ -20507,6 +20523,7 @@ export class DesktopBackendRegistry {
         try {
           return await this.applyThreadExecutionMode(params, {
             fromQueue: true,
+            authorize,
             queueId: existingQueue.queueId,
           });
         } catch (error) {
@@ -20516,7 +20533,7 @@ export class DesktopBackendRegistry {
           throw error;
         }
       }
-      const result = await this.applyThreadExecutionMode(params);
+      const result = await this.applyThreadExecutionMode(params, { authorize });
       if (existingQueue) {
         this.deleteQueuedExecutionMode(queueKey);
         await this.appendPermissionTransition({
@@ -20545,7 +20562,7 @@ export class DesktopBackendRegistry {
       return result;
     }
 
-    return await this.applyThreadExecutionMode(params);
+    return await this.applyThreadExecutionMode(params, { authorize });
   }
 
   private resolveAntigravityAcpModeOption(
@@ -20573,7 +20590,9 @@ export class DesktopBackendRegistry {
 
   private async setAntigravityAccessMode(
     params: SetThreadExecutionModeRequest & { backend: AcpBackendId },
+    authorize?: () => void,
   ): Promise<SetThreadExecutionModeResponse> {
+    authorize?.();
     const session = this.acpBackend.getSession(params.backend, params.threadId);
     if (!session) {
       throw new Error(`ACP session not found: ${params.threadId}`);
@@ -21001,6 +21020,7 @@ export class DesktopBackendRegistry {
 
   async queueThreadExecutionMode(
     params: QueueThreadExecutionModeRequest,
+    authorize?: () => void,
   ): Promise<QueueThreadExecutionModeResponse> {
     if (!this.backendUsesQueuedExecutionModes(params.backend)) {
       // Non-codex backends don't have a queue concept; fall through to
@@ -21018,6 +21038,7 @@ export class DesktopBackendRegistry {
       params.backend,
       params.threadId,
     );
+    authorize?.();
     const queuedAt = Date.now();
     const queueId = randomUUID();
 
@@ -21155,6 +21176,7 @@ export class DesktopBackendRegistry {
   private async applyThreadExecutionMode(
     params: SetThreadExecutionModeRequest,
     options?: {
+      authorize?: () => void;
       fromQueue?: boolean;
       queueId?: string;
       activeTurnId?: string;
@@ -21162,6 +21184,7 @@ export class DesktopBackendRegistry {
       toLabel?: string;
     },
   ): Promise<SetThreadExecutionModeResponse> {
+    options?.authorize?.();
     if (params.backend !== "codex") {
       if (
         params.executionMode === "auto"
@@ -21208,6 +21231,7 @@ export class DesktopBackendRegistry {
     const result = await this.withCodexThreadClient(
       params.threadId,
       async (client) => {
+        options?.authorize?.();
         if (options?.activeTurnId) {
           if (!client.setTurnApprovalReviewer) {
             throw new Error("This Codex runtime cannot change the approval reviewer during a turn.");
@@ -21949,8 +21973,65 @@ export class DesktopBackendRegistry {
     return this.threadMcpConnections.setThreadMcpConnections(request);
   }
 
-  setThreadModelSettings(params: SetThreadModelSettingsRequest): Promise<SetThreadModelSettingsResponse> {
-    return this.threadModelSettings.setThreadModelSettings(params);
+  setThreadModelSettings(params: SetThreadModelSettingsRequest, guard?: ThreadSettingsMutationGuard): Promise<SetThreadModelSettingsResponse> {
+    return this.threadModelSettings.setThreadModelSettings(params, guard && (async () => {
+      guard.authorize();
+      const state = await this.readThreadSettingsState(params);
+      checkThreadSettingsRevision(guard.expectedRevision, threadModelRevision(state));
+      guard.authorize();
+    }), guard !== undefined);
+  }
+
+  /** Read owner preferences without resuming a provider, marking read, or writing defaults. */
+  async readThreadSettingsState(ref: { backend: AppServerBackendKind; threadId: string }): Promise<ThreadSettingsState> {
+    this.assertOrdinaryThread(ref.backend, ref.threadId);
+    const overlay = await this.overlayStore.getThreadOverlayState(ref);
+    const summary = this.getCachedThreadSummary(ref);
+    const saved = { model: overlay?.model ?? summary?.model, reasoningEffort: overlay?.reasoningEffort ?? summary?.reasoningEffort };
+    const next = await this.resolveModelSettings(ref.backend, { ...saved, serviceTier: overlay?.serviceTier, fastMode: overlay?.fastMode });
+    const applied = await this.readAppliedExecutionMode(ref.backend, ref.threadId);
+    const queued = this.getQueuedExecutionModeForThread(ref);
+    const turn = this.getActiveTurnForThread(ref);
+    return {
+      overlay, saved, next, applied,
+      accessEditable: ref.backend === "claude" || this.backendUsesQueuedExecutionModes(ref.backend),
+      accessTiming: Object.fromEntries((["default", "auto", "full-access"] as const).map(executionMode => [executionMode,
+        !turn || ref.backend === "claude" || executionMode === applied
+          || (ref.backend === "codex" && this.liveCodexAccessChange({ ...ref, executionMode }, applied)) ? "now" : "boundary",
+      ])) as ThreadSettingsState["accessTiming"],
+      turnId: turn?.turnId,
+      pendingModel: this.threadModelSettings.hasPendingManualSettings(ref),
+      effective: turn && this.context.turnState.dispatchedModel(turn),
+      queuedMessages: this.getQueuedTurnsForThread(ref).length > 0,
+      runtime: isAcpBackendId(ref.backend) ? this.acpBackend.getSession(ref.backend, ref.threadId)?.acpRuntime : undefined,
+      queued: queued && { mode: queued.mode, nativeMode: queued.nativeMode,
+        queuedAt: queued.queuedAt },
+    };
+  }
+
+  /** Strict admission for the phone's deliberately limited native settings commands. */
+  async validateThreadSettingsChange(ref: { backend: AppServerBackendKind; threadId: string },
+    change: { kind: "model"; model: string; reasoningEffort?: string }
+      | { kind: "access"; value: string; confirmFullAccess?: true }) {
+    const state = await this.readThreadSettingsState(ref);
+    const { backends } = await this.listBackends();
+    const backend = backends.find(row => row.kind === ref.backend);
+    if (!backend?.available) throw new Error("This provider is unavailable on the computer.");
+    if (change.kind === "model") {
+      await this.threadModelSettings.assertRequestedThreadModelAvailable({ ...ref, model: change.model });
+      assertThreadModelSettingsAvailable(ref.backend, backend.launchpadOptions, {
+        model: change.model, reasoningEffort: change.reasoningEffort,
+        fastMode: state.overlay?.fastMode, serviceTier: state.overlay?.serviceTier,
+      });
+      return;
+    }
+    const control = resolveProviderAccessControl({ backend, state: { executionMode: state.applied, acpRuntime: state.runtime } });
+    const selected = control?.options.find(option => option.value === change.value && option.available);
+    if (!state.accessEditable || !selected) throw new Error("Change this access mode on the computer.");
+    if (selected.executionMode === "full-access" && !change.confirmFullAccess) {
+      throw new Error("Confirm Full Access for this thread before saving.");
+    }
+    return { executionMode: selected.executionMode, ...(selected.acpOption && { acpMode: selected.acpOption }) };
   }
 
   applyThreadModelMigration(params: ApplyThreadModelMigrationRequest): Promise<ApplyThreadModelMigrationResponse> {
@@ -25210,6 +25291,19 @@ export class DesktopBackendRegistry {
     const observedReasoningEffort =
       typeof params.reasoningEffort === "string" ? params.reasoningEffort : undefined;
     if (observedModel || observedReasoningEffort) {
+      // Provider observations describe the running turn. An explicit edit
+      // made during that turn is a preference for its successor, including
+      // turns whose effective model was never reported to this owner.
+      if (this.threadModelSettings.hasPendingManualSettings({ backend: "codex", threadId: params.threadId })) return;
+      const active = this.getActiveTurnForThread({ backend: "codex", threadId: params.threadId });
+      const dispatched = active && this.context.turnState.dispatchedModel(active);
+      // An unscoped read can still report the predecessor after a new turn
+      // has accepted its resolved model. It cannot rename that turn or its
+      // preferences. Effort-only observations lack the necessary identity.
+      if (dispatched?.model && observedModel !== dispatched.model) return;
+      if (active && dispatched && observedModel) this.context.turnState.recordDispatchedModel(active, {
+        model: observedModel, reasoningEffort: observedReasoningEffort ?? dispatched.reasoningEffort,
+      });
       const current = await this.overlayStore.getThreadOverlayState({
         backend: "codex",
         threadId: params.threadId,
@@ -25221,9 +25315,18 @@ export class DesktopBackendRegistry {
         fastMode: current?.fastMode,
       };
       if (current?.model === modelSettings.model && current?.reasoningEffort === modelSettings.reasoningEffort) return;
+      // Starts in flight may not have a registered turn ID yet. Explicit
+      // preferences still win over their unscoped provider observations.
+      if (current?.modelSettingsManuallyUpdatedAt !== undefined && this.threadHasActiveTurn(params.threadId, "codex")) return;
+      if (this.threadModelSettings.hasPendingManualSettings({ backend: "codex", threadId: params.threadId })) return;
       await this.overlayStore.setThreadModelSettings({
         backend: "codex",
         threadId: params.threadId,
+        expectedPreferences: {
+          modelSettingsManuallyUpdatedAt: current?.modelSettingsManuallyUpdatedAt,
+          model: current?.model, reasoningEffort: current?.reasoningEffort,
+          serviceTier: current?.serviceTier, fastMode: current?.fastMode, cyberAccessProgram: current?.cyberAccessProgram,
+        },
         ...modelSettings,
       });
       this.invalidateThreadListCache("codex");

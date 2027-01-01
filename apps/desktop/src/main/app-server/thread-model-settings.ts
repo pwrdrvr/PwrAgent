@@ -1,4 +1,5 @@
 import { isMethodUnavailableError } from "@pwragent/owner-core/codex-app-server/client";
+import { selectedCodexSpeed } from "@pwragent/shared/codex-speed";
 import { isDaybreak, modelCyberPrograms } from "@pwragent/shared/codex-daybreak";
 import { buildThreadIdentityKey, isAcpBackendId, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import {
@@ -26,10 +27,11 @@ import type { RegistryContext, RegistryHost } from "./registry-context";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import type { ThreadInfoStore } from "./thread-info-store";
 import { assertThreadModelSettingsAvailable } from "./thread-model-admission";
-import { executionModeQueueKey } from "./thread-turn-keys";
+import { ThreadSettingsConflict } from "./thread-settings-state";
+import { buildActiveTurnKey, executionModeQueueKey } from "./thread-turn-keys";
 
 export interface ThreadModelSettingsHost extends Pick<RegistryHostPorts,
-  "findThreadForWorkspaceHandoff" | "getBackendLaunchpadOptions" | "resolveModelSettings" | "threadHasActiveTurn"
+  "findThreadForWorkspaceHandoff" | "getBackendLaunchpadOptions" | "resolveModelSettings" | "threadHasActiveTurn" | "getActiveTurnForThread"
 > {
   readonly acpSessionPromptLocks: Pick<PerKeyAsyncLock, "run">;
   readonly threadInfoStore: Pick<ThreadInfoStore, "getSummary">;
@@ -46,6 +48,14 @@ type ModelUpdateMetadata = Pick<ThreadOverlayState, "modelMigrationRevision" | "
 /** Owns the thread model mutation and migration queue. */
 export class ThreadModelSettings {
   private readonly threadModelSettingsLocks = new PerKeyAsyncLock();
+  private readonly manualSettingsDuringTurn = new Set<string>();
+
+  hasPendingManualSettings(identity: { backend: AppServerBackendKind; threadId: string }): boolean {
+    const active = this.host().getActiveTurnForThread(identity);
+    return !!active && this.manualSettingsDuringTurn.has(buildActiveTurnKey(active.backend, active.threadId, active.turnId));
+  }
+
+  forgetPendingManualSettings(key: string): void { this.manualSettingsDuringTurn.delete(key); }
 
   constructor(
     private readonly overlayStore: Pick<RegistryContext["stores"]["threads"], "getThreadOverlayState" | "setThreadModelSettings">,
@@ -73,7 +83,9 @@ export class ThreadModelSettings {
   }
 
   async setThreadModelSettings(
-    params: SetThreadModelSettingsRequest
+    params: SetThreadModelSettingsRequest,
+    beforeApply?: () => Promise<void>,
+    strict = false,
   ): Promise<SetThreadModelSettingsResponse> {
     if (params.resetCyberAccess && (params.backend !== "codex" || params.cyberAccessProgram !== undefined)) {
       throw new Error("Reset Cyber access separately from selecting a program on a Codex thread.");
@@ -85,11 +97,14 @@ export class ThreadModelSettings {
     return await this.threadModelSettingsLocks.run(
       buildThreadIdentityKey(params.backend, params.threadId),
       async () => {
+        await beforeApply?.();
         const observedCodexSettings = await this.assertRequestedThreadModelAvailable(params);
         return await this.setThreadModelSettingsInternal(
           params,
           modelSettingsManuallyUpdatedAt === undefined ? {} : { modelSettingsManuallyUpdatedAt },
           observedCodexSettings,
+          beforeApply,
+          strict,
         );
       },
     );
@@ -99,6 +114,8 @@ export class ThreadModelSettings {
     params: SetThreadModelSettingsRequest,
     metadata: ModelUpdateMetadata,
     observedCodexSettings?: { model?: string; reasoningEffort?: string },
+    beforeApply?: () => Promise<void>,
+    strict = false,
   ): Promise<SetThreadModelSettingsResponse> {
     const identity = {
       backend: params.backend,
@@ -185,7 +202,13 @@ export class ThreadModelSettings {
       },
       "settings-refresh",
     );
-    return this.applyResolvedSettings(params, current, modelSettings, metadata);
+    if (strict && (("model" in params && params.model !== modelSettings.model)
+      || ("reasoningEffort" in params && params.reasoningEffort !== modelSettings.reasoningEffort)
+      || (params.backend === "codex" && selectedCodexSpeed(current ?? {}) !== selectedCodexSpeed(modelSettings)))) {
+      throw new ThreadSettingsConflict();
+    }
+    await beforeApply?.();
+    return this.applyResolvedSettings(params, current, modelSettings, metadata, beforeApply);
   }
 
   private async applyResolvedSettings(
@@ -193,12 +216,14 @@ export class ThreadModelSettings {
     current: ThreadOverlayState | undefined,
     modelSettings: ModelSettings,
     metadata: ModelUpdateMetadata,
+    beforeApply?: () => Promise<void>,
   ): Promise<SetThreadModelSettingsResponse> {
     const acpBackend = isAcpBackendId(params.backend) ? params.backend : undefined;
     const acpRuntimeModelChanged =
       modelSettings.model !== current?.model ||
       modelSettings.reasoningEffort !== current?.reasoningEffort;
     const persistModelSettings = async (): Promise<void> => {
+      await beforeApply?.();
       if (params.resetCyberAccess && isDaybreak(current?.cyberAccessProgram)) {
         try {
           await this.codexClient.updateThreadMetadata?.({ threadId: params.threadId, daybreakEnabled: false });
@@ -223,6 +248,10 @@ export class ThreadModelSettings {
         ...(params.resetCyberAccess ? { resetCyberAccess: true as const } : {}),
         ...metadata,
       });
+      if (metadata.modelSettingsManuallyUpdatedAt !== undefined) {
+        const active = this.host().getActiveTurnForThread(params);
+        if (active) this.manualSettingsDuringTurn.add(buildActiveTurnKey(active.backend, active.threadId, active.turnId));
+      }
     };
     if (acpBackend && modelSettings.model && acpRuntimeModelChanged) {
       const runtimeModel = modelSettings.model;
@@ -277,6 +306,7 @@ export class ThreadModelSettings {
               }));
             }
             try {
+              await beforeApply?.();
               await client.setRuntimeOption?.({
                 sessionId: params.threadId,
                 source: "model",

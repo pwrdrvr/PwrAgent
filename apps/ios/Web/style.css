@@ -1073,6 +1073,20 @@ button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd
 #thread-context > #detail-status { flex: 1 1 9rem; min-width: 0; overflow-wrap: anywhere; }
 #thread-context > button { display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; font-size: .87rem; }
 #thread-context svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+#thread-context > #thread-settings { max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+.thread-settings-sheet {
+  background: var(--panel); color: inherit; border: 1px solid var(--line); border-radius: 8px 8px 0 0;
+  width: min(100%, 620px); max-width: 100%; max-height: 90dvh; margin: auto auto 0;
+  padding: 16px 16px max(16px, env(safe-area-inset-bottom)); overflow-y: auto; overflow-x: hidden;
+}
+.thread-settings-sheet > .row { position: sticky; top: -16px; background: var(--panel); z-index: 1; }
+.thread-settings-sheet .settings-subtitle, .thread-settings-sheet .settings-status { color: var(--secondary); font-size: .88rem; }
+.thread-settings-sheet section { padding-block: 12px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.thread-settings-sheet section > button { display: block; max-width: 100%; text-align: left; padding-inline: 8px; }
+.thread-settings-sheet section > p { margin: 8px 0; }
+.thread-settings-sheet .settings-access-options { display: flex; flex-wrap: wrap; gap: 8px; }
+.settings-access-options button { padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.settings-access-options button[aria-pressed=true] { background: var(--soft); border-color: var(--accent); }
 .shell-sheet, .git-sheet {
   position: fixed; inset: 0; margin: 0; padding: 0 0 env(safe-area-inset-bottom); border: 0;
   background: #000; color: inherit; width: 100%; height: 100dvh; max-width: none; max-height: none;

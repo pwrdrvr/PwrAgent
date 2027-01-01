@@ -95,7 +95,7 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
       || (!!options.local && (method === "command.dispatch" || method === "command.receipt"))
       || (!!services && (isResourceMethod(method) || method === "domain.read" || method === "relay.pty"))
       || (dashboard && (method === "connect.link" || method === "connect.image" || method === "connect.inbox"
-        || method === "connect.voice" || method === "connect.computers")),
+        || method === "connect.voice" || method === "connect.computers" || method === "connect.settings")),
     pins, verifiedConnectIngress, directionalStreams: !!services,
     ready: !dashboard ? options.connected : session => {
       enableSubscriptionRouting(session);

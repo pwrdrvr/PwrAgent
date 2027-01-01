@@ -3,6 +3,7 @@ import { inboxLimits } from "../action-inbox";
 import { nil } from "./pwf3-history-entry";
 import { placementReport } from "./pwf3-phone-placement";
 import { phoneExtras } from "./pwf3-phone";
+import { phoneSettingsMarker, threadSettingsRequest, threadSettingsSnapshot } from "./pwf3-thread-settings";
 import {
   richSummaryWindowReply, richWindowReply, summaryWindowReply, validWindowReply, windowCursor, windowReply,
   windowRequest, windowThread,
@@ -1893,7 +1894,7 @@ function buildCommands() {
       row({ revision, mcpSelection: opt(mcp.selection) })),
     "execution.set": manage(threadKey, row({ mode: id, acpMode: opt(row({
       source: one("configOption", "mode", "model"), optionId: id, value: id,
-    })), modeDetails: opt(lit(true)) }), modeResult),
+    })), modeDetails: opt(lit(true)), phoneSettings: opt(phoneSettingsMarker) }), modeResult),
     "execution.queue": manage(threadKey, row({ mode: id, ...expected, modeDetails: opt(lit(true)) }),
       row({ revision, queuedMode: opt(row({ backend: nativeBackend, threadId: id, queuedExecutionMode: executionMode, queuedAt: u53 })) })),
     "execution.cancel": manage(threadKey, row({ requestId: id, modeDetails: opt(lit(true)) }), modeResult),
@@ -1908,7 +1909,7 @@ function buildCommands() {
     )) }), row({ revision, memoryVersion: opt(memoryVersion) })),
     "thread.tokenMiser": manage(threadKey, row({ enabled: union(bool, lit("inherit")) })),
     "thread.jobMonitor": manage(threadKey, flag),
-    "thread.model": manage(threadKey, row({ backend: id, model: id, effort: opt(id), modelOptions: opt(row(modelOptions)) }),
+    "thread.model": manage(threadKey, row({ backend: id, model: id, effort: opt(id), modelOptions: opt(row(modelOptions)), phoneSettings: opt(phoneSettingsMarker) }),
       row({ revision, modelResult: opt(row({ backend: nativeBackend, threadId: id, ...modelOptions })) })),
     "model.record": manage(ownerTarget, union(model, row({ recentScope, recent: recentSetting }))),
     "mcp.call": operate(threadKey, row({ ...expected, appId: id, tool: id, arguments: array(setting, 64),
@@ -3132,6 +3133,7 @@ function buildRegistry() {
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
     function commandRoute(within: number): PhoneRoute | undefined {
+      if (tag === "thread.model" || tag === "execution.set") return { cases: [{ version: Connect.threadSettings }] };
       return tag === "operator.respond"
         ? { within, cases: [{ equals: [[decisionKey, "decide"]], version: Connect.viewer }] }
         : shared.phoneRoute;
@@ -3247,6 +3249,11 @@ function buildRegistry() {
         return { profileVersion: 5, requiredGrantScopes: 7n };
       }
       if ("environmentRequest" in v.typedInput) return { profileVersion: 5 };
+      if ("phoneSettings" in v.typedInput) {
+        return { profileVersion: 2, additionalProfiles: [[ProfileId.CONNECT, Connect.threadSettings]] as const,
+          requiredGrantScopes: 15n, coreFeatureBits: CORE_NATIVE | Feature.CORE_PHONE_OPERATIONS,
+          requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+      }
       if ((tag === "runtime.option" && "source" in v.typedInput)
         || (tag === "approval.decide" && "answer" in v.typedInput)
         || (tag === "approval.guardian" && "event" in v.typedInput)
@@ -3324,7 +3331,11 @@ function buildRegistry() {
     ] : [];
     register("command.dispatch", profileId, mask, dispatch, receipt, {
       ...shared,
-      phoneRoute: tag === "todo.action" ? {
+      phoneRoute: tag === "thread.model" || tag === "execution.set" ? {
+        within: dispatchKeys.typedInput,
+        cases: [{ has: tag === "thread.model" ? recordKeys(commands["thread.model"].input, "phoneSettings").phoneSettings
+          : recordKeys(commands["execution.set"].input, "phoneSettings").phoneSettings, version: Connect.threadSettings }],
+      } : tag === "todo.action" ? {
         cases: [{ nestedHas: [dispatchKeys.typedInput, 5], version: Connect.admission }, { version: Connect.actions }],
       } : phoneVersion && inputFloors.length ? {
         within: dispatchKeys.typedInput,
@@ -3495,6 +3506,10 @@ function buildRegistry() {
   register("connect.phoneGrant", ProfileId.CONNECT, 3n, empty, row({ access: one(3, 7, 15) }), {
     profileVersion: Connect.phoneRelay, requiresConnectOwner: true, allowedCallerRoles: gateways,
     phoneRoute: { cases: [{ version: Connect.phoneRelay }] },
+  });
+  register("connect.settings", ProfileId.CONNECT, 3n, threadSettingsRequest, threadSettingsSnapshot, {
+    profileVersion: Connect.threadSettings, phoneRoute: { cases: [{ version: Connect.threadSettings }] },
+    requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
   });
   // Only an attested phone route on a desktop link can serve this read.
   // Only ConnectDelegation handles the operation after verifying the route.
@@ -3694,6 +3709,8 @@ export function phoneService(method: unknown, params: DetCbor | undefined) {
   if (typeof method !== "string" || !(params instanceof Map)) return;
   const spec = findOperation(method, params);
   if (!spec?.phoneRoute || !connectCallVersion(method, params)) return;
+  if (method === "connect.settings") return 3n;
+  if (spec.variant === "thread.model" || spec.variant === "execution.set") return 15n;
   if (spec.variant === "operator.respond") return 15n;
   if (!(spec.requiredGrantScopes & phoneExtras)) return;
   return 7n | (method === "domain.read" ? spec.resolve(params).requiredGrantScopes : spec.requiredGrantScopes);

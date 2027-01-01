@@ -27,6 +27,7 @@ import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { projectCodexEnvironmentRuntimeForWire } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { ThreadSettingsConflict } from "../app-server/thread-settings-state";
 import type { OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
@@ -92,7 +93,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     | "readMcpApp" | "callMcpAppTool" | "previewThreadRewind" | "rewindThread"
     | "locateQueuedEntry" | "getQueuedTurnsForThread" | "updateQueuedTurnInput" | "cancelQueuedTurnWithDisposition"
     | "releaseQueuedTurnWithDisposition" | "moveQueuedTurn" | "setQueuedTurnPaused" | "stopSubAgent"
-    | "setThreadCheckoutHibernation" | "stopCodexEnvironmentAction">;
+    | "setThreadCheckoutHibernation" | "stopCodexEnvironmentAction" | "setThreadExecutionMode" | "validateThreadSettingsChange">;
   workspacePage?(selector: Selector<"navigation.workspace">, caller: Read): Promise<QueryResult<"navigation.workspace">>;
   launchpadConfig?(selector: Selector<"navigation.launchpad">, caller: Read): Promise<QueryResult<"navigation.launchpad">>;
   searchMetadata?(selector: Selector<"search.metadata">, caller: Read): Promise<QueryResult<"search.metadata">>;
@@ -1175,7 +1176,27 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     },
     scheduleCancel: (t, i, c, w) => confirm(turns.cancel({ ...local(t), ...i }, { ...c, ...w })),
     scheduleRun: (t, i, c, w) => confirm(turns.run({ ...local(t), ...i }, { ...c, ...w })),
-    async executionSet(t, { mode, acpMode, modeDetails }) {
+    async executionSet(t, { mode, acpMode, modeDetails, phoneSettings }, context) {
+      if (phoneSettings) {
+        if (!context.phoneSettings) return failed;
+        try {
+          const authorize = () => {
+            context.recheck?.();
+            if (!context.currentAccess?.()) throw new CommandError(E.ERR_SCOPE_DENIED);
+          };
+          authorize();
+          const choice = await registry.validateThreadSettingsChange(local(t), {
+            kind: "access", value: phoneSettings.option ?? mode, confirmFullAccess: phoneSettings.confirmFullAccess,
+          });
+          if (!choice || choice.executionMode !== mode) return failed;
+          const modeResult = await registry.setThreadExecutionMode({ ...local(t), ...choice }, {
+            expectedRevision: phoneSettings.expectedRevision, authorize,
+          });
+          return { ...completed, result: { revision: revision(modeResult), modeResult } };
+        } catch (error) {
+          return error instanceof ThreadSettingsConflict || error instanceof CommandError ? failed : { state: "uncertain" as const };
+        }
+      }
       if (!isThreadExecutionMode(mode)) reject(E.ERR_SCOPE_DENIED);
       const modeResult = await turns.execution({ ...local(t), executionMode: mode, ...(acpMode && { acpMode }) });
       return modeDetails ? { ...completed, result: { revision: revision(modeResult), modeResult } } : completed;

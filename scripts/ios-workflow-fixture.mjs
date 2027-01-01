@@ -4,6 +4,8 @@
 import { ReadError, todoRevision, tuple } from "../packages/federation/relay/viewer";
 import { historyWorkingField, workingField } from "../packages/federation/src/pwf3-transport/connect-route";
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
+import { projectValue } from "../packages/shared/src/contracts/pwf3-schema";
+import { threadSettingsSnapshot } from "../packages/shared/src/contracts/pwf3-thread-settings";
 import { inboxFleet } from "./ios-inbox-fixture.mjs";
 
 const seed = (length, value) => new Uint8Array(length).fill(value);
@@ -40,6 +42,7 @@ export function workflowFleet(machines, options = {}) {
         return known;
       }
       if (command) return machine.receipts.get(params.get(3)) ?? await act(machine, tag, params, fleet);
+      if (method === "connect.settings" && machine.settings) return projectValue(threadSettingsSnapshot, machine.settings).wire;
       if (method === "connect.image") return tuple();
       if (method === "thread.history") return history(machine, params);
       if (method !== "collection.read") return;
