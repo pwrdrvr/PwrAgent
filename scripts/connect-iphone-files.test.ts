@@ -67,7 +67,7 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
   const messages = [
     { id: "ask", role: "user", text: "Play through checkout and write up what you find. Start from `[plan](/plan.md)` and [plan.md](/plan.md)." },
     { id: "answer", role: "assistant", text: "I played through checkout and wrote the report. One retry waited too long, so I changed "
-      + `[retry.rs](<${source}:2>).\n\n:codex-file-citation{path="${report}" purpose="output"}\n\nThe earlier notes were in [old notes.md](<${gone}>).` },
+      + `[retry.rs](<${source}:2>). The two before it are [first.rs](/gone/first.rs) and\n[second.rs](/gone/second.rs)\n[third.rs](/gone/third.rs).\n\n:codex-file-citation{path="${report}" purpose="output"}\n\nThe earlier notes were in [old notes.md](<${gone}>).` },
   ];
   const opened: string[] = [];
   const reads = new ConnectReads({
@@ -220,7 +220,7 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
         for (const node of document.querySelectorAll("button[data-file]")) {
           // A finger has more room than the name takes up.
           const { x, top, bottom, width } = node.getBoundingClientRect();
-          for (const y of [top - 4, bottom + 4]) {
+          for (const y of [top - 1, top + 1, bottom - 1, bottom + 1]) {
             if (!node.contains(document.elementFromPoint(x + width / 2, y))) throw Error("Small link " + node.textContent);
           }
         }

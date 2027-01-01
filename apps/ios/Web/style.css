@@ -589,7 +589,8 @@ article.streaming > .message-body::after {
   color: var(--bright); background: var(--panel) linear-gradient(var(--line), var(--line)) no-repeat 0 0 / var(--share, 0%) 100%;
   border: 0; border-radius: 5px; text-decoration: underline; text-underline-offset: .18em; overflow-wrap: anywhere;
 }
-.message-body button.file-ref::after { content: ""; position: absolute; inset: -6px -2px; }
+/* As much room as the gap to the next line has, so stacked files never share any. */
+.message-body button.file-ref::after { content: ""; position: absolute; inset: -2px; }
 .message-body button.file-ref[data-opening] { text-decoration-style: dotted; }
 .forge-sheet {
   position: fixed; inset: auto 0 0; margin: 0 auto; width: 100%; max-width: 36rem; max-height: 85dvh;
