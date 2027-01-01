@@ -82,6 +82,17 @@ for (const results of [0, 1, 25]) {
   });
 }
 
+test("opening the reasons leaves their summary under the pointer", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await startSearch(page, "results=0&failures=1");
+  await finishSearch(page);
+  const summary = page.getByRole("group", { name: "Search notes" }).locator("summary");
+  const before = await summary.boundingBox();
+  await summary.click();
+  await expect(page.locator(".thread-search__failure li")).toHaveCount(2);
+  expect(await summary.boundingBox()).toEqual(before);
+});
+
 for (const theme of ["dark", "light"] as const) {
   test(`notes, reasons and open help pass axe in ${theme}`, async ({ page }) => {
     await page.setViewportSize({ width: 900, height: 900 });

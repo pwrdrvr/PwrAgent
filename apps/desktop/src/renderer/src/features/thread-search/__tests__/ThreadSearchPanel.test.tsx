@@ -461,6 +461,18 @@ describe("ThreadSearchPanel", () => {
       expect(items[5]).toHaveTextContent("and 2 more reasons");
     });
 
+    it("names every machine that could not be searched", async () => {
+      await search({
+        unavailableScopes: Array.from({ length: 7 }, (_, index) => ({
+          scope: "provider_content" as const, reason: "error" as const, message: `Machine ${index}: Offline`,
+        })),
+      });
+      const notes = screen.getByRole("group", { name: "Search notes" });
+      expect(notes.querySelector("summary")).toHaveTextContent("Couldn’t search 7 machines.");
+      expect(Array.from(notes.querySelectorAll("li"), (item) => item.textContent))
+        .toEqual(Array.from({ length: 7 }, (_, index) => `Machine ${index}: Offline`));
+    });
+
     it.each([
       ["everything was read", [], "No threads match that search"],
       ["older messages were not read", [partial()], "No matches found"],
@@ -507,6 +519,30 @@ describe("ThreadSearchPanel", () => {
       expect(notes).toHaveTextContent("Some older messages weren’t checked");
     });
 
+    it("does not claim a full search on returning to one that failed", async () => {
+      const searchThreads = vi.fn(async (
+        _request: unknown, report?: (response: ThreadSearchResponse) => void,
+      ): Promise<ThreadSearchResponse> => {
+        report?.(searchResponse([]));
+        throw new Error("Search index unavailable");
+      });
+      const panel = (
+        <ThreadSearchPanel
+          desktopApi={{ searchThreads } as DesktopApi}
+          state={createThreadSearchPanelState()}
+          onOpenResult={vi.fn()}
+        />
+      );
+      const { unmount } = render(panel);
+      fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "deploy" } });
+      fireEvent.click(screen.getByRole("button", { name: "Search" }));
+      await screen.findByText("Search index unavailable");
+      unmount();
+      render(panel);
+      expect(screen.getByText("Search stopped")).toBeInTheDocument();
+      expect(screen.queryByText(/No threads match/)).not.toBeInTheDocument();
+    });
+
     it.each(["Stop", "leaving the screen"])(
       "does not claim a full search after %s, and keeps focus in the screen",
       async (ending) => {
@@ -528,13 +564,15 @@ describe("ThreadSearchPanel", () => {
           />
         );
         const { unmount } = render(panel);
-        fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "deploy" } });
+        // The caret stays in the mention: focus on the field would open the picker.
+        fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "deploy @PwrAgent" } });
         fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
         const stop = await screen.findByRole("button", { name: "Stop" });
         if (ending === "Stop") {
           act(() => stop.focus());
           fireEvent.click(stop);
-          expect(screen.getByLabelText("Search threads")).toHaveFocus();
+          expect(screen.queryByRole("listbox", { name: "Projects" })).not.toBeInTheDocument();
+          expect(screen.getByRole("button", { name: "Search" })).toHaveFocus();
         } else {
           unmount();
           render(panel);

@@ -16862,11 +16862,22 @@ button.stack-display__thread,
   overflow-y: auto;
 }
 
+/* Full width, so a long reason does not widen the disclosure and move its
+   summary sideways. */
 .thread-search-empty .thread-search__notices {
-  align-items: center;
+  width: 100%;
   max-width: 520px;
   max-height: none;
   overflow: visible;
+}
+
+.thread-search-empty .thread-search__failure summary {
+  margin-inline: auto;
+}
+
+.thread-search-empty .thread-search__failure ul {
+  padding-left: 0;
+  text-align: center;
 }
 
 .thread-search-empty__glyph {

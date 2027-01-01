@@ -47,7 +47,7 @@ const failures: ThreadSearchResponse["unavailableScopes"] = [
     scope: "provider_content" as const,
     backend: "codex" as const,
     reason: "error" as const,
-    message: index % 2 ? "The app server did not answer in time." : "Session not found.",
+    message: index % 2 ? "The app server did not answer in time, so the messages in this thread could not be read." : "Session not found.",
   })),
 ];
 

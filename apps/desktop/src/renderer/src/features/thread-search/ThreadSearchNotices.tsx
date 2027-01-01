@@ -3,8 +3,8 @@ import { ChevronRightIcon } from "../../icons";
 import { useProviderLabelFormatter } from "../../lib/thread-provider-label";
 import { hasSearchFailures, type ThreadSearchCoverage } from "./thread-search-coverage";
 
-/** Reasons listed under one failure line before the rest become a count. */
-const MAX_FAILURE_REASONS = 5;
+/** Thread reasons listed before the rest become a count. Machines are all named. */
+const MAX_THREAD_REASONS = 5;
 
 /** The key that opens the project picker in the search field. */
 export function ProjectPickerKey(): ReactElement {
@@ -15,8 +15,9 @@ function FailureDisclosure(props: {
   lead: string;
   rest: string;
   reasons: readonly { key: string; text: string }[];
+  limit?: number;
 }): ReactElement {
-  const hidden = props.reasons.length - MAX_FAILURE_REASONS;
+  const hidden = props.reasons.length - (props.limit ?? props.reasons.length);
   return (
     <details className="thread-search__failure">
       <summary>
@@ -26,7 +27,7 @@ function FailureDisclosure(props: {
         </span>
       </summary>
       <ul>
-        {props.reasons.slice(0, MAX_FAILURE_REASONS).map((reason) => (
+        {props.reasons.slice(0, props.limit).map((reason) => (
           <li key={reason.key}>{reason.text}</li>
         ))}
         {hidden > 0 ? <li>{`and ${hidden} more ${hidden === 1 ? "reason" : "reasons"}`}</li> : null}
@@ -88,6 +89,7 @@ export function ThreadSearchNotices(props: {
       <FailureDisclosure
         key="threads"
         lead="Couldn’t read messages"
+        limit={MAX_THREAD_REASONS}
         rest={`in ${threadReadFailureCount} ${threadReadFailureCount === 1 ? "thread" : "threads"}.`}
         reasons={threadReadFailures.map(({ backend, message, count }) => ({
           key: `${backend}:${message}`,

@@ -94,7 +94,8 @@ type ThreadSearchPanelSnapshot = {
    */
   searchRequest: object | undefined;
   /**
-   * The last search ended before it finished: Stop, or leaving the screen.
+   * The last search ended before it finished: Stop, a failure, or leaving the
+   * screen.
    * It is kept here because the panel unmounts on leaving, and a return must
    * not present what had arrived as the whole answer.
    */
@@ -898,11 +899,13 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   );
   const bodyRef = useRef<HTMLDivElement>(null);
   // Stop leaves the form when a search ends. Focus on it would fall to the
-  // page, so it goes back to the field first.
+  // page, so it goes to Search beside it first. The field is second choice:
+  // focus there reopens the project picker when the query ends in a mention.
   const releaseStopFocus = (): void => {
     const body = bodyRef.current;
     if (!body?.querySelector(".thread-search__stop")?.contains(document.activeElement)) return;
-    body.querySelector<HTMLElement>(".thread-search__field input")?.focus();
+    const submit = body.querySelector<HTMLButtonElement>(".thread-search__submit:not(:disabled)");
+    (submit ?? body.querySelector<HTMLElement>(".thread-search__field input"))?.focus();
   };
   // ↓ from the search field enters the results; ↑ / ↓ walk them and ↑ from
   // the first returns to the field. The project suggestions take the arrows
@@ -993,6 +996,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     } catch (searchError) {
       if (searchGeneration.current === generation) {
         store.settleSearchRequest();
+        setStopped(true);
         setError(searchError instanceof Error ? searchError.message : String(searchError));
       }
     } finally {
@@ -1031,7 +1035,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
 
   const resultCount = response?.results.length ?? 0;
   // Only a search that read everything may say that nothing matches.
-  const complete = !stopped && !error && isCoverageComplete(coverage);
+  const complete = !stopped && isCoverageComplete(coverage);
   // The lines an empty state can carry. Its hint covers older messages.
   const hasNotices = hasSearchFailures(coverage) || coverage.messageSearchMissing;
   const notices = (
