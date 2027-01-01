@@ -10422,9 +10422,26 @@ export function useThreadSessionState(params: {
             resumedOptimisticIndex !== -1
               ? (current.optimisticEntries[resumedOptimisticIndex] as AppServerThreadMessageEntry)
               : undefined;
+          let resumedResponseMessage: AppServerThreadMessageEntry | undefined;
+          const responseEntries = current.response?.replay.entries;
+          if (responseEntries) {
+            const deltaTurnId = event.notification.params.turnId;
+            for (let index = responseEntries.length - 1; index >= 0; index -= 1) {
+              const entry = responseEntries[index];
+              if (
+                entry?.type === "message"
+                && entry.role === "assistant"
+                && entry.id === itemId
+                && (!deltaTurnId || !entry.turn?.id || entry.turn.id === deltaTurnId)
+              ) {
+                resumedResponseMessage = entry;
+                break;
+              }
+            }
+          }
           const previousMessage = isSamePendingMessage
             ? current.pendingAssistantMessage
-            : browserDraft ?? resumedOptimisticMessage;
+            : browserDraft ?? resumedOptimisticMessage ?? resumedResponseMessage;
           const nextOptimisticEntries =
             resumedOptimisticIndex !== -1
               ? current.optimisticEntries.filter((_, index) => index !== resumedOptimisticIndex)
@@ -10434,7 +10451,10 @@ export function useThreadSessionState(params: {
             fallbackStartedAt: current.activeTurnStartedAt,
             fallbackStatus: "in_progress",
           });
-          const phase = event.notification.params.phase ?? previousMessage?.phase;
+          const phase =
+            event.notification.params.phase
+            ?? previousMessage?.phase
+            ?? resumedResponseMessage?.phase;
           const shouldFlushPendingAssistant =
             !isSamePendingMessage && Boolean(current.pendingAssistantMessage);
           const promotedOptimisticMessages = shouldFlushPendingAssistant
@@ -11163,11 +11183,25 @@ export function useThreadSessionState(params: {
             completedTurn?.id
           );
           const completedTurnText = readCompletedTurnText(event.notification.params);
+          const pendingAssistantId = current.pendingAssistantMessage?.id;
+          const existingPendingResponseMessage = pendingAssistantId
+            ? current.response?.replay.entries.findLast(
+                (entry): entry is AppServerThreadMessageEntry =>
+                  entry.type === "message"
+                  && entry.role === "assistant"
+                  && entry.id === pendingAssistantId,
+              )
+            : undefined;
+          const pendingAssistantPhase =
+            current.pendingAssistantMessage?.phase ?? existingPendingResponseMessage?.phase;
           // item/completed stores the final message and clears its pending
           // delta before turn/completed, whose items can legitimately be empty.
+          // Do not let an earlier hydrated snapshot of the same itemId override
+          // a live pendingAssistantMessage whose deltas overtook that read.
           const storedFinalText = current.response?.replay.entries.findLast(
             (entry): entry is AppServerThreadMessageEntry =>
               entry.type === "message" && entry.role === "assistant"
+              && entry.id !== pendingAssistantId
               && (entry.phase === "final"
                 || (event.backend.startsWith("acp:") && entry.phase === "partial"))
               && Boolean(completedTurn?.id) && entry.turn?.id === completedTurn?.id,
@@ -11193,8 +11227,12 @@ export function useThreadSessionState(params: {
             Boolean(
               !completedTurnHasReview &&
               current.pendingAssistantMessage &&
-                current.pendingAssistantMessage.phase === undefined
+                pendingAssistantPhase === undefined
             );
+          const promotedPendingAssistantMessage =
+            current.pendingAssistantMessage && pendingAssistantPhase && !current.pendingAssistantMessage.phase
+              ? { ...current.pendingAssistantMessage, phase: pendingAssistantPhase }
+              : current.pendingAssistantMessage;
           const nextEntries = [
             ...current.optimisticEntries
               .filter((entry): entry is AppServerThreadMessageEntry => entry.type === "message")
@@ -11228,13 +11266,13 @@ export function useThreadSessionState(params: {
                   }
                 );
               }),
-            ...(current.pendingAssistantMessage && completedTurnOwnsPendingItems
+            ...(promotedPendingAssistantMessage && completedTurnOwnsPendingItems
               ? completedTurnHasReview
                 ? []
                 : [
                   withCompletedAssistantTimestamp(
                     withTurnMetadataAndPhase(
-                      current.pendingAssistantMessage,
+                      promotedPendingAssistantMessage,
                       completedTurn,
                       unphasedAssistantCompletionPhase
                     ),
@@ -11242,7 +11280,7 @@ export function useThreadSessionState(params: {
                       completedAt: completedTurn?.completedAt ?? nextLastTouchedAt,
                       phase:
                         unphasedAssistantCompletionPhase ??
-                        current.pendingAssistantMessage.phase,
+                        promotedPendingAssistantMessage.phase,
                     }
                   ),
                 ]
