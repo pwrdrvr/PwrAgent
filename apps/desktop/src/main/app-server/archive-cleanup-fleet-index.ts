@@ -161,6 +161,18 @@ export class ArchiveFleetIndex {
     if (dirty && dirty.epoch <= epoch) this.dirty.delete(key);
   }
 
+  /**
+   * When an incremental provider active-listing read observes `key` active while
+   * an archive mark is still pending, require provider verification before any
+   * later dirty refresh can flip the row back to archived.
+   */
+  reconcileProviderActive(key: string): void {
+    const dirty = this.dirty.get(key);
+    if (dirty?.membership === "archived") {
+      dirty.changes.add("observed-active");
+    }
+  }
+
   /** Replace every row from one complete read that began at `epoch`. */
   async replaceAll(rows: readonly FleetRow[], epoch: number, observed: {
     codexWatermark?: number; overlayToken?: string; claudeToken?: string;
