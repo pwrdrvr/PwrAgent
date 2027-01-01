@@ -2,6 +2,10 @@ import { replyFileName } from "../../packages/shared/src/reply-file-path";
 
 /** What Swift takes in one message. A multiple of three, so the base64 of the pieces joins. */
 const BRIDGE_PIECE = 768 * 1024;
+/** A double tap opens a file. It does not open and then stop it. */
+const DOUBLE_TAP_MS = 400;
+/** A file that opens sooner speaks for itself. */
+const HEARD_AFTER_MS = 500;
 
 export type FileSource = {
   /** Why no file of this thread can open right now. */
@@ -10,6 +14,9 @@ export type FileSource = {
   /** What the computer said was wrong, in words for a person. */
   reason(error: unknown): string | undefined;
   announce(text: string): void;
+  /** For VoiceOver only. A link shows its own progress. */
+  hear(text: string): void;
+  now?(): number;
   swift(action: "begin" | "write" | "show" | "drop", id: string, extra?: Record<string, string>): Promise<string>;
   base64(bytes: Uint8Array): string;
 };
@@ -20,7 +27,7 @@ export type FileSource = {
  * A second tap stops it. Only one is read at a time.
  */
 export class ReplyFiles {
-  private opening?: { path: string; share: number; stop: AbortController };
+  private opening?: { path: string; share: number; at: number; stop: AbortController };
 
   constructor(private readonly source: FileSource, private readonly surface: HTMLElement, private readonly signal: AbortSignal) {
     // A listener takes only a signal of its own window, as in list-controls.
@@ -51,7 +58,7 @@ export class ReplyFiles {
   private draw(link: HTMLElement) {
     const name = link.textContent!, current = this.opening?.path === link.dataset.file ? this.opening : undefined;
     link.toggleAttribute("data-opening", !!current);
-    if (current) link.style.setProperty("--share", Math.round(current.share * 100) + "%");
+    if (current) link.style.setProperty("--share", Math.round(8 + current.share * 92) + "%");
     else link.style.removeProperty("--share");
     link.setAttribute("aria-label", current ? "Stop opening " + name : "Open file: " + name);
   }
@@ -61,18 +68,23 @@ export class ReplyFiles {
   }
 
   private async open(path: string) {
-    const same = this.opening?.path === path;
+    const same = this.opening?.path === path, at = this.source.now?.() ?? performance.now();
+    if (same && at - this.opening!.at < DOUBLE_TAP_MS) return;
     this.opening?.stop.abort();
     this.opening = undefined;
-    if (same) return this.drawAll();
+    if (same) {
+      this.source.hear("Stopped");
+      return this.drawAll();
+    }
     const blocked = this.source.blocked();
     if (blocked) {
       this.drawAll();
       return this.source.announce(blocked);
     }
-    const mine = this.opening = { path, share: 0, stop: new AbortController() };
+    const mine = this.opening = { path, share: 0, at, stop: new AbortController() };
     const signal = AbortSignal.any([this.signal, mine.stop.signal]);
     this.drawAll();
+    const wait = setTimeout(() => { if (this.opening === mine) this.source.hear("Opening " + replyFileName(path)); }, HEARD_AFTER_MS);
     try {
       const bytes = await this.source.read(path, signal, share => {
         mine.share = share;
@@ -81,8 +93,10 @@ export class ReplyFiles {
       signal.throwIfAborted();
       await this.show(replyFileName(path), bytes, signal);
     } catch (error) {
-      if (!signal.aborted) this.source.announce(this.source.reason(error) || "Couldn’t open " + replyFileName(path) + ".");
+      const why = this.source.reason(error);
+      if (!signal.aborted) this.source.announce("Couldn’t open " + replyFileName(path) + "." + (why ? " " + why : ""));
     } finally {
+      clearTimeout(wait);
       if (this.opening === mine) {
         this.opening = undefined;
         this.drawAll();

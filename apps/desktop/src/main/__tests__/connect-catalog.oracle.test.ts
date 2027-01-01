@@ -194,7 +194,7 @@ it.each([27, 28])("opens only what a reply links, on the gateway and on a comput
   const shares: number[] = [];
   const open = (file: string, id?: string) => readReplyFile(phone.viewer, { ...thread, ...(id && { remote: id }) }, file,
     new AbortController().signal, share => shares.push(share));
-  const unlinked = { code: E.ERR_RESOURCE_NOT_FOUND, detail: "No reply in this thread links that file." };
+  const unlinked = { code: E.ERR_RESOURCE_NOT_FOUND, detail: "Its link wasn’t found in this thread. Open it on the computer." };
   // The gateway's own thread needs nothing from the other computer.
   expect(Buffer.from(await open("/out/here.pdf")).equals(contents(gatewayId, "/out/here.pdf"))).toBe(true);
   expect(shares.length).toBeGreaterThan(1);

@@ -58,16 +58,17 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
 
   const out = join(dir, "out"), work = join(dir, "work");
   for (const folder of [out, work]) mkdirSync(folder);
-  const report = join(out, "checkout playtest.pdf"), source = join(work, "retry.rs"), gone = join(out, "old notes.md");
+  const report = join(out, "checkout playtest.pdf"), source = join(work, "retry.rs"), script = join(work, "client.ts"), gone = join(out, "old notes.md");
   writeFileSync(report, pdf("Checkout playtest"));
   writeFileSync(source, "/// Waits longer after each failure.\npub fn delay(attempt: u32) -> u64 {\n    250 << attempt.min(6)\n}\n");
+  writeFileSync(script, "// Uses the longer wait.\nexport const wait = (attempt: number) => 250 << Math.min(attempt, 6);\n");
   const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
   const id = randomUUID(), identity = Pwf3IdentityKeyStore.fromPem(id, generateFederationIdentityKeyPair().privateKeyPem);
   const messages = [
     { id: "ask", role: "user", text: "Play through checkout and write up what you find. Start from `[plan](/plan.md)` and [plan.md](/plan.md)." },
     { id: "answer", role: "assistant", text: "I played through checkout and wrote the report. One retry waited too long, so I changed "
-      + `[retry.rs](<${source}:2>). The two before it are [first.rs](/gone/first.rs) and\n[second.rs](/gone/second.rs)\n[third.rs](/gone/third.rs).\n\n:codex-file-citation{path="${report}" purpose="output"}\n\nThe earlier notes were in [old notes.md](<${gone}>).` },
+      + `[retry.rs](<${source}:2>). The two before it are [first.rs](/gone/first.rs) and\n[second.rs](/gone/second.rs)\n[third.rs](/gone/third.rs).\n\n:codex-file-citation{path="${report}" purpose="output"}\n\n[client.ts](<${script}>) uses it. The earlier notes were in [old notes.md](<${gone}>).` },
   ];
   const opened: string[] = [];
   const reads = new ConnectReads({
@@ -220,17 +221,24 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
         for (const node of document.querySelectorAll("button[data-file]")) {
           // A finger has more room than the name takes up.
           const { x, top, bottom, width } = node.getBoundingClientRect();
-          for (const y of [top - 1, top + 1, bottom - 1, bottom + 1]) {
+          for (const y of [top - 3, top + 1, bottom - 1, bottom + 3]) {
             if (!node.contains(document.elementFromPoint(x + width / 2, y))) throw Error("Small link " + node.textContent);
           }
         }
         if (document.documentElement.scrollWidth > innerWidth) throw Error("Page scrolls sideways");
         await tell("shot-reply");
+        // How a file looks halfway.
+        link("checkout playtest.pdf").setAttribute("data-opening", "");
+        link("checkout playtest.pdf").style.setProperty("--share", "54%");
+        await tell("shot-loading");
+        link("checkout playtest.pdf").removeAttribute("data-opening");
         await open("checkout playtest.pdf", "checkout playtest.pdf", "${digest(readFileSync(report))}");
         // Quick Look has no type for Rust, so it gets plain text.
         await open("retry.rs", "retry.rs.txt", "${digest(readFileSync(source))}");
+        // iOS takes this extension for a video.
+        await open("client.ts", "client.ts.txt", "${digest(readFileSync(script))}");
         link("old notes.md").click();
-        await until("the reason", () => document.body.innerText.includes("no longer on that computer"));
+        await until("the reason", () => document.body.innerText.includes("Couldn’t open old notes.md. It may have moved"));
         await tell("shot-missing");
         if (await shown() !== "closed") throw Error("Opened a missing file");
       }
@@ -249,7 +257,7 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
   clearTimeout(timer);
   if (result !== "done") sim("io", device, "screenshot", join(shots, "failure.png"));
   assert.equal(result, "done");
-  assert.deepEqual([...new Set(opened)], [report, source, gone]);
+  assert.deepEqual([...new Set(opened)], [report, source, script, gone]);
   const left = join(sim("get_app_container", device, bundle, "data"), "tmp/ReplyFiles");
   assert.deepEqual(existsSync(left) ? readdirSync(left) : [], []);
 });

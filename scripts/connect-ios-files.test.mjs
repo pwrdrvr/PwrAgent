@@ -21,9 +21,11 @@ afterEach(() => {
 const settle = () => new Promise(resolve => setTimeout(resolve));
 
 function thread(source = {}) {
-  const said = [], native = [], reads = [];
+  const said = [], native = [], reads = [], heard = [];
+  let clock = 0;
   const files = new ReplyFiles({
     blocked: () => undefined, reason: error => error.detail, announce: text => said.push(text),
+    hear: text => heard.push(text), now: () => clock += 1000,
     read: (path, signal, progress) => new Promise((done, fail) => {
       reads.push({ path, signal, progress, done, fail });
       signal.addEventListener("abort", () => fail(signal.reason));
@@ -36,7 +38,7 @@ function thread(source = {}) {
     surface.replaceChildren(article);
     return [...surface.querySelectorAll("button[data-file]")];
   };
-  return { say, said, native, reads };
+  return { say, said, heard, native, reads };
 }
 
 it("reads the file a reply links and hands Swift exactly its bytes", async () => {
@@ -47,7 +49,7 @@ it("reads the file a reply links and hands Swift exactly its bytes", async () =>
   expect(reads[0].path).toBe("/w/out/play test.pdf");
   expect(link.getAttribute("aria-label")).toBe("Stop opening play test.pdf");
   reads[0].progress(.4);
-  expect(link.style.getPropertyValue("--share")).toBe("40%");
+  expect(link.style.getPropertyValue("--share")).toBe("45%");
   // The reply is drawn again while the file loads.
   const [again] = say("assistant", "[play test.pdf](</w/out/play test.pdf>)");
   expect(again.hasAttribute("data-opening")).toBe(true);
@@ -86,6 +88,26 @@ it("stops on a second tap, and when another file or screen takes over", async ()
   expect([native, said]).toEqual([[], []]);
 });
 
+it("takes a double tap for one, and tells VoiceOver about a slow file and a stop", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let at = 0;
+    const { say, heard, reads } = thread({ now: () => at });
+    const [link] = say("assistant", "[a](/w/a.ts)");
+    link.click();
+    at = 399;
+    link.click();
+    expect(reads.map(({ signal }) => signal.aborted)).toEqual([false]);
+    vi.advanceTimersByTime(499);
+    expect(heard).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(heard).toEqual(["Opening a.ts"]);
+    at = 400;
+    link.click();
+    expect([reads[0].signal.aborted, heard]).toEqual([true, ["Opening a.ts", "Stopped"]]);
+  } finally { vi.useRealTimers(); }
+});
+
 it("says why a file does not open, and lets go of it", async () => {
   let blocked = "Update PwrAgent on Studio to open files on this iPhone.";
   const { say, reads, said, native } = thread({ blocked: () => blocked });
@@ -99,7 +121,7 @@ it("says why a file does not open, and lets go of it", async () => {
   link.click();
   reads[1].fail(new Error("internal"));
   await settle();
-  expect(said).toEqual(["Update PwrAgent on Studio to open files on this iPhone.", "This file is empty.", "Couldn’t open a.ts."]);
+  expect(said).toEqual(["Update PwrAgent on Studio to open files on this iPhone.", "Couldn’t open a.ts. This file is empty.", "Couldn’t open a.ts."]);
   expect([link.hasAttribute("data-opening"), native]).toEqual([false, []]);
 });
 
@@ -146,9 +168,9 @@ it("shows the last file tapped, whole, in every order of reads and Swift's answe
     // Two writes to Swift each, without their real weight. The scheduler prints what it is given.
     const shown = [], said = [], bytes = [1, 2, 3].map(n => ({ length: 900_000, subarray: from => Uint8Array.of(n, from ? 1 : 0) }));
     // Files.swift: one file at a time, and only its own ID may write or show it.
-    let held, tapped;
+    let held, tapped, clock = 0;
     const files = new ReplyFiles({
-      blocked: () => undefined, reason: () => undefined, announce: text => said.push(text),
+      blocked: () => undefined, reason: () => undefined, announce: text => said.push(text), hear() {}, now: () => clock += 1000,
       base64: piece => Buffer.from(piece).toString("base64"),
       read: (path, signal) => schedule.schedule(Promise.resolve(), "read " + path).then(() => { signal.throwIfAborted(); return bytes[+path[3]]; }),
       swift: (action, id, { name, data } = {}) => {

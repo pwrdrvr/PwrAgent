@@ -134,7 +134,7 @@ it("delivers nothing when access ends while the file is read", async () => {
 it("never tells the phone why a read failed in the computer's own words", async () => {
   const { pictures } = store(async () => { throw new Error("EACCES: /Users/someone/private"); });
   await expect(pictures.callFile(ask("/w/x"), allowed, pages([{ role: "assistant", text: "[x](/w/x)" }])))
-    .rejects.toThrow(/^This file is no longer on that computer\.$/);
+    .rejects.toThrow(/^It may have moved, or PwrAgent can’t read it\.$/);
 });
 
 describe("files on this computer", () => {
@@ -158,17 +158,17 @@ describe("files on this computer", () => {
   });
 
   it.each([
-    ["a missing file", "gone.txt", "This file is no longer on that computer."],
+    ["a missing file", "gone.txt", "It may have moved, or PwrAgent can’t read it."],
     ["a folder", "src", "This link opens a folder, not a file."],
     ["an empty file", "../empty", "This file is empty."],
     ["a file over the limit", "../large", "This file is over 32 MB. Open it on the computer."],
-    ["another computer's share", "//server/share/a.txt", "This file is no longer on that computer."],
+    ["another computer's share", "//server/share/a.txt", "It may have moved, or PwrAgent can’t read it."],
   ])("refuses %s", async (_name, link, reason) => {
     await expect(readReplyFile(link, work, [work])).rejects.toThrow(reason);
   });
 
   it("refuses a relative link in a thread without a folder", async () => {
-    await expect(readReplyFile("src/app.rs", undefined, [])).rejects.toThrow("no longer on that computer");
+    await expect(readReplyFile("src/app.rs", undefined, [])).rejects.toThrow("It may have moved");
   });
 
   it("refuses PwrAgent's own state, also behind a link in the thread's folder", async () => {
@@ -178,10 +178,10 @@ describe("files on this computer", () => {
     await writeFile(state, "private");
     vi.stubEnv("PWRAGENT_HOME", home);
     try {
-      await expect(readReplyFile(state, work, [work])).rejects.toThrow("no longer on that computer");
+      await expect(readReplyFile(state, work, [work])).rejects.toThrow("It may have moved");
       if (process.platform !== "win32") {
         await symlink(state, path.join(work, "notes.md"));
-        await expect(readReplyFile("notes.md", work, [work])).rejects.toThrow("no longer on that computer");
+        await expect(readReplyFile("notes.md", work, [work])).rejects.toThrow("It may have moved");
       }
     } finally {
       vi.unstubAllEnvs();

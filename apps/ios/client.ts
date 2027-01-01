@@ -5974,6 +5974,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     reason: error => error instanceof ReadError && error.detail
       ? sanitizeUserVisibleErrorText(error.detail, id => activeDashboard?.machineName(host, id)) : undefined,
     announce: text => toast(text, { warn: true }),
+    hear: text => { document.getElementById("heard")!.textContent = text; },
     swift: (file, id, extra = {}) => window.webkit.messageHandlers.phone.postMessage({ file, id, ...extra }),
     base64: to64,
   }, detailContent, chosen ? AbortSignal.any([signal, chosen.signal]) : signal);

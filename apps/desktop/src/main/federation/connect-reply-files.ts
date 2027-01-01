@@ -13,6 +13,9 @@ import {
 } from "../host-path-safety";
 import { ImageRefusal } from "./connect-images";
 
+/** One answer for a moved file and one PwrAgent keeps closed, so it tells a phone nothing about either. */
+export const UNREADABLE = "It may have moved, or PwrAgent can’t read it.";
+
 type Node = {
   type: string; url?: string; children?: Node[];
   position?: { start: { offset?: number }; end: { offset?: number } };
@@ -48,7 +51,7 @@ function links(written: string, file: string) {
 export async function readReplyFile(link: string, base: string | undefined, directories: readonly string[]): Promise<Buffer> {
   const approvedRoots = [...new Set([...(base ? [base] : []), ...directories])].filter(directory => path.isAbsolute(directory));
   const written = /^~[\\/]/.test(link) ? path.join(os.homedir(), link.slice(2)) : link;
-  const gone = () => new ImageRefusal(E.ERR_RESOURCE_NOT_FOUND, "This file is no longer on that computer.");
+  const gone = () => new ImageRefusal(E.ERR_RESOURCE_NOT_FOUND, UNREADABLE);
   const target = path.isAbsolute(written) ? path.normalize(written) : base && path.resolve(base, written);
   // Check before the file system sees the path: a share can block on its host.
   if (!target || ![written, target].every(name => !path.isAbsolute(name) || checkHostFilePathSafety(name, { approvedRoots }).ok)) throw gone();

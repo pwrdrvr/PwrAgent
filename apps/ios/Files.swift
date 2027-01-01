@@ -71,7 +71,9 @@ final class ReplyFile: NSObject, QLPreviewControllerDataSource, QLPreviewControl
   /// Quick Look knows a file by its extension. Show source code and other text
   /// that it has no type for as plain text.
   private static func viewable(_ file: URL) throws -> URL {
-    if QLPreviewController.canPreview(file as NSURL) { return file }
+    // The system takes some source files, such as `.ts`, for video.
+    let media = UTType(filenameExtension: file.pathExtension)?.conforms(to: .audiovisualContent) ?? false
+    if !media, QLPreviewController.canPreview(file as NSURL) { return file }
     guard let bytes = try? Data(contentsOf: file, options: .mappedIfSafe), !bytes.contains(0),
       String(data: bytes, encoding: .utf8) != nil else { return file }
     let text = file.appendingPathExtension("txt")

@@ -8,7 +8,7 @@ import {
 import { firstPartId, type HistoryPicture } from "./connect-history";
 import { ImageRefusal } from "./connect-images";
 import { boundedText } from "./connect-inventory";
-import { repliesLink } from "./connect-reply-files";
+import { repliesLink, UNREADABLE } from "./connect-reply-files";
 
 export type PictureThread = { backend: string; threadId: string };
 /** `reduced` says that a smaller copy was made, so the original shows more. */
@@ -143,13 +143,13 @@ export class ConnectPictures {
     const thread = await authorize(asked), { file: open } = this.port;
     const name = "file/" + JSON.stringify([thread.backend, thread.threadId, path]);
     if (!open || !(this.linked.has(name) || await this.findLink(name, replies(thread), path))) {
-      throw new ImageRefusal(E.ERR_RESOURCE_NOT_FOUND, "No reply in this thread links that file.");
+      throw new ImageRefusal(E.ERR_RESOURCE_NOT_FOUND, "Its link wasn’t found in this thread. Open it on the computer.");
     }
     const { bytes, digest } = await this.prepare(name, async () => ({ bytes: await open(thread, path), mediaType: "" }))
       .catch((error: unknown) => {
         // Any other reason would name a path on this computer.
         throw error instanceof ImageRefusal ? error
-          : new ImageRefusal(E.ERR_RESOURCE_NOT_FOUND, "This file is no longer on that computer.");
+          : new ImageRefusal(E.ERR_RESOURCE_NOT_FOUND, UNREADABLE);
       });
     // Access can end while the replies or the file are read.
     await authorize(asked);
