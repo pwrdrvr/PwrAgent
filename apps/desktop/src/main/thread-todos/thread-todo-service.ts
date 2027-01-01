@@ -1,7 +1,7 @@
 import { correctionOffer, dreamingOffer } from "./dreaming-offer";
 import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { DIRECTOR_TODO_OWNER_PREFIX, type DirectorTodoDestination } from "@pwragent/shared/contracts/thread-todos";
+import { DIRECTOR_TODO_OWNER_PREFIX, isDirectorTodoOwner, type DirectorTodoDestination } from "@pwragent/shared/contracts/thread-todos";
 import { pinnedRepositoryChanged, threadTodoProjectIdentity, type ThreadTodoProjectCandidate } from "./thread-todo-projects";
 import { randomUUID } from "node:crypto";
 import type {
@@ -378,7 +378,7 @@ export class ThreadTodoService {
   async withDispatchDefaults(todos: ThreadTodo[]): Promise<ThreadTodo[]> {
     const defaults = new Map<string, Promise<NonNullable<ThreadTodo["dispatchDefaults"]>>>();
     return Promise.all(todos.map(async (todo) => {
-      if (todo.action?.type === "start_thread" && todo.action.directorDestination) {
+      if (todo.action?.type === "start_thread" && isDirectorTodoOwner(todo.threadId)) {
         return { ...todo, dispatchDefaults: { thread: { backend: todo.backend }, threadExecutionMode: "default" as const } };
       }
       if (!threadTodoStartActionForRun(todo.action, { startNewThread: true }) || !this.readDispatchSettings) return todo;
@@ -1970,7 +1970,7 @@ export class ThreadTodoService {
             ...(plan ? { plan } : {}),
             ...choices,
           });
-      if (started.dispatchSettings && !directorDestination) {
+      if (started.dispatchSettings && !isDirectorTodoOwner(todo.threadId)) {
         this.store.rememberDispatch(todo.backend, todo.threadId,
           started.dispatchSettings.settings, started.dispatchSettings.source);
       }

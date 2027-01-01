@@ -29,6 +29,7 @@ import type {
   RaiseThreadTodoPlanRequest,
   ThreadTodo,
   ThreadTodoMergeMethod,
+  ThreadTodoModelSettings,
   ThreadTodoProject,
   ThreadTodoFeedDelta,
   ThreadTodosChangedEvent,
@@ -36,8 +37,8 @@ import type {
 import type { ThreadReview, ThreadReviewIdentity } from "@pwragent/shared/contracts/thread-reviews";
 import {
   DEFAULT_THREAD_TODO_MERGE_METHOD,
-  DIRECTOR_TODO_OWNER_PREFIX,
   THREAD_TODO_SETUP_FAILURE_MAX_LENGTH,
+  isDirectorTodoOwner,
   isThreadTodoScratch,
   resolveThreadTodoModelSettings,
   threadTodoPlacementParent,
@@ -880,7 +881,7 @@ export function installThreadTodoRuntime(params: {
           if (exact.destination.isLocal || pinnedRepositoryChanged(current.targetProject, exact.project)) {
             throw new ThreadTodoError("conflict", "The pinned repository changed. Review a new proposal before editing.");
           }
-          const provider = backend ?? exact.backend ?? current.backend;
+          const provider = backend ?? current.backend;
           const entry = exact.backends?.find(option => option.backend === provider);
           if (!entry) {
             throw new ThreadTodoError("invalid_arguments", `Cannot verify ${provider} on ${pin.instanceLabel}.`);
@@ -890,6 +891,7 @@ export function installThreadTodoRuntime(params: {
             { backend: provider, requireCatalog: Boolean(model || reasoningEffort) });
           if (!resolved.ok) throw new ThreadTodoError("invalid_arguments", resolved.message);
           settled = resolved;
+          if (resolved.model || resolved.reasoningEffort) action = { ...action, backend: provider };
         } else {
           settled = await settleModel(current, { backend, model, reasoningEffort });
         }
@@ -949,12 +951,20 @@ export function installThreadTodoRuntime(params: {
         if (!federation || !rawInput.project || action?.type !== "start_thread" || action.placement === "sub_thread") {
           throw new ThreadTodoError("invalid_arguments", "For a machine-specific start_thread card, pass an exact project key from list_instance_projects and use top-level placement.");
         }
-        const { project, destination, backend } = await resolveExactTodoProject(federation, context, rawInput.instanceId, rawInput.project);
+        const { project, destination } = await resolveExactTodoProject(federation, context, rawInput.instanceId, rawInput.project);
+        // Naming the machine changes where the thread starts, not what it
+        // inherits. The project's own provider never replaces the raising
+        // thread's. A model named alone is for that provider, and a peer
+        // start carries a card's model only along with its provider.
+        const settled = destination.isLocal ? (await settleAddInput(context, rawInput)).action : action;
+        if (settled?.type !== "start_thread") throw new Error("Expected a start_thread action.");
+        const provider = settled.backend
+          ?? (!destination.isLocal && (settled.model || settled.reasoningEffort) ? context.backend : undefined);
         // Keep the raising thread as owner. Reuse the exact destination on
         // the wire, never a caller-provided path or a synthetic Director ID.
         return todos.add({
           ...context, targetProject: project,
-          input: { ...rawInput, action: { ...action, backend: action.backend ?? backend,
+          input: { ...rawInput, action: { ...settled, ...optional("backend", provider),
             directorDestination: destination, placement: "top_level" } },
         });
       }
@@ -997,6 +1007,25 @@ export function installThreadTodoRuntime(params: {
     resolve: (context, target) =>
       todos.resolveFromThread({ ...context, ...target }),
   });
+}
+
+/**
+ * The raising thread's settings that a peer's catalog can honor: the
+ * provider with its model and effort, then without the effort, then the
+ * provider's default model. Undefined leaves the peer's own default.
+ */
+function inheritedPeerSettings(
+  settings: ThreadTodoModelSettings,
+  backends: ListInstanceProjectsResult["backends"],
+): ThreadTodoModelSettings | undefined {
+  const { backend, model, reasoningEffort } = settings;
+  const entry = backends?.find((option) => option.backend === backend);
+  if (!entry) return undefined;
+  if (!model || !entry.models.includes(model)) return { backend };
+  const catalog = { models: entry.modelOptions ?? entry.models.map((id) => ({ id })) };
+  const resolved = resolveThreadTodoModel(catalog, { model, reasoningEffort }, entry.defaultModel,
+    { backend, requireCatalog: true });
+  return { backend, model, ...(resolved.ok ? optional("reasoningEffort", resolved.reasoningEffort) : {}) };
 }
 
 /** The registry calls a to-do's Start thread makes. */
@@ -1188,7 +1217,7 @@ export function createThreadTodoRunners(params: {
         || !isLocalInstance?.(action.directorDestination.instanceId))) {
         throw new ThreadTodoError("not_found", "The selected machine is unavailable here.");
       }
-      const source = action.directorDestination
+      const source = isDirectorTodoOwner(sourceThreadId)
         ? { executionMode: "default" as const }
         : await registry.readThreadHandoffSettings({ backend: sourceBackend, threadId: sourceThreadId });
       const sourceSettings = {
@@ -1355,7 +1384,7 @@ export function createThreadTodoRunners(params: {
         ? await raisePlan(() => plans.raiseHere({ backend: started.backend, threadId: started.threadId }, plan), started)
         : false;
       // The operator sent the card's prompt, so the thread shows where it came from.
-      const messageOrigin: AppServerThreadMessageOrigin = sourceThreadId.startsWith(DIRECTOR_TODO_OWNER_PREFIX)
+      const messageOrigin: AppServerThreadMessageOrigin = isDirectorTodoOwner(sourceThreadId)
         ? { kind: "agent", operatorApproved: true, threadTodo: todo }
         : await registry.buildThreadTodoMessageOrigin({ backend: sourceBackend, threadId: sourceThreadId, todo });
       const basePrompt = planned ? withThreadTodoPlanNote(action.prompt) : action.prompt;
@@ -1413,10 +1442,10 @@ export function createThreadTodoRunners(params: {
             if (speed === "ultrafast") {
               throw new ThreadTodoError("invalid_arguments", "Ultrafast cannot be requested on another PwrAgent. Choose Standard or Fast.");
             }
-            const source = remoteSource || action.directorDestination
+            const source = remoteSource || isDirectorTodoOwner(sourceThreadId)
               ? { executionMode: sourceExecutionMode ?? "default" as const, model: undefined, reasoningEffort: undefined }
               : await registry.readThreadHandoffSettings({ backend: sourceBackend, threadId: sourceThreadId });
-            const destinationSettings = modelSettings ?? (action.backend
+            let destinationSettings = modelSettings ?? (action.backend
               ? resolveThreadTodoModelSettings({
                   thread: { backend: sourceBackend, model: source.model, reasoningEffort: source.reasoningEffort }, action,
                 }).settings
@@ -1442,6 +1471,12 @@ export function createThreadTodoRunners(params: {
               counterpartKey = exact.project.key;
               peerProjectBackend = exact.backend;
               peerBackends = exact.backends;
+              // A client that sends no settings, such as a phone, still shows
+              // the inherited ones. Keep what this machine's catalog offers.
+              if (!destinationSettings && !remoteSource && !isDirectorTodoOwner(sourceThreadId)) {
+                destinationSettings = inheritedPeerSettings(
+                  { backend: sourceBackend, model: source.model, reasoningEffort: source.reasoningEffort }, peerBackends);
+              }
             } else {
               // Match ordinary cards across all pages. A repository or label
               // match can take precedence over an earlier folder-name match.
@@ -1520,7 +1555,7 @@ export function createThreadTodoRunners(params: {
               action.continueAfter !== undefined
               && registerContinueAfter !== undefined
               && isLocalInstance?.(instanceId) === true;
-            const messageOrigin: AppServerThreadMessageOrigin = remoteSource || sourceThreadId.startsWith(DIRECTOR_TODO_OWNER_PREFIX)
+            const messageOrigin: AppServerThreadMessageOrigin = remoteSource || isDirectorTodoOwner(sourceThreadId)
               ? { kind: "agent", operatorApproved: true, threadTodo: todo }
               : await registry.buildThreadTodoMessageOrigin({ backend: sourceBackend, threadId: sourceThreadId, todo });
             if (cyberAccessProgram && !params.federationWithOrigin) {

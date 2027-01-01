@@ -930,7 +930,7 @@ function inputSchemaForOperation(
             description:
               "Stable identifier. Adding with the key of an open card updates it in place. Use a new key to change a fixed machine or project.",
           },
-          instanceId: { type: "string", description: "start_thread only. Propose this exact machine and its project key for the operator to launch. Omit to let the operator pick a machine." },
+          instanceId: { type: "string", description: "start_thread only. Propose this exact machine and its project key for the operator to launch. Omit for work on this machine, or to let the operator pick one." },
           project: {
             type: "string",
             description:
@@ -997,7 +997,7 @@ function inputSchemaForOperation(
                 type: "string",
                 enum: [...EXECUTION_MODES],
                 description:
-                  "start_thread only: the new thread's permissions: default is Default Access, auto is Auto, and full-access is Full Access. Omit to use this thread's mode on an ordinary card. Machine-specific proposals default to Default Access.",
+                  "start_thread only: the new thread's permissions: default is Default Access, auto is Auto, and full-access is Full Access. Omit to use this thread's mode.",
               },
               workMode: {
                 type: "string",

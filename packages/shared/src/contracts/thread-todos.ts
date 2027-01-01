@@ -267,6 +267,16 @@ export type DirectorTodoDestination = {
 
 export const DIRECTOR_TODO_OWNER_PREFIX = "director-todo:";
 
+/**
+ * Whether a card belongs to a project instead of a thread, as Director's
+ * proposals do. Only these have no raising thread whose provider, model and
+ * access a start can inherit. A thread's own card keeps inheriting when it
+ * names a machine, so never read `directorDestination` for this.
+ */
+export function isDirectorTodoOwner(threadId: string): boolean {
+  return threadId.startsWith(DIRECTOR_TODO_OWNER_PREFIX);
+}
+
 export type ThreadTodoAction =
   | {
       type: "start_review";
