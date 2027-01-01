@@ -436,10 +436,14 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       peers: REMOTE_PROJECT.peers!.map(peer => ({ ...peer, tracked: true })) };
     const selected = { ...item, projectKey: "repo:" + repo, repositoryKey: repo };
     const read = vi.fn(async (_request: { recoveryRepositories?: string[] }) => [selected]);
+    let revision = 0;
     writeFactoryViewPreferences({ homeView: "backlog", scope: explicit ? LOCAL_PROJECT.key : "all",
       scopeFilter: explicit ? { include: [LOCAL_PROJECT.key], exclude: [] } : undefined });
     vi.stubGlobal("pwragent", {
-      listFactoryProjects: async () => [LOCAL_PROJECT, peerOnly],
+      listFactoryProjects: async () => [LOCAL_PROJECT, {
+        ...peerOnly,
+        peers: peerOnly.peers.map(peer => ({ ...peer, instanceLabel: `Peer ${++revision}` })),
+      }],
       readFactoryProject: async () => makeEmptyProjection(LOCAL_PROJECT.key),
       readFactoryLocalItems: read,
       listThreadTodos: async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } }),
@@ -449,6 +453,10 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     });
     render(<FactoryWindow />);
     await waitFor(() => expect(read).toHaveBeenCalled());
+    // A metadata-only relist on focus must not issue a second read for the same repository set.
+    const beforeFocus = read.mock.calls.length;
+    await act(async () => { fireEvent.focus(window); });
+    expect(read).toHaveBeenCalledTimes(beforeFocus + 1);
     expect(read.mock.calls.at(-1)![0].recoveryRepositories).toEqual(explicit ? undefined : [repo]);
     if (explicit) expect(screen.queryByText(/Retry Verify/)).toBeNull();
     else expect(await screen.findByRole("button", { name: /Retry Verify/ })).toBeEnabled();

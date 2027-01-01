@@ -1253,13 +1253,15 @@ function FactoryWorkspace(props: {
   // and reports read health (§5.2, §5.3).
   const trackedProjectKeysSignature = props.projects.map((p) => p.key).join("\0");
   // An operator can view a failure on a peer that tracks this repository without enrolling this Mac.
-  const recoveryRepositories = useMemo(() => {
-    if (homeView !== "backlog" || activeScope !== "all" || activeSelectedKeys) return [];
+  const recoveryRepositorySignature = useMemo(() => {
+    if (homeView !== "backlog" || activeScope !== "all" || activeSelectedKeys) return "";
     const tracked = new Set(props.projects.map(projectRepositoryKey));
-    return props.pickerProjects.flatMap(project => {
+    const repositories = new Set<string>();
+    for (const project of props.pickerProjects) {
       const key = projectRepositoryKey(project);
-      return key && !tracked.has(key) && project.peers?.some(peer => peer.tracked) ? [key] : [];
-    });
+      if (key && !tracked.has(key) && project.peers?.some(peer => peer.tracked)) repositories.add(key);
+    }
+    return [...repositories].sort().join("\0");
   }, [homeView, activeScope, activeSelectedKeys, props.projects, props.pickerProjects]);
   const stableTrackedProjectKeys = useMemo(
     () => (trackedProjectKeysSignature ? trackedProjectKeysSignature.split("\0") : []),
@@ -1267,6 +1269,7 @@ function FactoryWorkspace(props: {
   );
   useEffect(() => {
     const readLocals = api?.readFactoryLocalItems;
+    const recoveryRepositories = recoveryRepositorySignature ? recoveryRepositorySignature.split("\0") : [];
     if (!readLocals || (!stableTrackedProjectKeys.length && !recoveryRepositories.length)) {
       prePrRequestSeqRef.current += 1;
       setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, { type: "reset" }));
@@ -1333,7 +1336,7 @@ function FactoryWorkspace(props: {
       active = false;
       window.removeEventListener("focus", load);
     };
-  }, [api?.readFactoryLocalItems, localRefreshNonce, readHealth.recordFailure, readHealth.recordSuccess, stableTrackedProjectKeys, recoveryRepositories]);
+  }, [api?.readFactoryLocalItems, localRefreshNonce, readHealth.recordFailure, readHealth.recordSuccess, stableTrackedProjectKeys, recoveryRepositorySignature]);
 
   const retryPrePrRead = useCallback(() => {
     setLocalRefreshNonce((n) => n + 1);
