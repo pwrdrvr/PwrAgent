@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
 import { createFactoryAgentToolsHandler } from "../factory/factory-agent-tools-service";
-import { createFactoryLaunchVerify } from "../factory/factory-launch-verify";
+import { createFactoryLaunchVerify, runFactoryChecks } from "../factory/factory-launch-verify";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import { factoryLaunchChecks } from "../factory/factory-launch-checks";
 import { runOwnedTextCommand } from "../owned-text-command";
@@ -176,6 +176,24 @@ console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), pa
     await expect(spawn(missing, process.execPath)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(factoryLaunchChecks.run(missing, ["test"])).rejects.toThrow(/worktree/i);
     await expect(factoryLaunchChecks.run(cwd, ["test"])).rejects.toThrow(/pnpm.*owner/i);
+  });
+
+  it("does not dispatch if the scheduler revokes the claim during tool discovery", async () => {
+    await corepack();
+    await symlink(process.execPath, path.join(bin, "node"));
+    let live = true;
+    const record = vi.fn();
+    await expect(runFactoryChecks({
+      worktreePath: cwd, headOid: "a".repeat(40), baseBranch: "main", baseOid: "b".repeat(40),
+      authorize: async () => {},
+      assertClaim() {
+        if (!live) throw new Error("Claim revoked");
+        queueMicrotask(() => { live = false; });
+      },
+    }, {
+      ...factoryLaunchChecks, prepare: async () => ({ commands: [["test"]], confirm: async () => {} }),
+    }, record)).rejects.toThrow(/claim/i);
+    expect(record).not.toHaveBeenCalled();
   });
 
   it("carries a safe toolchain failure through the signed receipt, Factory and read_factory_state", async () => {

@@ -152,7 +152,7 @@ export async function runFactoryChecks(
   for (const args of commands) {
     await authorize();
     input.assertClaim?.();
-    const output = await checks.run(input.worktreePath, args, input.signal, input.baseOid);
+    const output = await checks.run(input.worktreePath, args, input.signal, input.baseOid, () => input.assertClaim?.());
     const command = ["pnpm", ...args].join(" ");
     record({
       command, exitCode: output.exitCode, outputDigest: digest(JSON.stringify([output.stdout, output.stderr])),

@@ -36,7 +36,7 @@ export interface FactoryCheckPorts {
     commands: string[][];
     confirm: () => Promise<void>;
   }>;
-  run: (cwd: string, args: string[], signal?: AbortSignal, baseOid?: string) => Promise<FactoryCheckOutput>;
+  run: typeof run;
 }
 
 const testFile = /(?:^|\/)[\w.-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
@@ -375,13 +375,21 @@ async function windowsLaunch(root: string, args: string[], signal?: AbortSignal)
   }
 }
 
-async function run(cwd: string, args: string[], signal?: AbortSignal, baseOid?: string): Promise<FactoryCheckOutput> {
+async function run(
+  cwd: string, args: string[], signal?: AbortSignal, baseOid?: string, assertClaim?: () => void,
+): Promise<FactoryCheckOutput> {
   signal?.throwIfAborted();
   const root = await verificationWorktree(cwd);
   try {
     const launch = process.platform === "win32"
       ? await windowsLaunch(root, args, signal)
       : await posixPnpmInvocation(root, args, baseOid, signal);
+    // Discovery can yield after the scheduler's post-confirmation claim check.
+    try {
+      assertClaim?.();
+    } catch (error) {
+      throw new FactoryCheckError("Factory claim changed during tool discovery. Refresh before verifying.", { cause: error });
+    }
     const job = process.platform === "win32" ? wrapCommandInWindowsJob({
       ...launch, cwd, keepDrainEvidenceOnStop: true, compiledLauncher: windowsJobLauncherPath(),
     }) : undefined;
