@@ -253,6 +253,7 @@ test.describe("federation live remote transcript", () => {
                 [
                   "[federation]",
                   'mode = "gateway"',
+                  'protocol_mode = "auto"',
                   'instance_label = "Controlled Relay Gateway"',
                   'listen_host = "127.0.0.1"',
                   "listen_port = 0",
@@ -278,6 +279,7 @@ test.describe("federation live remote transcript", () => {
               ? [
                   "[federation]",
                   'mode = "gateway"',
+                  'protocol_mode = "auto"',
                   `instance_label = ${JSON.stringify(ownerLabel)}`,
                   'listen_host = "127.0.0.1"',
                   "listen_port = 0",
@@ -285,6 +287,7 @@ test.describe("federation live remote transcript", () => {
               : [
                   "[federation]",
                   'mode = "client"',
+                  'protocol_mode = "auto"',
                   `instance_label = ${JSON.stringify(ownerLabel)}`,
                 ];
             await writeFile(
@@ -315,6 +318,19 @@ test.describe("federation live remote transcript", () => {
         viewer = await launchElectronApp({
           fixturePath: viewerFixture.fixturePath,
           secretStorage: "file-key",
+          preLaunchHook: async (homeRoot) => {
+            const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
+            await mkdir(profile, { recursive: true });
+            await writeFile(
+              path.join(profile, "config.toml"),
+              [
+                "[federation]",
+                'protocol_mode = "auto"',
+                "",
+              ].join("\n"),
+              "utf8",
+            );
+          },
         });
         await restoreFederationIdentity({ page: viewer.window });
 
