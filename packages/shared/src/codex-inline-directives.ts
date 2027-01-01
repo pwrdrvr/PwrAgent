@@ -8,12 +8,25 @@ import { stripCodexGitActionDirectives } from "./codex-git-action-directives";
  */
 export type CodexFileCitationStyle = "link" | "name";
 
+export type CodexDirectiveOptions = {
+  /**
+   * Whether all of the text has arrived. Until then, a directive cut off at the
+   * end is hidden, because the rest of it may still stream in. In complete text
+   * nothing more will come, so it stays as written.
+   */
+  complete: boolean;
+  citations?: CodexFileCitationStyle;
+};
+
 const CITATION = "codex-file-citation";
 const FOLLOWUP = "codex-followup";
 // Both names start this way. Shorter prefixes, such as a trailing ":c", can
 // end ordinary prose.
 const MIN_PARTIAL_NAME = "codex-f";
-const MAX_DIRECTIVE_LENGTH = 8192;
+// Each unfinished directive can be read to the end of its line. Bounding the
+// total, as Codex does, keeps a line full of them cheap without limiting how
+// long one directive can be.
+const SCANS_PER_CHARACTER = 4;
 const CANDIDATE = new RegExp(`(?<!:)(?::{1,3}${CITATION}\\{|:${FOLLOWUP}\\[)`, "g");
 const CITATION_CANDIDATE = new RegExp(`(?<!:):{1,3}${CITATION}\\{`, "g");
 // Label text that would start a heading, list, quote, rule, fence, HTML block,
@@ -46,12 +59,21 @@ type ParsedFollowup =
   | { kind: "complete"; label: string; end: number }
   | { kind: "incomplete" | "malformed" };
 
+/** Characters left to read. A scan may finish after this runs out; the next one fails. */
+type Budget = { remaining: number };
+
+/** Second readings have their own budget, so they never use up a later first one. */
+type Budgets = { first: Budget; second: Budget };
+
+/** The offsets a label scan looks ahead for, so it never searches a line twice. */
+type Line = { end: number; backticks: ReadonlyMap<number, number[]>; braces: number[] };
+
 /** Codex assistant text as the Markdown a reader should see. */
 export function codexAssistantMarkdown(
   text: string,
-  citations: CodexFileCitationStyle = "link",
+  options: CodexDirectiveOptions,
 ): string {
-  return renderCodexInlineDirectives(stripCodexGitActionDirectives(text), citations);
+  return renderCodexInlineDirectives(stripCodexGitActionDirectives(text, options.complete), options);
 }
 
 /**
@@ -64,24 +86,25 @@ export function codexAssistantMarkdown(
  * Rewrites each one as ordinary Markdown. A follow-up reads as its label; its
  * prompt is never shown. One pass handles both, because a prompt can quote
  * another directive. Code, HTML, and existing links stay as written, and so
- * does a malformed directive. A directive cut off at the end of the text is
- * still streaming, so it is hidden until it completes.
+ * does a malformed directive. `complete` decides what becomes of a directive
+ * that is cut off at the end of the text.
  */
 export function renderCodexInlineDirectives(
   text: string,
-  style: CodexFileCitationStyle = "link",
+  { complete, citations = "link" }: CodexDirectiveOptions,
 ): string {
-  return renderDirectives(text, style, CANDIDATE);
+  return renderDirectives(text, citations, CANDIDATE, complete);
 }
 
 function renderDirectives(
   text: string,
   style: CodexFileCitationStyle,
   candidate: RegExp,
+  complete: boolean,
 ): string {
   if (!text.includes(`:${MIN_PARTIAL_NAME}`)) return text;
 
-  const partialStart = partialNameStart(text);
+  const partialStart = complete ? undefined : partialNameStart(text);
   const starts = [...text.matchAll(candidate)].map((match) => ({
     start: match.index,
     bodyStart: match.index + match[0].length,
@@ -89,14 +112,21 @@ function renderDirectives(
   if (starts.length === 0 && partialStart === undefined) return text;
 
   const isLiteral = literalOffsets(text);
+  const allowance = text.length * SCANS_PER_CHARACTER;
+  const budgets = { first: { remaining: allowance }, second: { remaining: allowance } };
+  let line: Line | undefined;
   let output = "";
   let cursor = 0;
   for (const { start, bodyStart } of starts) {
     if (start < cursor || isEscaped(text, start) || isLiteral(start, cursor)) continue;
-    const parsed = text[bodyStart - 1] === "["
-      ? parseFollowup(text, bodyStart)
-      : parseAttributes(text, bodyStart);
-    if (parsed.kind === "incomplete") {
+    let parsed: ParsedAttributes | ParsedFollowup;
+    if (text[bodyStart - 1] === "[") {
+      if (!line || bodyStart > line.end) line = readLine(text, bodyStart);
+      parsed = parseFollowup(text, bodyStart, line, budgets, complete);
+    } else {
+      parsed = parseAttributes(text, bodyStart, budgets);
+    }
+    if (parsed.kind === "incomplete" && !complete) {
       return output + text.slice(cursor, start);
     }
     if (parsed.kind !== "complete") continue;
@@ -174,20 +204,26 @@ function literalOffsets(text: string): (offset: number, cursor: number) => boole
  * next `]{` count. A label whose code contains `]{` fails that reading, and is
  * read again with every code span.
  */
-function parseFollowup(text: string, start: number): ParsedFollowup {
-  const line = /^[^\r\n]*/.exec(text.slice(start, start + MAX_DIRECTIVE_LENGTH))?.[0] ?? "";
-  const streaming = start + line.length === text.length;
+function parseFollowup(
+  text: string,
+  start: number,
+  line: Line,
+  budgets: Budgets,
+  complete: boolean,
+): ParsedFollowup {
+  const streaming = line.end === text.length;
 
   let incomplete = false;
   for (const codeCrossesBrace of [false, true]) {
-    const { length, unclosedCode } = scanLabel(line, codeCrossesBrace);
-    const end = start + (length ?? line.length);
-    if (length === undefined || end + 1 === text.length) {
+    const budget = codeCrossesBrace ? budgets.second : budgets.first;
+    if (budget.remaining <= 0) continue;
+    const { end, unclosedCode } = scanLabel(text, start, line, codeCrossesBrace, budget);
+    if (end === undefined || end + 1 === text.length) {
       incomplete ||= streaming;
       continue;
     }
     if (text[end + 1] === "{") {
-      const parsed = parseEscapedAttributes(text, end + 2);
+      const parsed = parseEscapedAttributes(text, end + 2, budget, budgets.second, complete);
       if (parsed.kind === "complete") {
         return { kind: "complete", label: text.slice(start, end), end: parsed.end };
       }
@@ -199,23 +235,58 @@ function parseFollowup(text: string, start: number): ParsedFollowup {
   return { kind: incomplete ? "incomplete" : "malformed" };
 }
 
+/** Reads from `start` to the end of its line, which the same line can share. */
+function readLine(text: string, start: number): Line {
+  const line = /^[^\r\n]*/.exec(text.slice(start))?.[0] ?? "";
+  const backticks = new Map<number, number[]>();
+  const braces: number[] = [];
+  for (const match of line.matchAll(/`+|\]\{/g)) {
+    const offset = start + match.index;
+    if (match[0] === "]{") {
+      braces.push(offset);
+      continue;
+    }
+    const run = match[0].length;
+    const offsets = backticks.get(run);
+    if (offsets) offsets.push(offset);
+    else backticks.set(run, [offset]);
+  }
+  return { end: start + line.length, backticks, braces };
+}
+
+/** The first of these ascending offsets at or after `from`. */
+function nextOffset(offsets: readonly number[] | undefined, from: number): number | undefined {
+  let low = 0;
+  let high = offsets?.length ?? 0;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (offsets![middle] < from) low = middle + 1;
+    else high = middle;
+  }
+  return offsets?.[low];
+}
+
 /**
- * The length of the label at the start of a line: up to the bracket that
- * closes it, past nesting, escapes and code.
+ * The end of the label: the bracket that closes it on this line, past nesting,
+ * escapes and code.
  */
 function scanLabel(
-  line: string,
+  text: string,
+  start: number,
+  line: Line,
   codeCrossesBrace: boolean,
-): { length?: number; unclosedCode: boolean } {
+  budget: Budget,
+): { end?: number; unclosedCode: boolean } {
   let depth = 1;
   let unclosedCode = false;
-  let index = 0;
-  while (index < line.length) {
-    const char = line[index];
+  let index = start;
+  while (index < line.end) {
+    const char = text[index];
     if (char === "`") {
-      const run = backtickRun(line, index);
-      const brace = codeCrossesBrace ? -1 : line.indexOf("]{", index);
-      const close = closingRun(line, index + run, brace < 0 ? line.length : brace, run);
+      const run = backtickRun(text, index);
+      const limit = codeCrossesBrace ? undefined : nextOffset(line.braces, index);
+      const next = nextOffset(line.backticks.get(run), index + run);
+      const close = next !== undefined && next < (limit ?? line.end) ? next : undefined;
       unclosedCode ||= close === undefined;
       index = (close ?? index) + run;
       continue;
@@ -223,28 +294,18 @@ function scanLabel(
     if (char === "[") depth += 1;
     if (char === "]") {
       depth -= 1;
-      if (depth === 0) return { length: index, unclosedCode };
+      if (depth === 0) break;
     }
     index += char === "\\" ? 2 : 1;
   }
-  return { unclosedCode };
+  budget.remaining -= index - start + 1;
+  return index < line.end ? { end: index, unclosedCode } : { unclosedCode };
 }
 
 function backtickRun(text: string, start: number): number {
   let end = start;
   while (text[end] === "`") end += 1;
   return end - start;
-}
-
-/** The start of the next backtick run of exactly this length. */
-function closingRun(text: string, from: number, limit: number, length: number): number | undefined {
-  let index = text.indexOf("`", from);
-  while (index >= 0 && index < limit) {
-    const run = backtickRun(text, index);
-    if (run === length) return index;
-    index = text.indexOf("`", index + run);
-  }
-  return undefined;
 }
 
 /**
@@ -258,9 +319,12 @@ function followupMarkdown(
   style: CodexFileCitationStyle,
 ): string | undefined {
   // A backslash before a trailing space must not end up escaping what follows.
-  let label = escapeLoneBackticks(followup.label.trimStart().replace(/(?<!\\)\s+$/, ""));
-  // A label can cite a file. Nothing else in it is a directive.
-  label = renderDirectives(label, style, CITATION_CANDIDATE);
+  let label = followup.label.trimStart();
+  const end = label.trimEnd().length;
+  label = escapeLoneBackticks(label.slice(0, label[end - 1] === "\\" ? end + 1 : end));
+  // A label can cite a file. Nothing else in it is a directive. Its bracket has
+  // closed, so nothing more can stream into it.
+  label = renderDirectives(label, style, CITATION_CANDIDATE, true);
   if (!label.trim()) return undefined;
   // A heading drops a closing run of "#".
   label = label.replace(/(^|[ \t])(#+)$/, "$1\\$2");
@@ -276,6 +340,7 @@ function followupMarkdown(
 }
 
 function escapeLoneBackticks(label: string): string {
+  const { backticks } = readLine(label, 0);
   let output = "";
   let index = 0;
   while (index < label.length) {
@@ -286,7 +351,7 @@ function escapeLoneBackticks(label: string): string {
       continue;
     }
     const run = backtickRun(label, index);
-    const close = closingRun(label, index + run, label.length, run);
+    const close = nextOffset(backticks.get(run), index + run);
     output += close === undefined ? "\\`".repeat(run) : label.slice(index, close + run);
     index = (close ?? index) + run;
   }
@@ -295,75 +360,102 @@ function escapeLoneBackticks(label: string): string {
 
 /**
  * Codex escapes quotes in prompts. A prompt may instead end in a literal
- * backslash, but that reading waits until the line is over: until then, the
- * quote may be an escaped one in a prompt that is still streaming.
+ * backslash, but that reading waits until the line is over or the text is
+ * complete: until then, the quote may be an escaped one in a prompt that is
+ * still streaming.
  */
-function parseEscapedAttributes(text: string, start: number): ParsedAttributes {
-  const escaped = scanAttributes(text, start, true);
-  return escaped.kind === "malformed" ? scanAttributes(text, start, false) : escaped;
+function parseEscapedAttributes(
+  text: string,
+  start: number,
+  first: Budget,
+  second: Budget,
+  complete: boolean,
+): ParsedAttributes {
+  const escaped = scanAttributes(text, start, true, first);
+  return escaped.kind === "malformed" || (escaped.kind === "incomplete" && complete)
+    ? scanAttributes(text, start, false, second)
+    : escaped;
 }
 
 /**
  * Codex writes citation paths literally, so `path="C:\"` is a whole value. It
  * falls back to backslash-escaped quotes only when that reading fails.
  */
-function parseAttributes(text: string, start: number): ParsedAttributes {
-  const literal = scanAttributes(text, start, false);
+function parseAttributes(text: string, start: number, budgets: Budgets): ParsedAttributes {
+  const literal = scanAttributes(text, start, false, budgets.first);
   if (literal.kind === "complete") return literal;
-  const escaped = scanAttributes(text, start, true);
+  const escaped = scanAttributes(text, start, true, budgets.second);
   if (escaped.kind === "complete") return escaped;
   return literal.kind === "incomplete" ? literal : escaped;
 }
 
-function scanAttributes(text: string, start: number, backslashEscapes: boolean): ParsedAttributes {
-  const limit = Math.min(text.length, start + MAX_DIRECTIVE_LENGTH);
+function scanAttributes(
+  text: string,
+  start: number,
+  backslashEscapes: boolean,
+  budget: Budget,
+): ParsedAttributes {
+  if (budget.remaining <= 0) return { kind: "malformed" };
+  const scanned = readAttributes(text, start, backslashEscapes);
+  budget.remaining -= scanned.end - start + 1;
+  return scanned.kind === "complete" ? scanned : { kind: scanned.kind };
+}
+
+/** `end` is where reading stopped, whether or not that closed the directive. */
+function readAttributes(
+  text: string,
+  start: number,
+  backslashEscapes: boolean,
+): { kind: ParsedAttributes["kind"]; attributes: Map<string, string>; end: number } {
   const attributes = new Map<string, string>();
   let index = start;
-  // Reaching the end of the text means more may stream in; reaching a line
-  // break or the length limit means this was never a directive.
-  const stopped = (): ParsedAttributes => ({
-    kind: index >= text.length ? "incomplete" : "malformed",
+  // Reaching the end of the text means more may stream in. Anything else that
+  // stops the scan, such as a line break, means this was never a directive.
+  const stopped = () => ({
+    kind: index >= text.length ? "incomplete" as const : "malformed" as const,
+    attributes,
+    end: index,
   });
   const skipSpace = () => {
-    while (index < limit && (text[index] === " " || text[index] === "\t")) index += 1;
+    while (index < text.length && (text[index] === " " || text[index] === "\t")) index += 1;
   };
 
-  while (index < limit) {
+  while (index < text.length) {
     skipSpace();
-    if (index >= limit) break;
+    if (index >= text.length) break;
     if (text[index] === "}") return { kind: "complete", attributes, end: index + 1 };
 
     const keyStart = index;
-    while (index < limit && /[\w-]/.test(text[index])) index += 1;
+    while (index < text.length && /[\w-]/.test(text[index])) index += 1;
     const key = text.slice(keyStart, index);
-    if (index >= limit) break;
-    if (!key || attributes.has(key)) return { kind: "malformed" };
+    if (index >= text.length) break;
+    if (!key || attributes.has(key)) return stopped();
     skipSpace();
-    if (index >= limit) break;
-    if (text[index] !== "=") return { kind: "malformed" };
+    if (index >= text.length) break;
+    if (text[index] !== "=") return stopped();
     index += 1;
     skipSpace();
-    if (index >= limit) break;
+    if (index >= text.length) break;
 
     const quote = text[index];
     if (quote !== "\"" && quote !== "'") {
       const valueStart = index;
-      while (index < limit && !/[ \t}\r\n]/.test(text[index])) index += 1;
-      if (index >= limit) break;
-      if (index === valueStart) return { kind: "malformed" };
+      while (index < text.length && !/[ \t}\r\n]/.test(text[index])) index += 1;
+      if (index >= text.length) break;
+      if (index === valueStart) return stopped();
       attributes.set(key, text.slice(valueStart, index));
       continue;
     }
 
     index += 1;
     let value = "";
-    while (index < limit && text[index] !== quote) {
-      if (text[index] === "\n" || text[index] === "\r") return { kind: "malformed" };
+    while (index < text.length && text[index] !== quote) {
+      if (text[index] === "\n" || text[index] === "\r") return stopped();
       if (backslashEscapes && text[index] === "\\" && text[index + 1] === quote) index += 1;
       value += text[index];
       index += 1;
     }
-    if (index >= limit) break;
+    if (index >= text.length) break;
     index += 1;
     attributes.set(key, value);
   }
@@ -390,7 +482,7 @@ function citationMarkdown(
   if (!path?.trim()) return undefined;
   const lines = lineSuffix(attributes);
   if (/^https?:\/\//i.test(path)) {
-    const label = path.replace(/^https?:\/\//i, "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+    const label = path.replace(/^https?:\/\//i, "").replace(/[?#].*$/, "").replace(/(?<!\/)\/+$/, "");
     // An entity such as `&copy;` in a query would otherwise decode.
     const destination = escapeDestination(path).replace(/&(?=#?\w+;)/g, "\\&");
     return `[${escapeLabel(label)}](<${destination}>)`;
@@ -410,7 +502,7 @@ function citationMarkdown(
 }
 
 function fileName(path: string): string {
-  return path.trim().replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || path.trim();
+  return path.trim().replace(/(?<![\\/])[\\/]+$/, "").split(/[\\/]/).at(-1) || path.trim();
 }
 
 function decodeFileUrl(url: string): string {
@@ -437,7 +529,7 @@ function escapeLabel(label: string): string {
 }
 
 function codeSpan(text: string): string {
-  const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((run) => run[0].length));
+  const longest = [...text.matchAll(/`+/g)].reduce((most, run) => Math.max(most, run[0].length), 0);
   const fence = "`".repeat(longest + 1);
   return longest > 0 ? `${fence} ${text} ${fence}` : `${fence}${text}${fence}`;
 }

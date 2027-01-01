@@ -4767,6 +4767,43 @@ it("renders pushed user and assistant items in place and settles Markdown at the
   expect(detail.querySelector("article")).toBe(first);
 });
 
+it("shows a suggestion cut off at the end of an answer only once the turn is over", async () => {
+  const { main, detail, tick, push } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const shown = () => detail.querySelector('[data-key="a1"] .message-body').textContent;
+  push({ kind: "turn", turnId: "live", fresh: true }, answer("a1", "Next: :codex-followup[Add", true));
+  expect(shown()).toBe("Next: ");
+  push({ kind: "turn", turnId: "live", fresh: false });
+  expect(shown()).toBe("Next: :codex-followup[Add");
+});
+
+it.each([
+  [":codex-followup[Add", ":codex-followup[Add"],
+  [String.raw`:codex-followup[List drive]{prompt="List C:\"}`, "List drive"],
+])("finishes an answer that was read while it was written (%s)", async (text, finished) => {
+  let running = true;
+  const { thread, tick, disconnect, invalidateThread } = await remotePhone({ versions: [12, 5], durableVault: true,
+    answer(method) {
+      if (method === "thread.history") {
+        return tuple([tuple("m", [tuple("m", "assistant", "Next: " + text, "message", 0)])], undefined, undefined, tuple(1, 0)).set(5, running);
+      }
+    } });
+  thread("Task A").click();
+  await tick();
+  const shown = () => document.querySelector('[data-key="m"] .message-body').textContent;
+  expect(shown()).toBe("Next: ");
+  // A lost connection does not finish the answer.
+  disconnect(ownerId);
+  await tick(0);
+  expect(shown()).toBe("Next: ");
+  await tick(2000);
+  running = false;
+  invalidateThread();
+  await tick(1000);
+  expect(shown()).toBe("Next: " + finished);
+});
+
 it("recovers a mismatched push with exactly one coalesced snapshot read", async () => {
   const { main, detail, tick, reads, push, invalidate } = await phone();
   main.querySelector(".thread").click();

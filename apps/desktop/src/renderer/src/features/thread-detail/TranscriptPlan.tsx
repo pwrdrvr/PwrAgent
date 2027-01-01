@@ -64,7 +64,8 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
   const completedCount = props.entry.steps.filter(
     (step) => step.status === "completed"
   ).length;
-  const planMarkdown = renderCodexInlineDirectives(props.entry.markdown ?? "");
+  // Plan deltas never reach the renderer, so an entry holds the whole plan.
+  const planMarkdown = renderCodexInlineDirectives(props.entry.markdown ?? "", { complete: true });
   const markdown = planMarkdown.trim();
   // A proposal (markdown) can be copied, saved and reviewed; a checklist of
   // progress cannot.

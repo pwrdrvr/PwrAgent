@@ -2266,7 +2266,7 @@ Implementation notes remain in a readable bubble.`;
             type: "message",
             id: "message-followup",
             role: "assistant",
-            text: "Next:\n\n- :codex-followup[Format `Sheet1`]{prompt=\"Format the sheet\"}\n- :codex-followup[Add",
+            text: "Next:\n\n- :codex-followup[Format `Sheet1`]{prompt=\"Format the sheet\"}\n- :codex-followup[List drive]{prompt=\"List C:\\\"}",
           },
         ]}
         loading={false}
@@ -2276,12 +2276,42 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByText("Sheet1").closest("li")).toHaveTextContent(/^Format Sheet1$/);
-    expect(container).not.toHaveTextContent(/codex-followup|Format the sheet|Add/);
+    expect(screen.getByText("List drive").closest("li")).toHaveTextContent(/^List drive$/);
+    expect(container).not.toHaveTextContent(/codex-followup|Format the sheet|List C:/);
 
     fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
     await waitFor(() => {
-      expect(copyText).toHaveBeenCalledWith("Next:\n\n- Format `Sheet1`\n- ");
+      expect(copyText).toHaveBeenCalledWith("Next:\n\n- Format `Sheet1`\n- List drive");
     });
+  });
+
+  it("hides a cut-off follow-up while the message streams, and keeps its text once it is complete", async () => {
+    const copyText = vi.fn(async () => undefined);
+    const text = "Try :codex-followup[fix [x]{prompt=\"a\"} and then read the last paragraph";
+    const message = { type: "message" as const, id: "message-cut-off", role: "assistant" as const, text };
+    const list = (streaming: boolean) => (
+      <TranscriptList
+        desktopApi={{ copyText }}
+        entries={streaming ? [] : [message]}
+        loading={false}
+        loadingMore={false}
+        onLoadOlder={async () => undefined}
+        pendingAssistantMessage={streaming ? message : undefined}
+        threadId="thread-1"
+      />
+    );
+    const copied = async (expected: string) => {
+      fireEvent.click(screen.getByRole("button", { name: /^(Copy|Copied) message$/ }));
+      await waitFor(() => expect(copyText).toHaveBeenLastCalledWith(expected));
+    };
+    const { container, rerender } = render(list(true));
+    expect(container).toHaveTextContent("Try");
+    expect(container).not.toHaveTextContent(/codex-followup|last paragraph/);
+    await copied("Try ");
+
+    rerender(list(false));
+    expect(container).toHaveTextContent(text);
+    await copied(text);
   });
 
   it("hides Codex Desktop git directives from assistant messages and copied text", async () => {

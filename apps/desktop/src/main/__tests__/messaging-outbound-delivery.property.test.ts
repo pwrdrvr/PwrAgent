@@ -213,6 +213,28 @@ it("counts a Telegram stream preview and a final reply in the same budget", asyn
   expect(attempts).toEqual([1_000, 2_100]);
 });
 
+it("hides a follow-up that is cut off only until the reply is final", async () => {
+  const sent: string[] = [];
+  const f = fixture(async (routed) => {
+    if (routed.kind === "message" && routed.parts[0]?.type === "text") sent.push(routed.parts[0].text);
+    if (routed.kind === "stream_update") sent.push(routed.text);
+    return { channel: "telegram", outcome: "presented", deliveredAt: 1_000 };
+  });
+  for (const text of ["Next: :codex-followup[Add", "Next: :codex-followup[List drive]{prompt=\"List C:\\\"}"]) {
+    for (const isFinal of [false, true]) {
+      await f.owner.deliver({
+        id: `stream-${isFinal}`, createdAt: 1_000, kind: "stream_update", role: "assistant", policy: "enabled",
+        text, stream: { key: text, sequence: 1, isFinal },
+      }, binding);
+    }
+    await f.owner.deliver({ ...intent, parts: [{ type: "text", text }] }, binding);
+  }
+  expect(sent).toEqual([
+    "Next: ", "Next: :codex-followup[Add", "Next: :codex-followup[Add",
+    "Next: ", "Next: List drive", "Next: List drive",
+  ]);
+});
+
 it("queues retirement and unpin even when the old status just used the pacing slot", async () => {
   const calls: string[] = [];
   const sent = { chat: { id: -100777, type: "supergroup" as const }, message_id: 8 };

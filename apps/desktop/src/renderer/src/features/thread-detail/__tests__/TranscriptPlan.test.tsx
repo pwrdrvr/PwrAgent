@@ -37,6 +37,14 @@ function renderPlan(review?: TranscriptPlanReview, onSave?: Parameters<typeof Tr
   return { ...view, copyText, card: screen.getByRole("group", { name: entry.markdown ? "Proposed plan" : "Task plan" }) };
 }
 
+it("keeps the end of a plan when a follow-up in it never finished", () => {
+  const { card } = renderPlan(undefined, undefined, {
+    ...proposal,
+    markdown: "1. Try :codex-followup[fix [x]{prompt=\"a\"} and then read the last paragraph",
+  });
+  expect(card).toHaveTextContent("and then read the last paragraph");
+});
+
 describe("TranscriptPlan review", () => {
   it("offers Approve and Request changes on a plan awaiting review", async () => {
     const onApprove = vi.fn(async () => true);

@@ -926,7 +926,11 @@ function assistantDisplayIntent(
   intent: MessagingSurfaceIntent,
   codex: boolean,
 ): MessagingSurfaceIntent | undefined {
-  const display = (text: string) => assistantTextWithoutVisualizations(codex ? codexAssistantMarkdown(text, "name") : text);
+  // A message is sent once, whole. Only a stream update can still grow.
+  const complete = intent.kind !== "stream_update" || intent.stream.isFinal;
+  const display = (text: string) => assistantTextWithoutVisualizations(
+    codex ? codexAssistantMarkdown(text, { complete, citations: "name" }) : text,
+  );
   if (intent.kind === "message" && intent.role === "assistant") {
     let changed = false;
     const parts = intent.parts.map((part) => {

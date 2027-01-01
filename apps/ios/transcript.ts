@@ -916,8 +916,9 @@ function renderCollapsed(article: HTMLElement, author: HTMLElement, summaryText:
   article.append(details);
 }
 
+/** `complete` is false while more of an answer can arrive, which hides a directive that is cut off at its end. */
 export function messageArticle(role: string, origin: unknown, text: string, latest: boolean, openReview: OpenReview,
-  dress: (body: HTMLElement) => void = () => {}) {
+  dress: (body: HTMLElement) => void = () => {}, complete = true) {
   // Whatever builds a body, now or when it is unfolded, its links and
   // images belong to the thread view.
   const dressed = (body: HTMLElement) => {
@@ -974,6 +975,6 @@ export function messageArticle(role: string, origin: unknown, text: string, late
     article.append(author, dressed(body));
     return article;
   }
-  article.append(author, dressed(markdown(assistantTextWithoutVisualizations(codexAssistantMarkdown(text)), openReview)));
+  article.append(author, dressed(markdown(assistantTextWithoutVisualizations(codexAssistantMarkdown(text, { complete })), openReview)));
   return article;
 }
