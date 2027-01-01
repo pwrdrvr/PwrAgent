@@ -43,18 +43,21 @@ Seven mutations require a stable call ID for admission or receipts. They are
 `create_instance_thread`, `handoff_task`, `move_thread_workspace`, `research_assign`,
 `research_start`, `research_update` and `start_review`.
 
-- **2026-07-28** allows JSON-RPC IDs to be reused after a reply. For these
-  mutations, give each operation a unique nonblank string of up to 256
-  characters in `params._meta["com.pwrdrvr.pwragent/idempotencyKey"]` or the
-  tool's top-level `idempotencyKey` argument. Clients that only control the
-  arguments can use the field advertised by `tools/list`. For example, a
-  `handoff_task` arguments object can be
+- **2026-07-28** allows JSON-RPC IDs to be reused after a reply. For retry
+  deduplication on these mutations, give each operation a unique nonblank string
+  of up to 256 Unicode code points in
+  `params._meta["com.pwrdrvr.pwragent/idempotencyKey"]` or the tool's top-level
+  `idempotencyKey` argument. Clients that only control the arguments can use the
+  field advertised by `tools/list`. For example, a `handoff_task` arguments
+  object can be
   `{"task":"Inspect the mobile layout","idempotencyKey":"mobile-layout-1"}`.
   Put the key alongside `instanceId` and `projectKey` for `create_instance_thread`
   or alongside `target` for `start_review`. For calls through
   `call_pwragent_tool`, put the argument inside the target's `arguments` object.
   If both forms are present, their values must match. The server removes the
-  argument before authorizing and dispatching the target tool.
+  argument before authorizing and dispatching the target tool. Clients that omit
+  the optional key still pass schema validation and receive a fresh call ID
+  without retry deduplication; malformed or conflicting keys are still rejected.
   Retry with the same arguments and key on the same registration, thread and
   turn. A new request ID is fine. Choose a new key for each independent call,
   even when its arguments are identical. There is no MCP session header.

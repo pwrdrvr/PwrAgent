@@ -123,6 +123,47 @@ export function missingMetadata(id: RequestId) {
 
 export type AgentMcpRequest = { params?: { _meta?: Record<string, unknown> } };
 
+export type McpRetryKeyResolution =
+  | { kind: "none" }
+  | { kind: "key"; key: string }
+  | { kind: "conflict" }
+  | { kind: "invalid" };
+
+/** Matches JSON Schema `maxLength: 256` (Unicode code points) and nonblank `pattern: "\\S"`. */
+export function isValidMcpIdempotencyKey(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && Array.from(value).length <= 256;
+}
+
+/**
+ * Resolves an optional retry key from modern MCP `params._meta[MCP_IDEMPOTENCY_KEY]`
+ * and/or the tool's `idempotencyKey` argument. Missing keys are allowed so MCP
+ * 2026-07-28 clients that omit the optional field (such as Antigravity) can still
+ * dispatch receipt-backed mutations with a fresh call ID; explicit malformed or
+ * conflicting keys are still rejected.
+ */
+export function resolveMcpRetryKey(params: {
+  modern: boolean;
+  supportsRetryKey: boolean;
+  metaHasKey: boolean;
+  metaKey: unknown;
+  argHasKey: boolean;
+  argKey: unknown;
+}): McpRetryKeyResolution {
+  if (!params.modern || !params.supportsRetryKey) {
+    return { kind: "none" };
+  }
+  const hasMeta = params.metaHasKey && params.metaKey !== undefined;
+  const hasArg = params.argHasKey && params.argKey !== undefined;
+  if (hasMeta && hasArg && params.metaKey !== params.argKey) {
+    return { kind: "conflict" };
+  }
+  if (!hasMeta && !hasArg) {
+    return { kind: "none" };
+  }
+  const key = hasArg ? params.argKey : params.metaKey;
+  return isValidMcpIdempotencyKey(key) ? { kind: "key", key } : { kind: "invalid" };
+}
+
 export function usesModernMcp(request: AgentMcpRequest): boolean {
   return request.params?._meta?.[MCP_PROTOCOL_VERSION] === MODERN_MCP_VERSION;
 }

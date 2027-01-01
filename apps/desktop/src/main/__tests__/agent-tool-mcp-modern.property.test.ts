@@ -1,5 +1,9 @@
 import { expect, it } from "vitest";
-import { checkAgentMcpRequest } from "../agent-tools/agent-tool-mcp-modern";
+import {
+  checkAgentMcpRequest,
+  isValidMcpIdempotencyKey,
+  resolveMcpRetryKey,
+} from "../agent-tools/agent-tool-mcp-modern";
 
 const revision = "2026-07-28";
 const legacy = ["2025-11-25"];
@@ -71,5 +75,59 @@ it("keeps initialization-era traffic usable and checks modern metadata on every 
     expect(checkAgentMcpRequest([legacyRequest, call("read")], legacy, headers)).toMatchObject({
       kind: "error", status: 400, response: { error: { code: -32600 } },
     });
+  }
+});
+
+it("resolves optional modern retry keys from metadata and arguments across the full state matrix", () => {
+  // Independent Unicode code-point oracle matching JSON Schema maxLength.
+  const validOracle = (value: unknown): value is string =>
+    typeof value === "string" && value.trim().length > 0 && [...value].length <= 256;
+
+  // Supplementary Unicode boundary: 256 emoji = 512 UTF-16 code units, 256 code points.
+  expect(isValidMcpIdempotencyKey("😀".repeat(256))).toBe(true);
+  expect(isValidMcpIdempotencyKey("😀".repeat(257))).toBe(false);
+
+  const candidates: Array<{ present: boolean; value: unknown }> = [
+    { present: false, value: undefined },
+    { present: true, value: undefined },
+    { present: true, value: "key-a" },
+    { present: true, value: "key-b" },
+    { present: true, value: "😀".repeat(256) },
+    { present: true, value: "😀".repeat(257) },
+    { present: true, value: "" },
+    { present: true, value: "   " },
+    { present: true, value: "x".repeat(257) },
+    { present: true, value: null },
+    { present: true, value: 123 },
+  ];
+  for (const modern of [false, true]) {
+    for (const supportsRetryKey of [false, true]) {
+      for (const metaCandidate of candidates) {
+        for (const argCandidate of candidates) {
+          const result = resolveMcpRetryKey({
+            modern,
+            supportsRetryKey,
+            metaHasKey: metaCandidate.present,
+            metaKey: metaCandidate.value,
+            argHasKey: argCandidate.present,
+            argKey: argCandidate.value,
+          });
+          if (!modern || !supportsRetryKey) {
+            expect(result).toEqual({ kind: "none" });
+            continue;
+          }
+          const hasMeta = metaCandidate.present && metaCandidate.value !== undefined;
+          const hasArg = argCandidate.present && argCandidate.value !== undefined;
+          if (hasMeta && hasArg && metaCandidate.value !== argCandidate.value) {
+            expect(result).toEqual({ kind: "conflict" });
+          } else if (!hasMeta && !hasArg) {
+            expect(result).toEqual({ kind: "none" });
+          } else {
+            const key = hasArg ? argCandidate.value : metaCandidate.value;
+            expect(result).toEqual(validOracle(key) ? { kind: "key", key } : { kind: "invalid" });
+          }
+        }
+      }
+    }
   }
 });

@@ -33,7 +33,7 @@ import { prepareJsonSchemaValidator } from "../mcp-connections/mcp-gateway-catal
 import { loadedMcpTypes, mcpServer as mcpServerSdk, mcpServerStreamableHttp, mcpTypes } from "../mcp-connections/mcp-sdk.js";
 import {
   AGENT_MCP_SERVER_INFO, MCP_IDEMPOTENCY_KEY, MODERN_MCP_VERSION,
-  agentMcpResult, checkAgentMcpRequest, missingMetadata, usesModernMcp, type AgentMcpRequest,
+  agentMcpResult, checkAgentMcpRequest, missingMetadata, resolveMcpRetryKey, usesModernMcp, type AgentMcpRequest,
 } from "./agent-tool-mcp-modern.js";
 import { McpStdioFrameReader } from "../mcp-connections/mcp-stdio-frames.js";
 import { CodexAgentToolIpc, type CodexAgentToolStdioConfig, type OwnedCodexProcess } from "./codex-agent-tool-ipc.js";
@@ -156,7 +156,7 @@ function withMcpReceiptKey(tool: AgentMcpTool): AgentMcpTool {
         ...tool.inputSchema.properties as Record<string, unknown>,
         idempotencyKey: {
           type: "string", minLength: 1, maxLength: 256, pattern: "\\S",
-          description: "Use a unique nonblank key per operation. Reuse it only for retries with the same arguments in this turn. Omit only if supplied in MCP request metadata.",
+          description: "Optional unique nonblank key per operation for retry deduplication. Reuse it only for retries with the same arguments in this turn.",
         },
       },
     },
@@ -819,7 +819,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           ...(toolNames.includes(READ_TOOL_GUIDE) ? { extensions: { [PWRAGENT_SKILLS_EXTENSION]: {} } } : {}),
         },
         instructions: instructions + (receiptTools.length
-          ? ` For ${receiptTools.join(", ")}, pass idempotencyKey in the tool arguments or set params._meta["${MCP_IDEMPOTENCY_KEY}"]. Use a unique nonblank string of up to 256 characters. Reuse it only for retries of that operation in this turn.`
+          ? ` For retry deduplication on ${receiptTools.join(", ")}, optionally pass idempotencyKey in the tool arguments or set params._meta["${MCP_IDEMPOTENCY_KEY}"] to a unique nonblank string of up to 256 characters. Reuse it only for retries of that operation in this turn.`
           : ""),
       });
     });
@@ -1239,28 +1239,39 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       return unsupportedMcpTool();
     }
     const needsReceipt = MCP_TOOLS_REQUIRING_RECEIPT.has(name);
-    let key = request.params._meta?.[MCP_IDEMPOTENCY_KEY];
-    let conflictingKeys = false;
+    const meta = request.params._meta;
+    const metaHasKey = meta !== undefined && Object.hasOwn(meta, MCP_IDEMPOTENCY_KEY);
+    const metaKey = metaHasKey ? meta[MCP_IDEMPOTENCY_KEY] : undefined;
+    let argHasKey = false;
+    let argKey: unknown;
     if (modern && needsReceipt && args && Object.hasOwn(args, "idempotencyKey")) {
       const { idempotencyKey, ...toolArgs } = args;
       args = toolArgs;
-      conflictingKeys = key !== undefined && key !== idempotencyKey;
-      key = idempotencyKey;
+      argHasKey = true;
+      argKey = idempotencyKey;
     }
     const denial = await this.toolPermissionDenial(callContext, name, args, catalog.id);
     if (denial) return denial;
-    if (conflictingKeys) return invalidMcpArguments("idempotencyKey conflicts with the MCP request metadata.");
+    // A message redirected by operator policy uses the call ID to identify
+    // its To-do card. Unkeyed messages remain independent sends.
+    const retryKey = resolveMcpRetryKey({
+      modern,
+      supportsRetryKey: needsReceipt || name === "send_message_to_thread",
+      metaHasKey,
+      metaKey,
+      argHasKey,
+      argKey,
+    });
+    if (retryKey.kind === "conflict") {
+      return invalidMcpArguments("idempotencyKey conflicts with the MCP request metadata.");
+    }
     if (modern && needsReceipt && args && Object.hasOwn(args, "_meta")) {
       return invalidMcpArguments(`Invalid arguments for ${name}: pass idempotencyKey directly in the tool arguments without _meta.`);
     }
-    // A message redirected by operator policy uses the call ID to identify
-    // its To-do card. Unkeyed messages remain independent sends.
-    const useRetryKey = needsReceipt || (name === "send_message_to_thread" && key !== undefined);
-    const invalidRetryKey = modern && useRetryKey && (typeof key !== "string" || !key.trim() || key.length > 256);
     // Validate the authorized operation after removing the transport key.
     // A client can skip local validation, and normalization can drop unknown
     // fields before the owner compares a retry with its original operation.
-    if ((modern && needsReceipt) || invalidRetryKey) {
+    if ((modern && needsReceipt) || retryKey.kind === "invalid") {
       const [tool] = catalog.router.buildMcpTools(new Set([name]));
       if (tool) {
         const validate = await prepareJsonSchemaValidator(tool.inputSchema);
@@ -1268,7 +1279,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         if (problem) return invalidMcpArguments(`Invalid arguments for ${name}: ${problem}`);
       }
     }
-    if (invalidRetryKey) {
+    if (retryKey.kind === "invalid") {
       const field = `params._meta["${MCP_IDEMPOTENCY_KEY}"]`;
       return forbiddenMcpResponse(
         `Pass a unique nonblank string of up to 256 characters in ${needsReceipt ? "the idempotencyKey argument or " : ""}${field}. Reuse it only to retry the same operation.`,
@@ -1294,12 +1305,12 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       || isManagedStdioGatewayTool(clientContext, name) || (clientContext.stdioFallback && name === HANDOFF_TASK);
     const signal = cancelOnDisconnect ? stopped : extra.signal;
     signal.throwIfAborted();
-    // Modern request IDs are reusable after a reply. Only an explicit
-    // application key can identify a retry within this registration and turn.
+    // Modern request IDs are reusable after a reply. Use an explicit
+    // application key when supplied, or a fresh UUID for an unkeyed call.
     let callId: string;
-    if (modern && useRetryKey) {
+    if (retryKey.kind === "key") {
       callId = createHmac("sha256", this.sessionSigningKey)
-        .update(JSON.stringify([token, callContext.threadId, callContext.turnId, name, key])).digest("base64url");
+        .update(JSON.stringify([token, callContext.threadId, callContext.turnId, name, retryKey.key])).digest("base64url");
     } else if (!modern && sessionNonce) {
       callId = createHash("sha256").update(JSON.stringify([sessionNonce, callContext.turnId, extra.requestId])).digest("base64url");
     } else {
