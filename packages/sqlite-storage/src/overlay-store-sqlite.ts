@@ -6647,6 +6647,53 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return result.state;
   }
 
+  async readCodexArtifactCursor(
+    threadId: string,
+  ): Promise<{ v: 1; coveredTurnId: string; coveredAt: number } | undefined> {
+    const row = this.stateDb.raw
+      .prepare("SELECT covered_turn_id, covered_at FROM codex_artifact_cursors WHERE thread_id = ?")
+      .get(threadId) as { covered_turn_id: string; covered_at: number } | undefined;
+    if (!row || typeof row.covered_turn_id !== "string" || !row.covered_turn_id) {
+      return undefined;
+    }
+    return {
+      v: 1,
+      coveredTurnId: row.covered_turn_id,
+      coveredAt: row.covered_at,
+    };
+  }
+
+  async setCodexArtifactCursor(
+    threadId: string,
+    cursor: { v: 1; coveredTurnId: string; coveredAt: number },
+  ): Promise<boolean> {
+    const existing = this.stateDb.raw
+      .prepare("SELECT covered_turn_id FROM codex_artifact_cursors WHERE thread_id = ?")
+      .get(threadId) as { covered_turn_id: string } | undefined;
+    if (existing?.covered_turn_id === cursor.coveredTurnId) {
+      return false;
+    }
+    this.stateDb.raw
+      .prepare(
+        "INSERT INTO codex_artifact_cursors (thread_id, covered_turn_id, covered_at) VALUES (?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET covered_turn_id = excluded.covered_turn_id, covered_at = excluded.covered_at",
+      )
+      .run(threadId, cursor.coveredTurnId, cursor.coveredAt);
+    return true;
+  }
+
+  async clearCodexArtifactCursor(threadId: string): Promise<boolean> {
+    const existing = this.stateDb.raw
+      .prepare("SELECT 1 AS present FROM codex_artifact_cursors WHERE thread_id = ?")
+      .get(threadId) as { present: number } | undefined;
+    if (!existing) {
+      return false;
+    }
+    this.stateDb.raw
+      .prepare("DELETE FROM codex_artifact_cursors WHERE thread_id = ?")
+      .run(threadId);
+    return true;
+  }
+
   /**
    * Sets or clears a thread's lock. Passing a lock replaces any earlier one,
    * so editing the note of a locked thread goes through here too. Returns the
@@ -14579,6 +14626,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       const remove = this.stateDb.raw.prepare("DELETE FROM threads WHERE thread_id = ?");
       const storageKeys = records.map((record) => encodeThreadIdentityKeyForStorage(buildThreadIdentityKey(record.backend, record.threadId)));
       for (const storageKey of storageKeys) remove.run(storageKey);
+      const codexThreadIds = records
+        .filter((record) => record.backend === "codex")
+        .map((record) => record.threadId);
+      if (
+        codexThreadIds.length > 0
+        && this.stateDb.raw.prepare("SELECT 1 FROM codex_artifact_cursors LIMIT 1").get()
+      ) {
+        this.stateDb.raw
+          .prepare("DELETE FROM codex_artifact_cursors WHERE thread_id IN (SELECT value FROM json_each(?))")
+          .run(JSON.stringify(codexThreadIds));
+      }
       // Explicit, not a trigger: with recursive_triggers on, INSERT OR REPLACE
       // fires delete triggers, which would erase a live thread's cards.
       this.subAgentTable.deleteForThreads(storageKeys);
@@ -17004,6 +17062,9 @@ export type OverlayStoreLike = Pick<
   setThreadsPin?: SqliteOverlayStore["setThreadsPin"];
   setThreadsLock?: SqliteOverlayStore["setThreadsLock"];
   mutateThreadReactions?: SqliteOverlayStore["mutateThreadReactions"];
+  readCodexArtifactCursor?: SqliteOverlayStore["readCodexArtifactCursor"];
+  setCodexArtifactCursor?: SqliteOverlayStore["setCodexArtifactCursor"];
+  clearCodexArtifactCursor?: SqliteOverlayStore["clearCodexArtifactCursor"];
 };
 
 function reliableSubAgentCompletionBoundary(

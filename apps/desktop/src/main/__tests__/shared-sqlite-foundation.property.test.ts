@@ -77,10 +77,12 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // reporting, automation savings, Dreaming correction indexes, tool turn
   // summaries and the incident-only marker,
   // the callback handle lookup index, the PWF3 command log, the
-  // Dreaming review receipt and its open-card lookup, and usage checkpoints.
+  // Dreaming review receipt and its open-card lookup, usage checkpoints,
+  // and Codex completion recovery artifact cursors.
   // Restore the v80 SQL for the indexes replaced by v83 and v84.
   const compared = rows.filter(row =>
     row.tbl_name !== "owner_jobs"
+    && row.tbl_name !== "codex_artifact_cursors"
     && row.tbl_name !== "pwf3_command_events"
     && row.tbl_name !== "thread_usage_checkpoints"
     && row.name !== "idx_callback_handles_handle_expiry"
@@ -326,6 +328,7 @@ it("binds desktop adapters and state compatibility exports to one portable imple
 // These are old profile shapes already supported by the versioned ladder.
 // SQLite's schema, rather than a list of expected columns, is the oracle.
 const upgrades = [
+  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE codex_artifact_cursors" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE pwf3_command_events" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE factory_dispatch_receipts; DROP TABLE factory_dispatch_intents; DROP TABLE factory_work_holders" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE assigned_agents; DROP TABLE assigned_dispatches; DROP TABLE assigned_waiters; DROP TABLE assigned_isolated_starts; DROP TABLE assigned_threads; DROP TABLE task_edges; DROP TRIGGER task_handoff_insert; DROP TRIGGER task_handoff_update; DROP TRIGGER task_handoff_delete; DROP VIEW task_handoff_source; DROP TABLE task_handoffs" },
