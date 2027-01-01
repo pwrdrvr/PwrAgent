@@ -16,9 +16,11 @@ import {
 } from "@pwragent/owner-core/factory-policy";
 import { requireSharedProjectIsolation } from "@pwragent/owner-core/factory-fleet";
 import { isFactoryProjectKey, isRemoteFactoryProjectKey, parseRemoteFactoryProjectKey } from "@pwragent/shared/factory-federation";
+import { environmentDirectory, readVerifyEnvironment } from "./factory-verify-environment";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   FACTORY_POLICY_PATH,
+  isFactoryEnvironmentId,
   FACTORY_WORKFLOWS_DIR,
   factoryRunMatchesRepository,
   type FactoryRepoWorkflowDocument,
@@ -213,6 +215,8 @@ export function effectiveFactoryPolicy(parsed: ParsedFactoryPolicy, local?: Fact
     return { ...parsed, policy: { ...parsed.policy, autopilot: { ...parsed.policy.autopilot, mode: "off" } } };
   }
   const reparsed = parseFactoryPolicy(source.rawMarkdown, source, local);
+  // The derived environment metadata belongs to this exact default-branch tip.
+  reparsed.policy.verify = parsed.policy.verify;
   if (parsed.policy.repoWorkflows && parsed.policy.repoWorkflows.length > 0) {
     reparsed.policy.repoWorkflows = parsed.policy.repoWorkflows;
   }
@@ -271,6 +275,7 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
         "--",
         POLICY_PATH,
         FACTORY_WORKFLOWS_DIR,
+        environmentDirectory,
       ],
       65_536,
       false,
@@ -355,6 +360,17 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
       }
     }
 
+    const verify = result.policy.verify;
+    verify.availableEnvironments = blobEntries.flatMap(({ path, size }) => {
+      if (!path.startsWith(environmentDirectory + "/") || !path.endsWith(".toml") || size > MAX_POLICY_BLOB_BYTES) return [];
+      const id = path.slice(environmentDirectory.length + 1, -5);
+      return isFactoryEnvironmentId(id) ? [id] : [];
+    }).slice(0, 32);
+    if (verify.environment) {
+      const definition = await readVerifyEnvironment(projectDir, resolved.oid, verify.environment);
+      if ("error" in definition) verify.environmentError = definition.error;
+      else verify.environmentName = definition.name;
+    }
     cache.set(projectDir, { oid: resolved.oid, ref: resolved.ref, result });
     return result;
   }

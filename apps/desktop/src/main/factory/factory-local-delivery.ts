@@ -123,6 +123,7 @@ export async function verifyFactoryLocalDelivery(input: {
   cwd: string;
   baseRef: string;
   commands: readonly string[];
+  setup?: () => Promise<NodeJS.ProcessEnv>;
   expectedBaseOid?: string;
   expectedHeadOid?: string;
   authorize?: () => void;
@@ -135,10 +136,20 @@ export async function verifyFactoryLocalDelivery(input: {
     throw new Error("The local worktree or base moved. Refresh and run Verify again.");
   }
   await requireClean(localDeliveryGit, cwd, "The Factory worktree");
+  let env: NodeJS.ProcessEnv = gitEnv();
+  if (input.setup) {
+    input.authorize?.();
+    env = await input.setup();
+    await requireClean(localDeliveryGit, cwd, "The Factory worktree");
+    const current = await readLocalDeliveryProof(localDeliveryGit, cwd, baseRef);
+    if (current.headOid !== proof.headOid || current.baseOid !== proof.baseOid) {
+      throw new Error("The worktree head or local base moved during environment setup. Run Verify again.");
+    }
+  }
   for (const [index, command] of commands.entries()) {
     input.authorize?.();
     try {
-      await execCommand(command, { cwd, env: gitEnv(), timeout: 300_000, maxBuffer: 1024 * 1024, windowsHide: true });
+      await execCommand(command, { cwd, env, timeout: 300_000, maxBuffer: 1024 * 1024, windowsHide: true });
     } catch {
       throw new Error(`Verification command ${index + 1} failed. Run the command in the Factory worktree for details.`);
     }

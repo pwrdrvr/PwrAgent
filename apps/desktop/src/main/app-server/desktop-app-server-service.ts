@@ -104,6 +104,7 @@ import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
 import { readFactoryDeliveryRemote, readFactoryGitCheckout } from "../factory/factory-branch-evidence";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
+import { prepareVerifySetup } from "../factory/factory-launch-checks";
 import { landFactoryLocalDelivery, localDeliveryGit, readFactoryLocalBaseRef, readLocalDeliveryTargetWarning, verifyFactoryLocalDelivery } from "../factory/factory-local-delivery";
 import type {
   FactoryMergeRequest,
@@ -6282,6 +6283,7 @@ class DesktopAppServerService {
           }
           return await verifyFactoryLocalDelivery({
             cwd: item.worktreePath!, baseRef, commands: parsed.policy.verify.commands ?? [],
+            setup: await prepareVerifySetup(item.worktreePath!, parsed.policy.source.commitOid, parsed.policy.verify),
             expectedBaseOid: item.git.baseTipCommit, expectedHeadOid: item.headOid,
             authorize: automatic ? () => {
               const config = getExistingDesktopConfigStore()?.read("factory");

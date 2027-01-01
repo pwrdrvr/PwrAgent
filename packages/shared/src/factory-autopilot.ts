@@ -147,6 +147,10 @@ export interface FactoryRiskRouting {
   lowRiskMaxFiles?: number;
 }
 
+export function isFactoryEnvironmentId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(value) && !/\.toml$/i.test(value);
+}
+
 export interface FactoryPolicy {
   worktreePoolSize?: number;
   worktreePoolSizeSource?: "repo" | "profile";
@@ -205,6 +209,12 @@ export interface FactoryPolicy {
     sensitiveForcesHuman: boolean;
   };
   verify: {
+    /** Exact stem of a trusted .codex/environments/<id>.toml file. */
+    environment?: string;
+    environmentError?: "invalid" | "missing" | "unreadable" | "no_setup";
+    /** Display metadata only. Older owners omit these fields. */
+    environmentName?: string;
+    availableEnvironments?: string[];
     commands: string[];
     uiPaths: string[];
   };

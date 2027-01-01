@@ -13,6 +13,7 @@ import {
 } from "@pwragent/shared/factory-delivery-loop";
 import {
   createFactoryGlobMatcher,
+  isFactoryEnvironmentId,
   FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS,
   FACTORY_POLICY_PATH,
   type FactoryApprovalRecord,
@@ -468,6 +469,14 @@ export function parseFactoryPolicy(
 
   const verify = asMapping(root.verify);
   if (verify) {
+    if (Object.hasOwn(verify, "environment")) {
+      if (isFactoryEnvironmentId(verify.environment)) {
+        base.verify.environment = verify.environment;
+      } else {
+        base.verify.environmentError = "invalid";
+        warnings.push("verify.environment must name a file in .codex/environments without the .toml extension.");
+      }
+    }
     const commands = asStringArray(verify.commands);
     if (commands) base.verify.commands = commands;
     const uiPaths = asStringArray(verify.ui_paths);

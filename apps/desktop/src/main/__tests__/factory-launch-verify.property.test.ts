@@ -264,3 +264,39 @@ it.each([0, 1, 3])("dismissal after %i checks prevents further commands and a Ve
   expect(ran).toEqual(["test", "lint", "build"].slice(0, after));
   expect(new Set(validated)).toEqual(new Set(["review-1"]));
 });
+
+it("runs selected setup once per claim, confirms the checkout after setup and never repeats it on replay", async () => {
+  const { input, checks, open, file } = await fixture();
+  const events: string[] = [];
+  const setup = vi.fn(async () => {
+    events.push("setup");
+    return { PATH: "/owner/bin", JAVA_HOME: "/private-tool-home" };
+  });
+  checks.prepare = async () => ({
+    commands: [["test"], ["lint"]], setup, environment: "ci",
+    confirm: async () => { events.push("confirm"); },
+  });
+  checks.run = async (_cwd, args, _signal, _base, _assert, env) => {
+    expect(env).toEqual({ PATH: "/owner/bin", JAVA_HOME: "/private-tool-home" });
+    events.push(args[0]!);
+    return { exitCode: 0, stdout: "", stderr: "" };
+  };
+  const result = await open().advance(input);
+  expect(events).toEqual(["confirm", "setup", "confirm", "test", "confirm", "lint", "confirm"]);
+  expect(result.status).toBe("completed");
+  expect(await open().advance({ ...input, resume: true })).toEqual(result);
+  expect(setup).toHaveBeenCalledTimes(1);
+  expect(await readFile(file, "utf8")).not.toContain("private-tool-home");
+});
+
+it("never starts a command after the claim changes during environment setup", async () => {
+  const { input, checks, open } = await fixture();
+  let revoked = false;
+  input.assertClaim = () => { if (revoked) throw new Error("revoked"); };
+  checks.prepare = async () => ({
+    commands: [["test"]], confirm: async () => {}, environment: "ci",
+    setup: async () => { revoked = true; return { PATH: "/bin" }; },
+  });
+  expect(await open().advance(input)).toMatchObject({ status: "blocked" });
+  expect(checks.run).not.toHaveBeenCalled();
+});
