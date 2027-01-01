@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AcpBackendAdapter, type AcpSessionMetadata } from "../app-server/acp-backend-adapter";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { AntigravityTranscriptView } from "../acp/antigravity-subagent-transcript";
+import * as brainTranscript from "../acp/antigravity-subagent-brain-transcript";
 import { AcpSubAgentTracker, type AcpSubAgentCard } from "../acp/acp-subagents";
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -294,6 +295,118 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
       }
     },
   );
+
+  it("falls back to brain transcripts only for eligible ACP transcript errors", async () => {
+    const backendId: AcpBackendId = "acp:antigravity";
+    const agent = buildInstalledAgent(backendId, "antigravity");
+    const parentUuid = "106e7dd1-e8ec-45f0-b617-e662ec33c86d";
+    const childUuid = "aaaa1111-aaaa-4bbb-8ccc-dddddddddddd";
+    const registeredChildUuid = "bbbb2222-aaaa-4bbb-8ccc-dddddddddddd";
+    const sessions = new Map<string, AcpSessionMetadata>([
+      ["parent", {
+        backendId, sessionId: "parent", agentSessionId: parentUuid, cwd: "/repo",
+        title: "Parent", status: "idle", executionMode: "default", createdAt: 1, updatedAt: 1,
+      }],
+      ["separate", {
+        backendId, sessionId: "separate", agentSessionId: registeredChildUuid, cwd: "/repo",
+        title: "Separate", status: "idle", executionMode: "default", createdAt: 2, updatedAt: 2,
+      }],
+    ]);
+    const fallbackReplay = {
+      entries: [],
+      messages: [],
+      threadStatus: "active" as const,
+      lastAssistantMessage: "From brain transcript",
+      pagination: { supportsPagination: false, hasPreviousPage: false },
+    };
+    const brainSpy = vi.spyOn(brainTranscript, "readAntigravitySubAgentTranscript")
+      .mockResolvedValue(fallbackReplay);
+    const transport = new FakeAcpAgentTransport({
+      "session/new": { sessionId: parentUuid },
+      "session/load": {},
+    });
+    const adapter = new AcpBackendAdapter({
+      captureStores: [], discoverLocalAcpAgents: async () => [],
+      acpAgentStore: { getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: () => {} },
+      acpSessionStore: {
+        getSession: (_, id) => sessions.get(id), listSessions: () => [...sessions.values()],
+        upsertSession: row => { sessions.set(row.sessionId, row); },
+      },
+      createAcpTransport: () => transport, emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    try {
+      // 1. Active worker -> eligible for brain fallback.
+      await expect(adapter.readAntigravitySubAgent(
+        "parent",
+        "call_7",
+        { agentName: "Reader", status: "running", monitorThreadId: childUuid },
+        new AntigravityTranscriptView(async () => true),
+        async () => ({ agentName: "Reader", status: "running", monitorThreadId: childUuid }),
+      )).resolves.toMatchObject({ lastAssistantMessage: "From brain transcript" });
+      expect(brainSpy).toHaveBeenCalledTimes(1);
+      expect(brainSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+        parentIds: ["parent", parentUuid],
+        subAgentId: childUuid,
+        running: true,
+        isRegisteredConversation: expect.any(Function),
+      }));
+      const isRegistered = brainSpy.mock.calls[0]![0].isRegisteredConversation!;
+      expect(isRegistered(registeredChildUuid)).toBe(true);
+      expect(isRegistered(childUuid)).toBe(false);
+
+      // 2. Missing ACP conversation link -> eligible for brain fallback.
+      brainSpy.mockResolvedValueOnce({ ...fallbackReplay, threadStatus: "idle" });
+      await expect(adapter.readAntigravitySubAgent(
+        "parent",
+        "call_8",
+        { agentName: "Reader", status: "success" },
+        new AntigravityTranscriptView(async () => true),
+        async () => ({ agentName: "Reader", status: "success" }),
+      )).resolves.toMatchObject({ lastAssistantMessage: "From brain transcript" });
+      expect(brainSpy).toHaveBeenCalledTimes(2);
+      expect(brainSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+        parentIds: ["parent", parentUuid],
+        subAgentId: "call_8",
+        running: false,
+      }));
+
+      // 3. Separate registered thread -> must NOT fall back.
+      await expect(adapter.readAntigravitySubAgent(
+        "parent",
+        "call_9",
+        { agentName: "Reader", status: "success", monitorThreadId: registeredChildUuid },
+        new AntigravityTranscriptView(async () => true),
+        async () => ({ agentName: "Reader", status: "success", monitorThreadId: registeredChildUuid }),
+      )).rejects.toThrow(/unique conversation/i);
+      expect(brainSpy).toHaveBeenCalledTimes(2);
+
+      // 4. Operator declined link confirmation -> must NOT fall back.
+      const ownerClient = (adapter as unknown as {
+        findSessionOwner(backend: AcpBackendId, sessionId: string): { client: { antigravityLaunchLink?: (parent: string, launch: string, role: string) => string | undefined } } | undefined;
+        acpClients: Map<AcpBackendId, { client: { antigravityLaunchLink?: (parent: string, launch: string, role: string) => string | undefined } }>;
+      });
+      const existingOwner = ownerClient.findSessionOwner(backendId, "parent") ?? ownerClient.acpClients.get(backendId);
+      expect(existingOwner).toBeDefined();
+      const linkSpy = vi.spyOn(existingOwner!.client, "antigravityLaunchLink").mockReturnValue(childUuid);
+      const confirm = vi.fn(async () => false);
+      try {
+        await expect(adapter.readAntigravitySubAgent(
+          "parent",
+          "call_10",
+          { agentName: "Reader", status: "success" },
+          new AntigravityTranscriptView(confirm),
+          async () => ({ agentName: "Reader", status: "success" }),
+        )).rejects.toThrow(/wasn’t opened/);
+        expect(confirm).toHaveBeenCalledWith(childUuid, "Reader", "Parent");
+        expect(brainSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        linkSpy.mockRestore();
+      }
+    } finally {
+      brainSpy.mockRestore();
+      await adapter.close();
+    }
+  });
 
   it("records Antigravity invoke_subagent launches live and settles them when the turn finishes", async () => {
     const backendId: AcpBackendId = "acp:antigravity";

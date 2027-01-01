@@ -2,7 +2,13 @@ import { acpTurnError } from "../acp/acp-turn-error";
 import type { ScheduleView } from "../acp/antigravity-schedules";
 import { isGrokWakePrompt } from "../acp/grok-native-turn";
 import { readAcpClientInfo } from "../acp/acp-client-info";
-import { type AntigravityTranscriptView, loadAntigravitySnapshot, readAntigravityWorker } from "../acp/antigravity-subagent-transcript";
+import {
+  AntigravityTranscriptFallbackError,
+  type AntigravityTranscriptView,
+  loadAntigravitySnapshot,
+  readAntigravityWorker,
+} from "../acp/antigravity-subagent-transcript";
+import { readAntigravitySubAgentTranscript } from "../acp/antigravity-subagent-brain-transcript";
 import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
 import { applicationHost as app } from "../owner-host";
 import { ACP_LIVE_HANDOFF_UNSUPPORTED_ERROR, acpSessionHasConversationHistory, projectAcpSessionThread } from "@pwragent/owner-core/acp-thread-projection";
@@ -4898,7 +4904,13 @@ export class AcpBackendAdapter {
   async readAntigravitySubAgent(
     parentThreadId: string,
     launch: string,
-    card: Pick<AcpSubAgentCard, "status" | "agentName"> & { monitorThreadId?: string },
+    card: Pick<AcpSubAgentCard, "status" | "agentName"> & {
+      agentRole?: string;
+      displayTitle?: string;
+      task?: string;
+      createdAt?: number;
+      monitorThreadId?: string;
+    },
     view: AntigravityTranscriptView | undefined,
     readCard: () => Promise<typeof card>,
   ): Promise<AppServerThreadReplay> {
@@ -4924,7 +4936,7 @@ export class AcpBackendAdapter {
         || tracker()?.activeCount() || entry?.leases?.has(parentThreadId)
         || entry?.client.hasActiveSessionWork?.(parentThreadId)
         || (workerId && entry?.client.hasActiveAntigravityWorker?.(parentThreadId, workerId))) {
-        throw new Error("The parent or sub-agent is active. Try again when both are idle.");
+        throw new AntigravityTranscriptFallbackError("The parent or sub-agent is active. Try again when both are idle.");
       }
     };
     // Reading or loading the parent's transcript holds this lock and a session
@@ -4934,56 +4946,77 @@ export class AcpBackendAdapter {
         assertIdle();
         return task();
       });
-    await whenIdle(() => undefined);
-    return readAntigravityWorker({
-      parent: parentId,
-      ownerLink: async role => {
-        // Warm owners already hold the launch evidence. Cold history belongs
-        // to the regular owner too, never to a second transcript process.
-        await this.readReplay(backend, parentThreadId);
-        return await whenIdle(() => owner()?.client.antigravityLaunchLink?.(parentThreadId, launch, role));
-      },
-      role: card.agentName,
-      parentTitle: parent.title,
-      cwd,
-      conversationId: card.monitorThreadId ?? tracker()?.transcriptIdForLaunch(launch) ?? view?.confirmedId,
-      registered,
-      confirmLink: view?.confirmLink,
-      // A new turn takes this same lock before acquiring its session lease.
-      // Keep it through transport close, never across operator confirmation.
-      load: (id, observe) => this.environmentClientLocks.run(JSON.stringify([backend, parentThreadId]), async () => {
-        assertIdle(id);
-        if (this.snapshotReaders >= 2) throw new Error("Antigravity is loading other transcripts. Try again shortly.");
-        this.options.assertOwnerAdmission?.();
-        this.snapshotReaders++;
-        const drained = Promise.withResolvers<{ error?: unknown }>();
-        const run: AcpEphemeralRun = { drained: drained.promise };
-        this.ephemeralRuns.add(run);
-        try {
-          const agent = withAntigravityAccess(await this.resolveInstalledAgent(backend), "default");
-          if (this.closed || !agent.launchDescriptor) throw new Error("Antigravity is unavailable.");
-          run.transport = this.createAcpTransport?.(agent) ?? new AcpStdioJsonRpcTransport({
-            launchDescriptor: agent.launchDescriptor,
-            ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
-            ...this.providerEnvTransportOptions(backend, true),
-          });
-          await loadAntigravitySnapshot(run.transport, cwd, id, observe, async () => {
-            // The operator prompt and process initialization can both outlive
-            // the original card. Recheck its binding and current activity.
-            const latest = await readCard();
-            if (!isTerminalStatus(latest.status)) throw new Error("The sub-agent is active. Try again when it is idle.");
-            if (latest.agentName !== card.agentName || latest.monitorThreadId?.toLowerCase() !== card.monitorThreadId?.toLowerCase()) {
-              throw new Error("The sub-agent changed. Open its transcript again.");
-            }
-            assertIdle(id);
-            if (registered(id)) throw new Error("This conversation is now a separate thread.");
-          });
-        } finally {
-          this.snapshotReaders--;
-          await this.drainEphemeralRun(run, drained.resolve);
-        }
-      }),
-    });
+    try {
+      await whenIdle(() => undefined);
+      return await readAntigravityWorker({
+        parent: parentId,
+        ownerLink: async role => {
+          // Warm owners already hold the launch evidence. Cold history belongs
+          // to the regular owner too, never to a second transcript process.
+          await this.readReplay(backend, parentThreadId);
+          return await whenIdle(() => owner()?.client.antigravityLaunchLink?.(parentThreadId, launch, role));
+        },
+        role: card.agentName,
+        parentTitle: parent.title,
+        cwd,
+        conversationId: card.monitorThreadId ?? tracker()?.transcriptIdForLaunch(launch) ?? view?.confirmedId,
+        registered,
+        confirmLink: view?.confirmLink,
+        // A new turn takes this same lock before acquiring its session lease.
+        // Keep it through transport close, never across operator confirmation.
+        load: (id, observe) => this.environmentClientLocks.run(JSON.stringify([backend, parentThreadId]), async () => {
+          assertIdle(id);
+          if (this.snapshotReaders >= 2) {
+            throw new AntigravityTranscriptFallbackError("Antigravity is loading other transcripts. Try again shortly.");
+          }
+          this.options.assertOwnerAdmission?.();
+          this.snapshotReaders++;
+          const drained = Promise.withResolvers<{ error?: unknown }>();
+          const run: AcpEphemeralRun = { drained: drained.promise };
+          this.ephemeralRuns.add(run);
+          try {
+            const agent = withAntigravityAccess(await this.resolveInstalledAgent(backend), "default");
+            if (this.closed || !agent.launchDescriptor) throw new Error("Antigravity is unavailable.");
+            run.transport = this.createAcpTransport?.(agent) ?? new AcpStdioJsonRpcTransport({
+              launchDescriptor: agent.launchDescriptor,
+              ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+              ...this.providerEnvTransportOptions(backend, true),
+            });
+            await loadAntigravitySnapshot(run.transport, cwd, id, observe, async () => {
+              // The operator prompt and process initialization can both outlive
+              // the original card. Recheck its binding and current activity.
+              const latest = await readCard();
+              if (!isTerminalStatus(latest.status)) {
+                throw new AntigravityTranscriptFallbackError("The sub-agent is active. Try again when it is idle.");
+              }
+              if (latest.agentName !== card.agentName || latest.monitorThreadId?.toLowerCase() !== card.monitorThreadId?.toLowerCase()) {
+                throw new Error("The sub-agent changed. Open its transcript again.");
+              }
+              assertIdle(id);
+              if (registered(id)) throw new Error("This conversation is now a separate thread.");
+            });
+          } finally {
+            this.snapshotReaders--;
+            await this.drainEphemeralRun(run, drained.resolve);
+          }
+        }),
+      });
+    } catch (error) {
+      if (!(error instanceof AntigravityTranscriptFallbackError)) {
+        throw error;
+      }
+      try {
+        return await readAntigravitySubAgentTranscript({
+          parentIds: [parentThreadId, ...(parent.agentSessionId ? [parent.agentSessionId] : [])],
+          subAgentId: card.monitorThreadId ?? tracker()?.transcriptIdForLaunch(launch) ?? launch,
+          card,
+          running: !isTerminalStatus(card.status),
+          isRegisteredConversation: registered,
+        });
+      } catch {
+        throw error;
+      }
+    }
   }
 
   private async drainEphemeralRun(
