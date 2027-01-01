@@ -365,6 +365,7 @@ export type BackendClient = {
     before?: string;
     limit?: number;
   }): Promise<AppServerReadThreadResponse["replay"]>;
+  readThreadCompletionDelta?: CodexAppServerClient["readThreadCompletionDelta"];
   readHistoryTail?: CodexAppServerClient["readHistoryTail"];
   readThreadSummary?(threadId: string, options?: { ifRunning?: boolean }): Promise<AppServerThreadSummary>;
   readThreadName?(threadId: string): Promise<string | undefined>;

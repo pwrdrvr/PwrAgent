@@ -2473,6 +2473,15 @@ const voiceCalls = {
   listen: [row({ tag: lit("listen"), call: voiceCallId, line: u32, after: u32 }), row({
     events: array(row({ seq: integer(1, 0xffffffff), event: voicePlaybackEvent }), 64),
   })],
+  // v29: submit once, then check without ever dispatching missing text.
+  text: [row({ tag: lit("text"), call: voiceCallId, line: u32, message: voiceCallId, text: text(8000, 1),
+    viewing: row({ owner: opt(peer), thread: opt(threadKey) }),
+  }), row({ state: one("pending", "accepted", "uncertain", "missing") })],
+  textStatus: [row({ tag: lit("textStatus"), call: voiceCallId, line: u32, message: voiceCallId }),
+    row({ state: one("pending", "accepted", "uncertain", "missing") })],
+  openStatus: [row({ tag: lit("openStatus"), call: voiceCallId, line: u32, use: u32,
+    target: row({ owner: opt(peer), backend: id, threadId: id }),
+  }), row({ current: bool })],
 } as const;
 type VoiceCalls = typeof voiceCalls;
 export type VoiceCall<K extends keyof VoiceCalls = keyof VoiceCalls> = { [T in K]: Infer<VoiceCalls[T][0]> }[K];
@@ -3517,7 +3526,7 @@ function buildRegistry() {
   for (const [tag, [request, response]] of Object.entries(voiceCalls)) {
     const launches = tag === "startLaunch" || tag === "listenLaunch" || tag === "decideLaunch";
     register<unknown>("connect.voice", ProfileId.CONNECT, launches ? 15n : 3n, request, response, {
-      variant: tag, profileVersion: launches ? Connect.voiceLaunch
+      variant: tag, profileVersion: tag === "text" || tag === "textStatus" || tag === "openStatus" ? Connect.voiceText : launches ? Connect.voiceLaunch
         : tag === "startPlayback" || tag === "listen" || tag === "resume" ? Connect.voiceEnding : Connect.voice, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }

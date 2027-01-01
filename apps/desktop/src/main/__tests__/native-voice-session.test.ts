@@ -373,6 +373,14 @@ describe("native voice stop causes", () => {
     expect(f.backend.text).not.toHaveBeenCalled();
   });
 
+  it("stops remaining typed parts when the call ends during the first append", async () => {
+    const f = fixture();
+    await f.manager.start(1, f.request, f.emit);
+    vi.mocked(f.backend.text).mockImplementationOnce(async () => { await f.manager.stopOwner(1, "synthetic-end"); });
+    await expect(f.manager.text(1, { sessionId: f.request.sessionId, text: "x".repeat(2000) })).rejects.toThrow("Voice ended while");
+    expect(f.backend.text).toHaveBeenCalledOnce();
+  });
+
   it("logs a refused typed message without its text and keeps the session open", async () => {
     log.warn.mockClear();
     const f = fixture();

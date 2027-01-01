@@ -107,6 +107,7 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   sampleThread: "thread",
   cancelThreadSample: "thread",
   readThread: "thread",
+  readThreadCompletionDelta: "thread",
   readThreadProtocolResult: "thread",
   readThreadModelSettings: "thread",
   exportThreadForHandoff: "threadId",
@@ -151,7 +152,7 @@ type Subscription = { method: Method; args: unknown[]; stops: Map<CodexAppServer
 // A live provider runtime still owns these operations once it exists.
 const PERSISTED_OPERATIONS = new Set<Method>([
   "readArchiveCleanupThreadSummary", "readThreadPricingSnapshot", "readThreadTurn", "readThreadActivity",
-  "readThreadName", "readThreadSummary", "readThread", "readThreadProtocolResult", "readThreadModelSettings", "exportThreadForHandoff",
+  "readThreadName", "readThreadSummary", "readThread", "readThreadCompletionDelta", "readThreadProtocolResult", "readThreadModelSettings", "exportThreadForHandoff",
   "listBackgroundTerminals",
   "readThreadToolInvocation", "readTurnRoot",
   "readThreadGoal", "setThreadGoal", "clearThreadGoal",

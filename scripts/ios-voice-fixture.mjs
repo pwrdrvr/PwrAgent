@@ -13,6 +13,7 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
   const line = { status, call: undefined, sdp: undefined, approvals: undefined, pushes: [], tags: [], seq: 0, log: [], all: [], waiting: undefined, opened: 0, open: 0, ended: false };
   line.resumed = [];
   line.decisions = [];
+  line.messages = [];
   line.maxCalls = 0;
   const wake = () => { line.waiting?.(); };
   /** The computer has something for the phone. */
@@ -52,6 +53,24 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
     if (call.tag === "decideLaunch") {
       line.decisions.push(call);
       return encodeVoiceReply(call.tag, { accepted: call.request === line.launch?.request });
+    }
+    if (call.tag === "openStatus") {
+      const tool = line.all.findLast(({ event }) => event.kind === "tool" && event.use === call.use)?.event;
+      return encodeVoiceReply(call.tag, { current: tool?.state === "running" && !line.expireOpen });
+    }
+    if (call.tag === "text" || call.tag === "textStatus") {
+      if (call.tag === "text" && line.refuseText) throw new ReadError(WireErrorCode.ERR_CONFLICT, "Synthetic pre-admission refusal");
+      let message = line.messages.find(message => message.id === call.message);
+      if (call.tag === "text" && !message) {
+        message = { id: call.message, text: call.text, viewing: call.viewing };
+        line.messages.push(message);
+      }
+      if (call.tag === "text" && line.dropTextReply) {
+        line.dropTextReply = false;
+        line.cut();
+        return closed;
+      }
+      return encodeVoiceReply(call.tag, { state: message ? line.pendingText ? "pending" : "accepted" : "missing" });
     }
     if (call.tag !== "pull" && call.tag !== "listen" && call.tag !== "listenLaunch") {
       if (call.tag === "push") line.pushes.push(Object.fromEntries(Object.entries(call).filter(([name, value]) => name !== "tag" && name !== "call" && name !== "line" && value !== undefined)));

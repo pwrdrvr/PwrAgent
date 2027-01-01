@@ -33,6 +33,9 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated" | "dele
   ["connect.voice/push", "direct"],
   ["connect.voice/resume", "direct"],
   ["connect.voice/end", "direct"],
+  ["connect.voice/text", "direct"],
+  ["connect.voice/textStatus", "direct"],
+  ["connect.voice/openStatus", "direct"],
   // ConnectCatalog binds both reads to the verified gateway session.
   ["connect.computers/scan", "direct"],
   ["connect.computers/threads", "direct"],

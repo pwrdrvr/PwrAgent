@@ -270,6 +270,59 @@ the offer, the answer, the words, and what the tools do. The wire contract is in
 See [phone voice recovery](phone-voice-recovery.md) for the blocked UDP fixture,
 session limits and reconnect budget.
 
+### Browsing and typing during a phone call
+
+The call's **Minimize** button, downward header swipe and dialog Back/Escape
+hide its page without stopping the WebRTC peer, microphone or control line.
+The persistent strip reopens the same call and exposes Mute and End call.
+Microphone state remains visible. Muting does not pause the session forever:
+the existing 30-second quiet limit still applies. Typing resets that local
+quiet clock without unmuting. Native background, interruption and lock behavior
+still depends on iOS; minimizing inside the app is not suspension.
+
+**Message GPT Live** is a separate, memory-only draft. Plain text and pasted
+URLs use the same private Director realtime session through App Server
+`thread/realtime/appendText`; they never enter the selected coding thread's
+composer. Pasting does not fetch, open or render a URL or HTML. Only Send
+submits it. Numbered context parts are joined by the voice prompt. Acceptance
+means the App Server append calls resolved, not verified model comprehension.
+
+CONNECT 29 adds submit and receipt-check variants. A random message ID is
+bound to exact text and the submitted owner/backend/thread view. Each call
+keeps up to 128 ID/hash/state receipts without eviction, and admits one message
+at a time. Checks never submit a missing message. A lost reply can be checked;
+if absent, Retry reuses the same ID. A partial append failure is terminal and
+uncertain, never automatically sent again. End stops remaining parts. A new
+call never imports an old pending message or its authority. Older gateways
+keep voice and browsing and explain that typing needs an update; the phone
+does not fall back to the unreceipted legacy `push.text` variant.
+
+The current phone view is reported separately from opening and sending.
+Reconnect invalidates it. A request referring to “this thread” cannot silently
+resolve to a different view after the person moves. Newer open commands fence
+older discovery completions. Replayed, expired, hidden-page and typing-time
+opens leave a tappable row instead of taking over the phone. CONNECT 29 also
+checks the exact pending open against the owner before navigation, including
+when its expiry is in a later event batch. Older gateways offer the row to tap.
+Typed words
+retire a pending spoken confirmation; approval still needs the exact request's
+human action and existing item/digest/head checks.
+
+This path adds zero SQLite commits: receipts and voice drafts live only in
+memory. Its added persistent write volume is 0 MB/day. Existing accepted tool
+actions retain their own storage budgets.
+
+Audio is WebRTC from the phone to the provider service, not SIP or the
+phone-to-Mac NAT traversal transport. SDP, text, transcripts and actions cross
+the authenticated, encrypted PWF3 control connection to the hosting Mac; that
+connection can have its own relay/direct route. Code alone cannot identify the
+candidate pair used during a historical trip. Settings → Copy diagnostics
+includes a content-free Voice call section with selected candidate types and
+protocols, packet counts, jitter and RTT when WebRTC exposes them. Unknown
+stays unknown. Source commit identifies the bundled client more reliably than
+the app's marketing version. See the phone README's diagnostics section for
+the limits of the iOS route observation.
+
 **Settings → Voice → Start calls on** pins a new call to one direct
 pairing. The iPhone stores that choice separately from its destination
 for new threads. If the selected pairing is missing, the phone asks the

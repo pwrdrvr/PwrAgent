@@ -30,6 +30,7 @@ function rig({ fleet: options, sound: heard, approvals = true, alwaysLaunch = fa
     },
   }, view => {
     state.views++;
+    if (view.message) (state.deliveryNotes ??= []).push(view.message.note);
     // Whoever looks at the phone must be told the truth about the microphone, at every moment.
     const open = sound.live > 0 && sound.track.enabled;
     if ((view.microphone === "on") !== open) state.wrong ??= `${view.state} says ${view.microphone} with ${sound.live} live`;
@@ -50,6 +51,80 @@ const said = (text, role = "assistant", done = true) => ({ kind: "said", role, t
 
 /** What the computer believes, from every change it was sent, in order. */
 const believed = ({ pushes }) => Object.assign({}, ...pushes);
+
+it("keeps automatic pending receipt checks silent in the transcript", async () => {
+  const it = await running({ fleet: { version: 29 } });
+  it.line.pendingText = true;
+  it.call.sendText("Synthetic pending text");
+  await tick(4_001);
+  expect(it.line.tags.filter(tag => tag === "textStatus")).toHaveLength(2);
+  expect(it.state.deliveryNotes.every(note => note === "Sending…")).toBe(true);
+  it.call.end();
+  await gone(it);
+});
+
+it("finishes a queued delivery check after an interruption without repeating its message", async () => {
+  const it = await running({ fleet: { version: 29 } });
+  it.call.mute(true);
+  it.line.pendingText = true;
+  it.call.sendText("Synthetic pending text");
+  await tick();
+  expect(it.call.view.message.state).toBe("pending");
+  it.call.interrupt("phone", true);
+  await tick(2_001);
+  expect(it.line.tags).not.toContain("textStatus");
+  it.line.pendingText = false;
+  it.call.interrupt("phone", false);
+  await tick();
+  expect(it.call.view.message.state).toBe("accepted");
+  expect(it.line.messages).toHaveLength(1);
+  it.call.end();
+  await gone(it);
+});
+
+it.each([40, 80, 160])("bounds a voice-only transcript after %i finished sentences", async size => {
+  const it = await running();
+  it.line.tell(...Array.from({ length: size }, (_, index) => said("Sentence " + index, "user")));
+  await tick();
+  expect(it.call.view.words.map(word => word.text)).toEqual(Array.from({ length: 40 }, (_, index) => "Sentence " + (size - 40 + index)));
+  it.call.end();
+  await gone(it);
+});
+
+it("does not apply an expired open from the prefix of a completed tool batch", async () => {
+  const it = await running();
+  it.line.tell({ kind: "tool", use: 1, tool: "open_thread", state: "running" },
+    { kind: "open", thread: { backend: "codex", threadId: "old", title: "Old", computer: "Studio" } },
+    { kind: "tool", use: 1, tool: "open_thread", state: "failed" });
+  await tick();
+  expect(it.state.opened).toEqual([]);
+  expect(it.call.view.threads.rows[0].threadId).toBe("old");
+  it.call.end();
+  await gone(it);
+});
+
+it("checks an interrupted typed send with its original identity and never creates another session", async () => {
+  const it = await running({ fleet: { version: 29 } });
+  const { call, line, state } = it;
+  expect(typeof call.sendText, "one typed instruction belongs to the live call").toBe("function");
+  line.dropTextReply = true;
+  call.sendText("Review https://example.invalid/typed");
+  await tick();
+  expect(call.view.message.state).toBe("unknown");
+  expect(line.messages).toHaveLength(1);
+  await tick(1_000);
+  line.waiting?.();
+  await tick();
+  call.retryText();
+  await tick();
+  expect(call.view.message.state).toBe("accepted");
+  expect(line.messages).toHaveLength(1);
+  expect(state.dials).toBe(2);
+  expect(line.tags.filter(tag => tag.startsWith("start"))).toHaveLength(1);
+  expect(line.maxCalls).toBeLessThanOrEqual(4);
+  call.end();
+  await gone(it);
+});
 /** Everything that a call opened is closed, whatever happened in it. */
 async function gone({ call, sound, line, state }, lost = call.view.state === "lost" || /connection to your computer/u.test(call.view.reason ?? "")) {
   await tick(2_500);

@@ -37,6 +37,7 @@ import { canAttach, confirmFiles, draftFiles } from "./draft-files";
 import { reviewAccess, showPendingMerges, showReviewActions } from "./review-actions";
 import { phoneScope } from "../../packages/shared/src/contracts/pwf3-phone";
 import { threadTools } from "./thread-tools";
+import { pullEarlier, restAtTop } from "./pull-earlier";
 import type { Asset } from "../../packages/federation/src/pwf3-client/resources";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, chooseProject, listControls, openModalDialog, reducedMotion } from "./list-controls";
@@ -151,7 +152,7 @@ const detailStatus = byId("detail-status");
 const back = byId("back");
 const refresh = byId("refresh");
 const footer = document.querySelector("footer")!;
-const editor = document.querySelector("textarea")!;
+const editor = document.querySelector<HTMLTextAreaElement>("#composer textarea")!;
 const replyImages: Strip = { list: byId("shots") as HTMLUListElement, note: byId("shots-note"), field: editor,
   photos: byId("photos") as HTMLButtonElement };
 const replyFiles = filePicker();
@@ -4716,6 +4717,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     olderRetry.reset();
     titleRetry.reset();
     owedOlder = undefined;
+    resumeEarlier = undefined;
+    queuedRecovered = false;
+    queuedContinuation = false;
   }
   // A message on screen, with the row it shows.
   // `partial` was drawn as an answer that the computer may still be writing.
@@ -4734,8 +4738,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // view, and whether the person asked for what is above the first message.
   let closing = gapPages, climbing = false;
   let windowed = false, offerDetails = false, manualPages = false, changedBytes = true;
-  // An older page failed. The same read again would most likely fail as well,
-  // so it waits for the person, or for something else to succeed.
+  let fullDetails = false, queuedEarlier: boolean | undefined, explicitEarlier = false, hadEarlier = false;
+  let earlierResult = "", earlierError = false, checkingEarlier = false;
+  let resumeEarlier: boolean | undefined, earlierRecovered = false, queuedRecovered = false, recoveryExhausted = false;
+  const earlierReadLimit = 10;
+  let earlierReads = 0, queuedContinuation = false;
+  // An older read failed or its explicit sweep stopped. Wait for the person
+  // or a new head, rather than letting background gap reads extend its budget.
   let stalled = false;
   // When the running turn started, and what it did since the newest message.
   // A message that arrives after those steps stands below them.
@@ -4892,7 +4901,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       measure();
       const { rows, more: cut } = newest(copy.lasting());
       return { items: rows.map(row => ({ id: row.key, value: storable(row) })), meta: { at: confirmed!, title: selected!.title,
-        earlier: copy.earlier || cut, replies: replyScope, ...(place && { place }) } };
+        earlier: copy.earlier || cut, historyControls: hadEarlier, replies: replyScope, ...(place && { place }) } };
     }, wait);
   }
   // The keyboard shrinks the transcript without a scroll event, and WebKit
@@ -6120,6 +6129,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   /** The rows on screen are a saved copy from here on. None of them goes. */
   function detach() {
+    queuedEarlier = undefined;
+    explicitEarlier = false;
+    resumeEarlier = undefined;
+    queuedRecovered = recoveryExhausted = false;
+    queuedContinuation = false;
     dismissReview();
     // A cursor that blinks in a saved message would say that it is still coming.
     settle(true);
@@ -6146,13 +6160,64 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     detailContent.replaceChildren();
   }
 
-  // An explicit request can still show the provider's work and pictures.
-  // A refresh of the head returns to the compact projection.
-  const details = button("Load details", () => { if (!loading) void load(undefined, true); });
-  const more = button("Earlier messages", () => {
-    climbing = true;
+  // Detail mode is a view choice, including after head updates and reconnects.
+  const details = button("Load details", () => { if (!loading) { fullDetails = true; void load(undefined, true); } });
+  const more = button("Earlier messages", () => askEarlier());
+  more.setAttribute("aria-label", "Earlier messages");
+  const historyControls = element("div", "", "history-controls");
+  const historyNote = element("span", "", "history-note");
+  const historyStart = element("span", "Start of thread", "history-start");
+  historyStart.hidden = true;
+  const historySaid = element("span", "", "visually-hidden");
+  historySaid.setAttribute("role", "status");
+  historyControls.append(more, historyStart, historyNote, historySaid);
+  function paintEarlier(gesture: "idle" | "pulling" | "armed" = "idle") {
+    hadEarlier ||= copy.earlier;
+    const busy = explicitEarlier || queuedEarlier !== undefined || loading && readingOlder || owedOlder !== undefined;
+    const offline = !viewer || away;
+    const exhausted = !copy.earlier && hadEarlier;
+    more.hidden = exhausted;
+    historyStart.hidden = !exhausted;
+    historyControls.setAttribute("aria-busy", String(busy));
+    more.setAttribute("aria-disabled", String(busy || offline || exhausted));
+    more.setAttribute("aria-label", earlierError ? "Try again, earlier messages" : "Earlier messages");
+    more.textContent = exhausted ? "Start of thread" : busy ? "Loading…" : gesture === "armed" ? "Release to load"
+      : gesture === "pulling" ? "Keep pulling" : earlierError ? "Try again" : "Earlier messages";
+    historyNote.textContent = exhausted ? "" : offline ? "Loads when " + named() + " is back"
+      : gesture !== "idle" ? "" : owedOlder ? named() + " is slow. Trying again" : busy ? ""
+      : earlierResult || (document.activeElement === editor ? "Tap to load" : "Pull down or tap");
+  }
+  const focusHistory = () => paintEarlier();
+  editor.addEventListener("focus", focusHistory);
+  editor.addEventListener("blur", focusHistory);
+  signal.addEventListener("abort", () => {
+    editor.removeEventListener("focus", focusHistory);
+    editor.removeEventListener("blur", focusHistory);
+  }, { once: true });
+  function askEarlier(recovered = false, continuation = false) {
+    if (signal.aborted || denied || !viewer || away || explicitEarlier || queuedEarlier !== undefined || !copy.earlier) return;
+    if (loading) {
+      if (!readingOlder) { queuedEarlier = windowed; queuedRecovered = recovered; }
+      paintEarlier();
+      return;
+    }
+    // No cursor must never accidentally mean 'read the newest page'.
+    if (copy.next === undefined) { paintEarlier(); return; }
+    if (olderRetry.waitingForOwner) { paintEarlier(); return; }
+    explicitEarlier = true;
+    if (!recovered && !continuation) earlierReads = 0;
+    earlierRecovered = recovered;
+    recoveryExhausted = false;
+    climbing = false;
+    earlierError = false;
+    earlierResult = "";
+    if (!continuation) historySaid.textContent = "Loading earlier messages";
+    paintEarlier();
     void load(copy.next);
-  });
+  }
+  pullEarlier(detailContent, signal,
+    () => !!viewer && !away && !denied && copy.next !== undefined && (!loading || !readingOlder) && !explicitEarlier && queuedEarlier === undefined,
+    paintEarlier, askEarlier);
   const signInNote = element("div", "", "notice sign-in");
   signInNote.append(element("p", "Sign in to Cloudflare to reach " + displayName(host) + " at " + host.hostname + "."),
     button("Sign in", () => {
@@ -6166,6 +6231,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
    * message in view stays where it is unless the person is at the bottom.
    */
   function draw(head = false) {
+    const focusEarlier = document.activeElement === more;
     const anchor = stick ? undefined : inView(new Set(copy.rows.map(({ key }) => key)));
     const { scrollTop: top, scrollHeight: height } = detailContent;
     // Until all of a saved copy is drawn, this starts at its first drawn message.
@@ -6173,9 +6239,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const first = displayed.size ? copy.rows[from]?.key : undefined, grown = !!first && !displayed.has(first);
     const last = copy.rows.findLastIndex(isAnswer);
     const nodes: HTMLElement[] = [], next = new Map<string, MessageEntry>();
-    if (copy.earlier && !from) nodes.push(more);
+    if ((copy.earlier || hadEarlier) && !from) nodes.push(historyControls);
     if (offerDetails) nodes.push(details);
-    details.disabled = more.disabled = !viewer || away;
+    details.disabled = !viewer || away;
+    paintEarlier();
     for (const [i, row] of copy.rows.entries()) {
       if (i < from) continue;
       if (row.gap) nodes.push(gapNote());
@@ -6203,6 +6270,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     for (const node of nodes) {
       if (at === node) at = at.nextElementSibling;
       else detailContent.insertBefore(node, at);
+    }
+    if (focusEarlier && !copy.earlier) {
+      const first = displayed.values().next().value?.node;
+      if (first) { first.tabIndex = -1; first.focus({ preventScroll: true }); }
     }
     drawMarks();
     if (stick) return toBottom();
@@ -6242,10 +6313,26 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (copy.next === undefined || owedOlder.compact !== windowed || !windowed && owedOlder.cursor !== copy.next) {
         owedOlder = undefined;
         olderRetry.reset();
+        explicitEarlier = false;
+        earlierError = false;
+        earlierResult = "";
+        historySaid.textContent = "";
+        paintEarlier();
       } else {
         if (!olderRetry.pending) void load(copy.next);
         return;
       }
+    }
+    if (queuedEarlier !== undefined && !loading) {
+      const compact = queuedEarlier;
+      const recovered = queuedRecovered;
+      const continuation = queuedContinuation;
+      queuedEarlier = undefined;
+      queuedRecovered = false;
+      queuedContinuation = false;
+      if (compact === windowed) askEarlier(recovered, continuation);
+      else paintEarlier();
+      return;
     }
     if (manualPages || loading || stalled || !viewer || away || copy.next === undefined || signal.aborted) return;
     const gap = closing > 0 && copy.rows.some(row => row.gap);
@@ -6271,6 +6358,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const found = await store?.read();
     if (!found || signal.aborted || denied || copy.rows.length || confirmed !== undefined) return;
     const { meta } = found;
+    hadEarlier = meta.historyControls === true;
     copy.restore(found.items as Row[], meta.earlier === true);
     confirmed = meta.at;
     replyScope = meta.replies === true;
@@ -6399,13 +6487,23 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       clearUpdate();
       headRetry.clear();
     }
+    if (cursor && explicitEarlier) {
+      if (earlierReads >= earlierReadLimit) {
+        explicitEarlier = false;
+        earlierResult = "Reached the page limit · Pull again";
+        historySaid.textContent = earlierResult;
+        paintEarlier();
+        return;
+      }
+      earlierReads++;
+    }
     readingOlder = !!cursor;
     loading = true;
     dirty = false;
     const version = ++revision;
     const thread = selected;
     const session = viewer;
-    const compact = cursor ? windowed : !showDetails && session.historyWindow && (!remote || !!behind()?.historyWindow);
+    const compact = cursor ? windowed : !showDetails && !fullDetails && session.historyWindow && (!remote || !!behind()?.historyWindow);
     const access = () => {
       if (signal.aborted || revision !== version || session !== viewer || denied) return 0;
       if (!remote) return session.scopes;
@@ -6436,7 +6534,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const page = await (compact
         ? session.readWindow(historyWindows, thread, typeof cursor === "string" ? cursor : undefined, access, savedRows)
         : readHistory(session, thread, cursor, images, takesSteer(session),
-          session.activity && carries >= connectActivityVersion && images === "name")).catch(handleRefusal);
+          session.activity && carries >= connectActivityVersion && images === "name", () => {
+            if (signal.aborted || revision !== version || session !== viewer) return false;
+            if (!cursor || !explicitEarlier) return true;
+            if (earlierReads >= earlierReadLimit) return false;
+            earlierReads++;
+            return true;
+          })).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
       if (!cursor) {
         working = page instanceof Map ? page.get(workingField) === true : page.working === true;
@@ -6449,6 +6553,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       await restored;
       if (signal.aborted || revision !== version) return;
       if (!cursor) attempts = 0;
+      if (!cursor && checkingEarlier) {
+        checkingEarlier = false;
+        earlierResult = recoveryExhausted ? "Messages changed again · Try again" : "";
+        earlierError = recoveryExhausted;
+        historySaid.textContent = earlierResult || "Earlier messages are ready";
+      }
       stalled = false;
       retryPage = undefined;
       const seen = new Set<string>(), fresh: Row[] = page instanceof Map ? [] : compactRows(page);
@@ -6463,15 +6573,39 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       const next = page instanceof Map ? page.get(2) as Cursor | undefined : page.before;
       const shown = new Set(displayed.keys()), above = copy.fresh;
+      const requested = !!cursor && explicitEarlier;
+      if (requested) {
+        const resting = await restAtTop(detailContent, signal);
+        if (signal.aborted || revision !== version) return;
+        if (!resting) {
+          explicitEarlier = false;
+          earlierError = true;
+          earlierResult = "Let scrolling settle, then try again";
+          historySaid.textContent = earlierResult;
+          return;
+        }
+        // A short page can be pinned to the bottom before the first prepend.
+        stick = false;
+      }
       if (cursor) copy.older(fresh, next);
       else {
         // Never send a continuation to a different operation family.
         if (windowed !== !!compact) copy.disconnect();
         offerDetails = windowed = !!compact;
-        manualPages = windowed || showDetails;
+        manualPages = windowed || fullDetails;
         changedBytes = false;
         const gaps = new Set(copy.rows.filter(({ gap }) => gap).map(({ key }) => key));
         copy.head(fresh, next, stick ? mostRows : undefined);
+        // Recover only the explicit request that lost this operation family's
+        // cursor. A second expiry waits for another deliberate pull or tap.
+        if (resumeEarlier !== undefined) {
+          const compact = resumeEarlier;
+          resumeEarlier = undefined;
+          if (compact === windowed && copy.next !== undefined) {
+            queuedEarlier = windowed;
+            queuedRecovered = true;
+          }
+        }
         // Follow a new gap to where the saved copy ends, within reason. A busy
         // thread must not start over at one that the person was asked about.
         if (copy.rows.some(({ key, gap }) => gap && !gaps.has(key))) closing = gapPages;
@@ -6509,7 +6643,28 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         stick = false;
         undrawn = undefined;
       }
+      const addedEarlier = requested && fresh.some(({ key }) => !shown.has(key));
+      const repeatedCursor = next === cursor || next instanceof Uint8Array && cursor instanceof Uint8Array
+        && next.length === cursor.length && next.every((value, index) => value === cursor[index]);
+      const continueEarlier = requested && !addedEarlier && copy.earlier && copy.next !== undefined
+        && !repeatedCursor && earlierReads < earlierReadLimit;
       draw(!cursor);
+      if (requested) {
+        earlierResult = !copy.earlier ? "" : copy.fresh > 0 ? "Checked saved messages · " + copy.fresh + " left"
+          : !addedEarlier ? "No new messages in that part · Pull again" : "";
+        if (!addedEarlier && copy.earlier && !continueEarlier) earlierResult = "No new messages after " + earlierReads + (earlierReads === 1 ? " page" : " pages") + " · Pull again";
+        explicitEarlier = false;
+        if (continueEarlier) {
+          queuedEarlier = windowed;
+          queuedRecovered = earlierRecovered;
+          queuedContinuation = true;
+        } else {
+          stalled = true;
+          historySaid.textContent = !copy.earlier ? "Start of thread" : earlierResult || "Earlier messages loaded";
+        }
+        paintEarlier();
+        stick = nearBottom();
+      }
       if (lands) {
         putAt(landing);
         stick = nearBottom();
@@ -6518,7 +6673,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // An image that the lost connection cut off can load now.
       if (reconnected) gallery.resume();
       // iOS can end a hidden app before a later write.
-      keepCopy(cursor && !document.hidden ? 5000 : 0);
+      // A bounded sweep persists at its final page, rather than each verified
+      // page. Live updates and suspension retain their own existing writes.
+      if (!continueEarlier) keepCopy(cursor && !document.hidden ? 5000 : 0);
       updateSend();
       if (replyable() && held().length) checkRefreshed();
       else if (replyable() && !dirty && !submitting && pendingInitialPrompt !== undefined) {
@@ -6541,10 +6698,24 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           return activeDashboard?.catalog.clear(chosen);
         }
         const expired = code === WireErrorCode.ERR_CURSOR_EXPIRED;
+        const limit = !!cursor && explicitEarlier && earlierReads >= earlierReadLimit;
+        if (cursor && expired) checkingEarlier = true;
+        if (cursor && explicitEarlier) {
+          if (expired) {
+            if (!earlierRecovered && !limit) resumeEarlier = !!compact;
+            else recoveryExhausted = true;
+          }
+          explicitEarlier = !limit && (code === WireErrorCode.ERR_DEADLINE_EXCEEDED
+            || code === WireErrorCode.ERR_OVERLOADED_BUSY || code === WireErrorCode.ERR_RATE_LIMITED);
+          earlierError = !expired;
+          earlierResult = expired ? "Checking the newest messages first" : "Couldn’t load earlier messages";
+          historySaid.textContent = earlierResult;
+        }
         retryPage = expired ? undefined : cursor;
         if (expired && cursor) copy.expire();
-        const earlier = cursor && (code === WireErrorCode.ERR_DEADLINE_EXCEEDED
+        const earlier = cursor && !limit && (code === WireErrorCode.ERR_DEADLINE_EXCEEDED
           || code === WireErrorCode.ERR_OVERLOADED_BUSY || code === WireErrorCode.ERR_RATE_LIMITED);
+        if (cursor && !earlier && !expired) keepCopy(5000);
         if (!earlier) {
           closing = 0;
           climbing = false;
@@ -6573,8 +6744,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     } finally {
       if (version === revision) {
         loading = false;
-        if (dirty) changed();
-        else readInView();
+        paintEarlier();
+        const again = dirty;
+        if (queuedEarlier !== undefined) readInView();
+        if (again) changed();
+        else if (!loading) readInView();
       }
     }
   }
@@ -6989,6 +7163,7 @@ function voiceComputer() {
 }
 
 const voice = new VoiceScreen({
+  returnSends,
   computer: voiceComputer,
   hostChanged: () => activeDashboard?.voiceHostChanged(),
   name: displayName,

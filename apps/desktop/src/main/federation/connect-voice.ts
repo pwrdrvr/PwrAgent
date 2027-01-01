@@ -13,6 +13,7 @@ import { PhoneVoiceCall, type PhoneReach } from "../native-voice/phone-voice-cal
 import { wellFormed } from "./connect-inbox";
 import { boundedText } from "./connect-inventory";
 import { supportsVoiceMerge } from "./connect-voice-merge";
+import { PhoneTextReceipts } from "../native-voice/phone-text-receipts";
 
 const log = getMainLogger("pwragent:phone-voice");
 
@@ -60,6 +61,8 @@ type Live = {
   usedAt: number;
   over?: { reason: EndReason; at: number };
   started: Promise<void>;
+  texts: PhoneTextReceipts;
+  watched: WeakSet<Session>;
   error?: string;
 };
 
@@ -119,7 +122,27 @@ export class ConnectVoice {
     if (live.line && request.line > live.line) live.resumeThrough = live.seq;
     live.line = request.line;
     live.session = session;
+    this.watch(live, session);
     live.usedAt = this.now();
+    if (request.tag === "openStatus") return encodeVoiceReply("openStatus", { current: !live.over && live.brain.openCurrent(request.use, request.target) });
+    if (request.tag === "textStatus") return encodeVoiceReply("textStatus", { state: live.texts.check(request.message) });
+    if (request.tag === "text") {
+      if (live.over) throw new VoiceRefusal(E.ERR_RESOURCE_NOT_FOUND, "This call ended.");
+      let state: ReturnType<PhoneTextReceipts["submit"]>;
+      try {
+        state = live.texts.submit(request.message, request.text, JSON.stringify(request.viewing), async () => {
+          // Only first admission changes consent or appends. A receipt read has
+          // no effects, even after reconnect or a different viewed thread.
+          this.authorize(live.session);
+          if (live.over || session.signal.aborted || live.session !== session || live.line !== request.line) throw new Error("The phone connection changed.");
+          live.brain.typed(request.viewing.thread && { ...request.viewing.thread, ...(request.viewing.owner ? { owner: request.viewing.owner } : {}) });
+          await this.port.sessions.text(live.owner, { sessionId: live.id, text: request.text });
+        });
+      } catch (error) {
+        throw new VoiceRefusal(E.ERR_CONFLICT, error instanceof Error ? error.message : "That message was not sent.");
+      }
+      return encodeVoiceReply("text", { state });
+    }
     if (request.tag === "decideLaunch") {
       const accepted = live.fullLaunch && live.brain.decideLaunch(request.request, request.allow);
       return encodeVoiceReply("decideLaunch", { accepted });
@@ -187,6 +210,7 @@ export class ConnectVoice {
       else if (previous.mergeCompatible && !mergeCompatible) previous.brain.cancelMerge();
       previous.mergeCompatible &&= mergeCompatible;
       previous.session = session;
+      this.watch(previous, session);
       previous.usedAt = this.now();
       return;
     }
@@ -200,12 +224,13 @@ export class ConnectVoice {
     const acts = (session.scopes & 15n) === 15n;
     const canEnd = tag !== "start" && (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= Pwf3ConnectVersion.voiceEnding;
     const live: Live = { id: call, device, owner: --owners, session, mergeCompatible, fullLaunch,
-      line: 0, log: [], seq: 0, sent: 0, usedAt: this.now(), started: Promise.resolve(), brain: undefined! };
+      line: 0, log: [], seq: 0, sent: 0, usedAt: this.now(), started: Promise.resolve(), texts: new PhoneTextReceipts(), watched: new WeakSet(), brain: undefined! };
     live.brain = new PhoneVoiceCall(this.reach(() => live.session, () => live.mergeCompatible), {
       emit: event => this.emit(live, event), speak: text => this.port.sessions.speak(live.owner, call, text),
       acts, canEnd, fullLaunch, approvals: approvals === true, device: createHash("sha256").update(device).digest("hex").slice(0, 8),
     });
     this.calls.set(device, live);
+    this.watch(live, session);
     this.timer ??= setInterval(() => this.reap(), 1_000);
     this.timer.unref?.();
     log.info("phone voice call started", { device: live.brain.name, acts });
@@ -219,6 +244,14 @@ export class ConnectVoice {
   }
 
   private inUse(device: string) { return this.closing.has(device) ? CLOSING : IN_USE; }
+
+  private watch(live: Live, session: Session) {
+    if (live.watched.has(session)) return;
+    live.watched.add(session);
+    session.signal.addEventListener("abort", () => {
+      if (live.session === session && !live.over) live.brain.reconnect();
+    }, { once: true });
+  }
 
   private heard(live: Live, event: NativeVoiceEvent) {
     switch (event.type) {

@@ -15,6 +15,8 @@ it("negotiates computer browsing independently on verified phone links", () => {
     const available = new Set(pwf3Implementations[leg]);
     const version = () => pwf3ProfileOffers(leg, available).get(Pwf3ProfileId.CONNECT);
     if (leg === "gateway" || leg === "services") {
+      expect(version()).toBe(29);
+      available.delete("voiceText");
       expect(version()).toBe(28);
       available.delete("replyFiles");
       expect(version()).toBe(27);

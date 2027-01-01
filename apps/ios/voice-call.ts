@@ -10,6 +10,7 @@ export type VoiceLine = {
   readonly voice: boolean;
   readonly canEnd?: boolean;
   readonly canLaunchFull?: boolean;
+  readonly canText?: boolean;
   way?(): Way;
   call<K extends VoiceCall["tag"]>(call: Extract<VoiceCall, { tag: K }>): Promise<VoiceReply<K>>;
   /** The same reads and answers as the inbox on this phone. */
@@ -41,7 +42,8 @@ export type VoicePlatform = {
 };
 
 export type VoicePlace = { owner?: string; thread?: { backend: string; threadId: string } };
-export type VoiceWords = { role: "user" | "assistant"; text: string; done: boolean };
+export type VoiceWords = { role: "user" | "assistant"; text: string; done: boolean; message?: string; delivery?: string };
+export type VoiceMessage = { id: string; text: string; place: VoicePlace; state: "sending" | "pending" | "accepted" | "uncertain" | "unknown" | "missing" | "refused"; note: string };
 export type VoiceState = "idle" | "connecting" | "listening" | "thinking" | "tool" | "speaking" | "muted" | "paused" | "lost" | "ended";
 export type VoiceView = {
   state: VoiceState;
@@ -65,6 +67,8 @@ export type VoiceView = {
   launchForCall?: boolean;
   /** What became of the last request for Full Access. */
   launchNote?: string;
+  textSupported?: boolean;
+  message?: VoiceMessage;
 };
 type Launch = NonNullable<VoiceView["launch"]>;
 type LaunchAnswer = { launch: Launch; choice: "deny" | "closed" | "automatic" | "once" | "call" | "always"; turn: number };
@@ -146,9 +150,12 @@ export class PhoneCall {
   private place: VoicePlace = {};
   private readonly changes: Change[] = [];
   private sending = 0;
+  private textQueue?: { message: VoiceMessage; check: boolean };
   private locksInFlight = 0;
   private thinking = false;
   private readonly tools = new Map<number, NonNullable<VoiceView["tool"]>>();
+  private expiredOpens = new Set<number>();
+  private viewingRevision = 0;
   /** Who holds the sound instead: a phone call, or whatever took the audio. */
   private readonly holders = new Set<string>();
   private quietSince: number;
@@ -265,6 +272,7 @@ export class PhoneCall {
       if (ask && !settled(ask)) this.dismiss(ask.ask);
     } else void this.audio?.play().catch(() => {});
     this.publish({});
+    if (!on) this.flush();
   }
 
   /** The phone locked, or another app is in front. The call goes on. */
@@ -277,8 +285,77 @@ export class PhoneCall {
   }
 
   viewing(place: VoicePlace) {
+    this.viewingRevision++;
     this.place = place;
     this.push({ viewing: place });
+  }
+
+  /** A suppressed automatic open stays available through later call updates. */
+  deferOpen(thread: VoiceThread) {
+    this.publish({ threads: { title: "Open thread", rows: [thread], more: false } });
+  }
+
+  /** Typing keeps a muted call alive, without changing the microphone. */
+  typing() { if (!this.over) this.quietSince = this.platform.now(); }
+
+  sendText(text: string): boolean {
+    if (!text.trim() || new TextEncoder().encode(text).length > 8000 || !this.textReady || this.view.message && ["sending", "pending", "unknown", "missing"].includes(this.view.message.state)) return false;
+    const message: VoiceMessage = { id: crypto.randomUUID(), text, place: this.place, state: "sending", note: "Sending…" };
+    this.unconfirmed.add(message.id);
+    this.cancelEnding();
+    this.quietSince = this.platform.now();
+    this.view.words = [...this.view.words, { role: "user", text, done: true, message: message.id, delivery: message.note }];
+    this.publish({ message });
+    void this.deliverText(message, false);
+    return true;
+  }
+
+  get textReady() { return !!this.line?.canText && this.live && !this.over && !this.replaying && !this.interrupted && !this.platform.hidden(); }
+
+  /** A lost reply is checked first. Only a missing receipt permits resubmission of the same ID. */
+  retryText() {
+    const message = this.view.message;
+    if (!message || !this.textReady || !["unknown", "missing"].includes(message.state)) return;
+    void this.deliverText(message, message.state !== "missing");
+  }
+
+  private deliverText(message: VoiceMessage, check: boolean) {
+    if (this.over || this.view.message !== message) return;
+    this.textQueue = { message, check };
+    this.flush();
+  }
+
+  private async sendTextRequest(message: VoiceMessage, check: boolean) {
+    const { line } = this;
+    if (!line || !this.textReady || this.view.message !== message) return;
+    this.textState(message, "sending", check && message.state !== "pending" ? "Checking delivery…" : "Sending…");
+    try {
+      const reply = await line.call(check
+        ? { tag: "textStatus", call: this.id, line: this.dials, message: message.id }
+        : { tag: "text", call: this.id, line: this.dials, message: message.id, text: message.text, viewing: message.place });
+      if (this.over || this.view.message !== message || line !== this.line) return;
+      const notes = { pending: "Sending…", accepted: "Sent to GPT Live", uncertain: "GPT Live may have some or all of this. Ask what it received before sending again; another copy may repeat actions.", missing: "No receipt yet. Retry uses this same message ID." };
+      this.textState(message, reply.state, notes[reply.state]);
+      if (reply.state === "accepted") this.unconfirmed.delete(message.id);
+      if (reply.state === "pending") this.timer(() => { void this.deliverText(message, true); }, 2_000);
+    } catch (error) {
+      if (this.over || this.view.message !== message) return;
+      // A refusal before first admission guarantees no append. Checks and
+      // transport failures say nothing about a prior submission.
+      if (!check && message.state === "sending" && error instanceof VoiceRefused && !this.unconfirmed.has("retry:" + message.id)) {
+        this.unconfirmed.delete(message.id);
+        this.textState(message, "refused", "Not sent: " + error.message);
+      } else this.textState(message, "unknown", "Delivery is unconfirmed. Check after reconnecting; don’t send another copy.");
+      if (!(error instanceof VoiceRefused) && line === this.line) this.lostLine(line);
+    }
+  }
+
+  private textState(message: VoiceMessage, state: VoiceMessage["state"], note: string) {
+    message.state = state;
+    message.note = note;
+    if (state === "unknown" || state === "missing") this.unconfirmed.add("retry:" + message.id);
+    if (state === "accepted") this.unconfirmed.delete("retry:" + message.id);
+    this.publish({ words: this.view.words.map(word => word.message === message.id ? { ...word, delivery: note } : word) });
   }
 
   dismiss(ask: number) { this.push({ dismiss: ask }); }
@@ -324,9 +401,12 @@ export class PhoneCall {
     if (this.over) return;
     if (why.dropped && (this.ending.pending || this.cueing)) why = {};
     this.ending.cancel();
+    const message = this.view.message;
+    if (message && ["sending", "pending"].includes(message.state)) this.textState(message, "unknown", "Call ended before delivery was confirmed. Check the outcome before asking again.");
     // The microphone goes first. Nothing below can keep it open.
     this.closeSound();
     this.life.abort();
+    this.textQueue = undefined;
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
     const { line } = this;
@@ -610,6 +690,9 @@ export class PhoneCall {
 
   private lostLine(line: VoiceLine) {
     if (this.over || this.line !== line) return;
+    const message = this.view.message;
+    this.textQueue = undefined;
+    if (message && ["sending", "pending"].includes(message.state)) this.textState(message, "unknown", "Delivery is unconfirmed. Check after reconnecting; don’t send another copy.");
     this.route.remember(line.way?.());
     this.line = undefined;
     this.launchAnswer = undefined;
@@ -673,6 +756,7 @@ export class PhoneCall {
 
   private listening = false;
   private async listen(line: VoiceLine) {
+    this.publish({ textSupported: !!line.canText });
     this.listening = true;
     while (!this.over && line === this.line) {
       let events: VoiceReply<"listen">["events"];
@@ -690,6 +774,9 @@ export class PhoneCall {
         }
         return this.lostLine(line);
       }
+      // A timed-out open may share a replay batch with its failure. Inspect
+      // the whole batch once before allowing navigation from its prefix.
+      this.expiredOpens = new Set(events.flatMap(({ event }) => event.kind === "tool" && event.tool === "open_thread" && event.state !== "running" ? [event.use] : []));
       for (const { seq, event } of events) {
         if (this.over || line !== this.line) return;
         // A line that broke can deliver an event again.
@@ -819,7 +906,29 @@ export class PhoneCall {
         }
         return this.publish({});
       case "threads": return this.publish({ threads: { title: event.title, rows: event.threads, more: event.more === true } });
-      case "open": return this.open(event.thread);
+      case "open": {
+        if (!this.replaying && !this.platform.hidden() && this.place.owner === event.thread.owner
+          && this.place.thread?.backend === event.thread.backend && this.place.thread.threadId === event.thread.threadId) {
+          this.open(event.thread);
+          return;
+        }
+        // Verify this exact still-pending command, even if its expiration is
+        // in the next replay batch. Older gateways retain a tappable route.
+        const pending = [...this.tools.entries()].findLast(([use, tool]) => tool.name === "open_thread" && !this.expiredOpens.has(use));
+        const line = this.line, revision = this.viewingRevision;
+        if (line?.canText && pending && !this.replaying && !this.platform.hidden()) {
+          try {
+            const { owner, backend, threadId } = event.thread;
+            const reply = await line.call({ tag: "openStatus", call: this.id, line: this.dials, use: pending[0], target: { ...(owner && { owner }), backend, threadId } });
+            if (reply.current && line === this.line && !this.over && revision === this.viewingRevision && !this.platform.hidden()) {
+              this.open(event.thread);
+              return;
+            }
+          } catch { /* A failed read never authorizes navigation. */ }
+        }
+        this.publish({ threads: { title: "Open thread", rows: [event.thread], more: false } });
+        return;
+      }
       case "ask": return this.publish({ ask: event.ask });
       case "ended": return this.finish(ENDED[event.reason](event.detail));
     }
@@ -833,7 +942,10 @@ export class PhoneCall {
     if (open < 0) words.push({ role, text, done: done === true });
     // A finished sentence repeats all of its pieces.
     else words[open] = { role, text: done ? text : words[open]!.text + text, done: done === true };
-    this.publish({ words: words.slice(-MAX_WORDS) });
+    const message = this.view.message;
+    const unresolved = message && message.state !== "accepted" ? words.filter(word => word.message === message.id) : [];
+    const recent = words.slice(-MAX_WORDS);
+    this.publish({ words: [...unresolved.filter(word => !recent.includes(word)), ...recent] });
   }
 
   // What the computer must know about this phone, in the order it happened
@@ -908,6 +1020,15 @@ export class PhoneCall {
       this.launchAnswer = undefined;
       this.sending++;
       void this.sendLaunch(line, answer).finally(() => {
+        this.sending--;
+        this.flush();
+      });
+    }
+    if (line === this.line && this.sending < slots && this.textQueue && this.textReady) {
+      const { message, check } = this.textQueue;
+      this.textQueue = undefined;
+      this.sending++;
+      void this.sendTextRequest(message, check).finally(() => {
         this.sending--;
         this.flush();
       });

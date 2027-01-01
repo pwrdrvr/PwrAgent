@@ -210,8 +210,9 @@ it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional w
   // A marked materialization, a voice start action, an identified card and a thread-page cursor.
   // CONNECT 26 adds a read-only Factory board request. CONNECT 27 adds the launch offer and decision selectors.
   // Review steps add 15 more cases.
+  // CONNECT 29 adds text, receipt and pending-open selectors.
   // Factory 2 adds the selected Verify read and the attempt-bound retry.
-  expect(nonMinimal).toBe(4407);
+  expect(nonMinimal).toBe(4410);
   expect(result).toEqual(baseline);
 });
 

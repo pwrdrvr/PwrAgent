@@ -275,6 +275,11 @@ export class SpokenConsent {
     return this.to(!ok ? "closed" : choice === "allow" ? "allowed" : "declined", note);
   }
 
+  /** Keep the exact request visible while retiring spoken confirmation. */
+  requireTap(note: string): ConsentEffect[] {
+    return this.open ? this.to("tap", note) : [];
+  }
+
   /** The request changed, was answered elsewhere, or its call ended. */
   withdraw(note?: string): ConsentEffect[] {
     return this.open || this.state === "tap" ? this.to("closed", note) : [];
