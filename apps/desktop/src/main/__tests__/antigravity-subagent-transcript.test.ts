@@ -6,6 +6,7 @@ import {
   loadAntigravitySnapshot,
   readAntigravityWorker,
 } from "../acp/antigravity-subagent-transcript";
+import { AcpSessionReplayNormalizer, acpSessionReplayNormalizerOptions } from "../acp/acp-session-normalizer";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 
 const parent = "10000000-aaaa-4bbb-8ccc-dddddddddddd";
@@ -19,10 +20,15 @@ const start = { sessionUpdate: "tool_call", name: "invoke_subagent", toolCallId:
 
 function fixture(history = [start, message(link(child))]) {
   const load = vi.fn(async (id: string, observe: (update: Record<string, unknown>) => void) => {
-    if (id === parent) history.forEach(observe);
-    else observe(message("Maple"));
+    expect(id).toBe(child);
+    observe(message("Maple"));
   });
-  return { parent, launch, role, cwd: "/fixture", load, registered: () => false };
+  const ownerLink = async () => {
+    const normalizer = new AcpSessionReplayNormalizer(acpSessionReplayNormalizerOptions("acp:antigravity", "/fixture"));
+    for (const update of history) normalizer.apply({ sessionId: parent, update, receivedAt: 1 });
+    return normalizer.antigravityLaunchLink(launch, role);
+  };
+  return { parent, ownerLink, role, cwd: "/fixture", load, registered: () => false };
 }
 
 describe("Antigravity transcript reads", () => {
@@ -100,7 +106,7 @@ describe("Antigravity transcript reads", () => {
     const confirmLink = vi.fn(async () => true);
     await readAntigravityWorker({ ...input, confirmLink });
     expect(confirmLink).toHaveBeenCalledWith(child, role, parent);
-    expect(input.load.mock.calls.map(([id]) => id)).toEqual([parent, child]);
+    expect(input.load.mock.calls.map(([id]) => id)).toEqual([child]);
   });
 
   it.each([
@@ -109,13 +115,32 @@ describe("Antigravity transcript reads", () => {
     [start, message(link(child)), message(link(other))],
     [start, message(link(child)), { ...start, toolCallId: "call_7" }],
     [start, message(link(parent))],
+    [start, message(link(parent.toUpperCase()))],
     [start, message(link(child).replace(role, "Someone else"))],
   ].map(history => ({ history })))("rejects ambiguous or unrelated parent history %#", async ({ history }) => {
     const input = fixture(history);
     const confirmLink = vi.fn(async () => true);
     await expect(readAntigravityWorker({ ...input, confirmLink })).rejects.toThrow(/unique/);
     expect(confirmLink).not.toHaveBeenCalled();
-    expect(input.load.mock.calls.map(([id]) => id)).toEqual([parent]);
+    expect(input.load.mock.calls.map(([id]) => id)).toEqual([]);
+  });
+
+  it("keeps each launch's evidence across later prompts, and drops it on rewind", () => {
+    const normalizer = new AcpSessionReplayNormalizer(acpSessionReplayNormalizerOptions("acp:antigravity", "/fixture"));
+    const apply = (update: Record<string, unknown>) => normalizer.apply({ sessionId: parent, update, receivedAt: 1 });
+    const prompt = (turnId: string) => normalizer.recordUserPrompt({ sessionId: parent, prompt: turnId, turnId, receivedAt: 1 });
+    prompt("first");
+    apply(start);
+    apply(message(link(child)));
+    prompt("second");
+    expect(normalizer.antigravityLaunchLink(launch, role)).toBe(child);
+    apply({ ...start, toolCallId: "call_7" });
+    apply(message(link(child)));
+    // The second launch's only link names the first worker.
+    expect(normalizer.antigravityLaunchLink("call_7", role)).toBeUndefined();
+    expect(normalizer.antigravityLaunchLink(launch, role)).toBeUndefined();
+    normalizer.rewindToPromptIndex(1);
+    expect(normalizer.antigravityLaunchLink(launch, role)).toBe(child);
   });
 
   it("rechecks registration when a thread appears before confirmation returns", async () => {
@@ -126,7 +151,7 @@ describe("Antigravity transcript reads", () => {
       registered: () => registered,
       confirmLink: async () => { registered = true; return true; },
     })).rejects.toThrow(/separate thread/);
-    expect(input.load.mock.calls.map(([id]) => id)).toEqual([parent]);
+    expect(input.load.mock.calls.map(([id]) => id)).toEqual([]);
   });
 
   it("never follows a link for a peer, a cancelled prompt or a registered thread", async () => {
@@ -135,7 +160,7 @@ describe("Antigravity transcript reads", () => {
     await expect(readAntigravityWorker({ ...input, registered: () => true, conversationId: child })).rejects.toThrow(/unique/);
     expect(input.load).not.toHaveBeenCalled();
     await expect(readAntigravityWorker({ ...input, confirmLink: async () => false })).rejects.toThrow(/wasn’t opened/);
-    expect(input.load.mock.calls.map(([id]) => id)).toEqual([parent]);
+    expect(input.load.mock.calls.map(([id]) => id)).toEqual([]);
   });
 
   it("requests only initialization and history, filters foreign updates and detaches even on failure", async () => {
@@ -150,7 +175,7 @@ describe("Antigravity transcript reads", () => {
       }
     };
     const observe = vi.fn();
-    await expect(loadAntigravitySnapshot(transport, "/fixture", child, observe)).rejects.toThrow("closed");
+    await expect(loadAntigravitySnapshot(transport, "/fixture", child, observe, async () => {})).rejects.toThrow("closed");
     transport.emitSessionUpdate(child, message("late"));
     expect(observe.mock.calls).toEqual([[message("worker")]]);
     expect(transport.requests.map(request => request.method)).toEqual(["initialize", "session/load"]);

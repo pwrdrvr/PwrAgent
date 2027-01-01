@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { assistantTextWithoutVisualizations, stripCodexGitActionDirectives } from "@pwragent/shared/codex-git-action-directives";
+import { codexAssistantMarkdown } from "@pwragent/shared/codex-file-citations";
+import { assistantTextWithoutVisualizations } from "@pwragent/shared/codex-git-action-directives";
 import type {
   AppServerBackendKind,
   ThreadIdentifier,
@@ -925,7 +926,7 @@ function assistantDisplayIntent(
   intent: MessagingSurfaceIntent,
   codex: boolean,
 ): MessagingSurfaceIntent | undefined {
-  const display = (text: string) => assistantTextWithoutVisualizations(codex ? stripCodexGitActionDirectives(text) : text);
+  const display = (text: string) => assistantTextWithoutVisualizations(codex ? codexAssistantMarkdown(text, "name") : text);
   if (intent.kind === "message" && intent.role === "assistant") {
     let changed = false;
     const parts = intent.parts.map((part) => {

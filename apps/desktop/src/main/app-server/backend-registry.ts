@@ -8723,9 +8723,13 @@ export class DesktopBackendRegistry {
     }
     const { parentThreadId, monitorId, launch } = target;
     this.assertOrdinaryThread(backend, parentThreadId);
-    const card = await this.overlayStore.getThreadSubAgent({ backend, threadId: parentThreadId, monitorId });
-    if (!card || card.backend !== backend) throw new Error("This Antigravity sub-agent is unavailable.");
-    const load = () => this.acpBackend.readAntigravitySubAgent(parentThreadId, launch, card, view);
+    const readCard = async () => {
+      const card = await this.overlayStore.getThreadSubAgent({ backend, threadId: parentThreadId, monitorId });
+      if (!card || card.backend !== backend) throw new Error("This Antigravity sub-agent is unavailable.");
+      return card;
+    };
+    const card = await readCard();
+    const load = () => this.acpBackend.readAntigravitySubAgent(parentThreadId, launch, card, view, readCard);
     const older = request.before !== undefined;
     const snapshot = await (view
       ? view.read(older, load)

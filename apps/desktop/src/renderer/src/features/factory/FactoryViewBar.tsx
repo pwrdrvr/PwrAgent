@@ -556,7 +556,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         type="button"
                         className="factory-scope-row__untrack tooltip-target"
                         data-testid="factory-scope-untrack"
-                        data-tooltip={`Stop tracking ${project.label} in Factory`}
+                        data-tooltip={`Stop tracking ${project.label} in this profile only. Other machines can still run automation.`}
+                        aria-description="Stops tracking in this profile only. Other machines can still run automation."
                         aria-label={`Stop tracking ${project.label}`}
                         aria-disabled={trackingProjectKey !== undefined ? "true" : undefined}
                         data-busy={isUntracking ? "true" : undefined}

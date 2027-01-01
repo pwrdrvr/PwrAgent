@@ -5,6 +5,8 @@ import type { FactoryConnectTracker } from "@pwragent/shared/factory-settings-re
 import { FactoryLinearScopeFields, FactoryLinearScopeWarning, isWholeTeamScope, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
 import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
+import type { FactoryFederationHostPolicyEntry } from "@pwragent/shared/factory-refinery";
+import { type localModeControls, modeLabels } from "./factory-mode-controls";
 import { FACTORY_OPEN_PR_AUTHORITY_LABELS, type FactoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
 import { formatLocalBranchRef } from "@pwragent/shared/git-branch-ref";
 import { FactoryOpenPrAuthorityField, OPEN_PR_HELP } from "./FactoryOpenPrAuthorityField";
@@ -438,6 +440,10 @@ export interface FactorySetupStepPaneProps {
   planBusy?: boolean;
   saving?: boolean;
   autopilotMode: FactoryAutopilotMode;
+  onChoosePeer?: () => void;
+  peerHosts?: readonly FactoryFederationHostPolicyEntry[];
+  modeControls?: ReturnType<typeof localModeControls>;
+  authorityDisabled?: boolean;
   loopLive: boolean;
   wipCap: number;
   stageWipCap?: number;
@@ -457,7 +463,7 @@ export interface FactorySetupStepPaneProps {
   onEditWorkflow?: () => void;
   onRerunPlan?: () => void;
   onApprovePlan: () => void;
-  onSaveAuthority: (params: { wipCap: number; mode: "off" | "observe" | "semi_auto"; loopLive: boolean; openPrAuthority?: FactoryOpenPrAuthority }) => void;
+  onSaveAuthority: (params: { wipCap: number; mode?: "off" | "observe" | "semi_auto"; loopLive: boolean; openPrAuthority?: FactoryOpenPrAuthority }) => void;
   onCopyDiagnostics?: (text: string) => void;
   onOpenFullLog?: (logRef?: string) => void;
   /** Opens the Settings section that connects `tracker`, with a way back here. */
@@ -521,9 +527,13 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   const unconnectedIntake = intakeSources.filter((source) => !source.connected);
   const [timing, setTiming] = useState<"early" | "late">(props.prTiming);
   const [enabledMap, setEnabledMap] = useState<Record<string, boolean>>({});
-  const [selectedMode, setSelectedMode] = useState<"off" | "observe" | "semi_auto">(
-    props.autopilotMode === "enforce" ? "semi_auto" : props.autopilotMode,
-  );
+  const [modeDraft, setModeDraft] = useState<"off" | "observe" | "semi_auto">();
+  const savedMode = props.modeControls ? props.modeControls.saved : props.autopilotMode;
+  const available = LADDER_RUNGS.filter(({ id }) => !props.modeControls || props.modeControls.allowed.includes(id));
+  const perMachine = Boolean(props.onChoosePeer);
+  const draft = !perMachine && available.some(({ id }) => id === modeDraft) ? modeDraft : undefined;
+  const selectedMode = draft ?? savedMode;
+  const changedMode = draft !== savedMode ? draft : undefined;
   const [wipCapDraft, setWipCapDraft] = useState<number>();
   const [loopLive, setLoopLive] = useState<boolean>(props.loopLive);
   const [openPrDraft, setOpenPrDraft] = useState<FactoryOpenPrAuthority>();
@@ -542,24 +552,26 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   }, [stepId]);
 
   useEffect(() => {
-    setSelectedMode(props.autopilotMode === "enforce" ? "semi_auto" : props.autopilotMode);
-  }, [props.autopilotMode]);
+    setModeDraft(undefined);
+  }, [savedMode, props.autopilotMode, perMachine]);
 
   useEffect(() => {
     setLoopLive(props.loopLive);
   }, [props.loopLive]);
 
   const handleLadderKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const index = LADDER_RUNGS.findIndex((rung) => rung.id === selectedMode);
-    const last = LADDER_RUNGS.length - 1;
+    if (saving || props.authorityDisabled || !available.length) return;
+    const index = available.findIndex((rung) => rung.id === selectedMode);
+    const last = available.length - 1;
     const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? last
-      : event.key === "ArrowDown" || event.key === "ArrowRight" ? (index + 1) % LADDER_RUNGS.length
-      : event.key === "ArrowUp" || event.key === "ArrowLeft" ? (index + last) % LADDER_RUNGS.length
+      : event.key === "ArrowDown" || event.key === "ArrowRight" ? (index + 1) % available.length
+      : event.key === "ArrowUp" || event.key === "ArrowLeft" ? (index <= 0 ? last : index - 1)
       : undefined;
     if (nextIndex === undefined) return;
     event.preventDefault();
-    setSelectedMode(LADDER_RUNGS[nextIndex]!.id);
-    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIndex]?.focus();
+    const target = available[nextIndex]!;
+    setModeDraft(target.id);
+    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[LADDER_RUNGS.indexOf(target)]?.focus();
   };
 
 
@@ -852,8 +864,10 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     );
   }
 
+  const peers = props.peerHosts?.filter((host) => !host.isLocal && host.hasCheckout);
+  // Only a newly selected, allowed mode changes the owner's effective preview.
   const controls = {
-    live: loopLive, wipCap: props.stageWipCap ?? wipCapDraft ?? wipCap, autopilotMode: selectedMode,
+    live: loopLive, wipCap: props.stageWipCap ?? wipCapDraft ?? wipCap, autopilotMode: changedMode ?? props.autopilotMode,
     openPrAuthority: props.localOnly || receipt.remote ? undefined : effectiveOpenPr,
   };
 
@@ -867,33 +881,56 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
         </p>
       </header>
 
-      <div
-        className="factory-ap-ladder"
-        role="radiogroup"
-        aria-label={`Autopilot mode for ${projectName}`}
-        onKeyDown={handleLadderKeyDown}
-      >
-        {LADDER_RUNGS.map((rung, index) => (
-          <button
-            key={rung.id}
-            type="button"
-            role="radio"
-            aria-checked={selectedMode === rung.id}
-            tabIndex={selectedMode === rung.id ? 0 : -1}
-            className="factory-ap-ladder__rung"
-            onClick={() => setSelectedMode(rung.id)}
-          >
-            <span className="factory-ap-ladder__step" aria-hidden="true">
-              {index}
-            </span>
-            <span className="factory-ap-ladder__text">
-              <b>{rung.label}</b>
-              <span>{rung.line}</span>
-            </span>
-            <span className="factory-ap-radio" aria-hidden="true" />
+      {props.onChoosePeer ? (
+        <div className="factory-field">
+          {peers?.map((peer) => (
+            <div key={peer.instanceId}>{peer.instanceLabel} · {peer.effectiveMode ? modeLabels[peer.effectiveMode] : "Unknown"}</div>
+          ))}
+          <p>Each machine keeps its own mode. Saving setup leaves peer modes unchanged.</p>
+          <button type="button" className="button button--secondary" onClick={props.onChoosePeer}>
+            Choose a peer in Autopilot
           </button>
-        ))}
-      </div>
+        </div>
+      ) : (
+        <div
+          className="factory-ap-ladder"
+          role="radiogroup"
+          aria-label={`Autopilot mode for ${projectName}`}
+          onKeyDown={handleLadderKeyDown}
+        >
+          {LADDER_RUNGS.map((rung, index) => (
+            <button
+              key={rung.id}
+              type="button"
+              role="radio"
+              aria-checked={selectedMode === rung.id}
+              aria-disabled={saving || props.authorityDisabled || !available.includes(rung)}
+              disabled={!available.includes(rung) && selectedMode !== rung.id}
+              tabIndex={(selectedMode && selectedMode !== "enforce" ? selectedMode : "off") === rung.id ? 0 : -1}
+              className="factory-ap-ladder__rung"
+              onClick={() => {
+                if (!saving && !props.authorityDisabled && available.includes(rung)) setModeDraft(rung.id);
+              }}
+            >
+              <span className="factory-ap-ladder__step" aria-hidden="true">
+                {index}
+              </span>
+              <span className="factory-ap-ladder__text">
+                <b>{rung.label}</b>
+                <span>{rung.line}</span>
+              </span>
+              <span className="factory-ap-radio" aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+      )}
+      {props.modeControls && (
+        <p className="factory-field__help">
+          Local profile · {savedMode ? modeLabels[savedMode] : savedMode === null ? "Not set" : "Unknown"}
+          {" · "}Effective mode · {modeLabels[props.autopilotMode]}
+          {available.length < LADDER_RUNGS.length && " · Repository policy limits the available modes."}
+        </p>
+      )}
 
       <div className="factory-toggle-row">
         <span className="factory-toggle-row__text">
@@ -935,16 +972,19 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
         </div>
       ) : null}
 
-      <FactoryGrantTable grants={deriveFactoryAuthorityGrants(controls)} />
+      <FactoryGrantTable grants={deriveFactoryAuthorityGrants(controls).map((grant) =>
+        props.onChoosePeer && grant.id === "plan"
+          ? { ...grant, answer: "Check Peers", source: "Per machine" }
+          : grant)} />
 
       <div className="factory-setup-step__actions factory-setup-step__actions--pinned">
         <button
           type="button"
           className="button button--primary"
-          disabled={saving}
-          onClick={() => onSaveAuthority({ mode: selectedMode, loopLive, wipCap: wipCapDraft ?? wipCap, ...(openPrDraft ? { openPrAuthority: openPrDraft } : {}) })}
+          disabled={saving || props.authorityDisabled}
+          onClick={() => onSaveAuthority({ mode: changedMode, loopLive, wipCap: wipCapDraft ?? wipCap, ...(openPrDraft ? { openPrAuthority: openPrDraft } : {}) })}
         >
-          {saving ? "Saving…" : formatFactoryAuthoritySaveLabel(controls)}
+          {saving ? "Saving…" : props.onChoosePeer ? "Save setup" : formatFactoryAuthoritySaveLabel(controls)}
         </button>
         <span className="factory-setup-step__hint">Scope: this repo, {ownerLabel}.</span>
       </div>

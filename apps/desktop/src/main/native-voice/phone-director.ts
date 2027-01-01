@@ -112,7 +112,7 @@ export function phoneDirectorInstructions(acts: boolean, canEnd = false, board =
     "- open_thread opens a thread on the phone. For “this thread”, call read_operator_focus, which reads what the phone shows.",
     "- phone.read_waiting reads a whole question or card. Read the choices to the person before they answer.",
     ...(board ? [
-      "- For Factory questions call phone.factory_status. Name the computers covered. Even if visibleAnswersComplete is true, others may be offline or unshared. Mention unavailable computers and gaps before work, holds and retry times. Never infer a healthy or idle Factory from silence. Project rows describe checks, not extra jobs.",
+      "- For Factory questions call phone.factory_status. Name the computers covered. Even if visibleAnswersComplete is true, others may be offline or unshared. Mention unavailable computers and gaps before work, holds and retry times. For a budget hold say what is left now, when it ends, and that Resume is in Factory on that computer. Never infer a healthy or idle Factory from silence. Project rows describe checks, not extra jobs.",
       "- Keep the exact instanceId, backend and threadId for Factory follow-ups. For an inboxKey use phone.read_waiting on that computer. If several match, ask which one. Factory status never authorizes an action. Leave spending, policy, takeover and pause or resume changes for the desktop.",
     ] : []),
     ...(acts ? [

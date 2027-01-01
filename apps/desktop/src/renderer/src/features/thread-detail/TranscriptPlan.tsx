@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { renderCodexFileCitations } from "@pwragent/shared/codex-file-citations";
 import type { AppServerThreadPlanEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   DesktopApplicationsSnapshot,
@@ -63,7 +64,8 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
   const completedCount = props.entry.steps.filter(
     (step) => step.status === "completed"
   ).length;
-  const markdown = props.entry.markdown?.trim() ?? "";
+  const planMarkdown = renderCodexFileCitations(props.entry.markdown ?? "");
+  const markdown = planMarkdown.trim();
   // A proposal (markdown) can be copied, saved and reviewed; a checklist of
   // progress cannot.
   const isProposal = markdown.length > 0;
@@ -247,14 +249,14 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
         </ol>
       ) : null}
 
-      {props.entry.markdown ? (
+      {planMarkdown ? (
         <ThreadMarkdown
           applications={props.applications}
           className="transcript-plan__markdown"
           desktopApi={props.desktopApi}
           directoryPaths={props.directoryPaths}
           fileViewerContext={props.fileViewerContext}
-          text={props.entry.markdown}
+          text={planMarkdown}
           threadLinkSource={props.threadLinkSource}
         />
       ) : null}

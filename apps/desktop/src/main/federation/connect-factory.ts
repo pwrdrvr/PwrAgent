@@ -4,6 +4,7 @@ import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { factoryLocalHold, type FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import { correctionTitle, phoneRepeat } from "./connect-dreaming";
+import { connectFactoryBudgetHolds } from "./connect-factory-hold";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
 import type { ConnectFactoryRow } from "@pwragent/shared/contracts/pwf3-registry";
 
@@ -45,24 +46,30 @@ export function factoryFeed(index: NavigationQueryIndex, cards: readonly ThreadT
       until: undefined,
     });
   }
+  const budgetHold = connectFactoryBudgetHolds(now);
   for (const run of runs) {
     const thread = threads.get(buildThreadIdentityKey(run.backend, run.threadId));
     if (!thread) continue;
-    const hold = factoryLocalHold(run, now);
+    const project = threadProject(thread, index);
+    const saved = factoryLocalHold(run, now);
+    const budget = budgetHold(saved, thread, project?.key);
+    // A held repair keeps `running`, so a merged branch must not fall through to it.
+    const merged = budget?.merged === true;
+    const hold = merged ? undefined : saved;
     const log = run.log ?? [];
-    const wait = run.running?.quotaHold ? "Waiting for quota" : run.running?.uxHold ? "Waiting for UX review" : undefined;
-    const state = hold || wait ? "held" : run.running ? "running" : run.failed ? "failed" : "recent";
+    const wait = merged ? undefined : run.running?.quotaHold ? "Waiting for quota" : run.running?.uxHold ? "Waiting for UX review" : undefined;
+    const state = merged ? "recent" : hold || wait ? "held" : run.running ? "running" : run.failed ? "failed" : "recent";
     // A hold note or exception may include command output. Only expose
     // the state category and the configured step label.
     const pause = !hold?.stepId ? "Autopilot paused"
       : /budget|daily limit|spending limit/iu.test(hold.reason ?? "") ? "Waiting for budget" : "Step paused";
-    const reason = hold ? [hold.stepLabel, pause].filter(Boolean).join(" · ")
+    const reason = hold ? [hold.stepLabel, budget?.summary ?? pause].filter(Boolean).join(" · ")
       : wait ?? (state === "failed" ? "Step failed. Check the workflow on this computer for details." : undefined);
     rows.push({
       kind: "workflow", title: boundedText(thread.title || "Factory workflow", 200),
-      ...place(threadProject(thread, index)), updatedAt: run.updatedAt,
+      ...place(project), updatedAt: run.updatedAt,
       detail: reason ? boundedText(reason, 300) : undefined,
-      todoId: undefined, state, until: hold?.until,
+      todoId: undefined, state, until: budget && !merged ? budget.retryAt : hold?.until,
       steps: log.slice(-8).map(step => boundedText(step.stepLabel, 92) + " · " + step.event.replace("_", " ")),
     });
   }

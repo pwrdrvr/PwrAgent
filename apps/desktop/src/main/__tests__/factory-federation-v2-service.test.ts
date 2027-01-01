@@ -1,4 +1,9 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runGitCommand } from "../app-server/git-executable";
+import * as branchEvidence from "../factory/factory-branch-evidence";
 import { factoryProjectKeysHere } from "../factory/factory-held-work";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
 import type {
@@ -678,6 +683,86 @@ describe("DesktopAppServerService factory_federation_v2 integration", () => {
       expect(listFactoryPeerProjects).toHaveBeenCalledTimes(3);
       expect(everyMachine).not.toEqual([]);
       expect(keys).toEqual(expect.arrayContaining(everyMachine));
+    });
+
+    it.each([
+      ["disconnected", V2_FULL_CAPS, /offline/],
+      ["connected", ["turn_control"], /update/],
+      ["connected", [FACTORY_FEDERATION_V2_CAPABILITY], /turn control/],
+    ] as const)("never redirects a denied mode change to another owner (%s, %j)", async (status, caps, message) => {
+      const setFactoryPeerAutopilotMode = vi.fn();
+      state.peers = [
+        makePeer("other", "Other", { backend: { setFactoryPeerAutopilotMode } }),
+        makePeer("target", "Target", { status, capabilities: [...caps], backend: { setFactoryPeerAutopilotMode } }),
+      ];
+      await expect(appServerService.setFactoryPeerAutopilotMode({
+        instanceId: "target", repositoryKey: REPO_A, ownerProjectKey: "directory:/target/project", mode: "off",
+      })).rejects.toThrow(message);
+      expect(setFactoryPeerAutopilotMode).not.toHaveBeenCalled();
+      expect(state.writeConfigPatchTargeted).not.toHaveBeenCalled();
+    });
+
+    it("checks an untracked checkout's delivery HEAD even when local main has no policy", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "factory-peer-policy-"));
+      const git = (...args: string[]) => runGitCommand(dir, [
+        "-c", "user.name=Factory", "-c", "user.email=factory@example.com", ...args,
+      ], { timeout: 10_000 });
+      try {
+        await git("init", "-b", "main");
+        await git("commit", "--allow-empty", "-m", "No policy");
+        await git("remote", "add", "delivery", "https://github.com/pwrdrvr/PwrAgent.git");
+        await git("checkout", "-b", "release");
+        await mkdir(path.join(dir, ".pwragent"));
+        await writeFile(path.join(dir, ".pwragent/FACTORY.md"), "---\nautopilot:\n  mode: off\n---\n");
+        await git("add", ".pwragent/FACTORY.md");
+        await git("commit", "-m", "Restrict delivery");
+        await git("update-ref", "refs/remotes/delivery/release", "HEAD");
+        await git("symbolic-ref", "refs/remotes/delivery/HEAD", "refs/remotes/delivery/release");
+        await git("checkout", "main");
+
+        const project = makeLocalProject(`directory:${dir}`, "pwrdrvr", "PwrAgent", false);
+        const internals = appServerService as unknown as ServiceInternals;
+        vi.spyOn(internals, "listLocalFactoryProjects").mockResolvedValue([project]);
+        vi.spyOn(internals, "resolveFactoryProject").mockResolvedValue(undefined);
+        const set = () => appServerService.setFactoryPeerAutopilotModeForFederation({
+          repositoryKey: REPO_A, ownerProjectKey: project.key, mode: "semi_auto",
+        });
+        await expect(set()).rejects.toThrow(/repository policy/i);
+        const status = await appServerService.readFactoryPeerPoliciesForFederation({ repositoryKeys: [REPO_A] });
+        expect(status.policies).toMatchObject([{ tracked: false, repoPolicyFound: true, effectiveMode: "off" }]);
+        await git("remote", "remove", "delivery");
+        await expect(set()).rejects.toThrow(/repository policy/i);
+        expect(state.writeConfigPatchTargeted).not.toHaveBeenCalled();
+
+        // A verified, policy-free delivery branch permits the same request.
+        await git("remote", "add", "delivery", "https://github.com/pwrdrvr/PwrAgent.git");
+        await git("update-ref", "refs/remotes/delivery/main", "HEAD");
+        await git("symbolic-ref", "refs/remotes/delivery/HEAD", "refs/remotes/delivery/main");
+        await expect(set()).resolves.toMatchObject({ ok: true });
+        expect(state.writeConfigPatchTargeted).toHaveBeenCalledExactlyOnceWith({
+          factory: { projectPolicy: { projectKey: project.key, patch: { autopilotMode: "semi_auto" } } },
+        });
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("refuses stale checkout keys and repository-controlled peer writes on the receiving owner", async () => {
+      const internals = appServerService as unknown as ServiceInternals;
+      const project = makeLocalProject("directory:/local/pwragent", "pwrdrvr", "PwrAgent");
+      vi.spyOn(internals, "listLocalFactoryProjects").mockResolvedValue([project]);
+      vi.spyOn(branchEvidence, "readFactoryDeliveryRemote").mockResolvedValue({
+        host: "github.com", owner: "pwrdrvr", repo: "PwrAgent",
+      });
+      vi.spyOn(internals.factoryPolicyReader, "readDefaultBranchPolicy").mockResolvedValue({
+        policy: { source: { found: true, commitOid: "a".repeat(40) }, autopilot: { mode: "observe" } },
+      });
+      const set = (ownerProjectKey: string) => appServerService.setFactoryPeerAutopilotModeForFederation({
+        repositoryKey: REPO_A, ownerProjectKey, mode: "off",
+      });
+      await expect(set("directory:/gone")).rejects.toThrow(/checkout/);
+      await expect(set(project.key)).rejects.toThrow(/repository policy/i);
+      expect(state.writeConfigPatchTargeted).not.toHaveBeenCalled();
     });
 
     it("reads cross-machine Semi-auto policies, marks repoPolicyFound peers non-toggleable, and routes toggles to peers", async () => {

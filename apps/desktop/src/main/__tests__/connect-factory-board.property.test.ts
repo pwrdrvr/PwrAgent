@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { expect, it, onTestFinished } from "vitest";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
@@ -11,6 +12,7 @@ import {
 } from "@pwragent/shared/factory-delivery-loop";
 import { FactoryBoardChecks, installFactoryBoardSource, type FactoryBoardSource } from "../factory/factory-board-checks";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
+import { factoryFeed } from "../federation/connect-factory";
 import { factoryBoard } from "../federation/connect-factory-board";
 import { createSimulatedClock, dstRunCount } from "./helpers/dst-kit";
 
@@ -493,4 +495,78 @@ it("a live PR Late grant requires a fresh sweep and proof that the project has n
   expect(read().rows[0]?.state).toBe("quiet");
   clock.advance(180_000);
   expect(read().rows[0]?.state).toBe("unknown");
+});
+
+const refused: FactoryWorkflowRun = { ...run, running: undefined, heldUntil: Date.UTC(2026, 11, 27), log: [
+  { at: Date.UTC(2026, 11, 26, 0, 5), event: "note", stepId: "investigate", stepLabel: "Investigate",
+    detail: "Needs $35.00; $25.00 left of $60.00 (PwrAgent’s default). Held until 00:00 UTC, "
+      + "or set autopilot.daily_spend_usd in .pwragent/FACTORY.md, then resume." },
+] };
+const live = { mode: "live" as const, paused: false, excludedThreadRefs: [] as string[], repairAuthority: "ask" as const,
+  mergeAuthority: "observe" as const, spendUsd: 500, turnMaxUsd: 35, models: {} };
+
+/** The same hold as the phone board and the phone's Factory list show it, under an owner's live settings. */
+function phoneHold(limitUsd: number, change: { automation?: Partial<typeof live>; thread?: Partial<typeof thread>; run?: Partial<FactoryWorkflowRun>; now?: number; runs?: number } = {}) {
+  const now = change.now ?? Date.UTC(2026, 11, 26, 12);
+  const index = inventory();
+  index.threads = [{ ...thread, ...change.thread }];
+  let reads = 0;
+  const { source, close } = setup(index);
+  const config = { tracking: { [key]: true }, workflowLibrary: { workflows: [], snippets: [], assignments: { [key]: {
+    workflowId: "pr-late", attestedPlanDigest: "plan", automation: { ...live, ...change.automation } } } } };
+  source.config = () => config;
+  source.budget = () => {
+    reads++;
+    return { day: new Date(now).toISOString().slice(0, 10), spentUsd: 0, heldUsd: 35, usedUsd: 35, limitUsd,
+      remainingUsd: Math.max(0, limitUsd - 35), limits: [{ source: "repository", usd: limitUsd }] };
+  };
+  try {
+    const runs = Array.from({ length: change.runs ?? 1 }, () => ({ ...refused, ...change.run }));
+    const board = factoryBoard(index, [], runs, now).rows.find(row => row.kind === "workflow")!;
+    const boardReads = reads;
+    const feed = factoryFeed(index, [], runs, () => false, String, now)[0]!;
+    return { board, feed, boardReads };
+  } finally { close(); }
+}
+
+it("tells the phone what the budget has now, not what it had when Factory refused", () => {
+  const { board, feed } = phoneHold(500);
+  const now = "Held until 00:00 UTC. The budget now has $465.00 left of $500.00 (repository policy), enough for the $35.00 this step needs. "
+    + "Resume for this thread in Factory on this computer to have Factory check it again now.";
+  expect(board).toMatchObject({ state: "held", until: refused.heldUntil, detail: now });
+  expect(feed).toMatchObject({ state: "held", until: refused.heldUntil, detail: "Investigate · " + now });
+  const short = phoneHold(40);
+  expect(short.board).toMatchObject({ state: "held", detail: expect.stringContaining("$5.00 left of $40.00") });
+  expect(short.board.detail).not.toContain("Resume for this thread");
+  // The phone shows `until` as a retry, and a new day does not help a turn that exceeds the whole limit.
+  for (const row of Object.values(phoneHold(20)).slice(0, 2)) {
+    expect(row).toMatchObject({ state: "held", detail: expect.stringContaining("a new day does not help") });
+    expect(row).not.toHaveProperty("until", expect.any(Number));
+  }
+});
+
+it("offers the phone no retry for an excluded thread, and no hold for a merged branch or after 00:00 UTC", () => {
+  const excluded = phoneHold(500, { automation: { excludedThreadRefs: [buildThreadUrl({ backend: "codex", threadId: "local" })] } });
+  for (const row of [excluded.board, excluded.feed]) {
+    expect(row.state).toBe("held");
+    expect(row.until).toBeUndefined();
+    expect(row.detail).toContain("This thread is excluded in Project setup, so resuming would not start it.");
+  }
+  const sha = "a".repeat(40);
+  const landed = { gitBranch: "topic", gitWorkingState: { headCommit: sha }, prs: [{ provider: "github",
+    org: "acme", repo: "orchard", number: 1, state: "merged", lifecycleState: "merged", headRefName: "topic", headSha: sha }] } as Partial<typeof thread>;
+  const merged = phoneHold(500, { thread: landed });
+  // A held review repair keeps `running`. After the merge nothing runs, and no quota or UX wait is left either.
+  const repair = phoneHold(500, { thread: landed, run: { running: { ...run.running!, uxHold: "Waiting for the UX review" } } });
+  const tomorrow = phoneHold(500, { now: refused.heldUntil! });
+  for (const row of [merged.board, merged.feed, repair.board, repair.feed, tomorrow.board, tomorrow.feed]) {
+    expect(row.state).toBe("recent");
+    expect(row.until).toBeUndefined();
+    expect(row.detail ?? "").not.toMatch(/budget|Held|Waiting/i);
+  }
+});
+
+it("reads a project's cost once per board, however many branches its budget holds", () => {
+  expect(phoneHold(500, { runs: 1 }).boardReads).toBe(1);
+  expect(phoneHold(500, { runs: 100 }).boardReads).toBe(1);
 });

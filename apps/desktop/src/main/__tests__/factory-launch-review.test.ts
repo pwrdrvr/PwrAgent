@@ -560,12 +560,15 @@ it("checks paid owner receipts against Git through split audit and review ranges
   expect(ports.reserveSpend).toHaveBeenCalledTimes(2);
 });
 
-it("recognizes an unchanged patch rebased over another edit in the same file", async () => {
-  const { commit, git, input } = branchFixture();
+it("recognizes a clean same-file rebase even with a multi-MiB unrelated upstream patch", async () => {
+  const { commit, cwd, git, input } = branchFixture();
   const body = Array.from({ length: 16 }, (_, n) => String(n)).join("\n");
   const baseOid = commit("src/index.ts", body);
   const headOid = commit("src/index.ts", body + "\nbranch");
   git("switch", "-c", "main", baseOid);
+  // Both cross-range patches exceed rawDeliveryGit's 1 MiB buffer.
+  writeFileSync(join(cwd, "generated.txt"), ("x".repeat(98) + "\n").repeat(28_620));
+  git("add", "generated.txt");
   input.baseOid = commit("src/index.ts", "upstream\n" + body);
   git("switch", "topic");
   git("rebase", "main");

@@ -355,6 +355,49 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     await waitFor(() => expect(advanceFactoryLocalStep).toHaveBeenCalledWith(expect.objectContaining({ stepId: "verify" })));
   });
 
+  it("compares a budget hold in the Queue with the title bar's budget, then reads again when the hold ends", async () => {
+    const until = Date.UTC(2026, 11, 27);
+    const at = Date.UTC(2026, 11, 26, 0, 5);
+    vi.useFakeTimers({ toFake: ["Date"], now: until - 400 });
+    try {
+      const item = makeLocalPrePrItem({ workflowId: "pr-late", prMode: "late" });
+      item.disposition = { ...item.disposition, reasonLine: "Held by the daily budget until 00:00 UTC", nextStep: {
+        status: "current", phase: "pre_pr", step: { kind: "prompt", id: "investigate", label: "Investigate", gate: "auto" } } };
+      item.plan = [item.disposition.nextStep!];
+      item.run = { backend: "codex", threadId: item.threadId, workflowId: "pr-late", done: [], resumedGates: [], updatedAt: at, heldUntil: until,
+        log: [{ stepId: "investigate", stepLabel: "Investigate", event: "note", at, detail: "Needs $35.00; $25.00 left of $60.00 (PwrAgent’s default). "
+          + "Held until 00:00 UTC, or set autopilot.daily_spend_usd in .pwragent/FACTORY.md, then resume." }] };
+      const released = { ...item, run: { ...item.run, heldUntil: undefined },
+        disposition: { ...item.disposition, reasonLine: "Next: Investigate" } };
+      const readFactoryLocalItems = vi.fn(async () => [Date.now() < until ? item : released]);
+      const limits = [{ source: "setup" as const, usd: 500 }, { source: "repository" as const, usd: 500 }];
+      vi.stubGlobal("pwragent", {
+        listFactoryProjects: vi.fn(async () => [LOCAL_PROJECT]),
+        readFactoryProject: vi.fn(async () => makeEmptyProjection(LOCAL_PROJECT.key)),
+        readFactoryLocalItems,
+        factoryAutopilot: vi.fn(async () => ({ ...makeAutopilotSnapshot(LOCAL_PROJECT.key, "semi_auto"), observedAt: Date.now(),
+          todaySpendUsd: 35, dailySpendCapUsd: 500,
+          budget: { day: "2026-12-26", spentUsd: 0, heldUsd: 35, usedUsd: 35, limitUsd: 500, remainingUsd: 465, limits } })),
+        openFactoryThread: vi.fn(async () => undefined),
+        readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+        onAgentEvent: vi.fn(() => () => undefined),
+      });
+      render(<FactoryWindow />);
+      const row = await screen.findByText("Budget has room now: $465.00 left of $500.00 · resume or wait until 00:00 UTC");
+      expect(row).toHaveClass("factory-rail-row__reason");
+      expect(row.textContent).not.toContain("$60");
+      expect(screen.getByTestId("factory-budget-hold")).toHaveTextContent("Refused 2026-12-26 00:05 UTC: needed $35.00");
+      const reads = readFactoryLocalItems.mock.calls.length;
+      // Nothing else asks for a read. The window's own timer does when the hold ends.
+      vi.setSystemTime(until);
+      expect(await screen.findByText("Next: Investigate", { selector: ".factory-rail-row__reason" }, { timeout: 3_000 })).toBeVisible();
+      expect(readFactoryLocalItems.mock.calls.length).toBeGreaterThan(reads);
+      expect(screen.queryByTestId("factory-budget-hold")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   async function approveReadyPr(
     currentHead: () => string,
     advanceFactoryLocalStep: () => Promise<unknown>,
@@ -618,7 +661,82 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     expect(screen.getByRole("region", { name: "Stuck" })).toHaveTextContent("Mac Mini");
   });
 
-  it("wires Guided Setup Step 2 prTiming persistence and Step 4 remote-only peer authority saves", async () => {
+  it("can reverse a confirmed peer change when the policy refresh fails", async () => {
+    const repositoryKey = "github.com/acme/app";
+    const summary = makeOfflineRefineryPolicy(repositoryKey);
+    const peer = summary.hosts[1]!;
+    peer.status = "connected";
+    peer.localMode = "off";
+    peer.effectiveMode = "off";
+    const setFactoryPeerAutopilotMode = vi.fn(async ({ mode }: { mode: string }) => ({
+      ok: true,
+      policy: { repositoryKey, ownerProjectKey: peer.ownerProjectKey, localMode: mode, effectiveMode: mode },
+    }));
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [LOCAL_PROJECT],
+      readFactoryProject: async () => makeEmptyProjection(LOCAL_PROJECT.key),
+      readFactoryLocalItems: async () => [],
+      readFactoryWorkflowLibrary: async () => ({ workflows: [], snippets: [], assignments: {} }),
+      openFactoryThread: async () => undefined,
+      readFactoryFederationPolicies: async () => {
+        if (setFactoryPeerAutopilotMode.mock.calls.length) throw new Error("Refresh unavailable");
+        return { repositories: { [repositoryKey]: summary } };
+      },
+      setFactoryPeerAutopilotMode,
+      factoryAutopilot: async () => makeAutopilotSnapshot(LOCAL_PROJECT.key, "off"),
+      factoryDeliveryLoop: async () => makeDryRunSnapshot(),
+    });
+    render(<FactoryWindow />);
+    fireEvent.click(await screen.findByTestId("factory-autopilot-pill"));
+    const group = await screen.findByRole("radiogroup", { name: "Autopilot mode on Mac Mini" });
+    for (const label of ["Semi-auto", "Off"]) {
+      const radio = within(group).getByRole("radio", { name: label });
+      await act(async () => { fireEvent.click(radio); });
+      expect(radio).toHaveAttribute("aria-checked", "true");
+    }
+    expect(setFactoryPeerAutopilotMode.mock.calls.map(([request]) => request.mode)).toEqual(["semi_auto", "off"]);
+  });
+
+  it.each(["off", "observe"] as const)("saves other setup controls under a repository ceiling of %s", async (ceiling) => {
+    const snapshot = makeAutopilotSnapshot(LOCAL_PROJECT.key, ceiling);
+    snapshot.localMode = "semi_auto";
+    snapshot.policy.autopilot.repoMode = ceiling;
+    snapshot.repoPolicyFound = true;
+    const factoryAutopilot = vi.fn(async () => snapshot);
+    const factoryDeliveryLoop = vi.fn(async () => makeDryRunSnapshot());
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [LOCAL_PROJECT],
+      readFactoryProject: async () => makeEmptyProjection(LOCAL_PROJECT.key),
+      readFactoryLocalItems: async () => [],
+      readFactoryWorkflowLibrary: async () => ({ workflows: [], snippets: [], assignments: {} }),
+      openFactoryThread: async () => undefined,
+      factoryAutopilot,
+      factoryDeliveryLoop,
+    });
+    render(<FactoryWindow />);
+    const checklist = await screen.findByTestId("factory-setup-checklist");
+    fireEvent.click(within(checklist).getByRole("button", { name: /Enable scoped authority/i }));
+    const step = within(await screen.findByTestId("factory-setup-step-authority"));
+    const plan = step.getByRole("row", { name: /Plan and suggest/ });
+    expect(within(plan).getByRole("cell")).toHaveTextContent(ceiling === "off" ? "No" : "Yes");
+    const stored = step.getByRole("radio", { name: /Semi-auto/i });
+    expect(stored).toHaveAttribute("aria-checked", "true");
+    expect(stored).toHaveAttribute("aria-disabled", "true");
+    const save = step.getByRole("button", { name: /^Save/ });
+    await act(async () => { fireEvent.click(save); });
+    expect(factoryDeliveryLoop).toHaveBeenCalledWith(expect.objectContaining({ action: "set_mode", completeAuthoritySetup: true }));
+    expect(factoryAutopilot).not.toHaveBeenCalledWith(expect.objectContaining({ action: "update_local_policy" }));
+    fireEvent.click(within(screen.getByTestId("factory-setup-checklist")).getByRole("button", { name: /Enable scoped authority/i }));
+    const reopened = within(await screen.findByTestId("factory-setup-step-authority"));
+    const limited = reopened.getByRole("radio", { name: /Semi-auto/i });
+    fireEvent.keyDown(limited, { key: "End" });
+    expect(reopened.getByRole("radio", { name: ceiling === "off" ? /Off/i : /Observe/i })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(limited);
+    expect(limited).toHaveAttribute("aria-checked", "false");
+  });
+
+  it.each(["single", "multiple", "all off"])("routes guided authority without choosing a peer implicitly (%s)", async (scenario) => {
+    const multiple = scenario !== "single";
     const saveFactoryWorkflowLibrary = vi.fn(async (next) => next);
     const liveSnap = {
       ...makeDryRunSnapshot(REMOTE_PROJECT.key),
@@ -633,7 +751,10 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
         ? makeDryRunSnapshot(cmd.projectKey)
         : liveSnap
     ));
-    const setFactoryPeerAutopilotMode = vi.fn(async () => ({ ok: true }));
+    const setFactoryPeerAutopilotMode = vi.fn(async () => ({
+      ok: true,
+      policy: { ownerProjectKey: "directory:/srv/remote-app", repositoryKey: "github.com/acme/remote-app", localMode: "semi_auto" },
+    }));
     const factoryAutopilot = vi.fn(async (cmd: { projectKey: string }) => makeAutopilotSnapshot(cmd.projectKey, "off"));
 
     vi.stubGlobal("pwragent", {
@@ -665,7 +786,14 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
                 refineryEligible: true,
                 hasCheckout: true,
                 ownerProjectKey: "directory:/srv/remote-app",
+                localMode: "off", effectiveMode: "off",
               },
+              ...(multiple ? [{
+                instanceId: "second", instanceLabel: "Studio", isLocal: false, status: "connected",
+                supportsRemotePolicy: true, canTogglePolicy: true, hasCheckout: true,
+                localMode: scenario === "all off" ? "off" : "observe",
+                effectiveMode: scenario === "all off" ? "off" : "observe", ownerProjectKey: "directory:/studio/remote-app",
+              }] : []),
             ],
             assignment: undefined,
             authority: {
@@ -718,6 +846,29 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     await act(async () => {
       fireEvent.click(within(screen.getByTestId("factory-setup-checklist")).getByRole("button", { name: /Enable scoped authority/i }));
     });
+    if (scenario === "all off") {
+      const loop = screen.getByRole("switch", { name: /Delivery loop live/i });
+      if (loop.getAttribute("aria-checked") === "true") fireEvent.click(loop);
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save setup" })); });
+      expect(factoryDeliveryLoop).toHaveBeenCalledWith({
+        action: "set_mode", projectKey: REMOTE_PROJECT.key, mode: "dry_run", completeAuthoritySetup: true,
+      });
+      expect(setFactoryPeerAutopilotMode).not.toHaveBeenCalled();
+      expect(factoryAutopilot).not.toHaveBeenCalledWith(expect.objectContaining({ action: "update_local_policy" }));
+      return;
+    }
+    if (multiple) {
+      expect(checklist).toHaveTextContent("Varies by machine");
+      fireEvent.click(screen.getByRole("button", { name: "Choose a peer in Autopilot" }));
+      const studio = await screen.findByRole("radiogroup", { name: "Autopilot mode on Studio" });
+      expect(setFactoryPeerAutopilotMode).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.click(within(studio).getByRole("radio", { name: "Off" })); });
+      expect(setFactoryPeerAutopilotMode).toHaveBeenCalledExactlyOnceWith({
+        repositoryKey: "github.com/acme/remote-app", instanceId: "second", mode: "off", ownerProjectKey: "directory:/studio/remote-app",
+      });
+      expect(await screen.findByText(/Could not confirm the change on this peer/)).toBeVisible();
+      return;
+    }
     await act(async () => {
       fireEvent.click(screen.getByRole("radio", { name: /Semi-auto/i }));
     });

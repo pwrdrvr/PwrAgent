@@ -19475,6 +19475,34 @@ describe("MessagingController", () => {
     });
   });
 
+  it("names a Codex file citation without its path on this machine", async () => {
+    const harness = await createHarness();
+    await bindThread(harness);
+    harness.delivered.length = 0;
+
+    await harness.controller.handleBackendEvent({
+      backend: "codex",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: {
+            id: "item-1",
+            type: "agentMessage",
+            text: 'Summary: :codex-file-citation{path="/workspace/out/report.pdf" purpose="output"}',
+          },
+        },
+      },
+    } satisfies AgentEvent);
+
+    expect(harness.delivered[0]).toMatchObject({
+      kind: "message",
+      role: "assistant",
+      parts: [{ type: "text", text: "Summary: `report.pdf`" }],
+    });
+  });
+
   it("does not deliver an empty assistant message for directive-only output", async () => {
     const harness = await createHarness();
     await bindThread(harness);

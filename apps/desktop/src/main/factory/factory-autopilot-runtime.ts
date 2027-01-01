@@ -206,7 +206,12 @@ async function readGitBlobsBatch(
 
 export function effectiveFactoryPolicy(parsed: ParsedFactoryPolicy, local?: FactoryLocalProjectPolicy): ParsedFactoryPolicy {
   const source = parsed.policy.source;
-  if (!local || /^0+$/.test(source.commitOid) || (source.found && source.rawMarkdown === undefined)) return parsed;
+  if (!local || /^0+$/.test(source.commitOid)) return parsed;
+  if (source.found && source.rawMarkdown === undefined) {
+    // Preserve the reader's fallback and warnings without mutating its cached policy.
+    if (local.autopilotMode !== "off") return parsed;
+    return { ...parsed, policy: { ...parsed.policy, autopilot: { ...parsed.policy.autopilot, mode: "off" } } };
+  }
   const reparsed = parseFactoryPolicy(source.rawMarkdown, source, local);
   if (parsed.policy.repoWorkflows && parsed.policy.repoWorkflows.length > 0) {
     reparsed.policy.repoWorkflows = parsed.policy.repoWorkflows;
@@ -515,6 +520,8 @@ export interface FactoryAutopilotRuntime {
   readPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
   /** Today's cost against the limit in force, as the title bar and every cap read it. It changes nothing. */
   readBudget(projectKey: string): Promise<FactoryDayBudget>;
+  /** The same budget from the newest policy already read, or undefined before the first read. It never waits for Git. */
+  currentBudget(projectKey: string): FactoryDayBudget | undefined;
   engine: FactoryAutopilotEngine;
 }
 
@@ -1307,8 +1314,12 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   }
 
   async function readPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
+    return (await readPolicyRevision(projectKey)).result;
+  }
+
+  async function readPolicyRevision(projectKey: string) {
     const read = ++policyReadCount;
-    const [result, shared, repositoryKey] = await Promise.all([
+    const [{ result, local }, shared, repositoryKey] = await Promise.all([
       readProjectPolicy(projectKey),
       // An unreadable project must not lose its isolation.
       options.isSharedProject?.(projectKey).catch(() => true),
@@ -1316,7 +1327,11 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     ]);
     // Reads can finish out of order. An older one must not bring back an older limit.
     if (read > (policyReads.get(projectKey)?.read ?? 0)) policyReads.set(projectKey, { read, policy: result.policy, repositoryKey });
-    return shared ? { ...result, policy: requireSharedProjectIsolation(result.policy) } : result;
+    return { local, result: shared ? { ...result, policy: requireSharedProjectIsolation(result.policy) } : result };
+  }
+
+  function currentBudget(projectKey: string): FactoryDayBudget | undefined {
+    return policyReads.has(projectKey) ? factoryDayBudget(engine.readDayCost(projectKey), dailyLimits(projectKey)) : undefined;
   }
 
   async function readBudget(projectKey: string): Promise<FactoryDayBudget> {
@@ -1332,8 +1347,9 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     return factoryDayBudget(engine.readDayCost(projectKey), dailyLimits(projectKey));
   }
 
-  async function readProjectPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
+  async function readProjectPolicy(projectKey: string) {
     if (isRemoteFactoryProjectKey(projectKey)) {
+      const local = options.readLocalPolicy?.(projectKey);
       const result = parseFactoryPolicy(
         undefined,
         {
@@ -1341,10 +1357,9 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           commitOid: "0000000000000000000000000000000000000000",
           found: false,
         },
-        options.readLocalPolicy?.(projectKey),
+        local,
       );
-      if (!options.requireExactHeadReview?.()) return result;
-      return { ...result, policy: { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" } } };
+      return { result: applyReviewRequirement(result), local };
     }
     const projectDir = await resolveProjectDir(projectKey);
     if (!projectDir) {
@@ -1357,7 +1372,11 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     const parsed = selection
       ? await policyReader.readDefaultBranchPolicy(projectDir, selection)
       : await policyReader.readDefaultBranchPolicy(projectDir);
-    const result = effectiveFactoryPolicy(parsed, options.readLocalPolicy?.(projectKey));
+    const local = options.readLocalPolicy?.(projectKey);
+    return { result: applyReviewRequirement(effectiveFactoryPolicy(parsed, local)), local };
+  }
+
+  function applyReviewRequirement(result: ParsedFactoryPolicy): ParsedFactoryPolicy {
     if (!options.requireExactHeadReview?.()) return result;
     return { ...result, policy: { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" } } };
   }
@@ -1374,7 +1393,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     repository?: string,
     inventorySource?: "snapshot" | "sync_inventory",
   ): Promise<FactoryAutopilotProjectSnapshot> {
-    const { policy, warnings } = await readPolicy(projectKey);
+    const { result: { policy, warnings }, local } = await readPolicyRevision(projectKey);
     // syncInventory already recorded its scope. A late response must leave
     // a repository selected by a newer request in place.
     const project = inventorySource === "sync_inventory"
@@ -1414,7 +1433,8 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         ...(linked ? { linkedThreadEstimateUsd: readThreadEstimateUsd(linked) } : {}),
       };
     });
-    snapshot.prImport = normalizeFactoryPrImportPolicy(options.readLocalPolicy?.(projectKey)?.prImport);
+    snapshot.localMode = local?.autopilotMode ?? null;
+    snapshot.prImport = normalizeFactoryPrImportPolicy(local?.prImport);
     return snapshot;
   }
 
@@ -1597,6 +1617,9 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       }
       case "update_local_policy":
         requireLease();
+        if (parsed.patch.autopilotMode !== undefined && isRemoteFactoryProjectKey(parsed.projectKey)) {
+          throw new Error("A local checkout is required to change this profile’s Autopilot mode.");
+        }
         if (
           !options.updateLocalPolicy
           || (!isRemoteFactoryProjectKey(parsed.projectKey) && !await resolveProjectDir(parsed.projectKey))
@@ -2249,7 +2272,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     });
   }
 
-  return { command, syncInventory, observePrStatusTransition, readPolicy, readBudget, engine };
+  return { command, syncInventory, observePrStatusTransition, readPolicy, readBudget, currentBudget, engine };
 }
 
 export type { FactoryPolicy };

@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { FactoryAutopilotCommand, FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
 import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryBranchProjection, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { factoryWorkItemKey, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
@@ -936,6 +937,7 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
   const model = list(1);
   const baseSnapshot = {
     projectKey,
+    localMode: "observe",
     repository: "northwind-labs/Aster",
     policy: {
       source: {
@@ -945,7 +947,7 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
         found: true,
         rawMarkdown: "---\nautopilot:\n  mode: observe\n---\n",
       },
-      autopilot: { mode: "observe", dailySpendUsd: 30, maxConcurrentRuns: 3 },
+      autopilot: { mode: "observe", repoMode: "observe", dailySpendUsd: 30, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
       verify: { commands: [], uiPaths: [] },
@@ -1074,6 +1076,7 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
   expect(screen.getByRole("heading", { name: "Autopilot" })).toBeVisible();
   expect(screen.getByTestId("factory-policy-source")).toHaveTextContent("Repo .pwragent/FACTORY.md");
   expect(screen.getByRole("radio", { name: "Observe" })).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("radio", { name: "Semi-auto" })).toHaveAttribute("aria-disabled", "true");
   await click(screen.getByRole("button", { name: /Observe ledger/ }));
   expect(screen.getByText("Managed review")).toBeVisible();
   expect(screen.getByText("100%")).toBeVisible();
@@ -2107,6 +2110,7 @@ it("keeps the project brief prompt aligned with live agent guardrails (planning-
 });
 
 it("saves an Autopilot mode change to the profile and opens Backlog from the drawer, closing the open PR drawer", async () => {
+  let localMode: FactoryAutopilotMode = "off";
   const autopilotSnapshot = {
     projectKey,
     repository: "northwind-labs/Aster",
@@ -2134,7 +2138,17 @@ it("saves an Autopilot mode change to the profile and opens Backlog from the dra
     listFactoryProjects: async () => [aster],
     readFactoryProject: vi.fn(async () => list(1)),
     openFactoryThread: vi.fn(async () => {}),
-    factoryAutopilot: vi.fn(async () => autopilotSnapshot),
+    factoryAutopilot: vi.fn(async (command: FactoryAutopilotCommand) => {
+      if (command.action === "update_local_policy" && command.patch.autopilotMode) {
+        localMode = command.patch.autopilotMode;
+      }
+      const { policy } = autopilotSnapshot;
+      return {
+        ...autopilotSnapshot,
+        localMode,
+        policy: { ...policy, autopilot: { ...policy.autopilot, mode: localMode } },
+      };
+    }),
     getNavigationLaunchpadConfig: vi.fn(async () => ({
       defaults: { backend: "codex", executionMode: "default", workMode: "local" },
     })),
@@ -2163,6 +2177,7 @@ it("saves an Autopilot mode change to the profile and opens Backlog from the dra
     patch: expect.objectContaining({ autopilotMode: "semi_auto" }),
   }));
   expect(await screen.findByText(/Saved to profile/)).toBeVisible();
+  expect(screen.getByRole("radio", { name: "Semi-auto" })).toHaveAttribute("aria-checked", "true");
   await click(screen.getByRole("button", { name: "Backlog" }));
   expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
   expect(screen.queryByRole("complementary")).toBeNull();

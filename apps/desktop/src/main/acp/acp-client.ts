@@ -1,7 +1,6 @@
 import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { acpTurnError } from "./acp-turn-error.js";
 import { AntigravityExecutorError, AntigravityExecutorWatch } from "./antigravity-executor-watch.js";
-import { antigravityWorkerConversationId } from "./acp-subagents.js";
 import { AntigravitySchedules, type ScheduleView } from "./antigravity-schedules.js";
 import { GrokSessionPrompts, GrokTurnTargetChanged, isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { ThreadTurnQueueDispatchBusy } from "@pwragent/owner-core/thread-turn-queue";
@@ -590,6 +589,7 @@ type AcpSessionMetadataUpdateOptions = {
 };
 
 type AcpSuppressedControlPrompt = {
+  executor?: AntigravityExecutorWatch;
   fallbackOutputText?: string;
   reply: AcpAssistantReply;
   model?: string;
@@ -3881,13 +3881,17 @@ export class AcpAgentClient {
       this.options.store.getSession(this.options.backendId, params.sessionId)
         ?.acpRuntime,
     );
+    const executor = this.options.backendId === "acp:antigravity"
+      ? new AntigravityExecutorWatch(this.options.scheduleExecutorExpiry) : undefined;
     const suppression: AcpSuppressedControlPrompt = {
+      executor,
       reply: new AcpAssistantReply(),
       ...(selectedModel ? { model: selectedModel } : {}),
     };
     this.suppressedControlPromptSessions.set(protocolSessionId, suppression);
+    let prompt: Promise<unknown> | undefined;
     try {
-      const result = await this.options.transport.request(
+      prompt = this.options.transport.request(
         "session/prompt",
         {
           sessionId: protocolSessionId,
@@ -3895,6 +3899,7 @@ export class AcpAgentClient {
         },
         ACP_CONTROL_PROMPT_REQUEST_TIMEOUT_MS,
       );
+      const result = await (executor ? executor.guard(prompt) : prompt);
       const promptUsage = readAcpPromptResultUsageEnvelope(
         result,
         this.options.backendId,
@@ -3908,7 +3913,7 @@ export class AcpAgentClient {
       }
       const text = suppression.reply.text.trim() || suppression.fallbackOutputText?.trim() || "";
       if (!promptWasCancelled(result)) {
-        const error = acpAssistantTextError(this.options.backendId, suppression.reply.finalMessage || text);
+        const error = executor?.error ?? acpAssistantTextError(this.options.backendId, suppression.reply.finalMessage || text);
         if (error) throw error;
         observeQuota?.({ text });
       }
@@ -3920,10 +3925,29 @@ export class AcpAgentClient {
           : {}),
       };
     } catch (error) {
+      if (executor && prompt && promptMayStillBeRunning(error)) {
+        // Keep late updates private and the operation busy while cancellation
+        // drains. Neither a blocked write nor a lost reply may strand the owner.
+        executor.pause();
+        suppression.executor = undefined;
+        const cancel = this.options.transport.notify?.("session/cancel", { sessionId: protocolSessionId });
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled([cancel, prompt]),
+            new Promise<void>(resolve => { timer = setTimeout(resolve, 1_500); }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       observeQuota?.({ error });
       throw error;
     } finally {
-      this.suppressedControlPromptSessions.delete(protocolSessionId);
+      executor?.pause();
+      if (this.suppressedControlPromptSessions.get(protocolSessionId) === suppression) {
+        this.suppressedControlPromptSessions.delete(protocolSessionId);
+      }
     }
   }
 
@@ -4333,6 +4357,15 @@ export class AcpAgentClient {
     return this.normalizers.get(sessionId)?.readLastTurnError();
   }
 
+  hasActiveAntigravityWorker(sessionId: string, id: string): boolean {
+    if (this.disposed || this.disconnected || this.idleClosedSessions.get(sessionId)?.closeConfirmed) return false;
+    return this.normalizers.get(sessionId)?.hasActiveAntigravityWorker(id) ?? false;
+  }
+
+  antigravityLaunchLink(sessionId: string, launch: string, role: string): string | undefined {
+    return this.normalizers.get(sessionId)?.antigravityLaunchLink(launch, role);
+  }
+
   readReplay(sessionId: string): AppServerThreadReplay {
     const replay = this.normalizerFor(sessionId).replay();
     // Stop ends the visible turn as soon as session/cancel is sent. Keep
@@ -4457,11 +4490,15 @@ export class AcpAgentClient {
       this.suppressedControlPromptSessions.get(protocolSessionId);
     if (suppressedControlPrompt) {
       const updateKind = readUpdateKind(update);
-      if (updateKind === "agent_message_chunk") {
-        const text = readUpdateText(update);
-        if (text) {
-          suppressedControlPrompt.reply.appendHelperChunk(update, text);
+      const text = updateKind === "agent_message_chunk" ? readUpdateText(update) : undefined;
+      if (suppressedControlPrompt.executor && !isAcpSessionReplayUpdate(update)) {
+        suppressedControlPrompt.executor.observe(updateKind, update, text);
+        if (this.pendingPermissionRequests.has(this.appSessionIdFor(protocolSessionId))) {
+          suppressedControlPrompt.executor.pause();
         }
+      }
+      if (text) {
+        suppressedControlPrompt.reply.appendHelperChunk(update, text);
       } else if (
         updateKind === "turn_finished" &&
         !suppressedControlPrompt.reply.text
@@ -4511,25 +4548,8 @@ export class AcpAgentClient {
     const activeTurn = fromSessionLoad && this.dialect.id === "grok" ? undefined : this.activeTurns.get(sessionId);
     const liveExecutor = fromSessionLoad ? undefined : activeTurn?.executor;
     const executorChunk = liveExecutor && updateKind === "agent_message_chunk" ? readUpdateText(update) : undefined;
-    let confirmsSteer = true;
-    if (liveExecutor) {
-      if (updateKind === "agent_message_chunk") {
-        if (executorChunk) confirmsSteer = liveExecutor.append(update.messageId ?? update.message_id, executorChunk);
-        if (this.pendingPermissionRequests.has(sessionId)) liveExecutor.pause();
-      } else if (updateKind === "agent_thought_chunk") {
-        liveExecutor.progress();
-      } else if (updateKind === "tool_call" || updateKind === "tool_call_update") {
-        // A worker's calls arrive on its parent's session, and a call that
-        // ends says nothing about the executor. Neither proves recovery.
-        if (antigravityWorkerConversationId(update)) {
-          confirmsSteer = false;
-        } else if (updateKind === "tool_call" || update.status === "in_progress") {
-          liveExecutor.progress();
-        } else {
-          liveExecutor.extend();
-        }
-      }
-    }
+    const confirmsSteer = liveExecutor?.observe(updateKind, update, executorChunk) ?? true;
+    if (liveExecutor && this.pendingPermissionRequests.has(sessionId)) liveExecutor.pause();
     if (!fromSessionLoad && confirmsSteer && (
       updateKind === "agent_message_chunk"
       || updateKind === "agent_thought_chunk"
@@ -5913,6 +5933,10 @@ export class AcpAgentClient {
     if (this.disposed) {
       throw new Error("ACP client has been disposed.");
     }
+    // Read the known ID directly. protocolSessionIdFor checks ownership and can
+    // throw, which must not replace the operator's answer below.
+    const protocolSessionId = this.agentSessionIdsByAppSessionId.get(sessionId) ?? sessionId;
+    this.suppressedControlPromptSessions.get(protocolSessionId)?.executor?.pause();
     this.activeTurns.get(sessionId)?.executor?.pause();
     this.pendingPermissionRequests.set(
       sessionId,
@@ -5927,6 +5951,7 @@ export class AcpAgentClient {
       else {
         this.pendingPermissionRequests.delete(sessionId);
         this.activeTurns.get(sessionId)?.executor?.arm();
+        this.suppressedControlPromptSessions.get(protocolSessionId)?.executor?.arm();
       }
       if (!this.disposed) this.touchSession(sessionId);
       this.resolveReadyTransfer(sessionId);

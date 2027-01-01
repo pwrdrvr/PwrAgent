@@ -29,6 +29,7 @@ import {
   factoryBudgetOutlook, factoryDailyTurnsNote,
   type FactoryCodingBudgetMode, type FactoryDayBudget,
 } from "@pwragent/shared/factory-budget";
+import type { FactoryBudgetHoldContext } from "@pwragent/shared/factory-budget-hold";
 import { sensitiveKind, type FactoryRiskAssessment, type LandingRisk } from "@pwragent/shared/factory-landing-risk";
 import {
   classifyFactoryQueueBucket,
@@ -65,7 +66,8 @@ import {
 } from "@pwragent/owner-core/factory-review-coverage";
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
-  allFactoryWorkflows, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, factoryLaunchTurnsPerBranch, factoryLocalHold,
+  allFactoryWorkflows, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, factoryItemBudgetHold, factoryLaunchTurnsPerBranch,
+  factoryLocalHold, withCurrentFactoryBudgetHold,
   factoryReceiptStaleReason, normalizeWorkflowSteps, raisesFactoryOpenPrAuthority,
   resolveFactoryProjectAutomation, resolvePromptSnippet,
   type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
@@ -491,6 +493,8 @@ export interface FactoryAgentToolsDeps extends FactoryRiskPorts {
     turnMaxUsd?: number;
     codingBudgetMode?: FactoryCodingBudgetMode;
     codingBudgetHoldReason?: string;
+    /** The saved setup, which says whether a held thread is excluded or its project paused. */
+    assignment?: FactoryBudgetHoldContext["assignment"];
   } | undefined>;
   readProject: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   readFocus: () => { focus: OperatorFocusSnapshot; receivedAt: number } | undefined;
@@ -1333,9 +1337,16 @@ export function createFactoryAgentToolsHandler(
       }
     }
 
+    const holdContext: FactoryBudgetHoldContext = {
+      budget: budgetRead?.budget,
+      assignment: budgetRead?.assignment,
+      unlimitedCoding: budget?.codingDollarLimitDisabled === true,
+      resumeAt: "in the Factory window",
+    };
     const prePr: Array<Record<string, unknown>> = [];
     let queueHeldCount = 0;
-    for (const item of locals?.slice(0, limit) ?? []) {
+    for (const local of locals?.slice(0, limit) ?? []) {
+      const item = withCurrentFactoryBudgetHold(local, holdContext, now);
       const { disposition } = item;
       const next = disposition.nextStep;
       // A budget-held review repair round intentionally retains `run.running` (giving `next.status === "running"`),
@@ -1350,6 +1361,7 @@ export function createFactoryAgentToolsHandler(
       const reason = failure && (item.agentRunning || next?.step.id === failure.stepId)
         ? failure.reason : disposition.reasonLine;
       const hold = next ? factoryLocalHold(item.run, now) : undefined;
+      const budgetHold = hold && factoryItemBudgetHold(item, holdContext, now);
       if (hold && !activeExecution) queueHeldCount += 1;
       const rerun = next?.stale ? factoryReceiptStaleReason(item.run?.done.findLast((receipt) => receipt.stepId === next.step.id), {
         headOid: item.headOid, baseOid: item.git.baseTipCommit, policyKey: item.policyKey,
@@ -1371,7 +1383,15 @@ export function createFactoryAgentToolsHandler(
         ...(hold ? { hold: {
           ...(hold.stepLabel ? { step: hold.stepLabel } : {}),
           until: new Date(hold.until).toISOString(),
-          ...(hold.reason ? { reason: hold.reason } : {}),
+          // A budget refusal stored its amounts and advice. Those are history, so the reason says what is true now.
+          ...(budgetHold ? {
+            reason: budgetHold.summary, budgetState: budgetHold.state,
+            ...(budgetHold.now ? { budgetNow: budgetHold.now } : {}),
+            recorded: {
+              ...(budgetHold.recorded.at !== undefined ? { at: new Date(budgetHold.recorded.at).toISOString() } : {}),
+              text: budgetHold.recorded.text,
+            },
+          } : hold.reason ? { reason: hold.reason } : {}),
         } } : {}),
       };
       const needsYou = disposition.lane === "needs_you";

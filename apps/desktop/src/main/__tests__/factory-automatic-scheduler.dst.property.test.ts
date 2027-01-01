@@ -144,6 +144,30 @@ it("a failed verification persists across wakes and never opens a PR", async () 
   expect(ids(events)).toEqual(sequence.slice(0, 3));
 });
 
+it.each(["observe", "off"] as const)("lowering to %s during a pending claim blocks dispatch and restart", async (mode) => {
+  const { ports, setup } = automaticFixture();
+  let attempts = 0;
+  let dispatched = 0;
+  ports.owner.advance = async (input) => {
+    attempts++;
+    setup.localPolicy = { autopilotMode: mode };
+    setup.effectiveMode = mode;
+    await input.authorize();
+    dispatched++;
+    return { status: "running" };
+  };
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  owner.dispose();
+  const restart = createFactoryAutomaticScheduler(ports);
+  restart.request();
+  await restart.drain();
+  restart.dispose();
+  expect(setup.automation.mode).toBe("live");
+  expect({ attempts, dispatched }).toEqual({ attempts: 1, dispatched: 0 });
+});
+
 it("observes every independent hold before claiming", async () => {
   const check = async (mask: number) => {
     const { ports, setup, activity, git, events, item } = automaticFixture();

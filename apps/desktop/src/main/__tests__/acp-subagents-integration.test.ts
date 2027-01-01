@@ -8,6 +8,7 @@ import { ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX } from "@pwragent/shared/subagent
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AcpBackendAdapter, type AcpSessionMetadata } from "../app-server/acp-backend-adapter";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
+import { AntigravityTranscriptView } from "../acp/antigravity-subagent-transcript";
 import { AcpSubAgentTracker, type AcpSubAgentCard } from "../acp/acp-subagents";
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -191,7 +192,10 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
       await expect(registry.readThread({ backend, threadId: address, viewOnly: true })).resolves.toMatchObject({
         backend, threadId: address, threadStatus: "idle",
       });
-      expect(read).toHaveBeenCalledWith(parent, "call_7", expect.objectContaining({ monitorThreadId: child }), undefined);
+      expect(read).toHaveBeenCalledWith(
+        parent, "call_7", expect.objectContaining({ monitorThreadId: child }), undefined, expect.any(Function),
+      );
+      await expect(read.mock.calls[0]![4]()).resolves.toMatchObject({ monitorThreadId: child, status: "success" });
       await expect(registry.readThread({ backend, threadId: address.replace(parent, "other") })).rejects.toThrow();
       await expect(registry.readThread({ backend, threadId: address, allowProviderWake: false })).rejects.toThrow();
       expect(read).toHaveBeenCalledTimes(1);
@@ -199,6 +203,97 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
       read.mockRestore();
     }
   });
+
+  it.each([
+    "parent", "worker", "during initialize", "registered during initialize",
+    "worker restarted", "lease", "reader closing", "settled",
+  ] as const)(
+    "never loads a live Antigravity session in a transcript process (%s)",
+    async (scenario) => {
+      const backendId = "acp:antigravity";
+      const agent = buildInstalledAgent(backendId, "antigravity");
+      const child = "aaaa1111-aaaa-4bbb-8ccc-dddddddddddd";
+      const parent: AcpSessionMetadata = {
+        backendId, sessionId: "parent", agentSessionId: "provider-parent", title: "Parent",
+        cwd: "/repo", createdAt: 1, updatedAt: 1, executionMode: "default",
+        status: scenario === "parent" ? "active" : "idle",
+      };
+      const sessions = new Map([[parent.sessionId, parent]]);
+      let restarted = false;
+      const closing = Promise.withResolvers<void>();
+      const closed = Promise.withResolvers<void>();
+      const loads: string[] = [];
+      const createAcpTransport = vi.fn(() => {
+        const transport = new FakeAcpAgentTransport();
+        if (scenario === "reader closing") {
+          transport.close = async () => {
+            closing.resolve();
+            await closed.promise;
+          };
+        }
+        const request = transport.request.bind(transport);
+        transport.request = async (method, params) => {
+          if (method === "initialize") {
+            if (scenario === "during initialize") parent.status = "active";
+            if (scenario === "worker restarted") restarted = true;
+            if (scenario === "registered during initialize") {
+              sessions.set("new", { ...parent, sessionId: "new", agentSessionId: child, status: "active" });
+            }
+          }
+          if (method === "session/load") {
+            const id = String(params?.sessionId);
+            loads.push(id);
+            transport.emitSessionUpdate(id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Maple" } });
+          }
+          return request(method, params);
+        };
+        return transport;
+      });
+      const adapter = new AcpBackendAdapter({
+        captureStores: [], discoverLocalAcpAgents: async () => [],
+        acpAgentStore: { getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: () => {} },
+        acpSessionStore: {
+          getSession: (_, id) => sessions.get(id), listSessions: () => [...sessions.values()],
+          upsertSession: row => { sessions.set(row.sessionId, row); },
+        },
+        createAcpTransport, emit: async () => {}, handleServerRequest: async () => ({}),
+      });
+      try {
+        using held = scenario === "lease" ? await adapter.acquireClientForSession(backendId, "parent") : undefined;
+        if (held) expect(held.client.hasActiveSessionWork?.("parent")).toBe(false);
+        const read = adapter.readAntigravitySubAgent("parent", "call_7", {
+          agentName: "Reader", status: scenario === "worker" ? "running" : "success",
+          monitorThreadId: scenario === "parent" ? undefined : child,
+        }, new AntigravityTranscriptView(async () => true), async () => ({
+          status: restarted ? "running" : "success", agentName: "Reader", monitorThreadId: child,
+        }));
+        if (scenario === "reader closing") {
+          await closing.promise;
+          let admitted = false;
+          const turn = adapter.acquireClientForSession(backendId, "parent").then(lease => {
+            admitted = true;
+            lease[Symbol.dispose]();
+          });
+          await new Promise<void>(resolve => setImmediate(resolve));
+          expect(admitted).toBe(false);
+          closed.resolve();
+          await Promise.all([turn, read]);
+          expect(admitted).toBe(true);
+          expect(loads).toEqual([child]);
+        } else if (scenario === "settled") {
+          await expect(read).resolves.toMatchObject({ lastAssistantMessage: "Maple" });
+          expect(loads).toEqual([child]);
+        } else {
+          await expect(read).rejects.toThrow(/active|separate thread/i);
+          expect(loads).toEqual([]);
+          if (scenario === "parent" || scenario === "worker") expect(createAcpTransport).not.toHaveBeenCalled();
+        }
+      } finally {
+        closed.resolve();
+        await adapter.close();
+      }
+    },
+  );
 
   it("records Antigravity invoke_subagent launches live and settles them when the turn finishes", async () => {
     const backendId: AcpBackendId = "acp:antigravity";
@@ -306,9 +401,10 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
         expect(latest.get("acp-native:call_ag_2")?.status).toBe("failure");
       });
 
+      const child = "aaaa1111-aaaa-4bbb-8ccc-dddddddddddd";
       transport.emitSessionUpdate(session.sessionId, {
         sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "Finished auditing all four repos." },
+        content: { type: "text", text: `[PwrAgent Transcript Auditor](conversation://${child})` },
       });
       resolvePrompt({ stopReason: "end_turn" });
 
@@ -330,6 +426,25 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
           status: "failure",
         });
       });
+
+      // A worker may relay more tools after its parent turn settled.
+      const read = (view?: AntigravityTranscriptView) => adapter.readAntigravitySubAgent(
+        session.sessionId, "call_ag_1", {
+          status: "success", agentName: "PwrAgent Transcript Auditor", monitorThreadId: view ? undefined : child,
+        }, view, async () => ({ status: "success", agentName: "PwrAgent Transcript Auditor" }),
+      );
+      const toolCallId = `${child}:call_1`;
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "tool_call", toolCallId, title: "Reading", status: "in_progress",
+      });
+      await expect(read()).rejects.toThrow(/active/);
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "tool_call_update", toolCallId, status: "completed",
+      });
+      const confirm = vi.fn(async () => false);
+      await expect(read(new AntigravityTranscriptView(confirm))).rejects.toThrow(/wasn’t opened/);
+      expect(confirm).toHaveBeenCalledWith(child, "PwrAgent Transcript Auditor", expect.any(String));
+      expect(transport.requests.some(request => request.method === "session/load")).toBe(false);
     } finally {
       await adapter.close();
     }

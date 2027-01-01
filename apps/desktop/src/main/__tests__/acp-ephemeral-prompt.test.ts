@@ -109,6 +109,48 @@ const request: Parameters<typeof runAcpEphemeralPrompt>[1] = {
 };
 
 describe("ACP ephemeral prompt", () => {
+  it.each(["error", "silent", "quote", "replay", "quota", "other step", "stopped", "other provider"] as const)(
+    "only rejects an Antigravity executor notice for its own completed helper step (%s)",
+    async (kind) => {
+      const warning = "⚠ agent executor error: expected pending tool step at index 625, got status CORTEX_STEP_STATUS_CANCELED";
+      const text = kind === "quote" ? "Example:\n" + warning : warning;
+      const quota = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 30s.";
+      const armed = Promise.withResolvers<() => void>();
+      const agent = new ScriptedAgent({
+        "session/prompt": (_, output) => {
+          for (const part of [text.slice(0, 18), text.slice(18)]) {
+            output.usage({
+              sessionUpdate: "agent_message_chunk", message_id: kind === "other step" ? "step-628" : "step-626",
+              ...(kind === "replay" ? { _meta: { isReplay: true } } : {}),
+              content: { type: "text", text: part },
+            });
+          }
+          output.usage({ sessionUpdate: "agent_message_chunk", messageId: "step-627", content: { type: "text", text: "\n" } });
+          if (kind === "quota") output.say(quota);
+          if (kind === "silent") return new Promise(() => {});
+          return { stopReason: kind === "stopped" ? "cancelled" : "end_turn" };
+        },
+      });
+      const result = runAcpEphemeralPrompt(agent, {
+        ...request, backend: kind === "other provider" ? "acp:grok" : "acp:antigravity",
+      }, expire => {
+        armed.resolve(expire);
+        return () => {};
+      });
+      if (kind === "silent") (await armed.promise)();
+      if (kind === "error" || kind === "silent") {
+        await expect(result).rejects.toMatchObject({ message: warning, sessionMessage: "Antigravity reported an executor error." });
+        expect(agent.notified.filter(item => item.method === "session/cancel")).toHaveLength(kind === "silent" ? 1 : 0);
+      } else if (kind === "quota") {
+        expect((await result).text.endsWith(quota)).toBe(true);
+      } else if (kind === "stopped") {
+        await expect(result).rejects.toMatchObject({ failure: "stopped" });
+      } else {
+        await expect(result).resolves.toMatchObject({ text });
+      }
+    },
+  );
+
   it("reports the owner version for an ephemeral session", async () => {
     const version = "93.7.1-beta.4+ephemeral";
     using _packaged = vi.spyOn(getOwnerHostServices().application, "isPackaged", "get").mockReturnValue(true);

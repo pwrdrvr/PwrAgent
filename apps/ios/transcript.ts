@@ -1,5 +1,6 @@
 import { parseCodexAsyncQuestionReply } from "../../packages/shared/src/codex-async-questions";
-import { assistantTextWithoutVisualizations, stripCodexGitActionDirectives } from "../../packages/shared/src/codex-git-action-directives";
+import { codexAssistantMarkdown } from "../../packages/shared/src/codex-file-citations";
+import { assistantTextWithoutVisualizations } from "../../packages/shared/src/codex-git-action-directives";
 import { parseThreadUrl } from "../../packages/shared/src/contracts/thread-link";
 import { parseLinearPaste, type LinearPasteLayout } from "../../packages/shared/src/linear-paste";
 import { connectAuthor, connectOrigin } from "../../packages/federation/src/connect";
@@ -969,6 +970,6 @@ export function messageArticle(role: string, origin: unknown, text: string, late
     article.append(author, dressed(body));
     return article;
   }
-  article.append(author, dressed(markdown(assistantTextWithoutVisualizations(stripCodexGitActionDirectives(text)), openReview)));
+  article.append(author, dressed(markdown(assistantTextWithoutVisualizations(codexAssistantMarkdown(text)), openReview)));
   return article;
 }

@@ -11,6 +11,7 @@ import type { FactoryRun, FactoryRunBlockerKind } from "@pwragent/shared/factory
 import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryLocalHold, type FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import { currentFactoryBoardSource, type FactoryBoardSource } from "../factory/factory-board-checks";
 import { hasFactoryLaunchGrant, isFactoryProjectTracked } from "../factory/factory-local-authority";
+import { connectFactoryBudgetHolds } from "./connect-factory-hold";
 import { boundedText, opaqueConnectProjectKey } from "./connect-inventory";
 
 type Project = { key: string; label: string; rows: Row[]; partial?: boolean; empty: boolean };
@@ -126,7 +127,8 @@ const steps: Record<string, string> = {
   commit: "Commit", push: "Push", implement: "Implement", audit: "Audit", ux: "UX review",
 };
 
-function workflow(run: FactoryWorkflowRun, thread: NavigationThreadSummary, now: number,
+function workflow(run: FactoryWorkflowRun, thread: NavigationThreadSummary, projectKey: string, now: number,
+  budgetHold: ReturnType<typeof connectFactoryBudgetHolds>,
   source: FactoryBoardSource | undefined, wait: string | undefined): Row {
   const hold = factoryLocalHold(run, now);
   const title = thread.title.trim();
@@ -138,6 +140,10 @@ function workflow(run: FactoryWorkflowRun, thread: NavigationThreadSummary, now:
     steps: run.log?.slice(-8).map(entry => Object.hasOwn(steps, entry.stepId) ? steps[entry.stepId]! : "Workflow step"),
   };
   if (wait && run.running) return { ...row, state: "needs_you", detail: wait };
+  const budget = budgetHold(hold, thread, projectKey);
+  if (budget?.merged) return row;
+  if (budget) return { ...row, state: "held", detail: boundedText(budget.summary, 300),
+    until: budget.retryAt === undefined ? undefined : number(budget.retryAt) };
   if (hold) return { ...row, state: hold.stepId ? "held" : "paused", until: number(hold.until),
     detail: !hold.stepId ? "Autopilot paused. Check the project settings on this computer."
       : /budget|daily limit|spending limit/iu.test(hold.reason ?? "")
@@ -329,6 +335,7 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
   for (const owner of threads.values()) named.add(owner.key);
   const { projects, ordered, overflow } = visibleProjects(index, named, source, config, lease);
   addNotices(notices, projects, threads);
+  const budgetHold = connectFactoryBudgetHolds(now);
   for (const run of workflows) {
     const owner = threads.get(buildThreadIdentityKey(run.backend, run.threadId));
     const claim = run.running?.claim;
@@ -339,7 +346,7 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
       continue;
     }
     if (!owner) continue;
-    projects.get(owner.key)?.rows.push(workflow(run, owner.thread, now, source,
+    projects.get(owner.key)?.rows.push(workflow(run, owner.thread, owner.key, now, budgetHold, source,
       run.running && operatorWait(index, owner.thread, live)));
   }
 
