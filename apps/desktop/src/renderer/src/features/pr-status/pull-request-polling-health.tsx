@@ -15,7 +15,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { type DesktopApi, useDesktopApi } from "../../lib/desktop-api";
+import { type DesktopApi, getDesktopApi } from "../../lib/desktop-api";
 import { usePullRequestLinks } from "../../lib/pull-request-links";
 
 export const EMPTY_PULL_REQUEST_POLLING_HEALTH: PullRequestPollingHealthSnapshot = Object.freeze({
@@ -162,7 +162,7 @@ export function usePullRequestPollingHealth(
     ? peerAuthorized
     : options?.stackThread?.federation?.ref.target.scope === "remote");
 
-  const api = useDesktopApi();
+  const api = getDesktopApi();
   const store = useMemo(() => {
     if (override !== undefined || remote || !api?.onPullRequestPollingHealth) {
       return undefined;
