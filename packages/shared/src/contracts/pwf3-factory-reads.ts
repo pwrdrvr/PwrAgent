@@ -158,12 +158,13 @@ const claimFields = row({
   approved: opt(bool),
 });
 
-const factoryWorkflowRunningStep = row({
+const factoryWorkflowRunningStep = (recovery: boolean) => row({
   stepId: label,
   startedAt: u53,
   turnId: opt(label),
   manualActionId: opt(label),
   claim: opt(claimFields),
+  ...(recovery && { uxHold: opt(label), quotaHold: opt(label) }),
 });
 
 const failedFields = row({
@@ -210,7 +211,7 @@ const factoryWorkflowRun = (recovery: boolean) => row({
   backend,
   workflowId: label,
   done: array(factoryWorkflowCompletedStep, 1024),
-  running: opt(factoryWorkflowRunningStep),
+  running: opt(factoryWorkflowRunningStep(recovery)),
   failed: opt(failedFields),
   resumedGates: array(factoryWorkflowResumedGate(recovery), 1024),
   heldUntil: opt(u53),

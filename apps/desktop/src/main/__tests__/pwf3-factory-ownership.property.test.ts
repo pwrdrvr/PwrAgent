@@ -92,6 +92,7 @@ describe("PWF3 Factory gateway grants and two-peer ownership reads", () => {
     local.plan[0]!.currentFailure = "Account or plan unverified.";
     local.run = {
       backend: local.backend, threadId: local.threadId, workflowId: local.workflowId, updatedAt: 20, done: [],
+      running: { stepId: "review", startedAt: 15, uxHold: "Awaiting UX", quotaHold: "Awaiting quota" },
       resumedGates: [{ stepId: "extra", headOid: local.headOid!, at: 15, skipped: true }],
       log: [{ stepId: "review", stepLabel: "Review", event: "started", at: 19, attempt: {
         role: "review", provider: "codex", model: "gpt-6.3-astra", reasoningEffort: "high",
@@ -137,9 +138,10 @@ describe("PWF3 Factory gateway grants and two-peer ownership reads", () => {
       { repositoryKeys: ["github.com/PwrDrvr/PwrAgnt"], deliveryOwnership: true },
       { deadlineAt: Date.now() + 8_000 },
     );
-    expect(response.items).toEqual([local]);
+    expect(response.items).toEqual([{ ...local, peerReportsHolds: true }]);
     const previous = factoryPeerLocalItemsResponse(false);
     const legacyItem = decodeValue(previous, projectValue(previous, response).wire).items[0]!;
+    expect(legacyItem.run?.running).toEqual({ stepId: "review", startedAt: 15 });
     expect(legacyItem.canSkipPrompt).toBeUndefined();
     expect(legacyItem.run?.log?.[0]?.attempt).toEqual({ role: "review", model: "gpt-6.3-astra",
       turnId: "review-1", reasoningEffort: "high", reservedUsd: 0 });

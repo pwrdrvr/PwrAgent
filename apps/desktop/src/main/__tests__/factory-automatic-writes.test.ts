@@ -314,7 +314,6 @@ it("skips only a failed added prompt once and never turns the waiver into a succ
     expect(before.run?.failed?.stepId).toBe("extra");
     const request = { ...identity, projectKey, stepId: "extra", override: "skip" as const,
       approval: { headOid: before.headOid!, baseOid: before.git.baseTipCommit!, policyKey: before.policyKey! } };
-    await expect(scheduler.approve({ ...request, stepId: "investigate" })).rejects.toThrow("stale");
     // Stop discovery after the operator decision to measure only the waiver.
     ports.discover = async () => item().run?.failed ? [item()] : [];
     const { writes } = await measureSqliteWrites(async () => {
@@ -334,5 +333,26 @@ it("skips only a failed added prompt once and never turns the waiver into a succ
     if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
     else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
     removeTempStateDbDir(tempDir);
+  }
+});
+
+it("never waives the current failed Investigate prompt even with a customized workflow and matching approval", async () => {
+  const { ports, setup, item, identity, projectKey } = automaticFixture();
+  setup.workflow.source = "customized";
+  setup.assignment.override = { basedOnRevision: 1, steps: setup.workflow.steps };
+  ports.owner.advance = async () => ({ status: "blocked", reason: "No eligible provider" });
+  const scheduler = createFactoryAutomaticScheduler(ports);
+  try {
+    scheduler.request();
+    await scheduler.drain();
+    const before = item();
+    expect(before.disposition.nextStep).toMatchObject({ status: "blocked", step: { id: "investigate" } });
+    const approval = { headOid: before.headOid!, baseOid: before.git.baseTipCommit!, policyKey: before.policyKey! };
+    expect(before.run?.failed).toMatchObject({ ...approval, stepId: "investigate" });
+    await expect(scheduler.approve({ ...identity, projectKey, stepId: "investigate", approval, override: "skip" }))
+      .rejects.toThrow("stale");
+    expect(item().run).toEqual(before.run);
+  } finally {
+    scheduler.dispose();
   }
 });

@@ -400,6 +400,32 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     expect(screen.queryByText(/Continue to Investigate/)).toBeNull();
   });
 
+  it("does not infer a stall from an older peer that cannot report holds", () => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    item.workflowId = "pr-late";
+    item.agentRunning = false;
+    item.run = {
+      backend: item.backend, threadId: item.threadId, workflowId: item.workflowId,
+      done: [], resumedGates: [], updatedAt: 1, running: { stepId: "investigate", startedAt: 1 },
+    };
+    const drawer = () => <FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
+      drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
+      onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={vi.fn()} />;
+    const view = render(drawer());
+    expect(screen.getByText(/has no active turn/)).toBeVisible();
+    item.peer = { instanceId: "other", instanceLabel: "Other", status: "connected" };
+    view.rerender(drawer());
+    expect(screen.queryByText(/has no active turn/)).toBeNull();
+    item.peerReportsHolds = true;
+    view.rerender(drawer());
+    expect(screen.getByText(/has no active turn/)).toBeVisible();
+    for (const hold of [{ uxHold: "Awaiting UX" }, { quotaHold: "Awaiting quota" }]) {
+      item.run.running = { stepId: "investigate", startedAt: 1, ...hold };
+      view.rerender(drawer());
+      expect(screen.queryByText(/has no active turn/)).toBeNull();
+    }
+  });
+
   it("keeps recovery visible without offering a retry during the implementing turn", () => {
     const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
     item.workflowId = "pr-late";

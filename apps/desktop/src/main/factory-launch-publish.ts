@@ -140,6 +140,7 @@ export function publicationReceipts(
   const deliver = async (
     suffix: string, publication: FactoryLaunchPublication,
     attach: () => Promise<void>, observe: PublisherPorts["observePublication"],
+    beforeAttach?: () => Promise<unknown>,
   ) => {
     const value = identity + ":" + publication.prNumber;
     let compromised = false;
@@ -169,6 +170,7 @@ export function publicationReceipts(
         )) throw new Error("The recorded PR identity changed.");
         original = saved.publication;
       } else {
+        await beforeAttach?.();
         check();
         await attach().catch(() => { throw new PendingPublication("Retrying attachment of the confirmed ready PR."); });
         check();

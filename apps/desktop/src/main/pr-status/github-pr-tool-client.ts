@@ -603,7 +603,8 @@ export class GithubPrToolClient {
             ctx.signal?.throwIfAborted();
             check?.();
           } : undefined;
-          beforeDispatch?.();
+          // Only the runner knows when discovery is complete. Calling the
+          // callback here would mark a cancelled request as already sent.
           return await run([...ghArgs, "-R", repoSpec, "--body-file", bodyFile, ...attachArgs], {
             cwd, signal: ctx.signal, timeoutMs: 120_000, beforeDispatch,
             createRepository: createHead ? r : undefined,
@@ -1088,7 +1089,7 @@ export class GithubPrToolClient {
               beforeDispatch: () => check?.(),
             }).catch(error => {
               if (error instanceof ForgeReadError
-                && ["forbidden", "rejected", "unauthenticated", "not_found", "rate_limited"].includes(error.code)) {
+                && ["forbidden", "rejected", "conflict", "unauthenticated", "not_found", "rate_limited"].includes(error.code)) {
                 throw new ForgeCreateRefused(error.code, error.message);
               }
               throw error;

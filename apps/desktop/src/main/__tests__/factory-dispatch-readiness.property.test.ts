@@ -6,7 +6,7 @@ import { selectFactoryCoding } from "../factory-selection";
 import {
   FACTORY_THREAD_ACTIVE, factoryProjectDispatchHolds, factoryThreadDispatchHold, type DispatchReadinessOwner,
 } from "../factory/factory-dispatch-readiness";
-import { CLAUDE_SESSION_UNVERIFIED } from "../factory/factory-selection-policy";
+import { CLAUDE_SESSION_UNVERIFIED, factoryCodingAccountRef } from "../factory/factory-selection-policy";
 
 const roles = ["investigation", "review", "repair"] as const;
 type Role = typeof roles[number];
@@ -21,12 +21,13 @@ type World = {
   /** A third provider that also advertises a Codex model ID. Dispatch counts it even while it is unavailable. */
   gemini?: "down" | "up";
   models: Record<Role, string> & { fallback?: string };
+  ordered?: boolean;
   confirmed: boolean;
   codexHeld: boolean;
 };
 const ids = ["gpt-6.3-astra", "gpt-6.2-sol", "opus", "sonnet[1m]", "gpt-mini", "gemini-pro"];
 
-function world({ sessions, codexThreads, models, confirmed, codexHeld, gemini }: World) {
+function world({ ordered, sessions, codexThreads, models, confirmed, codexHeld, gemini }: World) {
   const claude = new Map(sessions.map((session, i) => ["claude-" + i, session]));
   const live = [...claude.values()].some((session) => session === "retained" || session === "background");
   const backends = [
@@ -66,17 +67,27 @@ function world({ sessions, codexThreads, models, confirmed, codexHeld, gemini }:
   const automation = {
     models, modelOptions: {}, paused: false, mode: "live", excludedThreadRefs: [], spendUsd: 4, turnMaxUsd: 2, repairAuthority: "auto_push",
   } as unknown as FactoryProjectAutomation;
+  if (ordered) {
+    for (const role of roles) {
+      const model = models[role] === "gpt-6.3-astra" ? "opus" : "gpt-6.3-astra";
+      const provider = backends[model === "opus" ? 1 : 0]!;
+      const accountRef = factoryCodingAccountRef(provider);
+      if (accountRef) automation.modelOptions![role] = {
+        alternatives: [{ backend: provider.kind, model, accountRef }],
+      };
+    }
+  }
   const setup = {
     automation, assignment: confirmed ? { workflowId: "pr-late", attestedPlanDigest: "plan" } : { workflowId: "pr-late" },
     plan: { digest: "plan", summaries: [], holds: confirmed ? [] : ["Confirm the current model costs."] },
     eligibleThreadRefs: threads.map(({ backend, threadId }) => `pwragent://thread/${threadId}?backend=${backend}`),
   } as unknown as FactoryProjectSetupSnapshot;
-  /** The existing authority, asked to run one model as this role's approved choice. */
-  const dispatches = async (thread: typeof threads[number], role: Role, model: string) => {
+  /** Use the full approved order for readiness and a single isolated choice for suggestions. */
+  const dispatches = async (thread: typeof threads[number], role: Role, model?: string) => {
     const decision = await selectFactoryCoding({
       ...thread, role, projectKey: "directory:/work", threadRef: "ref", planDigest: "plan",
       stepKind: role === "investigation" ? "prompt" : role === "review" ? "review" : "recovery",
-      automation: { ...automation, models: { [role]: model } },
+      automation: model ? { ...automation, models: { [role]: model }, modelOptions: {} } : automation,
     }, owner, () => [], () => 100);
     return decision.effective;
   };
@@ -90,7 +101,7 @@ const worlds: fc.Arbitrary<World> = fc.record({
     investigation: fc.constantFrom(...ids), review: fc.constantFrom(...ids), repair: fc.constantFrom(...ids),
     fallback: fc.option(fc.constantFrom(...ids), { nil: undefined }),
   }),
-  confirmed: fc.boolean(), codexHeld: fc.boolean(),
+  ordered: fc.boolean(), confirmed: fc.boolean(), codexHeld: fc.boolean(),
   gemini: fc.option(fc.constantFrom("down" as const, "up" as const), { nil: undefined }),
 });
 
@@ -100,7 +111,7 @@ it("explains exactly what the authority refuses and offers exactly what it would
     for (const thread of f.threads) {
       for (const role of roles) {
         const hold = factoryThreadDispatchHold(f.setup, f.owner, f.backends, 100, thread, role);
-        expect(hold === undefined).toBe(await f.dispatches(thread, role, state.models[role]) !== undefined);
+        expect(hold === undefined).toBe(await f.dispatches(thread, role) !== undefined);
         if (!hold) continue;
         const accepted: string[] = [];
         for (const id of ids) {
@@ -146,6 +157,14 @@ const base: World = {
   sessions: ["closed"], codexThreads: [], confirmed: true, codexHeld: false,
   models: { investigation: "opus", review: "gpt-6.3-astra", repair: "opus" },
 };
+
+it("keeps a pinned Claude investigation eligible through the approved second choice", async () => {
+  const f = world({ ...base, sessions: ["retained"], ordered: true, models: { ...base.models, investigation: "gpt-6.3-astra" } });
+  const thread = f.threads[0]!;
+  expect(await f.dispatches(thread, "investigation", "gpt-6.3-astra")).toBeUndefined();
+  expect(await f.dispatches(thread, "investigation")).toMatchObject({ backend: "claude", model: "opus" });
+  expect(factoryThreadDispatchHold(f.setup, f.owner, f.backends, 100, thread, "investigation")).toBeUndefined();
+});
 
 it("tells an ordinary completed Claude thread apart from one Claude itself keeps open", () => {
   const read = (state: Partial<World>) => {

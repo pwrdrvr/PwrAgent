@@ -101,7 +101,8 @@ export async function publishOperatorPullRequest(input: OperatorPublication, pre
     await verify();
     await assertFactoryLaunchSignatures(target, git);
   }
-  if (preview) return { reconcile: Boolean(pull) };
+  const reconcile = Boolean(pull);
+  if (preview) return { reconcile };
   const pending = pendingPath(input.directory, item);
   let result: unknown;
   if (!pull) {
@@ -121,8 +122,7 @@ export async function publishOperatorPullRequest(input: OperatorPublication, pre
         await writeFile(pending, receipts.identity, { flag: "wx", mode: 0o600, flush: true });
         indexed = true;
         return () => {
-          // Attachment creation rechecks after CLI discovery and immediately before spawn.
-          dispatched = false;
+          // Called only at the transport boundary, after any CLI discovery.
           check();
           dispatched = true;
         };
@@ -159,8 +159,11 @@ export async function publishOperatorPullRequest(input: OperatorPublication, pre
   };
   // Attachment moves this branch out of pre-PR. Never mint an automatic review,
   // verification, merge or publication approval for an operator's handback.
-  await receipts.deliver(suffix, publication, () => input.attach(publication.prUrl), async () => {});
+  // A fresh reconciliation must still belong to this checkout after the
+  // approval wait. A create already sent can finish even after its turn ends.
+  await receipts.deliver(suffix, publication, () => input.attach(publication.prUrl), async () => {},
+    reconcile ? verify : undefined);
   await unlink(pending).catch(() => undefined);
-  return { ...(result ?? {}), backend, threadId, url: publication.prUrl, number: publication.prNumber,
+  return { ...(result ?? {}), backend, threadId, attachedToThread: true, url: publication.prUrl, number: publication.prNumber,
     factory: { headOid, reconciled: !result, status: "operator_published" } };
 }

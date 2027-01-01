@@ -18,6 +18,7 @@ import {
   resolveDrawerThreads,
   resolveFactoryDrawerContext,
 } from "./factory-drawer-model";
+import { stalledLaunchStep } from "./factory-launch-policy";
 import { formatFactoryHostLabel } from "./FactoryPrimitives";
 
 const HOUR_MS = 3_600_000;
@@ -1164,10 +1165,8 @@ function buildRowStatusDisplay(
     }
     const failure = local.plan.find(entry => entry.currentFailure);
     if (failure) return { label: failure.step.label + " failed", tone: "danger" };
-    const running = local.run?.running;
-    if (local.workflowId === "pr-late" && running && !running.uxHold && !running.quotaHold
-      && !local.agentRunning && local.review.status !== "running"
-      && Date.now() - Math.max(running.startedAt, local.lastActivityAt) >= 10 * MINUTE_MS) {
+    const running = stalledLaunchStep(local, Date.now());
+    if (running) {
       return { label: "Check " + (local.plan.find(entry => entry.step.id === running.stepId)?.step.label ?? "step"), tone: "warning" };
     }
     if (local.agentRunning) {

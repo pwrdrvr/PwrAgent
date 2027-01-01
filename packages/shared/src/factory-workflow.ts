@@ -614,6 +614,8 @@ export const FACTORY_FEDERATION_CAPABILITY = "factory_federation_v1" satisfies F
 export const FACTORY_PEER_LOCAL_ITEMS_LIMIT = 100;
 
 export interface FactoryLocalItem {
+  /** Viewer-only. A missing hold is meaningful only with a negotiated recovery response. */
+  peerReportsHolds?: true;
   canSkipPrompt?: boolean;
   /** Stable row key (`thread:${backend}:${threadId}` or federated variant). */
   key: `thread:${string}`;

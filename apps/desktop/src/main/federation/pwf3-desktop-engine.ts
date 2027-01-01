@@ -6094,7 +6094,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         ...omitUndefinedFields(args[0]), ...(client.factoryVersion >= 2 && { recovery: true as const }),
       },
     } }, args[1]?.signal, fleetBudget(args[1], 15000));
-    return res.peerResult ?? unsupported();
+    const result = res.peerResult ?? unsupported();
+    if (client.factoryVersion < 2) return result;
+    return { ...result, items: result.items.map(item => item.run?.running ? { ...item, peerReportsHolds: true as const } : item) };
   }
 
   override async readFactoryPeerPrStates(...args: Parameters<Backend["readFactoryPeerPrStates"]>) {

@@ -486,7 +486,11 @@ describe("GitHub attachments", () => {
   });
 
   it.each([false, true])("rechecks enrollment inside final GitHub admission with attachments=%s", async (upload) => {
-    const runGh = vi.fn<GhRunner>(async () => ({ stdout: "https://github.com/fixture/project/pull/44\n", stderr: "", exitCode: 0 }));
+    const spawn = vi.fn(() => ({ stdout: "https://github.com/fixture/project/pull/44\n", stderr: "", exitCode: 0 }));
+    const runGh: GhRunner = async (_, options) => {
+      options.beforeDispatch?.();
+      return spawn();
+    };
     const { client, calls } = harness(() => json(pull(44)), runGh);
     const scope = ctx({ directories: [root] });
     const prepareCreate = async () => () => { throw new ForgeReadError("cancelled", "PR Late was enabled"); };
@@ -494,7 +498,7 @@ describe("GitHub attachments", () => {
       title: "Test", base: "main",
       attachments: upload ? [{ path: path.join(root, "shots", "after.png") }] : undefined,
     }, { ...scope, prepareCreate })).rejects.toMatchObject({ code: "cancelled" });
-    expect(runGh).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
     expect(calls).toHaveLength(0);
   });
 

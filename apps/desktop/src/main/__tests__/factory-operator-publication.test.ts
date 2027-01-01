@@ -1,9 +1,10 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { ForgeCreateRefused } from "../pr-status/forge-tool-contract";
 import { handbackMessage, operatorPublicationPending, publishOperatorPullRequest, type OperatorPublication } from "../factory-operator-publication";
+import { ctx, harness, json } from "./github-pr-tool-test-fixture";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 
 async function publication() {
@@ -45,7 +46,7 @@ it("two publishers and a restart can only deliver one exact PR, including a lost
   try {
     const run = () => publishOperatorPullRequest({ ...f.ports });
     await Promise.allSettled([run(), run()]);
-    await expect(run()).resolves.toMatchObject({ number: 73, factory: { reconciled: true } });
+    await expect(run()).resolves.toMatchObject({ number: 73, attachedToThread: true, factory: { reconciled: true } });
     expect(f.send).toHaveBeenCalledOnce();
     expect(f.attach).toHaveBeenCalledExactlyOnceWith(f.pull.html_url);
   } finally {
@@ -96,7 +97,6 @@ it.each(["lease", "forbidden", "rejected"])("frees only the unsent or refused cr
     const authorize = async () => () => { if (!held) throw new Error("Lost lease"); };
     await expect(publishOperatorPullRequest({ ...f.ports, authorize, execute: async prepare => {
       const dispatch = await prepare({ ...f.ports.origin, provider: "github" }, "topic");
-      if (code === "lease") dispatch(); // attachment staging succeeds before the final check fails
       held = code !== "lease";
       dispatch();
       throw new ForgeCreateRefused(code, "GitHub denied this create");
@@ -118,7 +118,7 @@ it("confirms the actual result when main advances, the turn ends and the list st
       ports.authorize = async () => { throw new Error("Turn ended"); };
       return { pullRequest: { ...pull, url: pull.html_url, head: { ...pull.head, repository: pull.head.repo.full_name } } };
     };
-    await expect(publishOperatorPullRequest(ports)).resolves.toMatchObject({ number: 73, factory: { reconciled: false } });
+    await expect(publishOperatorPullRequest(ports)).resolves.toMatchObject({ number: 73, attachedToThread: true, factory: { reconciled: false } });
     expect(f.attach).toHaveBeenCalledOnce();
     f.reveal();
     ports.item.git.baseTipCommit = "d".repeat(40);
@@ -141,4 +141,61 @@ it("explains exact receipts despite a live turn and never credits an old range",
   expect(handbackMessage(item, false)).toContain("/review · failed");
   item.git.baseTipCommit = "f".repeat(40);
   expect(handbackMessage(item, false)).not.toContain("· passed");
+});
+
+it.each(["checkout", "turn"])("checks the live %s after approving reconciliation and before first attachment", async cause => {
+  const f = await publication();
+  try {
+    f.send.mockImplementation(() => {});
+    await expect(publishOperatorPullRequest(f.ports)).rejects.toThrow("PR unconfirmed");
+    f.reveal();
+    await expect(publishOperatorPullRequest(f.ports, true)).resolves.toEqual({ reconcile: true });
+    const original = f.ports.authorize;
+    const head = f.checkout.headOid;
+    if (cause === "checkout") f.checkout.headOid = "c".repeat(40);
+    else f.ports.authorize = async () => { throw new Error("Turn ended"); };
+    await expect(publishOperatorPullRequest(f.ports, false, true)).rejects.toThrow();
+    expect(f.attach).not.toHaveBeenCalled();
+    expect(await operatorPublicationPending(f.ports.directory, f.ports.item)).toBe(true);
+    f.checkout.headOid = head;
+    f.ports.authorize = original;
+    await expect(publishOperatorPullRequest(f.ports, false, true)).resolves.toMatchObject({ attachedToThread: true });
+    expect(f.attach).toHaveBeenCalledOnce();
+    expect(f.send).toHaveBeenCalledOnce();
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(["cancel during discovery", "409", "502"])("distinguishes %s from a lost create before retrying", async cause => {
+  const f = await publication();
+  try {
+    const { directory, item } = f.ports;
+    const path = join(directory, "fixture.png");
+    await writeFile(path, "png");
+    const abort = new AbortController();
+    const { calls, client } = harness(() => json({ message: "denied" }, Number(cause)), async (_, options) => {
+      abort.abort();
+      options.beforeDispatch!();
+      throw new Error("Unexpected spawn");
+    });
+    const execute: OperatorPublication["execute"] = prepareCreate => client.execute("create_pull_request", {
+      title: "Fixture", head: "topic", base: "main",
+      ...(cause === "cancel during discovery" ? { attachments: [{ path }] } : {}),
+    }, ctx({ repository: { ...f.ports.origin, provider: "github" }, directories: [directory],
+      signal: abort.signal, prepareCreate }));
+    await expect(publishOperatorPullRequest({ ...f.ports, execute })).rejects.toThrow();
+    expect(calls.filter(call => call.method === "POST")).toHaveLength(cause === "cancel during discovery" ? 0 : 1);
+    if (cause === "cancel during discovery") expect(abort.signal.aborted).toBe(true);
+    expect(await operatorPublicationPending(directory, item)).toBe(cause === "502");
+    if (cause === "502") {
+      await expect(publishOperatorPullRequest(f.ports)).rejects.toThrow("PR unconfirmed");
+      expect(f.send).not.toHaveBeenCalled();
+    } else {
+      await expect(publishOperatorPullRequest(f.ports)).resolves.toMatchObject({ number: 73 });
+      expect(f.send).toHaveBeenCalledOnce();
+    }
+  } finally {
+    await f.close();
+  }
 });

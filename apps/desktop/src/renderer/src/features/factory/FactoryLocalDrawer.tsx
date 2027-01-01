@@ -19,7 +19,7 @@ import { nextRovingIndex } from "../../lib/roving-index";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryActionBarHost, FactoryActionBarScope, FactoryActionBarSlot } from "./FactoryActionBar";
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
-import { isPublicationWorkflow, launchApproval } from "./factory-launch-policy";
+import { isPublicationWorkflow, launchApproval, stalledLaunchStep } from "./factory-launch-policy";
 import { FactoryStageTrace } from "./FactoryStageTrace";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
@@ -110,8 +110,7 @@ function FactoryLocalDrawerSheet(props: {
   const protectedLate = isPublicationWorkflow(item);
   const issue = protectedLate && item.plan.find(entry => entry.currentFailure);
   const running = item.run?.running;
-  const stalled = protectedLate && running && !running.uxHold && !running.quotaHold && !item.agentRunning
-    && item.review.status !== "running" && Date.now() - Math.max(running.startedAt, item.lastActivityAt) >= 10 * 60_000;
+  const stalled = stalledLaunchStep(item, Date.now());
   const localOnly = item.prMode === "local";
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
   const decision = props.canApprove === false ? undefined : launchApproval(item);
@@ -555,7 +554,7 @@ function FactoryLocalDrawerSheet(props: {
             </>}
           </div>}
           {protectedLate && running?.uxHold && <p>{running.uxHold}</p>}
-          {stalled && <p role="status">{item.plan.find(row => row.step.id === running.stepId)?.step.label ?? "Step"} has no active turn.
+          {stalled && <p role="status">{item.plan.find(row => row.step.id === stalled.stepId)?.step.label ?? "Step"} has no active turn.
             Check the thread and the forge before starting more work.</p>}
           {protectedLate && !issue && nextStep?.blockedReason && <p>{nextStep.blockedReason}</p>}
           <div className="factory-decision-card__eyebrow">{eyebrow}</div>

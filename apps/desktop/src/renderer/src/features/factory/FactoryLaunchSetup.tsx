@@ -337,9 +337,6 @@ function RoleModels({ role, draft, choices, edit, disabled }: {
     && (role !== "review" || !reviewFloor(row.backend, row.model, "high")));
   function change([first, ...alternatives]: FactoryRoleAlternative[]) {
     const next = changeLaunchModel(draft, role, first?.model ?? "");
-    const reordered = first && alternatives.length + 1 === rows.length
-      && rows.every(row => [first, ...alternatives].includes(row))
-      && [first, ...alternatives].some((row, index) => row !== rows[index]);
     const modelOptions = { ...next.automation.modelOptions };
     if (first) {
       modelOptions[role] = {
@@ -347,7 +344,7 @@ function RoleModels({ role, draft, choices, edit, disabled }: {
         ...(alternatives.length ? { alternatives } : {}),
       };
     } else delete modelOptions[role];
-    edit({ ...next, ...(reordered ? { turn: draft.turn, jev: draft.jev } : {}),
+    edit({ ...next,
       codingBudgetMode: draft.codingBudgetMode, automation: { ...next.automation, modelOptions } });
   }
   const available = offered.filter(choice => !rows.some(row => row.model === choice.model));
@@ -400,7 +397,8 @@ function RoleModels({ role, draft, choices, edit, disabled }: {
         {choice?.sessionRequirement && <p>{choice.sessionRequirement}</p>}
       </div>;
     })}
-    {id && rows.length < 4 && !!available.length && <label>Add {label.toLowerCase()} model
+    {id && !rows[0]?.accountRef && <p>Verify or replace the first model before adding an alternative. Its account is unavailable.</p>}
+    {id && rows[0]?.accountRef && rows.length < 4 && !!available.length && <label>Add {label.toLowerCase()} model
       <Select value="" disabled={disabled} options={[{ value: "", label: "Choose alternative" },
         ...available.map(row => ({ value: row.model, label: formatFactoryBackendName(row.backend) + " / " + row.model }))]}
         onChange={model => pick(model, rows.length)} />

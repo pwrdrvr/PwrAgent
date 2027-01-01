@@ -199,20 +199,6 @@ it("keeps the matching failed step visible across turn start and drops it on hea
   expect(f.item().disposition.reasonLine).not.toContain(reason);
 });
 
-it("offers one-call operator confirmation to the owning thread without authorizing direct execution", async () => {
-  const f = automaticFixture("auto_ready", projectKey);
-  const { execute } = owner("live");
-  const operatorFactoryCreate = vi.fn(async () => ({ reconcile: false }));
-  Object.assign(appServerService, { readLocalOnlyFactoryItems: async () => [f.item()], operatorFactoryCreate });
-  const caller = { ...context, ...f.identity, turnId: "active" };
-  const args = { repository, head: "topic", base: "main", title: "Changes", body: "Details" };
-  const prepared = await appServerService.prepareForgePrToolForAgent("create_pull_request", args, caller);
-  expect(operatorFactoryCreate).toHaveBeenCalledWith(expect.anything(), expect.anything(), caller, true);
-  expect(prepared.factoryHandback?.message).toContain(f.checkout.headOid);
-  await expect(appServerService.runForgePrToolForAgent("create_pull_request", args, caller)).rejects.toThrow("PR Late");
-  expect(execute).not.toHaveBeenCalled();
-});
-
 it("exempts only the known idle UX child on the same checkout", async () => {
   const { item, library } = automaticFixture("auto_ready", projectKey);
   const own = item();
