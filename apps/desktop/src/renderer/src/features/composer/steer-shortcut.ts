@@ -16,8 +16,60 @@ export function formatModifiedEnterShortcut(): string {
   return formatPrimaryAccel(formatEnterShortcut());
 }
 
-/** Name the alternate action on the primary send button. */
-export function useQueueSteerTooltip(enabled: boolean, steerFirst: boolean, label?: string): {
+/**
+ * What an Enter does while a turn runs. Both composers ask this, so the keys
+ * cannot drift apart. `accel` is the platform's primary accelerator: ⌘ on
+ * macOS, Ctrl on Windows and Linux.
+ *
+ * By default Enter queues and the accelerator steers. "Steer by default" swaps
+ * them, and then the accelerator always queues. It must not turn back into a
+ * steer when this turn cannot take one: the operator pressed it to queue.
+ */
+export function resolveEnterDelivery(options: {
+  accel: boolean;
+  canSteer: boolean;
+  preferSteer: boolean;
+}): "queue" | "steer" {
+  if (options.preferSteer) {
+    return options.canSteer && !options.accel ? "steer" : "queue";
+  }
+  return options.accel ? "steer" : "queue";
+}
+
+/**
+ * The hint on a mid-turn send button: what it does, and the key for the other
+ * action. With "Steer by default" on and no steer possible, it says why Enter
+ * queues instead. Undefined when there is nothing to add to the label.
+ */
+export function describeSendDelivery(options: {
+  canSteer: boolean;
+  preferSteer: boolean;
+  steerFirst: boolean;
+  /** Why this turn cannot take a steer, when the caller knows. */
+  steerBlockedReason?: string;
+}): string | undefined {
+  if (options.steerFirst) {
+    return `Steer this turn · ${formatModifiedEnterShortcut()} to queue after it`;
+  }
+  if (options.preferSteer) {
+    return options.steerBlockedReason
+      ? `Queue after this turn · ${options.steerBlockedReason}`
+      : undefined;
+  }
+  return options.canSteer
+    ? `Queue after this turn · ${formatModifiedEnterShortcut()} to steer it in`
+    : undefined;
+}
+
+/**
+ * Shows `hint` on the primary send button. Spread `buttonProps` on the button
+ * and render `tooltipNode` beside it. A hint that changes under the pointer is
+ * taken down, so it never names an action the button no longer runs.
+ *
+ * An icon-only button passes its `label`, which the tooltip shows whenever
+ * there is no hint.
+ */
+export function useSendDeliveryTooltip(hint: string | undefined, label?: string): {
   buttonProps: {
     "aria-describedby": string | undefined;
     onBlur: () => void;
@@ -31,24 +83,20 @@ export function useQueueSteerTooltip(enabled: boolean, steerFirst: boolean, labe
     className: "viewport-tooltip",
   });
   useEffect(() => {
-    if (!enabled) hide();
-  }, [enabled, hide]);
+    hide();
+  }, [hide, hint, label]);
   const showHint = useCallback(
     (event: { currentTarget: HTMLElement }) => {
-      if (enabled) {
-        const shortcut = formatModifiedEnterShortcut();
-        show(event.currentTarget, steerFirst
-          ? `Steer this turn · ${shortcut} to queue after it`
-          : `Queue after this turn · ${shortcut} to steer it in`);
-      } else if (label) show(event.currentTarget, label);
+      const text = hint ?? label;
+      if (text) show(event.currentTarget, text);
     },
-    [enabled, label, show, steerFirst],
+    [hint, label, show],
   );
   return {
     buttonProps: {
-      // The label tooltip repeats the accessible name, so only the chord
-      // hint describes the button.
-      "aria-describedby": enabled && visible ? tooltipId : undefined,
+      // The label tooltip repeats the accessible name, so only the hint
+      // describes the button.
+      "aria-describedby": hint && visible ? tooltipId : undefined,
       onBlur: hide,
       onFocus: showHint,
       onMouseEnter: showHint,

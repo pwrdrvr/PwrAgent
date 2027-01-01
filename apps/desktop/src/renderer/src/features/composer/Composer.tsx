@@ -534,9 +534,11 @@ import {
 } from "./useComposerDraftStore";
 import { useComposerMentionSources } from "./useComposerMentionSources";
 import {
+  describeSendDelivery,
   formatEnterShortcut,
   formatModifiedEnterShortcut,
-  useQueueSteerTooltip,
+  resolveEnterDelivery,
+  useSendDeliveryTooltip,
 } from "./steer-shortcut";
 import { useComposerPopoverClamp } from "./useComposerPopoverClamp";
 import {
@@ -10827,7 +10829,13 @@ function useComposerController(props: ComposerProps) {
       return;
     }
     const reviewCommand = parsedReviewCommand;
-    if (turnPayloadPreparationInFlightRef.current || sendPreparationRef.current) {
+    // A steer reads its attachments before it takes the draft, so the draft is
+    // still here. Another Enter must not send the same message a second time.
+    if (
+      turnPayloadPreparationInFlightRef.current
+      || sendPreparationRef.current
+      || pendingSteerCreationInFlightRef.current
+    ) {
       return;
     }
     if (
@@ -12647,6 +12655,7 @@ function useComposerController(props: ComposerProps) {
     scheduleToggleVisible,
     effectiveScheduledSendAt,
     submitButtonLabel,
+    preferSteer,
     steerFirst,
     forkInlineHint,
     forkInlineCompletion,
@@ -13299,7 +13308,17 @@ function useComposerController(props: ComposerProps) {
     const preferSteer = useSteerByDefault();
     const canSteerNow = turnSendActionsVisible && supportsSteering && !pendingSteer;
     const steerFirst = preferSteer && canSteerNow && !effectiveScheduledSendAt;
-    const submitTooltip = useQueueSteerTooltip(canSteerNow, steerFirst, submitButtonLabel);
+    const submitTooltip = useSendDeliveryTooltip(
+      describeSendDelivery({
+        canSteer: canSteerNow,
+        preferSteer,
+        steerFirst,
+        steerBlockedReason: turnSendActionsVisible
+          ? steerUnavailableReason ?? pendingSteerReason
+          : undefined,
+      }),
+      submitButtonLabel,
+    );
     const launchpadWorkspaceOptions = props.launchpad
       ? buildLaunchpadWorkspaceOptions(props.launchpad, props.directory)
       : [];
@@ -14113,7 +14132,12 @@ function useComposerController(props: ComposerProps) {
 
         if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
           event.preventDefault();
-          void submitTurn(isPlatformPrimaryAccel(event) !== steerFirst ? "steer" : "default", {
+          const delivery = resolveEnterDelivery({
+            accel: isPlatformPrimaryAccel(event),
+            canSteer: steerFirst,
+            preferSteer,
+          });
+          void submitTurn(delivery === "steer" ? "steer" : "default", {
             restoreComposerFocus: true,
           });
         }
@@ -14366,6 +14390,7 @@ function useComposerController(props: ComposerProps) {
       scheduleToggleVisible,
       effectiveScheduledSendAt,
       submitButtonLabel,
+      preferSteer,
       steerFirst,
       forkInlineHint,
       forkInlineCompletion,
@@ -18122,7 +18147,10 @@ function useComposerController(props: ComposerProps) {
                       shortcut={
                         steerUnavailableReason ?? pendingSteerReason
                           ? undefined
-                          : steerFirst ? formatEnterShortcut() : formatModifiedEnterShortcut()
+                          : steerFirst
+                            ? formatEnterShortcut()
+                            // With a scheduled send armed, neither key steers.
+                            : preferSteer ? undefined : formatModifiedEnterShortcut()
                       }
                       onSelect={() => {
                         setScheduleMenuOpen(false);

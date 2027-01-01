@@ -47,7 +47,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchIndexEntry[] = [
   {"kind":"field","label":"Start reviews with Auto-fix on","section":"general","sectionSlug":"threads","sectionTitle":"Threads","description":"When a review finishes, this thread's agent fixes, defers, or declines each finding. The review panel's Auto-fix findings switch still changes one review."},
   {"kind":"section","label":"App","section":"keyboard","sectionSlug":"keyboard-app"},
   {"kind":"section","label":"Composer","section":"keyboard","sectionSlug":"keyboard-composer"},
-  {"kind":"field","label":"Steer by default","section":"keyboard","sectionSlug":"keyboard-composer","sectionTitle":"Composer"},
+  {"kind":"field","label":"Steer by default","section":"keyboard","sectionSlug":"keyboard-composer","sectionTitle":"Composer","keywords":["enter key","queue","send","follow-up"]},
   {"kind":"section","label":"Model selectors","section":"saved-prompts","sectionSlug":"model-selectors","description":"Rules choose the model and reasoning effort for workflow steps and script helpers. Unmatched requests keep their model. Script prompts without a model use a lightweight fallback. An invalid target stops the step."},
   {"kind":"section","label":"Dry run","section":"saved-prompts","sectionSlug":"model-selectors-dry-run","description":"Ask the router what a request would run on with today's rules. Nothing runs and nothing is saved."},
   {"kind":"section","label":"Recent routing decisions","section":"saved-prompts","sectionSlug":"model-selectors-history","description":"Dispatch decisions on this owner, newest first. A selected model does not confirm that its turn finished."},

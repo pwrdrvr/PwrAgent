@@ -2852,6 +2852,46 @@ describe("StarMapChatCard sending into a live turn", () => {
     });
   });
 
+  // The card steers optimistically and lets the provider refuse. Plain Enter
+  // must not land in that refusal on every message.
+  it.each([
+    ["steers when the provider can", true],
+    ["queues when the provider cannot", false],
+  ])("steer by default: Enter %s", async (_name, steerTurn) => {
+    localStorage.setItem("pwragent.composer.steerByDefault", "1");
+    try {
+      const queue = admittingQueue("t-local", "queue-steer-default");
+      const desktopApi = busyApi({
+        startTurn: queue.startTurn,
+        getNavigationQueueProjection: queue.getNavigationQueueProjection,
+        listBackends: vi.fn(async () => ({
+          fetchedAt: 1,
+          backends: [{
+            available: true,
+            capabilities: { ...reviewCapabilities(true), steerTurn },
+            executionModes: [],
+            kind: "codex",
+            label: "Codex",
+            methods: [],
+          }],
+        })),
+      } as unknown as Partial<DesktopApi>);
+      renderCard({ desktopApi, thread: localThread(BUSY) });
+      const button = await screen.findByRole("button", { name: steerTurn ? "Steer" : "Queue" });
+      const input = screen.getByRole("textbox", { name: "Message Local work" });
+      fireEvent.change(input, { target: { value: "also check the logs" } });
+      await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+
+      await waitFor(() => {
+        expect(steerTurn ? desktopApi.steerTurn : queue.startTurn).toHaveBeenCalledTimes(1);
+      });
+      expect(steerTurn ? queue.startTurn : desktopApi.steerTurn).not.toHaveBeenCalled();
+    } finally {
+      localStorage.removeItem("pwragent.composer.steerByDefault");
+    }
+  });
+
   it("ignores the steer chord, but not Queue, when the bridge cannot steer", async () => {
     const desktopApi = busyApi({ steerTurn: undefined });
     renderCard({ desktopApi, thread: localThread(BUSY) });

@@ -307,7 +307,8 @@ export function KeyboardSettings(props: { desktopApi?: DesktopApi }) {
           label="Steer by default"
           checked={steerFirst}
           onChange={setSteerByDefault}
-          sub={`While a turn is running, use Enter to steer it and ${formatPrimaryAccel("Enter")} to queue a follow-up.`}
+          sub={`While a turn runs, Enter steers your message into it and ${formatPrimaryAccel("Enter")} queues it for the next turn. When this is off, the two keys swap.`}
+          searchKeywords={["enter key", "queue", "send", "follow-up"]}
         />
       </SettingsSection>
 

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Editor } from "@tiptap/react";
@@ -615,6 +615,25 @@ describe("CompactComposer", () => {
         const { onSend, onSteer } = await pressEnter({ ctrlKey });
         expect(onSend).toHaveBeenCalledTimes(ctrlKey ? 1 : 0);
         expect(onSteer).toHaveBeenCalledTimes(ctrlKey ? 0 : 1);
+      } finally {
+        localStorage.removeItem("pwragent.composer.steerByDefault");
+      }
+    });
+
+    it.each([
+      ["cannot steer", { busy: true, canSteer: false }],
+      ["knows a steer would fail", { busy: true, steerBlockedReason: "Kimi can't take messages mid-turn" }],
+    ])("steer by default queues on either key when the host %s", async (_state, props) => {
+      (window as PwrWindow).pwragent = { platform: "darwin" };
+      localStorage.setItem("pwragent.composer.steerByDefault", "1");
+      try {
+        for (const metaKey of [false, true]) {
+          const { onSend, onSteer } = await pressEnter({ metaKey }, props);
+          expect(onSend).toHaveBeenCalledTimes(1);
+          expect(onSteer).not.toHaveBeenCalled();
+          expect(screen.getByRole("button", { name: "Queue" })).toBeTruthy();
+          cleanup();
+        }
       } finally {
         localStorage.removeItem("pwragent.composer.steerByDefault");
       }

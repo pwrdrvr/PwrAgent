@@ -43,7 +43,11 @@ import {
 } from "./useComposerMentions";
 import { isPlatformPrimaryAccel } from "../../lib/keyboard-accel";
 import { useSteerByDefault } from "../../lib/steer-by-default";
-import { useQueueSteerTooltip } from "./steer-shortcut";
+import {
+  describeSendDelivery,
+  resolveEnterDelivery,
+  useSendDeliveryTooltip,
+} from "./steer-shortcut";
 import {
   hasLinearPastedImages,
   readLinearPastedImagesResponse,
@@ -174,6 +178,12 @@ export type CompactComposerProps = {
     images?: NavigationLaunchpadImageAttachment[],
     files?: NavigationLaunchpadFileAttachment[],
   ) => void | boolean | Promise<boolean | void>;
+  /**
+   * Why a steer would fail right now, when the host knows. Under "Steer by
+   * default" the primary action then queues and its tooltip gives the reason.
+   * An explicit steer chord still reaches `onSteer`, which reports the refusal.
+   */
+  steerBlockedReason?: string;
   pastedImageMaxPatches?: number;
   placeholder?: string;
   /** The field's accessible name. Defaults to `Message <threadTitle>`. */
@@ -297,8 +307,16 @@ export function CompactComposer(props: CompactComposerProps) {
   } = props;
   const steerAvailable = Boolean(props.busy && onSteer);
   const canSteerNow = steerAvailable && props.canSteer !== false;
-  const steerFirst = useSteerByDefault() && canSteerNow;
-  const queueTooltip = useQueueSteerTooltip(canSteerNow, steerFirst);
+  const preferSteer = useSteerByDefault();
+  const steerFirst = preferSteer && canSteerNow && !props.steerBlockedReason;
+  const sendTooltip = useSendDeliveryTooltip(
+    describeSendDelivery({
+      canSteer: canSteerNow,
+      preferSteer,
+      steerFirst,
+      steerBlockedReason: steerAvailable ? props.steerBlockedReason : undefined,
+    }),
+  );
   const imagesSupported = props.imagesSupported !== false;
   const imagesUnsupportedMessage = `${
     props.imagesUnsupportedLabel ?? "This mode"
@@ -714,10 +732,10 @@ export function CompactComposer(props: CompactComposerProps) {
       // before the send path sees them.
       if (mentions.handleKeyDown(event)) return;
       if (event.key !== "Enter") return;
-      const modified = isPlatformPrimaryAccel(event);
+      const accel = isPlatformPrimaryAccel(event);
       // Any other modified Enter (Ctrl on macOS, the Windows key elsewhere)
       // stays inert rather than reading as a plain send.
-      if ((event.metaKey || event.ctrlKey) && !modified) return;
+      if ((event.metaKey || event.ctrlKey) && !accel) return;
       // The button checks this too. A disabled `<textarea>` used to swallow
       // the keydown for us; the editor only stops taking new text, and still
       // forwards Enter from a field that was focused before it was disabled.
@@ -727,13 +745,21 @@ export function CompactComposer(props: CompactComposerProps) {
       }
       if (props.disabled) return;
       event.preventDefault();
-      if (modified !== steerFirst && steerAvailable) {
+      // With no running turn to steer into, either key is an ordinary send.
+      // By default the accelerator does nothing in a turn that cannot take a
+      // steer, rather than quietly queueing.
+      const delivery = resolveEnterDelivery({
+        accel,
+        canSteer: steerFirst,
+        preferSteer,
+      });
+      if (delivery === "steer" && steerAvailable) {
         if (canSteerNow) void send(undefined, "steer");
         return;
       }
       void send();
     },
-    [canSteerNow, mentions, props.disabled, send, steerAvailable, steerFirst],
+    [canSteerNow, mentions, preferSteer, props.disabled, send, steerAvailable, steerFirst],
   );
 
   const toggleMenu = useCallback(() => {
@@ -977,8 +1003,11 @@ export function CompactComposer(props: CompactComposerProps) {
             Stop
           </button>
         ) : null}
+        {/* A live turn never leaves Stop as the only control: the primary
+            action queues behind it or steers into it, and the tooltip names
+            the key for the other one. */}
         <button
-          {...queueTooltip.buttonProps}
+          {...sendTooltip.buttonProps}
           className="compact-composer__send"
           disabled={sendDisabled}
           onClick={() => void send(undefined, steerFirst ? "steer" : "send")}
@@ -992,7 +1021,7 @@ export function CompactComposer(props: CompactComposerProps) {
                 ? steerFirst ? "Steer" : "Queue"
                 : props.sendLabel ?? "Send"}
         </button>
-        {queueTooltip.tooltipNode}
+        {sendTooltip.tooltipNode}
       </div>
     </div>
   );

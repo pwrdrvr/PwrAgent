@@ -16361,8 +16361,12 @@ describe("Composer", () => {
       delete (window as PwrWindow).pwragent;
     });
 
-    function renderSteerable(platform: string) {
+    function renderSteerable(platform: string, options: {
+      inspectPdfReferencePaths?: (request: { paths: string[] }) => Promise<{ filePaths: string[]; pdfPaths: string[] }>;
+      supportsSteering?: boolean;
+    } = {}) {
       (window as PwrWindow).pwragent = { platform };
+      const createReview = vi.fn(async () => new Promise<never>(() => undefined));
       const steerTurn = vi.fn(async () => ({
         backend: "codex" as const,
         threadId: "thread-1",
@@ -16387,7 +16391,7 @@ describe("Composer", () => {
                     label: "GPT-5.5",
                     current: true,
                     supportsReasoning: true,
-                    supportsSteering: true,
+                    supportsSteering: options.supportsSteering ?? true,
                   },
                 ],
               }),
@@ -16401,6 +16405,10 @@ describe("Composer", () => {
             onAgentEvent: () => () => undefined,
             startTurn,
             steerTurn,
+            createScheduledThreadAction: createReview,
+            ...(options.inspectPdfReferencePaths
+              ? { inspectPdfReferencePaths: options.inspectPdfReferencePaths }
+              : {}),
           }}
           disabled={false}
           skills={[]}
@@ -16420,6 +16428,7 @@ describe("Composer", () => {
       fireEvent.change(textarea, { target: { value: "Change direction" } });
       return {
         endTurn: () => view.rerender(element(undefined)),
+        createReview,
         startTurn,
         steerTurn,
         textarea,
@@ -16439,6 +16448,75 @@ describe("Composer", () => {
       } finally {
         localStorage.removeItem("pwragent.composer.steerByDefault");
       }
+    });
+
+    // The accelerator means "queue" under the preference. It must not fall
+    // back to a steer where this turn cannot take one.
+    it.each(["a model that cannot steer", "a steer still going in", "a /review draft"])(
+      "steer by default keeps Command+Enter a queue with %s",
+      async (state) => {
+        localStorage.setItem("pwragent.composer.steerByDefault", "1");
+        try {
+          const { createReview, startTurn, steerTurn, textarea } = renderSteerable("darwin", {
+            supportsSteering: state !== "a model that cannot steer",
+          });
+          if (state === "a steer still going in") {
+            steerTurn.mockReturnValueOnce(new Promise(() => undefined));
+            await act(async () => { fireEvent.keyDown(textarea, { key: "Enter" }); });
+            expect(steerTurn).toHaveBeenCalledTimes(1);
+            steerTurn.mockClear();
+          }
+          const review = state === "a /review draft";
+          fireEvent.change(textarea, {
+            target: { value: review ? "/review check the locks" : "and then deploy" },
+          });
+          expect(screen.getByRole("button", { name: "Queue" })).toBeInTheDocument();
+          await act(async () => {
+            fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+          });
+
+          await waitFor(() => {
+            expect(review ? createReview : startTurn).toHaveBeenCalledTimes(1);
+          });
+          expect(steerTurn).not.toHaveBeenCalled();
+          expect(screen.queryByText(/Steering is not available/)).toBeNull();
+        } finally {
+          localStorage.removeItem("pwragent.composer.steerByDefault");
+        }
+      },
+    );
+
+    it("steer by default names why Enter queues", async () => {
+      localStorage.setItem("pwragent.composer.steerByDefault", "1");
+      try {
+        renderSteerable("darwin", { supportsSteering: false });
+        fireEvent.mouseEnter(screen.getByRole("button", { name: "Queue" }));
+        expect((await screen.findByRole("tooltip")).textContent).toBe(
+          "Queue after this turn · GPT-5.5 can't take messages mid-turn",
+        );
+      } finally {
+        localStorage.removeItem("pwragent.composer.steerByDefault");
+      }
+    });
+
+    // Found by interleaving: a steer reads file references before it takes the
+    // draft, and an Enter in that gap sent the same message again.
+    it("sends a message once when Enter follows a steer that is still reading its files", async () => {
+      let finishReading!: () => void;
+      const { startTurn, steerTurn, textarea } = renderSteerable("darwin", {
+        inspectPdfReferencePaths: async (request: { paths: string[] }) => {
+          await new Promise<void>((resolve) => { finishReading = resolve; });
+          return { filePaths: request.paths, pdfPaths: [] };
+        },
+      });
+      fireEvent.change(textarea, { target: { value: "read [@notes](/repo/steer-once.txt)" } });
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter", metaKey: true }); });
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter" }); });
+      expect(steerTurn).not.toHaveBeenCalled();
+      await act(async () => { finishReading(); });
+
+      await waitFor(() => expect(steerTurn).toHaveBeenCalledTimes(1));
+      expect(startTurn).not.toHaveBeenCalled();
     });
 
     it("steers on Ctrl+Enter on Windows", async () => {
