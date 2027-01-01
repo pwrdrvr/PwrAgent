@@ -1576,6 +1576,9 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 | `decideLaunch` (v27) | Call ID, connection number, request ID and allow flag, requires 15 | Whether the answer matched a pending launch |
 | `listen` (v19) | Same fields as `pull` | Same events plus `closing` with the request sequence and final summary |
 | `resume` (v19) | Call ID, connection number, request sequence | Empty. Cancels that request only. Safe to repeat after a lost reply |
+| `text` (v29) | Call ID, connection number, random message ID, plain text (1–8000 UTF-8 bytes), viewed owner/backend/thread (or empty list view) | `pending`, `accepted`, `uncertain` or `missing` |
+| `textStatus` (v29) | Call ID, connection number, original message ID | Same states. Never appends, even for a missing ID |
+| `openStatus` (v29) | Call ID, connection number, tool use number, exact owner/backend/thread target | Whether that exact open is still pending, visible and authorized now |
 
 * *Events.* `answer`, `live`, `said`, `thinking`, `tool`, `threads`, `open`, `ask` and `ended`. They are numbered from one. A `pull` acknowledges every event up to its `after`, and an event that may have been delivered never changes. A phone that reconnects therefore misses none and applies none twice.
 * *One call.* The gateway has one voice session, shared by its own windows, dictation and every phone. A call belongs to the phone's device key, not to a connection. The same key replaces its own call. A repeated `start` with the same ID starts nothing.
@@ -1586,6 +1589,19 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 * *Launch permission.* Only a verified phone using `startLaunch` may answer a Full Access request. A retry must retain the call’s capabilities. The phone applies its own tap, call or saved preference to each request. A matching `decideLaunch` consumes the request once. A denial, timeout after 30 seconds, lock, reconnect or end cancels it. Ordinary launches stay at Default Access. The gateway binds the selected mode to the existing one-use admission token. For Full Access the token is `full:` followed by a random UUID. The owner checks the requested access against that mode and redeems the complete token over the authenticated return path before any workspace effect. A modified token fails redemption. Previous owners refuse elevated starts.
 * *Spoken hang-up.* Both peers must support `startPlayback`. A legacy `start` keeps manual hang-up. Only an explicit request in the person's finished speech can authorize `closing`. The request sequence names that `said` event. The phone checks playback of the matching response and sends `end` after the last audio or a 35-second deadline. An interruption cancels the pending request. During the final summary a broken control line stays down unless the person interrupts.
 * *Versions.* Desktop links never carry `connect.voice`, whatever version they select. A phone on v15 that finds an older gateway says that PwrAgent on the computer needs an update.
+
+CONNECT 29 text receipts are scoped to the authenticated phone and call, retain
+128 message IDs without eviction, bind text plus submitted view by hash, and
+serialize complete messages so numbered context parts cannot interleave.
+Admission returns pending immediately. Provider failure after admission is
+uncertain, including partial appends; duplicate submits only read the first
+receipt. A full map or competing submission is refused before dispatch.
+Every submit and check revalidates the live pairing and connection number.
+Checks have no consent, navigation, model or persistence side effects.
+A new call never replays text from a prior one. Typed text withdraws spoken
+consent without answering its underlying Inbox request. Reconnect invalidates
+the viewed context. A new phone checks an open's exact tool use and target
+before navigating; older gateways offer a tappable thread instead.
 
 **Image compatibility (CONNECT ≥9, verified phone ingress).** When the turn attachment path in §8.7 is unavailable, a phone sends images ahead of the message and names them in the turn. This is the image exception to Lane 5. `connect.image` (mask 7, routed like the CONNECT v7 calls) has two variants:
 

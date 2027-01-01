@@ -20,6 +20,34 @@ afterEach(() => { vi.useRealTimers(); });
 const pass = (ms: number) => vi.advanceTimersByTime(ms);
 
 type Line = Awaited<ReturnType<typeof talk>>;
+
+it("accepts typed text in the same realtime session and checks without appending again", async () => {
+  const gateway = await voiceGateway();
+  const line = await talk(await gateway.dial(15n, phoneIdentity(), 29));
+  const request = { tag: "text" as const, call: line.call, line: line.dials, message: randomUUID(), text: "Use https://example.invalid/typed", viewing: {} };
+  expect(await send(line.phone, request)).toEqual({ state: "pending" });
+  await vi.waitFor(() => expect(gateway.voice.text).toHaveBeenCalledOnce());
+  await vi.waitFor(async () => expect(await send(line.phone, { tag: "textStatus", call: line.call, line: line.dials, message: request.message })).toEqual({ state: "accepted" }));
+  expect(await send(line.phone, request)).toEqual({ state: "accepted" });
+  expect(gateway.voice.text).toHaveBeenCalledOnce();
+  expect(gateway.voice.text.mock.calls[0]).toEqual(["worker", "[Typed message] Use https://example.invalid/typed"]);
+  expect(gateway.voice.state.started).toBe(1);
+  expect(await send(line.phone, { tag: "textStatus", call: line.call, line: line.dials, message: randomUUID() })).toEqual({ state: "missing" });
+  await expect(send(line.phone, { ...request, text: "changed" })).rejects.toThrow();
+  expect(gateway.voice.text).toHaveBeenCalledOnce();
+});
+
+it("keeps a partial typed append uncertain and never retries provider work from its receipt", async () => {
+  const gateway = await voiceGateway();
+  const line = await talk(await gateway.dial(15n, phoneIdentity(), 29));
+  gateway.voice.text.mockRejectedValueOnce(new Error("Synthetic append failure"));
+  const request = { tag: "text" as const, call: line.call, line: line.dials, message: randomUUID(), text: "yes", viewing: {} };
+  await send(line.phone, request);
+  await vi.waitFor(async () => expect(await send(line.phone, { tag: "textStatus", call: line.call, line: line.dials, message: request.message })).toEqual({ state: "uncertain" }));
+  expect(await send(line.phone, request)).toEqual({ state: "uncertain" });
+  expect(gateway.voice.text).toHaveBeenCalledOnce();
+  expect(gateway.voice.state.started).toBe(1);
+});
 const at = (gateway: VoiceGateway, owner: string) => owner === gatewayId ? {} : { instanceId: gateway.remote };
 
 /** The voice reads the app's question, and the speaker falls quiet. */
@@ -44,7 +72,7 @@ it("offers voice on the paired gateway without forwarding it to the desktop owne
   const gateway = await voiceGateway();
   const phone = await gateway.dial(3n);
   expect(phone.viewer.voice).toBe(true);
-  expect(phone.session.profiles?.get(13)).toBe(28);
+  expect(phone.session.profiles?.get(13)).toBe(29);
   expect(gateway.peer.client.profiles?.get(13)).toBe(14);
   await expect(phone.viewer.read("connect.voice", new Map([[1, "status"]]), gateway.remote)).rejects.toThrow("Invalid PWF3 value");
   expect(await send(phone, { tag: "status" })).toMatchObject({ state: "ready" });
@@ -133,6 +161,19 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
     const key = await waitingKey(gateway, "approval");
     return { gateway, target, line, phone, key, where: at(gateway, id) };
   };
+
+  it("requires the explicit request buttons after typed yes, leaving the approval open", async () => {
+    const { gateway, target, line, key, where } = await setup(undefined, 15n, true);
+    const { value } = await gateway.voice.tool("ask_for_approval", { key, ...where });
+    await readOut(gateway, line, value.say);
+    await vi.waitFor(() => expect(line.state()).toBe("listening"));
+    const message = randomUUID();
+    await send(line.phone, { tag: "text", call: line.call, line: line.dials, message, text: "yes", viewing: {} });
+    await vi.waitFor(() => expect(line.state()).not.toBe("listening"));
+    await person(gateway, line, "Yes.");
+    expect(target.respond).not.toHaveBeenCalled();
+    expect(await waitingKey(gateway, "approval")).toBe(key);
+  });
 
   it("leaves an unsubmitted approval open in Inbox when a yes from the old line arrives after reconnection", async () => {
     const { gateway, target, line, key, where } = await setup(undefined, 15n, true);

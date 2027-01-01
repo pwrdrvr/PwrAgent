@@ -151,7 +151,7 @@ const detailStatus = byId("detail-status");
 const back = byId("back");
 const refresh = byId("refresh");
 const footer = document.querySelector("footer")!;
-const editor = document.querySelector("textarea")!;
+const editor = document.querySelector<HTMLTextAreaElement>("#composer textarea")!;
 const replyImages: Strip = { list: byId("shots") as HTMLUListElement, note: byId("shots-note"), field: editor,
   photos: byId("photos") as HTMLButtonElement };
 const replyFiles = filePicker();
@@ -6989,6 +6989,7 @@ function voiceComputer() {
 }
 
 const voice = new VoiceScreen({
+  returnSends,
   computer: voiceComputer,
   hostChanged: () => activeDashboard?.voiceHostChanged(),
   name: displayName,

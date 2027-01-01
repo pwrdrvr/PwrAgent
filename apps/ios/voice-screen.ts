@@ -21,6 +21,7 @@ export type VoiceScreenPort = {
   rememberLaunch?(): Promise<boolean>;
   /** The call may start Full Access threads for longer, or no longer. */
   launchChanged?(): void;
+  returnSends?(field: HTMLTextAreaElement, run: () => void): void;
 };
 type Native = (action: "begin" | "end" | "latency" | "settings") => Promise<string>;
 
@@ -125,6 +126,14 @@ export class VoiceScreen {
   private readonly microphone = this.part("microphone");
   private readonly feed = this.part("feed");
   private readonly controls = this.part("controls");
+  private readonly composer = this.part("compose") as HTMLFormElement;
+  private readonly input = this.part("text") as HTMLTextAreaElement;
+  private readonly textNote = this.part("text-note");
+  private readonly textCheck = this.part("text-check") as HTMLButtonElement;
+  private readonly focusLabel = el("p", "No thread open", "voice-place");
+  private placeLabel = "No thread open";
+  private typingAt = -Infinity;
+  private restored?: string;
   private readonly platform: Omit<VoicePlatform, "dial" | "approvals">;
   private call?: PhoneCall;
   private host?: Computer;
@@ -154,9 +163,29 @@ export class VoiceScreen {
     this.hints.append(el("h2", "Try saying"), ...["What needs my attention?", "Open the checkout thread.", "Tell it to run the tests again.", "Start a thread on my laptop."].map(text => el("p", "“" + text + "”")));
     this.launchNote.setAttribute("role", "status");
     this.microphone.after(this.access);
+    this.access.after(this.focusLabel);
     this.feed.append(this.launches, this.launchNote, this.asks, this.threads, this.hints, this.words);
     this.part("hide").onclick = () => this.hide();
     this.page.addEventListener("cancel", event => { event.preventDefault(); this.hide(); });
+    this.bindMinimize();
+    this.composer.onsubmit = event => {
+      event.preventDefault();
+      if (this.call?.sendText(this.input.value)) {
+        this.input.value = "";
+        this.paintText();
+      }
+    };
+    this.input.oninput = () => {
+      this.typingAt = this.platform.now();
+      this.call?.typing();
+      this.paintText();
+    };
+    this.input.onfocus = () => this.page.setAttribute("data-typing", "");
+    this.input.onblur = () => this.page.removeAttribute("data-typing");
+    this.textCheck.onclick = () => this.call?.retryText();
+    this.port.returnSends?.(this.input, () => {
+      if (!this.composer.querySelector<HTMLButtonElement>("[type=submit]")!.disabled) this.composer.requestSubmit();
+    });
     for (const button of this.starters) button.onclick = () => { this.returnFocus = button; this.start(); };
     document.addEventListener("visibilitychange", () => this.call?.visible(!document.hidden));
     window.addEventListener("pwragent-audio", event => {
@@ -188,12 +217,14 @@ export class VoiceScreen {
   private offered = false;
 
   /** What the person looks at, for “this thread”. */
-  viewing(host: Computer, thread: { id: string; backend: string; remote?: string }, signal: AbortSignal) {
+  viewing(host: Computer, thread: { id: string; backend: string; remote?: string; title?: string; machine?: string }, signal: AbortSignal) {
     const place = this.place = { host, ...(thread.remote ? { owner: thread.remote } : {}), thread: { backend: thread.backend, threadId: thread.id } };
     this.call?.viewing(this.placeNow());
+    this.focusLabel.textContent = this.placeLabel = "This thread: " + (thread.title || "Untitled thread") + " · " + (thread.machine || (thread.remote ? "Remote computer" : this.port.name(host)));
     signal.addEventListener("abort", () => {
       if (this.place !== place) return;
       this.place = undefined;
+      this.focusLabel.textContent = this.placeLabel = "No thread open";
       this.call?.viewing({});
     }, { once: true });
   }
@@ -256,14 +287,61 @@ export class VoiceScreen {
   }
 
   private hide() {
+    this.input.blur();
     this.page.close();
     if (this.view) this.paint(this.view);
     if (this.returnFocus?.isConnected && !this.returnFocus.hidden) this.returnFocus.focus({ preventScroll: true });
   }
 
+  private bindMinimize() {
+    const header = this.page.querySelector<HTMLElement>(".voice-top")!;
+    let drag: { id: number; x: number; y: number } | undefined;
+    header.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || !event.isPrimary || (event.target as HTMLElement).closest("button, input, textarea, a")) return;
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+      header.setPointerCapture?.(event.pointerId);
+    });
+    header.addEventListener("pointerup", event => {
+      const start = drag;
+      drag = undefined;
+      if (!start || start.id !== event.pointerId || !this.page.open) return;
+      const dx = event.clientX - start.x, dy = event.clientY - start.y;
+      if (dy > 60 && dy > Math.abs(dx) * 1.5 || start.x < 24 && dx > 80 && dx > Math.abs(dy) * 1.5) this.hide();
+    });
+    header.addEventListener("pointercancel", () => { drag = undefined; });
+  }
+
+  private paintText() {
+    const { call, view } = this;
+    const message = view?.message;
+    const busy = !!message && ["sending", "pending", "unknown", "missing"].includes(message.state);
+    const send = this.composer.querySelector<HTMLButtonElement>("[type=submit]")!;
+    const tooLong = new TextEncoder().encode(this.input.value).length > 8000;
+    send.disabled = !call?.textReady || busy || !this.input.value.trim() || tooLong;
+    const note = tooLong ? "Keep this message under 8,000 UTF-8 bytes. Your draft stays here."
+      : view?.state === "ended" ? "Draft kept here. A new call has a new conversation."
+      : view?.textSupported === false ? "Update PwrAgent on " + (this.host ? this.port.name(this.host) : "the computer") + " to type here."
+      : !call?.textReady ? "Your text stays here while the call connects or is interrupted." : "Text goes to this GPT Live call. Your microphone setting stays the same.";
+    if (this.textNote.textContent !== note) this.textNote.textContent = note;
+    this.textCheck.hidden = !message || !["unknown", "missing"].includes(message.state);
+    this.textCheck.disabled = !call?.textReady;
+    this.textCheck.textContent = message?.state === "missing" ? "Retry this message" : "Check delivery";
+    if (message?.state === "refused" && this.restored !== message.id) {
+      this.restored = message.id;
+      this.input.value = message.text + (this.input.value ? "\n" + this.input.value : "");
+    }
+  }
+
   private open(thread: VoiceThread) {
     const { host } = this;
     if (!host) return;
+    if (this.platform.hidden() || this.platform.now() - this.typingAt < 2_000
+      || [...document.querySelectorAll("dialog[open]")].some(dialog => dialog !== this.page)) {
+      this.paintThreads({ title: "Open thread", rows: [thread], more: false });
+      return;
+    }
+    const current = this.placeNow();
+    if (current.owner === thread.owner && current.thread?.backend === thread.backend && current.thread.threadId === thread.threadId) return this.hide();
     const problem = this.port.openThread(host, thread);
     if (!problem) return this.hide();
     this.problem = problem;
@@ -279,6 +357,7 @@ export class VoiceScreen {
   private paint(view: VoiceView) {
     this.view = view;
     const { state, tool } = view, over = state === "ended";
+    this.focusLabel.textContent = state === "lost" || state === "connecting" ? "This thread: not confirmed" : this.placeLabel;
     const name = this.host ? this.port.name(this.host) : "";
     this.part("computer").textContent = name && "Through " + name;
     const label = view.launch ? "Waiting for permission" : state === "tool" && tool ? TOOLS[tool.name] ?? STATES.tool : STATES[state];
@@ -289,7 +368,7 @@ export class VoiceScreen {
     const shown = this.problem ?? about;
     if (this.detail.textContent !== shown) this.detail.textContent = shown;
     // The one line that must never be wrong.
-    this.microphone.textContent = view.microphone === "on" ? "Microphone is on" : view.microphone === "muted" ? "Microphone is off. The call goes on." : over ? "Microphone is off" : "Microphone is off until the call starts";
+    this.microphone.textContent = view.microphone === "on" ? "Microphone is on" : view.microphone === "muted" ? "Microphone is off. The call ends after 30 quiet seconds." : over ? "Microphone is off" : "Microphone is off until the call starts";
     this.microphone.dataset.on = String(view.microphone === "on");
     const lasts = over || !view.launches ? "" : this.port.alwaysLaunch?.() ? "always" : view.launchForCall ? "this call" : "";
     if (this.drawn.access !== lasts) {
@@ -306,6 +385,7 @@ export class VoiceScreen {
     this.paintThreads(view.threads);
     this.paintWords(view.words);
     this.paintControls(view);
+    this.paintText();
     this.paintStrip(view, label);
     for (const button of this.starters) button.hidden = !this.offered || this.running;
     if (this.shownHost !== this.currentHost) {
@@ -340,7 +420,9 @@ export class VoiceScreen {
     const back = press("", () => this.show(), "voice-back");
     back.append(el("b", waits ? "Needs your answer" : label), el("small", view.microphone === "on" ? "Microphone on" : "Microphone off"));
     back.setAttribute("aria-label", (waits ? "Needs your answer. " : label + ". ") + (view.microphone === "on" ? "Microphone on." : "Microphone off.") + " Show the call");
-    this.strip.replaceChildren(back, press("End call", () => { this.call?.end(); this.hide(); }, "voice-end"));
+    const mute = press(view.muted ? "Unmute" : "Mute", () => this.call?.mute(!this.view?.muted), "voice-strip-mute");
+    mute.setAttribute("aria-pressed", String(view.muted));
+    this.strip.replaceChildren(back, mute, press("End call", () => { this.call?.end(); this.hide(); }, "voice-end"));
   }
 
   private paintWords(words: VoiceView["words"]) {
@@ -351,7 +433,8 @@ export class VoiceScreen {
       const node = (this.words.children[at] ?? this.words.appendChild(el("p"))) as HTMLElement;
       node.className = entry.role;
       const text = entry.text.trim();
-      if (node.textContent !== text) node.textContent = text;
+      const shown = text + (entry.delivery ? "\n" + entry.delivery : "");
+      if (node.textContent !== shown) node.textContent = shown;
     });
     while (this.words.children.length > words.length) this.words.lastElementChild!.remove();
     // A request that waits stays in sight.
@@ -405,9 +488,12 @@ export class VoiceScreen {
     for (const button of lasting.children) button.setAttribute("aria-describedby", later.id);
     card.append(heading, el("small", launch.computer + " · " + launch.project), parked, about, now, later, lasting);
     this.launches.append(card);
-    if (!this.page.open) this.show();
-    this.feed.scrollTop = 0;
-    heading.focus({ preventScroll: true });
+    const typing = document.activeElement instanceof window.HTMLInputElement || document.activeElement instanceof window.HTMLTextAreaElement;
+    if (!typing) {
+      if (!this.page.open) this.show();
+      this.feed.scrollTop = 0;
+      heading.focus({ preventScroll: true });
+    }
   }
 
   // A request, with the same words and buttons as in the inbox
@@ -424,7 +510,7 @@ export class VoiceScreen {
       element.append(el("small", ask.computer), el("strong", ask.title), el("div", ask.question, "voice-ask-body"), el("div", "", "voice-ask-choices"), status);
       this.request = { ask: ask.ask, element, busy: false };
       this.asks.replaceChildren(element);
-      this.feed.scrollTop = 0;
+      if (document.activeElement !== this.input) this.feed.scrollTop = 0;
       void this.readAsk(ask, this.request);
     }
     const { element, sent } = this.request;

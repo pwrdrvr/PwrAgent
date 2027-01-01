@@ -11,6 +11,7 @@ export const Pwf3ConnectVersion = {
   factoryBoard: 26,
   voiceLaunch: 27,
   files: 28,
+  voiceText: 29,
 } as const;
 export const PWF3_CONNECT_NAVIGATION_VERSION = 5;
 export const PWF3_GIT_WORKSPACE_VERSION = 2;
@@ -132,6 +133,7 @@ export const pwf3ProfileHistory = {
     [C.factoryBoard, "routed", "factoryBoard"],
     [C.voiceLaunch, "gateway", "voiceLaunch"],
     [C.files, "routed", "replyFiles"],
+    [C.voiceText, "gateway", "voiceText"],
   ],
 } as const satisfies Record<keyof typeof Pwf3ProfileId, readonly Revision[]>;
 
@@ -145,7 +147,7 @@ const routed = [
   "inbox", "steer", "pictures", "pictureDownload", "activity", "steps", "reopen", "phoneOperations", "stagedStarts", "factoryFeed", "phoneReview",
   "factoryBoard", "replyFiles",
 ];
-const gateway = [...local, ...routed, "partialCoverage", "preview", "voice", "voiceEnding", "computerCatalog", "voiceLaunch"];
+const gateway = [...local, ...routed, "partialCoverage", "preview", "voice", "voiceEnding", "computerCatalog", "voiceLaunch", "voiceText"];
 export const pwf3Implementations: Record<Leg, readonly string[]> = {
   viewer, relay, local, gateway,
   services: [...gateway, "resources", "git", "selectedWorkspace", "mergeProposal", "voiceMergeCard", "attachedReview", "pty"],

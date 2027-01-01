@@ -137,6 +137,10 @@ export class PhoneVoiceCall {
   private closing = false;
   private running = 0;
   private viewing?: Place;
+  private viewConfirmed = false;
+  private requestView?: { place?: Place; confirmed: boolean };
+  private openGeneration = 0;
+  private opening?: { use: number; place: Place; generation: number };
   private spoken: boolean;
   private visibleConfirmed = false;
   private approvalsConfirmed = true;
@@ -200,6 +204,11 @@ export class PhoneVoiceCall {
   // What was heard. Only these two reach consent as words.
   assistant(text: string) { this.finish(this.asked?.consent?.assistant(text, performance.now()) ?? []); }
   person(text: string, seq?: number) {
+    if (this.reconnected && !this.visibleConfirmed) {
+      this.say("The phone connection changed. Your answer did not go through. Check the inbox before trying again.");
+      return;
+    }
+    this.requestView = { place: this.viewing, confirmed: this.viewConfirmed };
     this.interruptEnding();
     if (this.port.canEnd && seq && requestsCallEnd(text)) {
       // Keep only the fact that a spoken card decision was open. Its
@@ -237,6 +246,9 @@ export class PhoneVoiceCall {
 
   /** New lines must report their own visibility and mic. No pending read or answer transfers. */
   reconnect() {
+    this.openGeneration++;
+    this.viewing = undefined;
+    this.viewConfirmed = false;
     this.launch?.resolve(false);
     this.startEpoch++;
     this.placementLine.abort();
@@ -261,6 +273,16 @@ export class PhoneVoiceCall {
     if (this.asked?.what === "merge" && this.asked.consent?.open) this.withdraw(this.asked, "Ask again for a fresh merge confirmation.");
   }
 
+  /** Typed words are conversation, never evidence for a spoken yes. */
+  typed(place: Place | undefined) {
+    this.requestView = { place, confirmed: true };
+    this.cancelMerge();
+    this.interruptEnding();
+    if (this.asked?.consent && this.asked.consent.state !== "deciding") {
+      this.withdraw(this.asked, "Use the buttons to answer this request after typing.");
+    }
+  }
+
   /** The person's switch can move during a call. Off also ends a question that waits for a spoken yes. */
   allowSpoken(on: boolean) {
     this.spoken = on;
@@ -281,6 +303,7 @@ export class PhoneVoiceCall {
 
   view(place: Place | undefined) {
     this.viewing = place;
+    this.viewConfirmed = true;
     for (const watcher of [...this.watchers]) watcher();
   }
 
@@ -299,6 +322,7 @@ export class PhoneVoiceCall {
     catch { return reply(false, "The arguments are not valid JSON."); }
     if (this.ended || this.closing) return reply(false, "The call is ending. Do not repeat the summary.");
     if (own && tool === "end_call") return this.endAfterSummary(args.summary);
+    const opening = tool === "open_thread" ? ++this.openGeneration : undefined;
     this.running++;
     const use = ++this.uses;
     const owner = this.owner(args.instanceId);
@@ -312,7 +336,7 @@ export class PhoneVoiceCall {
       const epoch = this.startEpoch;
       let found = false;
       try { found = await this.reach.discover(owner); } catch { /* unknown is offline */ }
-      if (!found || this.ended || epoch !== this.startEpoch) {
+      if (!found || this.ended || epoch !== this.startEpoch || opening !== undefined && opening !== this.openGeneration) {
         this.running--;
         return reply(false, "This phone can’t reach that computer now.");
       }
@@ -324,7 +348,7 @@ export class PhoneVoiceCall {
     try {
       if (this.ended) throw new Refusal("The call ended.");
       if (own) return { ...reply(true, await this.own(tool, args, owner, applyAllow)), ...(ok = true, {}) };
-      if (tool === "open_thread") return { ...reply(true, await this.open(args, owner)), ...(ok = true, {}) };
+      if (tool === "open_thread") return { ...reply(true, await this.open(args, owner, use)), ...(ok = true, {}) };
       if (tool === "read_operator_focus") return { ...reply(true, this.focus()), ...(ok = true, {}) };
       const result = await this.ordinary(tool, args, owner, forward, use, operation);
       ok = record(result).success === true;
@@ -764,7 +788,14 @@ export class PhoneVoiceCall {
     return title && units(title, 160);
   }
 
-  private async open(args: Record<string, unknown>, owner: string | undefined) {
+  openCurrent(use: number, place: Place): boolean {
+    const pending = this.opening;
+    if (this.ended || !this.sound.visible || !pending || pending.use !== use
+      || pending.generation !== this.openGeneration || placeKey(pending.place) !== placeKey(place)) return false;
+    try { this.allow(place.owner, READ); return true; } catch { return false; }
+  }
+
+  private async open(args: Record<string, unknown>, owner: string | undefined, use: number) {
     const { backend, threadId } = args;
     if (typeof backend !== "string" || typeof threadId !== "string") throw new Refusal("open_thread needs a backend and a threadId.");
     this.allow(owner, READ);
@@ -773,6 +804,7 @@ export class PhoneVoiceCall {
     const key = placeKey(place);
     // A requested destination is not evidence that the phone found it.
     const thread = this.titles.get(key) ?? { ...place, computer: units(this.label(owner), 100), title: "Untitled thread" };
+    const pending = this.opening = { use, place, generation: this.openGeneration };
     this.port.emit({ kind: "open", thread });
     const shows = () => !!this.viewing && placeKey(this.viewing) === key;
     if (!shows()) await new Promise<void>(resolve => {
@@ -785,7 +817,9 @@ export class PhoneVoiceCall {
       const timer = setTimeout(done, OPEN_WAIT_MS);
       this.watchers.add(check);
     });
+    if (this.opening === pending) this.opening = undefined;
     if (!shows()) throw new Refusal("The phone did not open that thread. Do not say that it is open.");
+    this.requestView = { place: this.viewing, confirmed: this.viewConfirmed };
     // A parallel lookup may have learned the title while we waited.
     if (!this.titles.has(key)) this.remember(thread);
     return { opened: true, title: thread.title, computer: thread.computer };
@@ -793,6 +827,10 @@ export class PhoneVoiceCall {
 
   private focus() {
     if (!this.sound.visible) return { visible: false, message: "The phone is locked or shows another app." };
+    if (!this.viewConfirmed) return { visible: false, message: "The phone’s current view is not confirmed. Wait for it to reconnect." };
+    if (this.requestView && (!this.requestView.confirmed || (this.requestView.place ? placeKey(this.requestView.place) : "") !== (this.viewing ? placeKey(this.viewing) : ""))) {
+      return { visible: true, view: "changed", message: "The phone view changed since this request. Ask which thread; do not substitute the new thread." };
+    }
     if (!this.viewing) return { visible: true, view: "list", message: "No thread is open on the phone." };
     const known = this.titles.get(placeKey(this.viewing));
     return { visible: true, view: "thread", thread: { backend: this.viewing.backend, threadId: this.viewing.threadId,

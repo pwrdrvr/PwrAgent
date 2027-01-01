@@ -14,7 +14,7 @@ import { build } from "esbuild";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Playwright is a desktop development dependency.
-const { chromium } = createRequire(join(root, "apps/desktop/package.json"))("@playwright/test");
+const { chromium, webkit } = createRequire(join(root, "apps/desktop/package.json"))("@playwright/test");
 const at = process.argv.indexOf("--out");
 const out = resolve(at < 0 ? join(root, ".local/ios-voice-geometry") : process.argv[at + 1]);
 const source = join(root, "apps/ios"), viewer = join(root, "packages/federation/relay/viewer.ts");
@@ -68,7 +68,10 @@ const scenes = {
   approval: { events: [...live, ...talk, threads, ask()] },
   tap: { events: [...live, ...talk, threads, tap] },
   strip: { events: [...live, ...talk], hide: true },
-  thread: { events: [...live, ...talk, { kind: "open", thread: row(0, names[0]) }], hide: true },
+  thread: { fleet: { version: 29 }, events: [...live, ...talk, { kind: "tool", use: 1, tool: "open_thread", state: "running" }, { kind: "open", thread: row(0, names[0]) }], hide: true },
+  keyboard: { fleet: { version: 29 }, events: [...live, ...talk], typing: true, keyboard: true },
+  typed: { fleet: { version: 29 }, events: [...live, ...talk], typing: true, sendText: true },
+  approvalTyping: { fleet: { version: 29 }, events: [...live, ...talk], typing: true, later: ask() },
   muted: { events: [...live, ...talk], muted: true },
   lost: { events: [...live, ...talk], cut: true },
   old: { fleet: { voice: false } },
@@ -76,10 +79,10 @@ const scenes = {
   denied: { sound: { allow: "denied" } },
 };
 const failures = [];
-const browser = await chromium.launch();
+const browser = await (process.argv.includes("--webkit") ? webkit : chromium).launch();
 const sizes = [[320, 568], [390, 844]];
 try {
-  await Promise.all(Object.entries(scenes).flatMap(([name, scene]) => sizes.map(async ([width, height]) => {
+  const tasks = Object.entries(scenes).flatMap(([name, scene]) => (scene.keyboard ? [[320, 360], [390, 400]] : sizes).map(([width, height]) => async () => {
     const label = name + "-" + width;
     const expect = (ok, message) => { if (!ok) failures.push(label + ": " + message); };
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2, hasTouch: true, reducedMotion: "reduce" });
@@ -95,16 +98,26 @@ try {
     if (!scene.idle) {
       await page.locator("#talk").click();
       if (scene.events) {
-        await page.waitForFunction(() => globalThis.__fleet.line.tags.includes("start"));
+        await page.waitForFunction(() => globalThis.__fleet.line.tags.some(tag => tag.startsWith("start")));
         await page.evaluate(({ events, voice }) => { globalThis.__sound.voice = voice ?? 0; globalThis.__fleet.line.tell(...events); }, scene);
         if (scene.events.length) await page.waitForFunction(() => document.getElementById("voice").dataset.state !== "connecting");
         if (scene.muted) await page.getByRole("button", { name: "Mute" }).click();
-        if (name === "strip") await page.getByRole("button", { name: "Hide the call" }).click();
+        if (name === "strip") await page.getByRole("button", { name: "Minimize call" }).click();
         if (name === "thread") await page.locator("#detail:not([hidden])").waitFor();
         if (scene.cut) await page.evaluate(() => { globalThis.__fleet.line.refuse = new Error("Offline"); globalThis.__fleet.line.cut(); });
       } else await page.locator("#voice[data-state=ended]").waitFor();
     }
-    await page.waitForTimeout(500);
+    if (scene.typing) {
+      await page.locator("#voice-text").fill("Read https://example.invalid/review?plain=text and keep this draft.");
+      await page.locator("#voice-text").focus();
+      if (scene.sendText) await page.getByRole("button", { name: "Send to GPT Live" }).click();
+      if (scene.later) {
+        await page.evaluate(event => globalThis.__fleet.line.tell(event), scene.later);
+        await page.locator(".voice-ask").waitFor();
+        expect(await page.locator("#voice-text").evaluate(node => document.activeElement === node), "approval took text focus");
+      }
+    }
+    await page.evaluate(async () => { await document.fonts.ready; await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame); });
     await page.screenshot({ path: join(out, label + ".png") });
     const facts = await page.evaluate(() => {
       const box = node => { const r = node.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
@@ -114,7 +127,7 @@ try {
       const hit = node => { const r = node.getBoundingClientRect(), top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return node === top || node.contains(top); };
       return {
         open: voice.open, strip: !strip.hidden, wide: [document.documentElement, voice, feed].map(node => node.scrollWidth - node.clientWidth),
-        controls: [...(on.matches("button") ? [on] : on.querySelectorAll("button"))].map(node => ({ name: node.getAttribute("aria-label") ?? node.textContent.trim(), fixed: !feed.contains(node), hit: hit(node), cut: node.scrollWidth > node.clientWidth + 1 && !node.matches(".voice-thread, .voice-back"), ...box(node) })),
+        controls: [...(on.matches("button") ? [on] : on.querySelectorAll("button"))].filter(node => node.getClientRects().length && !node.hidden).map(node => ({ name: node.getAttribute("aria-label") ?? node.textContent.trim(), fixed: !feed.contains(node), hit: hit(node), cut: node.scrollWidth > node.clientWidth + 1 && !node.matches(".voice-thread, .voice-back"), ...box(node) })),
         feed: box(feed), microphone: voice.querySelector("[data-part=microphone]").textContent, stripText: strip.textContent,
         below: box(document.body.classList.contains("has-detail") ? document.getElementById("detail") : document.getElementById("base")), stripBox: box(strip), live: globalThis.__sound.live,
         enabled: !!globalThis.__sound.track?.enabled,
@@ -126,14 +139,15 @@ try {
       expect(control.height >= 44 && control.width >= 44 && !control.cut, control.name + " is too small: " + control.width + " by " + control.height);
       if (control.fixed) expect(control.hit && control.top >= 0 && control.bottom <= height + .5, control.name + " cannot be touched");
     }
-    if (facts.open) expect(facts.feed.height >= height * .22, "only " + facts.feed.height + "px is left for the words");
+    if (facts.open) expect(facts.feed.height >= (scene.keyboard ? 96 : height * .22), "only " + facts.feed.height + "px is left for the words");
     if (facts.strip) expect(facts.below.top >= facts.stripBox.bottom - .5 && facts.below.bottom <= height + .5, "the strip covers the page");
     // The screen and the hardware must agree, in every state.
     const says = facts.open ? facts.microphone === "Microphone is on" : facts.stripText.includes("Microphone on");
     if (facts.open || facts.strip) expect(says === (facts.live === 1 && facts.enabled), "it says “" + (facts.open ? facts.microphone : facts.stripText) + "” with " + facts.live + " live");
     else expect(facts.live === 0, "a microphone is open with no sign of it");
     await page.close();
-  })));
+  }));
+  for (let index = 0; index < tasks.length; index += 4) await Promise.all(tasks.slice(index, index + 4).map(run => run()));
 } finally {
   await browser.close();
 }

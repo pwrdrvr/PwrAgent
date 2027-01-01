@@ -324,6 +324,7 @@ export class NativeVoiceSessionManager {
     try {
       // In order: the voice reads numbered parts as one message.
       for (const part of typedMessageParts(request.text)) {
+        if (session.cancelled || this.session !== session) throw new Error("Voice ended while the message was being sent.");
         await backend.text(session.threadId!, part);
       }
     } catch (error) {
