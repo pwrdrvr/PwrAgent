@@ -2,6 +2,7 @@ import type { InboxChoice } from "../../packages/shared/src/action-inbox";
 import type { DecisionAttempt } from "../../packages/federation/src/pwf3-client/operator";
 import type { InboxReply, VoiceAsk, VoiceThread } from "../../packages/shared/src/contracts/pwf3-registry";
 import type { Computer } from "./dashboard";
+import { grow } from "./composer";
 import { section } from "./inbox";
 import { PhoneCall, settled, VoiceRefused, type VoiceLine, type VoicePlace, type VoicePlatform, type VoiceState, type VoiceView } from "./voice-call";
 
@@ -135,6 +136,8 @@ export class VoiceScreen {
   private typingAt = -Infinity;
   private restored?: string;
   private followWords = true;
+  private endedNotice = false;
+  private sizedText?: string;
   private readonly platform: Omit<VoicePlatform, "dial" | "approvals">;
   private call?: PhoneCall;
   private host?: Computer;
@@ -289,11 +292,14 @@ export class VoiceScreen {
     // An end that the person did not ask for must be seen, not only stop.
     const active = document.activeElement as HTMLElement | null;
     const editingElsewhere = active && !this.page.contains(active) && active.matches("input, textarea, [contenteditable=true]");
+    if (view.state === "ended" && view.reason && editingElsewhere) this.endedNotice = true;
     if (view.state === "ended" && view.reason && !this.page.open && !editingElsewhere) this.show();
     this.paint(view);
   }
 
   private show() {
+    this.endedNotice = false;
+    grow(this.input, 96);
     this.port.returnSends?.(this.input, () => {
       if (!this.composer.querySelector<HTMLButtonElement>("[type=submit]")!.disabled) this.composer.requestSubmit();
     });
@@ -304,6 +310,7 @@ export class VoiceScreen {
   }
 
   private hide() {
+    this.endedNotice = false;
     this.input.blur();
     this.page.close();
     if (this.view) this.paint(this.view);
@@ -346,8 +353,10 @@ export class VoiceScreen {
       : !call?.textReady ? "Your text stays here while the call connects or is interrupted." : "Text goes to this GPT Live call. Your microphone setting stays the same.";
     if (this.textNote.textContent !== note) this.textNote.textContent = note;
     this.textNote.dataset.default = String(!!call?.textReady && !tooLong);
-    this.input.style.height = "auto";
-    this.input.style.height = Math.max(44, Math.min(96, this.input.scrollHeight)) + "px";
+    if (this.sizedText !== this.input.value) {
+      this.sizedText = this.input.value;
+      grow(this.input, 96);
+    }
     this.textCheck.hidden = view?.state === "ended" || !message || !["unknown", "missing"].includes(message.state);
     send.hidden = !this.textCheck.hidden;
     this.textCheck.disabled = !call?.textReady;
@@ -431,7 +440,7 @@ export class VoiceScreen {
   }
 
   private paintStrip(view: VoiceView, label: string) {
-    const shown = (this.running || !!view.reason) && !this.page.open;
+    const shown = (this.running || this.endedNotice) && !this.page.open;
     this.strip.hidden = !shown;
     document.body.classList.toggle("has-voice-strip", shown);
     if (!shown) return;
@@ -445,7 +454,7 @@ export class VoiceScreen {
     const mute = press(view.muted ? "Unmute" : "Mute", () => this.call?.mute(!this.view?.muted), "voice-strip-mute");
     mute.setAttribute("aria-pressed", String(view.muted));
     const focused = this.strip.contains(document.activeElement) ? (document.activeElement as HTMLElement).className : undefined;
-    const end = view.state === "ended" ? press("Dismiss", () => this.paint({ ...view, reason: undefined }), "voice-end")
+    const end = view.state === "ended" ? press("Dismiss", () => { this.endedNotice = false; this.paint(view); }, "voice-end")
       : press("End call", () => { this.call?.end(); this.hide(); }, "voice-end");
     this.strip.replaceChildren(back, ...view.state === "ended" ? [] : [mute], end);
     if (focused) [...this.strip.querySelectorAll("button")].find(button => button.className === focused)?.focus({ preventScroll: true });

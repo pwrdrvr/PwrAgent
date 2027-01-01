@@ -167,9 +167,11 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
     const { value } = await gateway.voice.tool("ask_for_approval", { key, ...where });
     await readOut(gateway, line, value.say);
     await vi.waitFor(() => expect(line.state()).toBe("listening"));
+    gateway.voice.speak.mockClear();
     const message = randomUUID();
     await send(line.phone, { tag: "text", call: line.call, line: line.dials, message, text: "yes", viewing: {} });
     await vi.waitFor(() => expect(line.state()).toBe("tap"));
+    expect(gateway.voice.speak).not.toHaveBeenCalled();
     await person(gateway, line, "Yes.");
     expect(target.respond).not.toHaveBeenCalled();
     expect(await waitingKey(gateway, "approval")).toBe(key);
@@ -297,7 +299,8 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
     await person(gateway, line, "Yes.");
     await vi.waitFor(() => expect(line.state()).toBe("closed"));
     expect(target.respond).not.toHaveBeenCalled();
-    expect(gateway.voice.speak).toHaveBeenLastCalledWith(expect.stringContaining("This request changed"));
+    // Closing the request reaches the phone before the independent speech RPC.
+    await vi.waitFor(() => expect(gateway.voice.speak).toHaveBeenLastCalledWith(expect.stringContaining("This request changed")));
   });
 
   it("stops asking when the request changes while the person thinks", async () => {

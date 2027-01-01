@@ -172,6 +172,15 @@ it("explains unsupported text without losing the local draft or using a coding t
   await page.press("End call");
 });
 
+it("closes a reasoned ending without leaving a second ended-call strip", async () => {
+  const page = await phone({ voice: false });
+  page.talk.click();
+  await page.tick();
+  expect(page.voice.open).toBe(true);
+  await page.press("Close");
+  expect([page.voice.open, page.strip.hidden]).toEqual([false, true]);
+});
+
 it("retains an oversized paste and allows an explicit row tap while typing", async () => {
   const page = await phone({ version: 29 });
   await page.call();

@@ -286,7 +286,8 @@ export class PhoneVoiceCall {
     this.cancelMerge();
     this.interruptEnding();
     if (this.asked?.consent && this.asked.consent.state !== "deciding") {
-      this.finish(this.asked.consent.requireTap("Use the buttons to answer this request after typing."));
+      this.asked.consent.requireTap("Use the buttons to answer this request after typing.");
+      this.report(this.asked, "tap", "Use the buttons to answer this request after typing.");
     }
   }
 
@@ -1217,8 +1218,8 @@ export class PhoneVoiceCall {
       else if (effect.kind === "decide") void this.decide(asked, effect.choice);
       else if (effect.state === "closed" || effect.state === "allowed" || effect.state === "declined") this.close(asked, effect.state, effect.note);
       else if (effect.state === "tap") {
-        this.report(asked, "tap", effect.note ?? PARKED);
-        this.say(effect.note ?? PARKED);
+        this.report(asked, "tap", PARKED);
+        this.say(PARKED);
       } else this.report(asked, effect.state, effect.note);
     }
   }
