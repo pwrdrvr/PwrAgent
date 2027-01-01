@@ -26,7 +26,7 @@ type ClassifiedLine = {
  * A directive cut off at the end of the text is hidden while it may still be
  * streaming, and stays as written once the text is complete.
  */
-export function stripCodexGitActionDirectives(text: string, complete = false): string {
+export function stripCodexGitActionDirectives(text: string, complete: boolean): string {
   if (
     !text.includes("::")
     && !CODEX_GIT_ACTION_DIRECTIVE_PREFIXES.some(

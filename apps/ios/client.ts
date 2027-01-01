@@ -6080,6 +6080,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         old.node.remove();
         if (recent?.before === key) recent.before = undefined;
       }
+      // The answer above a new message is over too, as draw() sees it.
+      if (latestAnswer?.partial && !latestAnswer.streaming) render(latestAnswer.node.dataset.key!, latestAnswer);
       if (recent) recent.before ??= id;
       copy.append(row);
       const node = article(row, answer, answer);

@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import type { AppServerThreadPlanEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { describe, expect, it, vi } from "vitest";
+import { withStreamingPlanText } from "../live-plan-text";
 import type { PlanFeedbackDraft } from "../plan-review";
 import { TranscriptList } from "../TranscriptList";
 import { TranscriptPlan, type TranscriptPlanReview } from "../TranscriptPlan";
@@ -43,6 +44,15 @@ it("keeps the end of a plan when a follow-up in it never finished", () => {
     markdown: "1. Try :codex-followup[fix [x]{prompt=\"a\"} and then read the last paragraph",
   });
   expect(card).toHaveTextContent("and then read the last paragraph");
+});
+
+it.each([
+  ["in_progress", "Pack"],
+  ["interrupted", "Pack :codex-followup[Add"],
+] as const)("reads a plan whose text stopped mid-directive in an %s turn", (status, shown) => {
+  const entry = withStreamingPlanText({ ...proposal, markdown: "Pack :codex-followup[Add", turn: { id: "turn-1", status } });
+  const { card } = renderPlan(undefined, undefined, entry);
+  expect(within(card).getByText(shown)).toBeInTheDocument();
 });
 
 describe("TranscriptPlan review", () => {

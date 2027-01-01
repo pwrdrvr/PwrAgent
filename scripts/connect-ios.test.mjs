@@ -4779,7 +4779,7 @@ it("shows a suggestion cut off at the end of an answer only once the turn is ove
 });
 
 it.each([":codex-followup[Add", String.raw`:codex-followup[List drive]{prompt="List C:\"}`].flatMap(text =>
-  ["push", "read"].map(end => [text, end])))("finishes an answer that was read while it was written (%s, %s)", async (text, end) => {
+  ["push", "read", "reply"].map(end => [text, end])))("finishes an answer that was read while it was written (%s, %s)", async (text, end) => {
   let running = true;
   const { main, tick, push, disconnect, invalidate } = await phone({ configureViewer(viewer) {
     const { read } = viewer;
@@ -4796,9 +4796,11 @@ it.each([":codex-followup[Add", String.raw`:codex-followup[List drive]{prompt="L
   expect(shown()).toBe("Next: ");
   await tick(4000);
   expect(shown()).toBe("Next: ");
-  running = false;
+  // A message below the answer means that the answer is over, though the turn is not.
+  if (end === "reply") expect(push(item("u1", "user", "Also check the logs", true))).toBe(true);
+  else running = false;
   if (end === "push") expect(push({ kind: "turn", turnId: "live", fresh: false })).toBe(true);
-  else invalidate();
+  if (end === "read") invalidate();
   await tick(1000);
   expect(shown()).toBe("Next: " + (text.endsWith("}") ? "List drive" : text));
 });
