@@ -364,6 +364,79 @@ it("surfaces real bounded activity summaries on v20 peers and omits empty Activi
   expect(result.replay.entries.some((entry) => entry.id === "rs-empty")).toBe(false);
 });
 
+// Each turn is a prompt, its tool calls and a reply.
+const toolTurns = (turns: number, tools: number) => Array.from({ length: turns }, (_, t) => {
+  const turn = { id: `turn-${t}`, status: "completed" as const };
+  return [
+    { type: "message" as const, role: "user" as const, id: `ask-${t}`, text: `Question ${t}`, turn },
+    ...Array.from({ length: tools }, (_, i) => (
+      { type: "activity" as const, id: `tool-${t}-${i}`, summary: `Ran step ${i}`, details: [], turn })),
+    { type: "message" as const, role: "assistant" as const, id: `answer-${t}`, text: `Answer ${t}`, turn },
+  ];
+}).flat();
+
+it.each([false, true])("reaches several earlier prompts with one request through tool-heavy turns (relay=%s)", async routed => {
+  const graph = await network(routed);
+  const { owner, backend } = graph;
+  const source = toolTurns(12, 12);
+  owner.entries.splice(0, owner.entries.length, ...source);
+  const head = await backend.readThread(view);
+  const seen = head.replay.entries.map(entry => entry.id);
+  let before = head.replay.pagination.previousCursor;
+  let reads = 0;
+  while (before) {
+    resetPwf3Telemetry();
+    const { replay } = await backend.readThread({ ...view, before, limit: 128 });
+    reads++;
+    const prompts = replay.messages.filter(row => row.role === "user").length;
+    expect(replay.entries.length).toBeLessThanOrEqual(128);
+    expect(snapshotPwf3Telemetry().history["viewer.extend"] ?? 0).toBeLessThan(12);
+    if (replay.pagination.hasPreviousPage) expect(prompts).toBeGreaterThanOrEqual(5);
+    seen.unshift(...replay.entries.map(entry => entry.id));
+    before = replay.pagination.previousCursor;
+  }
+  // Joined windows neither skip nor repeat an item.
+  expect(seen).toEqual(source.map(entry => entry.id));
+  expect(reads).toBeLessThanOrEqual(3);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it("keeps the earlier windows that arrived when the owner cannot give the next one", async () => {
+  const graph = await network(false);
+  const { owner, backend } = graph;
+  const source = toolTurns(4, 40);
+  owner.entries.splice(0, owner.entries.length, ...source);
+  const head = await backend.readThread(view);
+  const tail = vi.mocked(owner.desktop.registry.readHistoryTail);
+  const real = tail.getMockImplementation()!;
+  const calls = tail.mock.calls.length;
+  tail.mockImplementation(async (...args) => tail.mock.calls.length - calls === 2
+    ? { kind: "unavailable", reason: "changed" } : real(...args));
+  const first = await backend.readThread({ ...view, before: head.replay.pagination.previousCursor, limit: 128 });
+  expect(first.replay.entries).toHaveLength(16);
+  const next = await backend.readThread({ ...view, before: first.replay.pagination.previousCursor, limit: 128 });
+  const ids = [...next.replay.entries, ...first.replay.entries, ...head.replay.entries].map(entry => entry.id);
+  expect(ids).toEqual(source.slice(-ids.length).map(entry => entry.id));
+  expect(next.replay.entries.length).toBeGreaterThan(16);
+});
+
+it("loads several exchanges at once from an owner that ends each window at a turn", async () => {
+  const graph = await network(false);
+  const { owner, backend } = graph;
+  const source = toolTurns(20, 0);
+  owner.entries.splice(0, owner.entries.length, ...source);
+  // Codex lists one turn at a time. Two items are one prompt and its reply.
+  const tail = vi.mocked(owner.desktop.registry.readHistoryTail);
+  const real = tail.getMockImplementation()!;
+  tail.mockImplementation(request => real({ ...request, items: 2 }));
+  const head = await backend.readThread(view);
+  expect(head.replay.entries.map(entry => entry.id)).toEqual(["ask-19", "answer-19"]);
+  tail.mockClear();
+  const older = await backend.readThread({ ...view, before: head.replay.pagination.previousCursor, limit: 128 });
+  expect(older.replay.entries.map(entry => entry.id)).toEqual(source.slice(28, 38).map(entry => entry.id));
+  expect(tail).toHaveBeenCalledTimes(5);
+});
+
 it.each([false, true])("falls back to PWF3 thread.history on ERR_PROFILE_UNSUPPORTED for head reads and subscriptions without legacy traffic (relay=%s)", async routed => {
   const graph = await network(routed);
   const { owner, client, backend, legacy } = graph;

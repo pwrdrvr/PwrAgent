@@ -5495,7 +5495,7 @@ describe("ThreadView", () => {
               id: "plan-item-1",
               type: "plan"
             },
-            delta: "Choose bagels after checking the cream cheese."
+            delta: "Choose bagels after checking the cream cheese. :codex-followup[Add tea]{prompt=\"Add"
           }
         } as AppServerNotification,
       });
@@ -5505,6 +5505,20 @@ describe("ThreadView", () => {
     expect(
       screen.getByText("Choose bagels after checking the cream cheese.")
     ).toBeInTheDocument();
+    expect(screen.queryByText(/codex-followup/)).not.toBeInTheDocument();
+
+    // A step update does not finish the plan's text.
+    await act(async () => {
+      agentEventHandler?.({
+        backend: "codex",
+        notification: {
+          method: "turn/plan/updated",
+          params: { threadId: "thread-2", turnId: "turn-1", plan: { steps: [{ step: "Buy bagels", status: "pending" }] } },
+        } as AppServerNotification,
+      });
+    });
+    expect(screen.getByText("Buy bagels")).toBeInTheDocument();
+    expect(screen.queryByText(/codex-followup/)).not.toBeInTheDocument();
 
     await act(async () => {
       agentEventHandler?.({
@@ -5517,7 +5531,7 @@ describe("ThreadView", () => {
             item: {
               id: "plan-item-1",
               type: "plan",
-              text: "## Final breakfast plan\n\nEat bagels if the cream cheese passes inspection."
+              text: "## Final breakfast plan\n\nEat bagels if the cream cheese passes inspection. :codex-followup[Add tea"
             }
           }
         },
@@ -5526,7 +5540,7 @@ describe("ThreadView", () => {
 
     expect(screen.getByRole("heading", { name: "Final breakfast plan" })).toBeInTheDocument();
     expect(
-      screen.getByText("Eat bagels if the cream cheese passes inspection.")
+      screen.getByText("Eat bagels if the cream cheese passes inspection. :codex-followup[Add tea")
     ).toBeInTheDocument();
 
     rerender(
@@ -5589,8 +5603,8 @@ describe("ThreadView", () => {
           {
             type: "plan",
             id: "persisted-plan-item-1",
-            markdown: "## Final breakfast plan\n\nEat bagels if the cream cheese passes inspection.",
-            steps: []
+            markdown: "## Final breakfast plan\n\nEat bagels if the cream cheese passes inspection. :codex-followup[Add tea",
+            steps: [{ step: "Buy bagels", status: "pending" }]
           }
         ]}
         clearPendingRequest={() => undefined}

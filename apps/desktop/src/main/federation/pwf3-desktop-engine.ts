@@ -33,7 +33,7 @@ import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { readOwnerWindow } from "./pwf3-owner-window";
 import { requestHistoryWindow, ViewerHistory } from "@pwragent/federation/pwf3-client/history";
 import type { VerifiedWindow } from "@pwragent/federation/pwf3-client/history";
-import { fillHistoryScreen } from "@pwragent/federation/pwf3-client/history-screen";
+import { fillEarlierHistory, fillHistoryScreen } from "@pwragent/federation/pwf3-client/history-screen";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { steerInputOutcome } from "./turn-input-viewers";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -3165,6 +3165,10 @@ async function readAccounting(client: Client, thread: ThreadKey, signal: AbortSi
 const historyPrefix = "pwf3:turn:";
 const windowPrefix = "pwf3:window:";
 const pointPrefix = windowPrefix + "point:";
+/** An older page starts no further window after this long. */
+const EARLIER_HISTORY_FILL_MS = 3000;
+/** The longest an older page waits for one further window. */
+const EARLIER_WINDOW_WAIT_MS = 5000;
 
 function displayViewport(page: VerifiedWindow) {
   const entries: AppServerThreadEntry[] = [];
@@ -3836,9 +3840,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const budget = 30000 - Math.floor(performance.now() - startedAt);
     if (budget <= 0) throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
     const signal = AbortSignal.timeout(budget);
-    const open = async (part: typeof pending) => {
+    const open = async (part: typeof pending, deadline = startedAt + 30000) => {
       const reply = await requestHistoryWindow({
-        deadline: startedAt + 30000, retries, current: part.current,
+        deadline, retries, current: part.current,
         signal: client.sessionSignal ? AbortSignal.any([signal, client.sessionSignal]) : signal,
         stopped: code => new CommandError(client.sessionSignal?.aborted ? E.ERR_PEER_DISCONNECTED
           : signal.aborted ? E.ERR_DEADLINE_EXCEEDED : code),
@@ -3855,13 +3859,24 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     // A newest message that ends just past a piece also needs the piece
     // before it. Its handle is known only once the head is committed.
     const partial = !request.before && verified.page.entries[0]?.type === "message" && verified.page.entries[0].partial;
-    if (partial && !verified.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-    const page = partial ? await fillHistoryScreen(verified.page, "wide", async handle => {
-      const part = await open(binding.windows.prepare(binding.identity, thread, "wide", handle, binding.current));
+    // Only an older page with a limit continues. A point names one item.
+    const extend = !!before && request.limit !== undefined && !!verified.page.before;
+    const filled = partial || extend;
+    if (filled && !verified.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    const earlier = async (handle: string, deadline?: number) => {
+      const part = await open(binding.windows.prepare(
+        binding.identity, thread, "wide", handle, binding.current, undefined, { summaries },
+      ), deadline);
       if (!part.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-      countHistory("viewer.screen");
+      countHistory(partial ? "viewer.screen" : "viewer.extend");
       return part.page;
-    }) : verified.page;
+    };
+    // A slow owner must not hold back the windows that already arrived.
+    const page = partial ? await fillHistoryScreen(verified.page, "wide", handle => earlier(handle))
+      : extend ? await fillEarlierHistory(verified.page, "wide", request.limit!,
+        handle => earlier(handle, Math.min(startedAt + 30000, performance.now() + EARLIER_WINDOW_WAIT_MS)),
+        () => performance.now() - startedAt < EARLIER_HISTORY_FILL_MS)
+      : verified.page;
     const { entries, messages, window } = displayViewport(page);
     const threadStatus = page.working === undefined ? undefined : page.working ? "active" as const : "idle" as const;
     const response = await this.transformReadThreadResponse({
@@ -3879,7 +3894,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     // Only the authorized newest screen can join the live stream. An older
     // fragment neither installs nor advances a turn-complete watermark.
     commit?.(page.snapshot ? { snapshot: page.snapshot, turns: [] } : undefined, response, binding.current);
-    if (!partial && !verified.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    if (!filled && !verified.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
     return response;
   }
 

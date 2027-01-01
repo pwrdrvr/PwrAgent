@@ -4,7 +4,7 @@ import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridg
 import * as protocol from "@pwragent/shared/contracts/pwf3";
 import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
-  createThreadDispatch, fields, lookupTurn, prepareTurn, projectTargets, readHistory, readPicture, transcriptItems, tuple,
+  createThreadDispatch, fields, lookupTurn, prepareTurn, projectTargets, readHistory, readPicture, readReplyFile, transcriptItems, tuple,
 } from "../../../../../packages/federation/relay/viewer";
 import { ConnectReads } from "../federation/connect-reads";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
@@ -93,7 +93,7 @@ it.each([31, 32, 65])("reaches permitted extras without replacing the dashboard 
   picker.close();
   const { viewer, session } = await dial();
   expect(session.localId).toBe(pairing);
-  expect(viewer.connect).toBe(27);
+  expect(viewer.connect).toBe(28);
   const head = await viewer.read("collection.read", dashboard);
   expect(computers.slice(31).every(peer => peer.reads === 0)).toBe(true);
   const seen = [];
@@ -123,15 +123,17 @@ it.each([31, 32, 65])("reaches permitted extras without replacing the dashboard 
   expect(after.get(2)).toEqual(head.get(2));
 });
 
-it.each([21, 24])("reads activity on the 32nd direct owner at CONNECT %i", async version => {
+it.each([21, 24, 28])("reads activity on the 32nd direct owner at CONNECT %i", async version => {
   const bytes = Buffer.from([1, 2, 3]);
   const { gateway, owners, reads, candidates } = await topology(gatewayId, [identity(32)], id => id === gatewayId ? {} : {
     pictures: {
       describe: async (_, messages) => messages.map(message => ({ ...message, parts: [{ type: "image", url: "fixture" }] })),
       read: async () => ({ mediaType: "image/png", bytes }),
+      file: async (_, name) => Buffer.from("bytes of " + name),
     },
   });
   const remote = owners[0]!;
+  remote.state.text = "Wrote [the report](</out/play test.pdf>).";
   gateway.grants.set(remote.id, 7);
   remote.grants.set(gateway.id, 7);
   const direct = Array.from({ length: 31 }, (_, i) => new ScriptedComputer(identity(i + 1), 1));
@@ -158,7 +160,53 @@ it.each([21, 24])("reads activity on the 32nd direct owner at CONNECT %i", async
   const picture = await readPicture(viewer, { ...thread, remote: remote.id }, { message: String(message.get(1)), ref },
     "preview", new AbortController().signal);
   expect([...picture.bytes]).toEqual([...bytes]);
+  // A computer beyond the dashboard keeps to the calls up to CONNECT 20, whatever it runs.
+  await expect(readReplyFile(viewer, { ...thread, remote: remote.id }, "/out/play test.pdf", new AbortController().signal))
+    .rejects.toMatchObject({ code: E.ERR_PEER_OFFLINE });
   expect(rows(page.get(2))[0]!.get(6)).toBe(true);
+});
+
+it.each([27, 28])("opens only what a reply links, on the gateway and on a computer behind it, at CONNECT %i", async version => {
+  // Two pieces and a bit, so the phone joins more than one answer.
+  const contents = (id: string, name: string) => Buffer.from((id + name).repeat(2_000));
+  const asked: string[] = [];
+  const { gateway, owners, reads } = await topology(gatewayId, [ownerIds[0]], id => ({
+    pictures: {
+      describe: async (_, messages) => messages,
+      read: async () => { throw new Error("no picture"); },
+      file: async (_, name) => {
+        asked.push(name);
+        return contents(id, name);
+      },
+    },
+  }));
+  const remote = owners[0]!;
+  gateway.state.text = "Wrote :codex-file-citation{path=\"/out/here.pdf\" purpose=\"output\"}";
+  remote.state.text = "Wrote [the report](</out/play test.pdf>). It left `/etc/hosts` alone.";
+  gateway.grants.set(remote.id, 7);
+  remote.grants.set(gateway.id, 7);
+  const desktop = await link(gateway, remote, version);
+  const phone = await connectPhone(gateway, reads, 15n);
+  onTestFinished(() => {
+    phone.close();
+    desktop.close();
+  });
+  const shares: number[] = [];
+  const open = (file: string, id?: string) => readReplyFile(phone.viewer, { ...thread, ...(id && { remote: id }) }, file,
+    new AbortController().signal, share => shares.push(share));
+  const unlinked = { code: E.ERR_RESOURCE_NOT_FOUND, detail: "Its link wasn’t found in this thread. Open it on the computer." };
+  // The gateway's own thread needs nothing from the other computer.
+  expect(Buffer.from(await open("/out/here.pdf")).equals(contents(gatewayId, "/out/here.pdf"))).toBe(true);
+  expect(shares.length).toBeGreaterThan(1);
+  expect(shares).toEqual([...shares].sort((a, b) => a - b));
+  await expect(open("/out/play test.pdf")).rejects.toMatchObject(unlinked);
+  if (version < 28) await expect(open("/out/play test.pdf", remote.id)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  else {
+    expect(Buffer.from(await open("/out/play test.pdf", remote.id)).equals(contents(remote.id, "/out/play test.pdf"))).toBe(true);
+    for (const file of ["/etc/hosts", "/out/here.pdf", "/out/../etc/hosts"]) await expect(open(file, remote.id)).rejects.toMatchObject(unlinked);
+  }
+  // No path that a reply does not link reaches the disk.
+  expect(new Set(asked)).toEqual(new Set(["/out/here.pdf", ...version < 28 ? [] : ["/out/play test.pdf"]]));
 });
 
 it.each([

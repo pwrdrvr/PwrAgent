@@ -4767,6 +4767,44 @@ it("renders pushed user and assistant items in place and settles Markdown at the
   expect(detail.querySelector("article")).toBe(first);
 });
 
+it("shows a suggestion cut off at the end of an answer only once the turn is over", async () => {
+  const { main, detail, tick, push } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const shown = () => detail.querySelector('[data-key="a1"] .message-body').textContent;
+  push({ kind: "turn", turnId: "live", fresh: true }, answer("a1", "Next: :codex-followup[Add", true));
+  expect(shown()).toBe("Next: ");
+  push({ kind: "turn", turnId: "live", fresh: false });
+  expect(shown()).toBe("Next: :codex-followup[Add");
+});
+
+it.each([":codex-followup[Add", String.raw`:codex-followup[List drive]{prompt="List C:\"}`].flatMap(text =>
+  ["push", "read", "reply"].map(end => [text, end])))("finishes an answer that was read while it was written (%s, %s)", async (text, end) => {
+  let running = true;
+  const { main, tick, push, disconnect, invalidate } = await phone({ configureViewer(viewer) {
+    const { read } = viewer;
+    viewer.read = async (method, args) => method !== "thread.history" ? read(method, args)
+      : tuple([tuple("m", [tuple("m", "assistant", "Next: " + text, "message", 0)])], undefined, undefined, tuple(1, 0)).set(5, running);
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const shown = () => document.querySelector('[data-key="m"] .message-body').textContent;
+  expect(shown()).toBe("Next: ");
+  // A lost connection does not finish the answer.
+  disconnect(ownerId);
+  await tick(0);
+  expect(shown()).toBe("Next: ");
+  await tick(4000);
+  expect(shown()).toBe("Next: ");
+  // A message below the answer means that the answer is over, though the turn is not.
+  if (end === "reply") expect(push(item("u1", "user", "Also check the logs", true))).toBe(true);
+  else running = false;
+  if (end === "push") expect(push({ kind: "turn", turnId: "live", fresh: false })).toBe(true);
+  if (end === "read") invalidate();
+  await tick(1000);
+  expect(shown()).toBe("Next: " + (text.endsWith("}") ? "List drive" : text));
+});
+
 it("recovers a mismatched push with exactly one coalesced snapshot read", async () => {
   const { main, detail, tick, reads, push, invalidate } = await phone();
   main.querySelector(".thread").click();

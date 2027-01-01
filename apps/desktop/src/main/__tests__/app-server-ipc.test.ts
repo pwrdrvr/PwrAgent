@@ -1797,6 +1797,48 @@ describe("app server ipc", () => {
     }
   });
 
+  it.skipIf(process.platform === "win32").each([
+    { unanswered: true, keepsCadence: false },
+    { unanswered: false, keepsCadence: true },
+  ])("looks a thread up again soon only when discovery got no answer (unanswered: $unanswered)", async ({ unanswered, keepsCadence }) => {
+    const { runGitCommand } = await import("../app-server/git-executable");
+    const { observeForgeRepositoriesForDirectory } = await import("../pr-status/git-remote");
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "pwragent-unanswered-discovery-"));
+    const restore = isolateProcessGitEnvironment(cwd);
+    onTestFinished(async () => {
+      restore();
+      await rm(cwd, { recursive: true, force: true });
+    });
+    await runGitCommand(cwd, ["init", "-b", "main"]);
+    await runGitCommand(cwd, ["-c", "commit.gpgsign=false", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+      "commit", "--allow-empty", "-m", "fixture"]);
+    await runGitCommand(cwd, ["remote", "add", "origin", "https://github.com/fixture/project.git"]);
+    await runGitCommand(cwd, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+    await runGitCommand(cwd, ["branch", "topic"]);
+    await observeForgeRepositoriesForDirectory(cwd, "github");
+    const service = appServerService as unknown as {
+      primeDiscoveryBranchLookups: (contexts: object[]) => Promise<void>;
+      prDiscoveryLastRefreshedAt: Map<string, number>;
+      getPrGraphqlClient: () => unknown;
+    };
+    const fetchPullRequestsForBranches = vi.fn(async () => new Map());
+    const transport = vi.spyOn(service, "getPrGraphqlClient").mockReturnValue({
+      fetchPullRequestsForBranches,
+      getCooldown: () => ({ until: Date.now() + 15_000, unanswered }),
+    });
+    onTestFinished(() => { transport.mockRestore(); });
+    service.prDiscoveryLastRefreshedAt.set("codex:topic-thread", 1);
+    service.prDiscoveryLastRefreshedAt.set("codex:other-thread", 1);
+
+    await service.primeDiscoveryBranchLookups([
+      { backend: "codex", threadId: "topic-thread", branch: "topic", directoryPaths: [cwd] },
+    ]);
+    expect(fetchPullRequestsForBranches).toHaveBeenCalledOnce();
+    expect(service.prDiscoveryLastRefreshedAt.has("codex:topic-thread")).toBe(keepsCadence);
+    expect(service.prDiscoveryLastRefreshedAt.has("codex:other-thread")).toBe(true);
+  });
+
   it.skipIf(process.platform === "win32")("shares verified checkout metadata within one scheduled discovery batch", async () => {
     const { runGitCommand } = await import("../app-server/git-executable");
     const { gitSubprocessDiagnostics } = await import("../diagnostics/git-subprocess-diagnostics");

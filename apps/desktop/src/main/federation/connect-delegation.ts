@@ -22,7 +22,7 @@ import { readPhoneWindow } from "./connect-window";
 import { ConnectImages, ImageRefusal } from "./connect-images";
 import { ConnectInbox, InboxRefusal } from "./connect-inbox";
 import { ConnectPictures } from "./connect-pictures";
-import { imageDestination, readConnectHistory, readConnectPicture, refusal, refusalCode, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { imageDestination, readConnectHistory, readConnectPicture, readsConnectFile, refusal, refusalCode, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
 type Route = Infer<typeof routeSchema>;
@@ -222,7 +222,7 @@ export class ConnectDelegation {
         return true;
       }
       if (method === "connect.image") {
-        const params = envelope.get(3)!, reads = record(params).get(1) === "get";
+        const params = envelope.get(3)!, reads = readsConnectFile(params);
         if (reads ? !this.pictures : !this.images) throw refusal(E.ERR_SCOPE_DENIED);
         reply(2, fields(reads ? await readConnectPicture(this.port.threads, this.pictures!, params, caller, signal)
           : await this.images!.call(params, caller, imageDestination(this.port.threads, signal))));

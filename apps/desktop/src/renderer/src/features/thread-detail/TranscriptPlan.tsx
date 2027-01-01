@@ -9,6 +9,7 @@ import type { SavePlanToWorkspaceResponse } from "../../../../shared/plan-worksp
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadLinkSource } from "../../lib/thread-links";
+import { isPlanTextStreaming } from "./live-plan-text";
 import type { PlanFeedbackDrafts, PlanReviewState } from "./plan-review";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptTime } from "./TranscriptTime";
@@ -64,7 +65,9 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
   const completedCount = props.entry.steps.filter(
     (step) => step.status === "completed"
   ).length;
-  const planMarkdown = renderCodexInlineDirectives(props.entry.markdown ?? "");
+  const planMarkdown = renderCodexInlineDirectives(props.entry.markdown ?? "", {
+    complete: !isPlanTextStreaming(props.entry),
+  });
   const markdown = planMarkdown.trim();
   // A proposal (markdown) can be copied, saved and reviewed; a checklist of
   // progress cannot.

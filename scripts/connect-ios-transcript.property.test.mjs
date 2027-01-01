@@ -107,7 +107,7 @@ it.each([
 ])("keeps %s in place", (_name, source, expected) => { expect(drawn(body(source))).toEqual(expected); });
 
 it.each([
-  ["a file by its name", "See [`client.ts`](/work/app/client.ts:42) and [notes](<docs/my notes.md>).", "See <code class=\"file-ref\">client.ts</code> and <code class=\"file-ref\">notes</code>."],
+  ["a file by its name", "See [`client.ts`](/work/app/client.ts:42) and [notes](<docs/my notes.md>).", "See <code class=\"file-ref\" data-file=\"/work/app/client.ts\" data-line=\"42\">client.ts</code> and <code class=\"file-ref\" data-file=\"docs/my notes.md\">notes</code>."],
   ["a link’s words without their marks", "[`a.ts`](https://example.com/a \"Title\")", "<a href=\"https://example.com/a\" rel=\"noreferrer noopener\">a.ts<span> · example.com</span></a>"],
   ["an address with parentheses", "[x](https://example.com/a_(b))", "<a href=\"https://example.com/a_(b)\" rel=\"noreferrer noopener\">x<span> · example.com</span></a>"],
   ["escaped marks as typed", "2 \\* 3 \\_ \\`x\\`", "2 * 3 _ `x`"],

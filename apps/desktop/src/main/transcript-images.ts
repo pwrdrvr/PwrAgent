@@ -1878,8 +1878,9 @@ async function appendMarkdownLinkImageParts<T extends AppServerThreadMessage>(
     (part): part is Extract<AppServerThreadMessagePart, { type: "text" }> =>
       part.type === "text",
   ) ?? (message.text ? [{ type: "text", text: message.text }] : []);
+  // Codex replays and item/completed events hold only finished messages.
   const linkedImages = textParts.flatMap((part) => extractMarkdownLinkedImageParts(
-    message.role === "assistant" ? renderCodexInlineDirectives(part.text) : part.text,
+    message.role === "assistant" ? renderCodexInlineDirectives(part.text, { complete: true }) : part.text,
   ));
   if (linkedImages.length === 0) {
     return message;

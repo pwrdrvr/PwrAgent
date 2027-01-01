@@ -68,6 +68,31 @@ describe("transcript PR subscriptions", () => {
     expect(listTargets).not.toHaveBeenCalled();
   });
 
+  it("retries a GitHub link whose read got no answer without background polling", async () => {
+    subscriptions.set(1, { removedUrls: [], updates: [{ url, visible: true }] }, vi.fn());
+    let online = false;
+    const fetch = vi.fn(async (): Promise<PrSummary[]> => online ? [pr] : []);
+    const scheduler = new PrPollingScheduler({
+      listTargets: () => [],
+      getFocusedThreadKeys: () => new Set(),
+      isWindowVisible: () => true,
+      tryTakeToken: () => true,
+      fetchPullRequests: fetch,
+      getCooldown: () => !online && fetch.mock.calls.length > 0
+        ? { until: Date.now() + 15_000, unanswered: true }
+        : undefined,
+      applyResults: async () => [],
+      onTargetsHandled: (keys) => subscriptions.markHandled(keys),
+    });
+    subscriptions.requestRefresh(() => scheduler.tick(() => subscriptions.pendingTargets()));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    online = true;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(subscriptions.pendingTargets()).toEqual([]);
+  });
+
   it("handles all subscribed MRs from one GitLab project in one paid batch", async () => {
     const budget = vi.fn(() => true);
     const { fetch } = onDemandHarness(4, { tryTakeToken: budget });

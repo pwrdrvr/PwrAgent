@@ -262,6 +262,7 @@ import {
   type RewoundPrompt,
   type ThreadRewindSummary,
 } from "./thread-rewind";
+import { isPlanTextStreaming, withStreamingPlanText } from "./live-plan-text";
 import { LiveWorkRail } from "./LiveWorkRail";
 import {
   McpInventoryPanel,
@@ -3143,7 +3144,7 @@ export function ThreadView(props: ThreadViewProps) {
           turnId,
           activeTurnStartedAt: props.activeTurnStartedAt,
         });
-        setPendingPlanEntry((current) => ({
+        setPendingPlanEntry((current) => withStreamingPlanText({
           type: "plan",
           id: `live-plan-${turnId}`,
           createdAt: current?.createdAt ?? Date.now(),
@@ -3217,15 +3218,18 @@ export function ThreadView(props: ThreadViewProps) {
         turnId,
         activeTurnStartedAt: props.activeTurnStartedAt,
       });
-      setPendingPlanEntry((current) => ({
-        type: "plan",
-        id: `live-plan-${turnId}`,
-        createdAt: current?.createdAt ?? Date.now(),
-        ...(current?.turn ?? turn ? { turn: current?.turn ?? turn } : {}),
-        ...(explanation ? { explanation } : {}),
-        ...(current?.markdown ? { markdown: current.markdown } : {}),
-        steps,
-      }));
+      setPendingPlanEntry((current) => {
+        const next: AppServerThreadPlanEntry = {
+          type: "plan",
+          id: `live-plan-${turnId}`,
+          createdAt: current?.createdAt ?? Date.now(),
+          ...(current?.turn ?? turn ? { turn: current?.turn ?? turn } : {}),
+          ...(explanation ? { explanation } : {}),
+          ...(current?.markdown ? { markdown: current.markdown } : {}),
+          steps,
+        };
+        return current && isPlanTextStreaming(current) ? withStreamingPlanText(next) : next;
+      });
     });
   }, [
     props.activeTurnId,

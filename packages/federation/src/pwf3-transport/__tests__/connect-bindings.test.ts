@@ -61,10 +61,10 @@ it("rejects an older history reply when the phone requested running state", () =
 
 it("advertises the implemented CONNECT floors separately for desktop and verified phone links", () => {
   const floors = pwf3Operations.flatMap(op => op.phoneRoute?.cases.map(rule => rule.version) ?? []);
-  expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(26);
+  expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(28);
   expect(Math.max(...floors)).toBe(PWF3_CONNECT_DESKTOP_VERSION);
   const direct = pwf3Operations.filter(op => op.profileId === ProfileId.CONNECT && op.requiresConnectIngress);
-  expect(PWF3_CONNECT_PHONE_VERSION).toBe(27);
+  expect(PWF3_CONNECT_PHONE_VERSION).toBe(28);
   const desktop = new Set<number>(pwf3ProfileHistory.CONNECT.filter(([, leg]) => leg === "desktop").map(([v]) => v));
   const phone = [...floors, ...direct.map(op => op.profileVersion)].filter(version => !desktop.has(version));
   expect(Math.max(...phone)).toBe(PWF3_CONNECT_PHONE_VERSION);
@@ -114,6 +114,7 @@ it.each([
   ["live activity", "thread.history", tuple(thread, 10).set(7, true).set(9, true).set(10, true), 14, 3n],
   ["prior steps", "thread.history", tuple(thread, 1, "earlier").set(11, true), 14, 3n],
   ["read picture", "connect.image", tuple("get", thread, "message", new Uint8Array(16), "full", 0), 13, 3n],
+  ["open a linked file", "connect.image", tuple("file", thread, "/work/a.pdf", 0), 28, 3n],
   ["upload image", "connect.image", tuple("put", new Uint8Array(32), "image/png", 1, 0, Uint8Array.of(11)), 9, 7n],
 ] as const)("requires the negotiated route version and grant for %s", (_, method, request, floor, grant) => {
   const authorize = (version: number, scopes: bigint) => authorizePwf3Operation(PeerRole.client, {

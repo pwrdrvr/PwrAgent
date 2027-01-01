@@ -4,6 +4,7 @@ import { getMainLogger } from "../log";
 import { parseForgePrRefFromUrl as parsePrRefFromUrl, type ForgePrRef as PrRef } from "./forge-pr-ref";
 import {
   GITHUB_RECONNECT_DEDUP_MS,
+  type GithubHostCooldown,
 } from "./github-graphql-client";
 import { isTerminalPullRequest } from "./pr-derivations";
 import type { GitLabPollRequest } from "./gitlab-pr-fetcher";
@@ -104,10 +105,15 @@ export type PrPollingSchedulerDeps = {
   onPollUnavailable?: (targets: PrPollTarget[], failed: boolean) => void;
   /** One token-bounded probe allowed through the client's outage cooldown. */
   fetchPullRequestsAfterReconnect?: PrPollingSchedulerDeps["fetchPullRequests"];
+  /**
+   * The forge client's current cooldown for this PR's host, or undefined when
+   * it would send a request now. A held-back PR stays due.
+   */
+  getCooldown?: (target: PrPollTarget) => GithubHostCooldown | undefined;
   /** Persist + publish. Returns the prKeys whose status actually changed. */
   applyResults: (prs: PrSummary[], fetchedAt: number, fetchedAtByKey?: ReadonlyMap<string, number>,
     watchKeys?: ReadonlySet<string>) => Promise<string[]>;
-  /** Targets admitted for an attempt or already fresh/terminal; deferred work stays pending. */
+  /** Targets read, refused by the forge, or already fresh/terminal; deferred and unanswered work stays pending. */
   onTargetsHandled?: (prKeys: string[]) => void;
   /** Allocate a globally ordered token immediately before starting a request. */
   getObservationTimestamp?: () => number;
@@ -350,7 +356,10 @@ export class PrPollingScheduler {
       .filter((target) => !dueKeys.has(target.prKey))
       .map((target) => target.prKey));
 
-    const ready = this.excludeCooldowns(due, now);
+    // The client would skip these without sending anything. Polling them
+    // anyway would restart their cadence and delay the first read after an
+    // outage by minutes.
+    const ready = this.excludeCooldowns(due, now).filter((target) => !this.deps.getCooldown?.(target));
     const githubReads: Promise<void>[] = [];
     const run = (batch: PrPollTarget[]) => this.pollBatch(batch).catch((error: unknown) => {
       schedulerLog.warn("PR poll batch failed", { error: error instanceof Error ? error.message : String(error) });
@@ -363,7 +372,6 @@ export class PrPollingScheduler {
         continue;
       }
       if (!this.deps.tryTakeToken(batch)) continue;
-      this.deps.onTargetsHandled?.(batch.map((target) => target.prKey));
       githubReads.push(run(batch));
     }
     await Promise.all(githubReads);
@@ -494,6 +502,10 @@ export class PrPollingScheduler {
     const observedAt = this.deps.getObservationTimestamp?.() ?? attemptedAt;
     const deferred = new Map<number, number | undefined>();
     const fetchedAtByKey = new Map<string, number>();
+    const beforeAttempt = new Map(batch.map((target) => [target.prKey, {
+      lastPolledAt: this.pollState.get(target.prKey)?.lastPolledAt ?? 0,
+      refreshNow: this.refreshNowKeys.has(target.prKey),
+    }]));
     const gitlabPoll: GitLabPollRequest | undefined = refs[0]?.kind === "gitlab" ? {
       takeFirstRequestToken: () => {
         const taken = this.deps.tryTakeToken(batch);
@@ -519,6 +531,7 @@ export class PrPollingScheduler {
     if (!gitlabPoll) markAttempted();
 
     if (refs.length === 0) {
+      this.deps.onTargetsHandled?.(batch.map((target) => target.prKey));
       return;
     }
 
@@ -527,6 +540,7 @@ export class PrPollingScheduler {
       prs = gitlabPoll ? await fetchPullRequests(refs, gitlabPoll) : await fetchPullRequests(refs);
     } catch (error) {
       this.deps.onPollUnavailable?.(batch, true);
+      if (!gitlabPoll) this.deps.onTargetsHandled?.(batch.map((target) => target.prKey));
       throw error;
     } finally {
       if (gitlabPoll) markAttempted();
@@ -534,6 +548,25 @@ export class PrPollingScheduler {
     const returnedKeys = new Set(prs.map((pr) => buildPullRequestStatusKey(pr)));
     const missing = batch.filter((target) => !deferred.has(target.pr.number) && !returnedKeys.has(target.prKey));
     if (missing.length > 0) this.deps.onPollUnavailable?.(missing, false);
+    // A dropped connection read nothing, so these PRs are due again as soon as
+    // the cooldown ends, not a full cadence later. An error GitHub sent keeps
+    // the cadence: a PR that always fails would otherwise be polled nonstop and
+    // hold the whole host in cooldown.
+    const unanswered = new Set<string>();
+    for (const target of missing) {
+      if (!this.deps.getCooldown?.(target)?.unanswered) continue;
+      unanswered.add(target.prKey);
+      const state = this.pollState.get(target.prKey);
+      const before = beforeAttempt.get(target.prKey);
+      if (!state || !before) continue;
+      state.lastPolledAt = before.lastPolledAt;
+      if (before.refreshNow) this.refreshNowKeys.add(target.prKey);
+    }
+    if (!gitlabPoll) {
+      this.deps.onTargetsHandled?.(batch
+        .filter((target) => !unanswered.has(target.prKey))
+        .map((target) => target.prKey));
+    }
     if (prs.length === 0) {
       return;
     }

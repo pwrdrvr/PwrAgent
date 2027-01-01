@@ -12937,6 +12937,10 @@ class DesktopAppServerService {
         await this.fetchForgePullRequests(refs, { gitlabPoll }),
       fetchPullRequestsAfterReconnect: async (refs, gitlabPoll) =>
         await this.fetchForgePullRequests(refs, { reconnect: true, gitlabPoll }),
+      getCooldown: (target) => {
+        const ref = parsePrRefFromUrl(target.pr.url);
+        return ref?.kind === "github" ? this.getPrGraphqlClient().getCooldown(ref.host) : undefined;
+      },
       getObservationTimestamp: () => this.nextPrObservationTimestamp(),
       onTargetsHandled: (keys) => this.transcriptPrSubscriptions.markHandled(keys),
       applyResults: async (prs, fetchedAt, fetchedAtByKey, watchKeys) => {
@@ -13144,9 +13148,22 @@ class DesktopAppServerService {
     }
 
     const refs = entries.flatMap((entry) => entry.refs);
-    const byRefKey = await this.getPrGraphqlClient().fetchPullRequestsForBranches(
+    const graphqlClient = this.getPrGraphqlClient();
+    const byRefKey = await graphqlClient.fetchPullRequestsForBranches(
       refs,
     );
+    const unanswered = new Set(entries
+      .filter((entry) => entry.refs.some((ref) => !byRefKey.has(branchRefKey(ref))))
+      .map((entry) => `${entry.cwd}\0${entry.branch}`));
+    if (unanswered.size > 0 && graphqlClient.getCooldown()?.unanswered) {
+      // A dropped connection discovered nothing, so the next tick tries these
+      // threads again instead of a full cadence later.
+      for (const context of contexts) {
+        if (context.directoryPaths.some((cwd) => unanswered.has(`${cwd}\0${context.branch.trim()}`))) {
+          this.prDiscoveryLastRefreshedAt.delete(buildThreadIdentityKey(context.backend, context.threadId));
+        }
+      }
+    }
     const primed = entries
       .map((entry) => {
         const answers = entry.refs.map((ref) => byRefKey.get(branchRefKey(ref)));

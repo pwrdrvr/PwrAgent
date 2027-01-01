@@ -401,10 +401,193 @@ describe("ThreadSearchPanel", () => {
     expect(screen.getByText(/Old Mac: Update PwrAgent/)).toBeInTheDocument();
   });
 
+  describe("search coverage", () => {
+    const partial = (label?: string): ThreadSearchResponse["unavailableScopes"][number] => ({
+      scope: "provider_content",
+      reason: "not_indexed",
+      message: `${label ? `${label}: ` : ""}Checked messages in at most 50 threads, so older matches may be missing. Narrow by project or filter to reach them.`,
+    });
+    const readFailure = (message: string): ThreadSearchResponse["unavailableScopes"][number] => ({
+      scope: "provider_content", backend: "codex", reason: "error", message,
+    });
+    const search = async (
+      response: Partial<ThreadSearchResponse>,
+      query = "deploy",
+    ): Promise<HTMLElement> => {
+      const searchThreads = vi.fn(async () => ({ ...searchResponse([], query), ...response }));
+      render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+      fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: query } });
+      fireEvent.click(screen.getByRole("button", { name: "Search" }));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument());
+      await screen.findByText(/^\d+$/, { selector: ".thread-search-results-meta strong" });
+      return document.querySelector<HTMLElement>(".thread-search__body")!;
+    };
+
+    it("says once that older messages were not checked, however many machines report it", async () => {
+      const body = await search({
+        results: [searchResult({ threadId: "Ship it" })],
+        unavailableScopes: [partial(), partial("Mini"), partial("Laptop"), partial("Linux")],
+      });
+      const notes = screen.getByRole("group", { name: "Search notes" });
+      expect(notes).toHaveTextContent(
+        /^Some older messages weren’t checked, so matches may be missing\. Type @ to pick a project and check more of its threads\.$/,
+      );
+      expect(body).not.toHaveTextContent(/provider.content|not_indexed|Mini|at most 50/);
+      expect(screen.getByText(/Some matches may be missing/).closest('[role="status"]')).not.toBeNull();
+    });
+
+    it("counts one broken provider's failed threads on one line", async () => {
+      await search({
+        unavailableScopes: [
+          readFailure("Session not found"),
+          ...Array.from({ length: 49 }, () => readFailure("Timed out")),
+        ],
+      });
+      const notes = screen.getByRole("group", { name: "Search notes" });
+      expect(notes.querySelectorAll("details")).toHaveLength(1);
+      expect(notes.querySelector("summary")).toHaveTextContent("Couldn’t read messages in 50 threads.");
+      expect(Array.from(notes.querySelectorAll("li"), (item) => item.textContent)).toEqual([
+        "OpenAI · Timed out (49 threads)",
+        "OpenAI · Session not found",
+      ]);
+    });
+
+    it("lists at most five reasons and counts the rest", async () => {
+      await search({
+        unavailableScopes: Array.from({ length: 7 }, (_, index) => readFailure(`Reason ${index}`)),
+      });
+      const items = screen.getByRole("group", { name: "Search notes" }).querySelectorAll("li");
+      expect(items).toHaveLength(6);
+      expect(items[5]).toHaveTextContent("and 2 more reasons");
+    });
+
+    it("names every machine that could not be searched", async () => {
+      await search({
+        unavailableScopes: Array.from({ length: 7 }, (_, index) => ({
+          scope: "provider_content" as const, reason: "error" as const, message: `Machine ${index}: Offline`,
+        })),
+      });
+      const notes = screen.getByRole("group", { name: "Search notes" });
+      expect(notes.querySelector("summary")).toHaveTextContent("Couldn’t search 7 machines.");
+      expect(Array.from(notes.querySelectorAll("li"), (item) => item.textContent))
+        .toEqual(Array.from({ length: 7 }, (_, index) => `Machine ${index}: Offline`));
+    });
+
+    it.each([
+      ["everything was read", [], "No threads match that search"],
+      ["older messages were not read", [partial()], "No matches found"],
+      ["a thread could not be read", [readFailure("Timed out")], "No matches found"],
+    ] as const)("claims no thread matches only for a full search: %s", async (_case, scopes, title) => {
+      const body = await search({ unavailableScopes: [...scopes] }, '"ship it"');
+      expect(screen.getByText(title)).toBeInTheDocument();
+      // The advice is to narrow or reword, and the query is not quoted twice.
+      expect(body).not.toHaveTextContent(/broader|ship it/);
+    });
+
+    it("drops the project advice when the searched query names one, even after an edit", async () => {
+      await search({ unavailableScopes: [partial()] }, "deploy @PwrAgent");
+      fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "deploy" } });
+      expect(screen.getByText(/Some older messages weren’t checked/)).not.toHaveTextContent("pick a project");
+    });
+
+    it("holds the older-messages line until the search ends, and shows failures at once", async () => {
+      const pending = Promise.withResolvers<ThreadSearchResponse>();
+      let progress: ((response: ThreadSearchResponse) => void) | undefined;
+      const searchThreads = vi.fn(async (_request: unknown, report?: typeof progress) => {
+        progress = report;
+        return await pending.promise;
+      });
+      render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+      fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "deploy" } });
+      fireEvent.click(screen.getByRole("button", { name: "Search" }));
+      const response: ThreadSearchResponse = {
+        ...searchResponse([searchResult({ threadId: "Ship it" })]),
+        unavailableScopes: [
+          { scope: "provider_content", reason: "error", message: "Old Mac: Offline" },
+          partial(),
+        ],
+      };
+      act(() => progress?.(response));
+      const notes = screen.getByRole("group", { name: "Search notes" });
+      expect(notes).toHaveTextContent("Couldn’t search one machine. Old Mac: Offline");
+      expect(notes).not.toHaveTextContent("older messages");
+      expect(screen.queryByText(/Some matches may be missing/)).not.toBeInTheDocument();
+      // A late line must not move a card, so the notes follow the results.
+      expect(screen.getByRole("list").compareDocumentPosition(notes))
+        .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      await act(async () => pending.resolve(response));
+      expect(notes).toHaveTextContent("Some older messages weren’t checked");
+    });
+
+    it("does not claim a full search on returning to one that failed", async () => {
+      const searchThreads = vi.fn(async (
+        _request: unknown, report?: (response: ThreadSearchResponse) => void,
+      ): Promise<ThreadSearchResponse> => {
+        report?.(searchResponse([]));
+        throw new Error("Search index unavailable");
+      });
+      const panel = (
+        <ThreadSearchPanel
+          desktopApi={{ searchThreads } as DesktopApi}
+          state={createThreadSearchPanelState()}
+          onOpenResult={vi.fn()}
+        />
+      );
+      const { unmount } = render(panel);
+      fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "deploy" } });
+      fireEvent.click(screen.getByRole("button", { name: "Search" }));
+      await screen.findByText("Search index unavailable");
+      unmount();
+      render(panel);
+      expect(screen.getByText("Search stopped")).toBeInTheDocument();
+      expect(screen.queryByText(/No threads match/)).not.toBeInTheDocument();
+    });
+
+    it.each(["Stop", "leaving the screen"])(
+      "does not claim a full search after %s, and keeps focus in the screen",
+      async (ending) => {
+        const searchThreads = vi.fn(async (
+          _request: unknown, report?: (response: ThreadSearchResponse) => void,
+        ) => {
+          report?.({
+            ...searchResponse([]),
+            remoteInstances: [{ instanceId: "mini", instanceLabel: "Mini", resultCount: 0, searching: true }],
+          });
+          return await new Promise<ThreadSearchResponse>(() => undefined);
+        });
+        const state = createThreadSearchPanelState();
+        const panel = (
+          <ThreadSearchPanel
+            desktopApi={{ searchThreads } as DesktopApi}
+            state={state}
+            onOpenResult={vi.fn()}
+          />
+        );
+        const { unmount } = render(panel);
+        // The caret stays in the mention: focus on the field would open the picker.
+        fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "deploy @PwrAgent" } });
+        fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
+        const stop = await screen.findByRole("button", { name: "Stop" });
+        if (ending === "Stop") {
+          act(() => stop.focus());
+          fireEvent.click(stop);
+          expect(screen.queryByRole("listbox", { name: "Projects" })).not.toBeInTheDocument();
+          expect(screen.getByRole("button", { name: "Search" })).toHaveFocus();
+        } else {
+          unmount();
+          render(panel);
+        }
+        expect(screen.getByText("Search stopped")).toBeInTheDocument();
+        expect(screen.queryByText(/No threads match|Results received so far/)).not.toBeInTheDocument();
+      },
+    );
+  });
+
   it("toggles accessible search syntax help", () => {
     render(<ThreadSearchPanel onOpenResult={vi.fn()} />);
     const help = screen.getByRole("button", { name: "Search help" });
     expect(help).toHaveAttribute("aria-expanded", "false");
+    expect(help).toHaveClass("button--ghost");
     fireEvent.click(help);
     expect(help).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("region", { name: "Search syntax" })).toHaveTextContent("build in:@disk");

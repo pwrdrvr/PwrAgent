@@ -34,9 +34,43 @@ export async function fillHistoryScreen(head: VerifiedWindow, size: WindowReques
     const last = page.entries.at(-1);
     if (last?.type !== "message" || !last.trailingBytes || last.id !== first.id || last.turnId !== first.turnId
       || last.rootTurnId !== first.rootTurnId) break;
-    const { before: _before, ...rest } = screen;
-    screen = { ...rest, membership: screen.membership + "." + page.membership,
-      entries: [...page.entries, ...screen.entries], ...(page.before && { before: page.before }) };
+    screen = joinEarlier(screen, page);
   }
   return screen;
+}
+
+function joinEarlier({ before: _before, ...later }: VerifiedWindow, page: VerifiedWindow): VerifiedWindow {
+  return { ...later, membership: later.membership + "." + page.membership,
+    entries: [...page.entries, ...later.entries], ...(page.before && { before: page.before }) };
+}
+
+/** Prompts that satisfy one request for earlier history. */
+export const earlierHistoryPrompts = 5;
+/** The owner windows that one request for earlier history can join. */
+export const earlierHistoryWindows = 12;
+
+// One window holds at most 16 items, every tool call is an item, and a Codex
+// owner also ends a window at each turn. So one window is a single exchange
+// or a fraction of one. The display folds tool rows into a group that is
+// already on screen, or omits them, and the reader sees nothing happen.
+// Continue from the owner's own cursor until the page holds a few prompts.
+// The item limit bounds long turns, the window limit bounds tiny ones, and
+// the caller's clock bounds a slow owner.
+export async function fillEarlierHistory(first: VerifiedWindow, size: WindowRequest["screen"], limit: number,
+  earlier: (before: string) => Promise<VerifiedWindow>, hasTime: () => boolean): Promise<VerifiedWindow> {
+  const { items } = windowBounds(size);
+  let history = first;
+  for (let windows = 1; windows < earlierHistoryWindows; windows++) {
+    if (!history.before || history.entries.length + items > limit || !hasTime()) break;
+    const prompts = new Set(history.entries.flatMap(item => item.type === "message" && item.role === "user" ? [item.id] : []));
+    if (prompts.size >= earlierHistoryPrompts) break;
+    try {
+      history = joinEarlier(history, await earlier(history.before));
+    } catch (error) {
+      if (error instanceof Error && "code" in error && ended.has(error.code)) throw error;
+      // Keep the verified windows and their cursor. The next request retries.
+      break;
+    }
+  }
+  return history;
 }

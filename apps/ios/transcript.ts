@@ -1,6 +1,7 @@
 import { parseCodexAsyncQuestionReply } from "../../packages/shared/src/codex-async-questions";
 import { codexAssistantMarkdown } from "../../packages/shared/src/codex-inline-directives";
 import { assistantTextWithoutVisualizations } from "../../packages/shared/src/codex-git-action-directives";
+import { replyFileLine, replyFilePath } from "../../packages/shared/src/reply-file-path";
 import { parseThreadUrl } from "../../packages/shared/src/contracts/thread-link";
 import { parseLinearPaste, type LinearPasteLayout } from "../../packages/shared/src/linear-paste";
 import { connectAuthor, connectOrigin } from "../../packages/federation/src/connect";
@@ -490,7 +491,12 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
     }
     // A file is on the computer that runs the thread. Name it, not its address.
     if (label?.trim() && FILE_ADDRESS.test(raw)) {
-      append(parent, "code", label).className = "file-ref";
+      const file = append(parent, "code", label), address = /^[a-z]:\\/i.test(raw) ? raw : unescapeLabel(raw);
+      const path = replyFilePath(address), line = replyFileLine(address);
+      file.className = "file-ref";
+      // The thread view opens it from a reply.
+      if (path) file.dataset.file = path;
+      if (line) file.dataset.line = String(line);
       return;
     }
     literal(parent, source);
@@ -912,8 +918,9 @@ function renderCollapsed(article: HTMLElement, author: HTMLElement, summaryText:
   article.append(details);
 }
 
+/** `complete` is false while more of an answer can arrive, which hides a directive that is cut off at its end. */
 export function messageArticle(role: string, origin: unknown, text: string, latest: boolean, openReview: OpenReview,
-  dress: (body: HTMLElement) => void = () => {}) {
+  dress: (body: HTMLElement) => void = () => {}, complete = true) {
   // Whatever builds a body, now or when it is unfolded, its links and
   // images belong to the thread view.
   const dressed = (body: HTMLElement) => {
@@ -970,6 +977,6 @@ export function messageArticle(role: string, origin: unknown, text: string, late
     article.append(author, dressed(body));
     return article;
   }
-  article.append(author, dressed(markdown(assistantTextWithoutVisualizations(codexAssistantMarkdown(text)), openReview)));
+  article.append(author, dressed(markdown(assistantTextWithoutVisualizations(codexAssistantMarkdown(text, { complete })), openReview)));
   return article;
 }

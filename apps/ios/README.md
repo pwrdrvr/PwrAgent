@@ -793,8 +793,17 @@ against the saved identities and its expiration time.
   hands over no HEIC image, so during that Paste the page asks Swift whether the
   clipboard holds more images, and takes JPEGs of them all if it does.
   It also reads the images of a message, by a name that only their computer can
-  make. The phone never sends a path. Their bytes stay in the page's memory until
-  you leave the thread.
+  make. Their bytes stay in the page's memory until you leave the thread.
+* A tap on a file in a reply opens it in the iPhone's own viewer, where you can
+  share or save it. Source code and other plain text open in the app's own text
+  page, in a fixed-width font that follows both text size settings. It opens at the
+  line that the link names and marks it, and can search, share and save the file
+  under its own name. The line stays on the phone. The phone sends the link
+  without it, and the computer opens the file only if one of its own replies in
+  that thread has that link. Files of up to 32 MB open, and that computer does not
+  need Allow file pull. The bytes stay in a temporary folder, which iOS encrypts
+  while the iPhone is locked, until the viewer closes.
+  Both the gateway and the thread's computer need CONNECT 28.
 * Upgrade the owner and phone together. The shared endpoint uses the saved
   device pins and Access identity. An older phone requires an app update.
   There is no protocol downgrade.
@@ -870,6 +879,13 @@ is a local one, without Cloudflare Access. It also opens the system
 photo picker, and hands the app photos as that picker would. It cannot tap inside
 the picker, which is another process. It cannot cover the **Allow Paste**
 prompt, the keyboard's **Paste from Screenshots** suggestion or a physical iPhone.
+
+`scripts/connect-iphone-files.test.ts` runs the same way. It taps the files that a
+reply links, compares the bytes that the viewer holds with the computer's file, and
+checks that they are gone once the viewer closes and that a missing file says why.
+For source code it reads which lines are on screen, changes the iPhone's text size, and
+presses the text page's own Share, Search and Done.
+It cannot tap Share or Save, which are other processes, or cover a locked iPhone.
 
 `scripts/connect-iphone-saved.test.ts` runs the same way. It reads a thread, freezes the
 app as iOS does when it suspends one, kills the page's process, ends the app and starts it
