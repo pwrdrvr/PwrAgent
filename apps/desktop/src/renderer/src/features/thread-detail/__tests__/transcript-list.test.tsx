@@ -7985,6 +7985,16 @@ describe("TranscriptList unified live thinking surface", () => {
     list.scrollTop = 900;
     fireEvent.scroll(list);
     expect(onLoadOlder).not.toHaveBeenCalled();
+
+    // A taller window clamps the reader to the new bottom. Nobody scrolled.
+    list.scrollTop = 40;
+    Object.defineProperty(list, "scrollHeight", { configurable: true, value: 440 });
+    Object.defineProperty(list, "clientHeight", { configurable: true, value: 430 });
+    list.scrollTop = 10;
+    fireEvent.scroll(list);
+    expect(onLoadOlder).not.toHaveBeenCalled();
+
+    Object.defineProperty(list, "scrollHeight", { configurable: true, value: 2_000 });
     await act(async () => {
       list.scrollTop = 0;
       fireEvent.scroll(list);

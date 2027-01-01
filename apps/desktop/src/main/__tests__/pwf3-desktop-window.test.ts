@@ -364,7 +364,7 @@ it("surfaces real bounded activity summaries on v20 peers and omits empty Activi
   expect(result.replay.entries.some((entry) => entry.id === "rs-empty")).toBe(false);
 });
 
-// Every turn runs more tools than one window holds.
+// Each turn is a prompt, its tool calls and a reply.
 const toolTurns = (turns: number, tools: number) => Array.from({ length: turns }, (_, t) => {
   const turn = { id: `turn-${t}`, status: "completed" as const };
   return [

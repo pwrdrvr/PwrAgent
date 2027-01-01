@@ -2533,8 +2533,10 @@ export function TranscriptList(props: TranscriptListProps) {
           syncScrollState({ fromScrollEvent: true });
           // Keyboard, scrollbar and touch scrolling arrive only here. A remote
           // gap also needs upward movement by a reader who left the bottom, so
-          // opening or resizing a short thread does not read from its owner.
+          // opening a short thread does not read from its owner. Movement that
+          // ends at the bottom is a clamp from a taller window or less content.
           const readerScrolledUp = !isGluedToBottomRef.current
+            && (snapshotRef.current?.distanceFromBottom ?? 0) > BOTTOM_ROUNDING_PX
             && previousScrollTop !== undefined
             && event.currentTarget.scrollTop < previousScrollTop;
           if ((!explicitGap || readerScrolledUp) && canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
