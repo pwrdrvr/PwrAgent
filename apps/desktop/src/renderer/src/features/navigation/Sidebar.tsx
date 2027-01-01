@@ -156,7 +156,7 @@ import {
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { announceDirectoriesMarkedRead, announceExplicitMarkRead } from "../../lib/explicit-mark-read-signal";
 import { openEvacuation } from "../federation/evacuation-ui-store";
-import { countArchiveGroup } from "./archive-group-counts";
+import { countArchiveGroup, countSettleGroup } from "./archive-group-counts";
 import { ordinaryChildCountOf } from "./subthread-trays";
 import type { RuntimeIdentity } from "../../../../shared/runtime-identity";
 import { copyText } from "../../lib/copy-text";
@@ -4320,14 +4320,23 @@ function SidebarContent(props: SidebarProps) {
         contextMenuArchiveGroup.threadCount
       } threads`
     : "";
-  const contextMenuSettleGroupLabel = contextMenuArchiveGroup
-    ? `Settle ${contextMenuArchiveGroup.exact ? "" : "at least "}${
-        contextMenuArchiveGroup.threadCount
+  const contextMenuSettleGroup = useMemo(
+    () => contextMenuSingleThread
+      ? countSettleGroup(contextMenuSingleThread, navigationThreads, navigationThreadByKey, {
+          settled: contextMenuSingleThread.settledAt === undefined,
+        })
+      : undefined,
+    [contextMenuSingleThread, navigationThreadByKey, navigationThreads],
+  );
+  const contextMenuSettleHasSubthreads = (contextMenuSettleGroup?.childCount ?? 0) > 0;
+  const contextMenuSettleGroupLabel = contextMenuSettleGroup
+    ? `Settle ${contextMenuSettleGroup.exact ? "" : "at least "}${
+        contextMenuSettleGroup.threadCount
       } threads`
     : "";
-  const contextMenuUnsettleGroupLabel = contextMenuArchiveGroup
-    ? `Unsettle ${contextMenuArchiveGroup.exact ? "" : "at least "}${
-        contextMenuArchiveGroup.threadCount
+  const contextMenuUnsettleGroupLabel = contextMenuSettleGroup
+    ? `Unsettle ${contextMenuSettleGroup.exact ? "" : "at least "}${
+        contextMenuSettleGroup.threadCount
       } threads`
     : "";
   const contextMenuPrimaryDirectory = contextMenu
@@ -5011,7 +5020,9 @@ function SidebarContent(props: SidebarProps) {
     };
     const settleDescendants = loadedDescendants(live, navigationThreadByKey);
     const settleGroup = hasChildThreads || settleDescendants.length > 0
-      ? countArchiveGroup(live, navigationThreads, navigationThreadByKey)
+      ? countSettleGroup(live, navigationThreads, navigationThreadByKey, {
+          settled: live.settledAt === undefined,
+        })
       : undefined;
     const settle = buildThreadCardSettleAction(
       live,
@@ -5983,13 +5994,13 @@ function SidebarContent(props: SidebarProps) {
                               onClick={(event) => event.preventDefault()}
                             >
                               <span>
-                                {contextMenuHasChildThreads ? "Settle Thread + Sub-Threads" : "Settle"}
+                                {contextMenuSettleHasSubthreads ? "Settle Thread + Sub-Threads" : "Settle"}
                               </span>
                               <span className="thread-context-menu__item-detail">
                                 {threadSettleRefusalText(contextMenuSettleRefusal)}
                               </span>
                             </button>
-                          ) : contextMenuHasChildThreads ? (
+                          ) : contextMenuSettleHasSubthreads ? (
                             <button
                               aria-label={contextMenuThreadSettled
                                 ? `Unsettle Thread and Sub-Threads. ${contextMenuUnsettleGroupLabel}`

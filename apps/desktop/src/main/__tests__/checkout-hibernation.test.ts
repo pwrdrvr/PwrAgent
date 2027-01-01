@@ -636,6 +636,56 @@ describe("idle checkout hibernation and restore", () => {
     }
   }));
 
+  it("re-runs a Codex co-owner's local environment setup when a Claude co-owner wakes their shared hibernated worktree", ownFixtureTest(async () => {
+    const fixture = await createFixture({ environment: true });
+    const runner = vi.fn<CodexEnvironmentCommandRunner>(async () => ({ exitCode: 0, output: "installed", durationMs: 1 }));
+    const { registry, store } = fixture.open(ON, { commandRunner: runner });
+    const settledAt = Date.now() - 15 * 60_000;
+    const claudeChild = { backend: "claude" as const, threadId: "claude-child-env" };
+    const claude = (registry as unknown as {
+      claudeBackend: {
+        listThreads: (params?: { archived?: boolean }) => Promise<AppServerThreadSummary[]>;
+        readThreadSummary: (threadId: string) => Promise<AppServerThreadSummary | undefined>;
+      };
+    }).claudeBackend;
+    const childSummary: AppServerThreadSummary = {
+      id: claudeChild.threadId,
+      title: "Claude child",
+      titleSource: "explicit",
+      source: "claude",
+      threadStatus: "notLoaded",
+      projectKey: fixture.worktree,
+      updatedAt: Date.now() - 60_000,
+      linkedDirectories: [{ id: fixture.worktree, kind: "local", label: "repo", path: fixture.worktree }],
+    };
+    vi.spyOn(claude, "listThreads").mockImplementation(async (params) => params?.archived ? [] : [childSummary]);
+    vi.spyOn(claude, "readThreadSummary").mockImplementation(async (threadId) =>
+      threadId === claudeChild.threadId ? childSummary : undefined);
+    await store.setThreadCodexEnvironmentRuntime({
+      ...identity,
+      codexEnvironmentRuntime: {
+        environmentId: "env",
+        environmentName: "Env",
+        executionTarget: "local",
+        setupStatus: "completed",
+      } as never,
+    });
+    ArchiveWorktreeTransport.threads[0]!.updatedAt = Math.floor((Date.now() - 60_000) / 1000);
+    store.setThreadsSettled({ threads: [identity, claudeChild], settled: true, at: settledAt });
+
+    expect(await sweep(registry)).toEqual({ checked: 1, hibernated: 1, kept: {} });
+    expect(await exists(fixture.worktree)).toBe(false);
+    expect(runner).not.toHaveBeenCalled();
+
+    // Waking the Claude child must still re-run the Codex parent's local setup script.
+    await registryModules(registry).threadArchiveCoordinator.ensureCheckoutAwake(claudeChild);
+    expect(await exists(fixture.worktree)).toBe(true);
+    expect(runner).toHaveBeenCalledTimes(1);
+    const parentOverlay = await store.getThreadOverlayState(identity);
+    expect(parentOverlay?.worktreeSnapshots?.[0]?.state).toBe("restored");
+    expect(parentOverlay?.codexEnvironmentRuntime?.setupOutput).toContain("installed");
+  }));
+
   it("hibernates an idle checkout with one commit and restores it on the same path, branch and tree", ownFixtureTest(async () => {
     const fixture = await createFixture();
     await writeFile(path.join(fixture.worktree, "file.txt"), "uncommitted edit\n");

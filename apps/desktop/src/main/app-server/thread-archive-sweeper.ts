@@ -128,7 +128,7 @@ export function isPwrAgentClaudeCheckout({ thread, overlay, managedWorktreePath 
 /** `allowPinned` is for checkout hibernation, which keeps the thread listed. */
 export function archiveCandidateProtectionReason(
   { thread, overlay, managedWorktreePath, activeSubAgent, activePrWatch, mergeHeld, unreadable }: ThreadArchiveCandidate,
-  options: { allowPinned?: boolean; allowOwnedClaudeWorktree?: boolean } = {},
+  options: { allowPinned?: boolean; allowOwnedClaudeWorktree?: boolean; ignoreClaudeCheckoutOwnership?: boolean } = {},
 ): string | undefined {
   if (unreadable) return "Thread state unreadable";
   if (!options.allowPinned && (thread.isPinned || overlay?.pinnedRank !== undefined)) return "Pinned thread";
@@ -141,7 +141,8 @@ export function archiveCandidateProtectionReason(
   if ((overlay?.codexEnvironmentRuntime ?? thread.codexEnvironmentRuntime)?.executionTarget === "remote") return "Remote execution";
   // Claude threads are cleaned up only in a worktree PwrAgent created. A
   // Claude session can also run in a checkout the operator or Claude Code made.
-  if (thread.source === "claude" && !isPwrAgentClaudeCheckout({ thread, overlay, managedWorktreePath })
+  if (!options.ignoreClaudeCheckoutOwnership
+    && thread.source === "claude" && !isPwrAgentClaudeCheckout({ thread, overlay, managedWorktreePath })
     && !(options.allowOwnedClaudeWorktree
       && thread.linkedDirectories.some((directory) => directory.kind === "worktree" && directory.worktreePath)
       && [...thread.linkedDirectories, ...overlay?.extraLinkedDirectories ?? []].every((directory) => directory.worktreeOwnership !== "external"
@@ -447,17 +448,45 @@ export class ThreadArchiveSweeper {
     // against a fresh list of its own.
     const owners = new CheckoutPathOwners<ThreadArchiveCandidate>(candidates);
     // Settled co-owners of one checkout hibernate together on the first owner
-    // evaluated. Skip later co-owners of that path so the same checkout is not
-    // double-counted or reported missing after removal.
+    // evaluated. Evaluate non-native threads before native sub-agents so a
+    // settled parent hibernates its inherited checkout first; also reconcile
+    // any earlier kept tallies on the same path if a later co-owner hibernates
+    // it, so one checkout is never counted as both kept and hibernated.
     const hibernatedPaths = new Set<string>();
+    const keptByPath = new Map<string, string[]>();
+    const recordKept = (canonicalPath: string, reason: string) => {
+      keep(reason);
+      const list = keptByPath.get(canonicalPath);
+      if (list) list.push(reason);
+      else keptByPath.set(canonicalPath, [reason]);
+    };
+    const rollbackKeptForPath = (canonicalPath: string) => {
+      const prior = keptByPath.get(canonicalPath);
+      if (!prior?.length) return;
+      keptByPath.delete(canonicalPath);
+      hibernation.checked = Math.max(0, hibernation.checked - prior.length);
+      for (const reason of prior) {
+        const next = (hibernation.kept[reason] ?? 0) - 1;
+        if (next <= 0) delete hibernation.kept[reason];
+        else hibernation.kept[reason] = next;
+      }
+    };
+    const orderedCandidates = [
+      ...candidates.filter((candidate) => !candidate.thread.codexNativeSubAgent),
+      ...candidates.filter((candidate) => Boolean(candidate.thread.codexNativeSubAgent)),
+    ];
     // Most candidates are kept on thread state alone, with nothing awaited.
     const pace = eventLoopPacer();
     // Keep one pass timestamp across synchronous evaluations so shared-group
-    // eligibility stays O(k) per checkout; refresh after async work.
+    // eligibility stays O(k) per checkout; refresh and invalidate caches after
+    // any event-loop yield or async work so live busy state is never stale.
     let passNow = Date.now();
-    for (const candidate of candidates) {
+    for (const candidate of orderedCandidates) {
       if (this.abort.signal.aborted) return;
-      await pace();
+      if (await pace()) {
+        passNow = Date.now();
+        owners.invalidateDerivedCaches();
+      }
       if (this.abort.signal.aborted) return;
       // Native children may own an independent checkout. Shared-path rules
       // protect inherited checkouts, regardless of where the parent lives.
@@ -469,25 +498,28 @@ export class ThreadArchiveSweeper {
         if (hibernatedPaths.has(canonicalTarget)) continue;
         hibernation.checked += 1;
         if (listed.keep) {
-          keep(listed.keep);
+          recordKept(canonicalTarget, listed.keep);
           continue;
         }
         inspected = true;
         const workspace = await deps.inspectWorkspace(listed.target, policy, this.abort.signal);
         passNow = Date.now();
+        owners.invalidateDerivedCaches();
         if (this.abort.signal.aborted) return;
         if (workspace) {
-          keep(workspace);
+          recordKept(canonicalTarget, workspace);
           continue;
         }
         if (JSON.stringify(deps.getPolicy()) !== JSON.stringify(policy)) return;
         const coOwners = owners.coOwners(candidate, listed.target);
         const result = await deps.hibernate(candidate, policy, coOwners.length ? coOwners : undefined);
         passNow = Date.now();
+        owners.invalidateDerivedCaches();
         if (result === true) {
+          rollbackKeptForPath(canonicalTarget);
           hibernatedPaths.add(canonicalTarget);
           hibernation.hibernated += 1;
-        } else keep(result === false ? "Hibernation cancelled" : result);
+        } else recordKept(canonicalTarget, result === false ? "Hibernation cancelled" : result);
       } catch (error) {
         if (!this.abort.signal.aborted) {
           this.count(tally, "hibernation", error, { threadId: candidate.thread.id });

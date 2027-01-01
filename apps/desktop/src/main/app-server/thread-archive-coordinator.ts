@@ -1168,6 +1168,7 @@ export class ThreadArchiveCoordinator {
     candidate: ThreadArchiveCandidate,
     owners: CheckoutPathOwners<ThreadArchiveCandidate>,
     now = Date.now(),
+    options?: { useCache?: boolean },
   ): HibernationContext {
     const busy = () => this.checkoutHibernationIsBusy(candidate);
     const sharedPath = () => {
@@ -1180,7 +1181,7 @@ export class ThreadArchiveCoordinator {
             owners,
             now,
             this.boundCheckoutHibernationIsBusy,
-            { includeCoOwners: false },
+            { includeCoOwners: false, ...(options?.useCache === false ? { useCache: false } : {}) },
           ).shared;
     };
     return {
@@ -1346,7 +1347,12 @@ export class ThreadArchiveCoordinator {
                   throw new AutomaticArchiveCancelledError();
                 }
                 const now = Date.now();
-                const reason = hibernationKeepReason(current, now, policy, this.checkoutHibernationContext(current, owners, now));
+                const reason = hibernationKeepReason(
+                  current,
+                  now,
+                  policy,
+                  this.checkoutHibernationContext(current, owners, now, { useCache: false }),
+                );
                 if (reason) throw new CheckoutHibernationKeptError(reason);
                 if (checkoutHibernationLastActivity(current) > checkoutHibernationLastActivity(candidate)) {
                   throw new CheckoutHibernationKeptError(HIBERNATION_KEEP_REASONS.recentlyActive);
@@ -1723,8 +1729,17 @@ export class ThreadArchiveCoordinator {
       ...identity,
       snapshot: { ...effectiveSnapshot, state: "restored", restoredAt, detachedFrom },
     }];
+    const localSetupTargets: Array<{
+      identity: { backend: AppServerBackendKind; threadId: string };
+      runtime: CodexThreadEnvironmentRuntime;
+    }> = [];
+    if (setupRuntime?.environmentId && setupRuntime.executionTarget === "local") {
+      localSetupTargets.push({ identity, runtime: setupRuntime });
+    }
     // Co-owners that hibernated this same checkout together share its snapshot
-    // ref. Mark every still-hibernated sibling restored in the same commit.
+    // ref. Mark every still-hibernated sibling restored in the same commit, and
+    // collect any sibling local environment runtime so waking via a non-Codex
+    // co-owner still re-runs setup for a restored Codex co-owner.
     if (this.context.stores.archive.listThreadArchiveStatesFor) {
       const states = await this.context.stores.archive.listThreadArchiveStatesFor([identity], [effectiveSnapshot.snapshotRef])
         .catch(() => [] as ThreadOverlayState[]);
@@ -1743,6 +1758,12 @@ export class ThreadArchiveCoordinator {
           threadId: state.threadId,
           snapshot: { ...siblingSnapshot, repositoryPath: effectiveRepositoryPath, state: "restored", restoredAt, detachedFrom },
         });
+        if (state.codexEnvironmentRuntime?.environmentId && state.codexEnvironmentRuntime.executionTarget === "local") {
+          localSetupTargets.push({
+            identity: { backend: state.backend, threadId: state.threadId },
+            runtime: state.codexEnvironmentRuntime,
+          });
+        }
       }
     }
     await this.persistWorktreeSnapshots(restoredEntries);
@@ -1754,11 +1775,39 @@ export class ThreadArchiveCoordinator {
     backendRegistryLog.info("hibernated checkout restored", { ...identity, worktreePath: snapshot.worktreePath,
       ...(restoredEntries.length > 1 ? { coOwners: restoredEntries.length - 1 } : {}),
       ...(detachedFrom ? { detachedFrom: detachedFrom.reason } : {}) });
-    await this.rerunEnvironmentSetupAfterRestore(identity, setupRuntime, snapshot.worktreePath, async () => {
+    let setupStarted = false;
+    const onSetupStart = async () => {
+      if (setupStarted) return;
+      setupStarted = true;
       const setup = { ...progress, restorePhase: "setup" as const };
       this.checkoutRestoreProgress.set(key, setup);
       await this.publishCheckoutHibernation(identity, { workspace: setup });
-    });
+    };
+    const targetsByEnvironmentId = new Map<string, typeof localSetupTargets>();
+    for (const target of localSetupTargets) {
+      const envId = target.runtime.environmentId!;
+      const group = targetsByEnvironmentId.get(envId);
+      if (group) group.push(target);
+      else targetsByEnvironmentId.set(envId, [target]);
+    }
+    for (const group of targetsByEnvironmentId.values()) {
+      const [primaryTarget, ...sameEnvSiblings] = group;
+      if (!primaryTarget) continue;
+      const applied = await this.rerunEnvironmentSetupAfterRestore(
+        primaryTarget.identity,
+        primaryTarget.runtime,
+        snapshot.worktreePath,
+        onSetupStart,
+      );
+      if (applied && sameEnvSiblings.length > 0) {
+        for (const sibling of sameEnvSiblings) {
+          await this.context.stores.workspaces.setThreadCodexEnvironmentRuntime?.({
+            ...sibling.identity,
+            codexEnvironmentRuntime: { ...applied },
+          });
+        }
+      }
+    }
     this.checkoutRestoreProgress.delete(key);
     for (const entry of restoredEntries) {
       const targetIdentity = { backend: entry.backend, threadId: entry.threadId };
@@ -1786,8 +1835,8 @@ export class ThreadArchiveCoordinator {
     sourceRuntime: CodexThreadEnvironmentRuntime | undefined,
     cwd: string,
     onSetupStart?: () => Promise<void>,
-  ): Promise<void> {
-    if (!sourceRuntime?.environmentId || sourceRuntime.executionTarget !== "local") return;
+  ): Promise<CodexThreadEnvironmentRuntime | undefined> {
+    if (!sourceRuntime?.environmentId || sourceRuntime.executionTarget !== "local") return undefined;
     let runtime: CodexThreadEnvironmentRuntime | undefined;
     try {
       const options = await listCodexEnvironmentOptions(cwd).catch((error) => {
@@ -1806,7 +1855,7 @@ export class ThreadArchiveCoordinator {
         });
       });
       const environment = options.find((candidate) => candidate.id === sourceRuntime.environmentId);
-      if (!environment?.setupScript) return;
+      if (!environment?.setupScript) return undefined;
       await onSetupStart?.();
       runtime = await this.host().buildForkedCodexEnvironmentRuntime({
         cwd, restoredEnvironment: environment, owner: identity, sourceRuntime, workMode: "worktree",
@@ -1817,6 +1866,7 @@ export class ThreadArchiveCoordinator {
       backendRegistryLog.warn("environment setup failed after checkout restore", { ...identity, error: error.message });
     }
     if (runtime) await this.context.stores.workspaces.setThreadCodexEnvironmentRuntime?.({ ...identity, codexEnvironmentRuntime: runtime });
+    return runtime;
   }
 
   private async refreshAutoArchiveCandidate(candidate: ThreadArchiveCandidate, options: { deferOwnership?: boolean } = {}): Promise<ThreadArchiveCandidate> {

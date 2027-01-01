@@ -91,14 +91,23 @@ export function coOwnerBlocksSharedHibernation(
       && samePath(directory.worktreePath ?? directory.path, worktreePath)
       && !(coOwner.managedWorktreePath && samePath(coOwner.managedWorktreePath, worktreePath)));
   if (externalVeto) return true;
-  const protection = archiveCandidateProtectionReason(coOwner, { allowPinned: true, allowOwnedClaudeWorktree: true });
-  if (protection && protection !== CLAUDE_CHECKOUT_KEEP_REASON) return true;
+  const protection = archiveCandidateProtectionReason(coOwner, {
+    allowPinned: true,
+    ignoreClaudeCheckoutOwnership: true,
+  });
+  if (protection) return true;
+  if (!Number.isFinite(coOwner.thread.updatedAt) || (coOwner.thread.updatedAt ?? 0) <= 0) return true;
+  if (coOwner.thread.source === "claude"
+    && now - checkoutHibernationLastActivity(coOwner) > CHECKOUT_HIBERNATION_CLAUDE_MAX_IDLE_DAYS * DAY_MS) {
+    return true;
+  }
   const snapshot = snapshotForPath(coOwner.overlay?.worktreeSnapshots, worktreePath);
   if (snapshot?.state === "archived" && snapshot.restoredAt === undefined) return true;
   return false;
 }
 
 type SharedGroupBlockCacheEntry = {
+  epoch: number;
   now: number;
   isBusy: (candidate: ThreadArchiveCandidate) => boolean;
   /** Number of non-archived owners of the path that block shared hibernation. */
@@ -112,16 +121,13 @@ const sharedGroupBlockCache = new WeakMap<
   Map<string, SharedGroupBlockCacheEntry>
 >();
 
-function readSharedGroupBlockers(
+function computeSharedGroupBlockers(
   owners: CheckoutPathOwners<ThreadArchiveCandidate>,
   canonicalPath: string,
   allOwners: ReadonlyMap<string, ThreadArchiveCandidate>,
   now: number,
   isBusy: (coOwner: ThreadArchiveCandidate) => boolean,
-): SharedGroupBlockCacheEntry {
-  let byPath = sharedGroupBlockCache.get(owners);
-  const cached = byPath?.get(canonicalPath);
-  if (cached && cached.now === now && cached.isBusy === isBusy) return cached;
+): { blockerCount: number; soleBlockerKey?: string } {
   let blockerCount = 0;
   let soleBlockerKey: string | undefined;
   const byKey = (key: string) => owners.get(key);
@@ -137,7 +143,26 @@ function readSharedGroupBlockers(
       }
     }
   }
-  const entry: SharedGroupBlockCacheEntry = { now, isBusy, blockerCount, ...(soleBlockerKey ? { soleBlockerKey } : {}) };
+  return { blockerCount, ...(soleBlockerKey ? { soleBlockerKey } : {}) };
+}
+
+function readSharedGroupBlockers(
+  owners: CheckoutPathOwners<ThreadArchiveCandidate>,
+  canonicalPath: string,
+  allOwners: ReadonlyMap<string, ThreadArchiveCandidate>,
+  now: number,
+  isBusy: (coOwner: ThreadArchiveCandidate) => boolean,
+  useCache: boolean,
+): { blockerCount: number; soleBlockerKey?: string } {
+  if (!useCache) {
+    return computeSharedGroupBlockers(owners, canonicalPath, allOwners, now, isBusy);
+  }
+  let byPath = sharedGroupBlockCache.get(owners);
+  const cached = byPath?.get(canonicalPath);
+  const epoch = owners.cacheEpoch;
+  if (cached && cached.epoch === epoch && cached.now === now && cached.isBusy === isBusy) return cached;
+  const computed = computeSharedGroupBlockers(owners, canonicalPath, allOwners, now, isBusy);
+  const entry: SharedGroupBlockCacheEntry = { epoch, now, isBusy, ...computed };
   if (!byPath) {
     byPath = new Map();
     sharedGroupBlockCache.set(owners, byPath);
@@ -157,8 +182,10 @@ function readSharedGroupBlockers(
  * same-worktree sub-threads after Settle), they hibernate together and
  * record the recovery snapshot on every member.
  *
- * Memoized per `(owners, worktreePath)` when `now` and `isBusy` are shared
- * across a pass, keeping `k` co-owners on one checkout `O(k)` instead of `O(k²)`.
+ * Memoized per `(owners, worktreePath)` when `now`, `isBusy`, and
+ * `owners.cacheEpoch` match across a synchronous pass, keeping `k` co-owners
+ * on one checkout `O(k)` instead of `O(k²)`. Pass `useCache: false` on
+ * pre-removal rechecks so live `isBusy` state is always re-evaluated.
  */
 export function resolveSharedHibernationCoOwners(
   candidate: ThreadArchiveCandidate,
@@ -166,7 +193,7 @@ export function resolveSharedHibernationCoOwners(
   owners: CheckoutPathOwners<ThreadArchiveCandidate>,
   now: number,
   isBusy: (coOwner: ThreadArchiveCandidate) => boolean,
-  options: { includeCoOwners?: boolean } = {},
+  options: { includeCoOwners?: boolean; useCache?: boolean } = {},
 ): { shared: boolean; coOwners: ThreadArchiveCandidate[] } {
   const canonicalPath = path.resolve(worktreePath);
   const allOwners = owners.ownersAt(canonicalPath);
@@ -177,7 +204,14 @@ export function resolveSharedHibernationCoOwners(
   if (isPinnedCandidate(candidate) || !settledLongEnough(candidate, now)) {
     return { shared: true, coOwners: [] };
   }
-  const summary = readSharedGroupBlockers(owners, canonicalPath, allOwners, now, isBusy);
+  const summary = readSharedGroupBlockers(
+    owners,
+    canonicalPath,
+    allOwners,
+    now,
+    isBusy,
+    options.useCache !== false,
+  );
   const blockedByOther = summary.blockerCount >= 2
     || (summary.blockerCount === 1 && summary.soleBlockerKey !== candidateKey);
   if (blockedByOther) return { shared: true, coOwners: [] };

@@ -36,8 +36,20 @@ export class CheckoutPathOwners<T extends CheckoutOwnerCandidate = CheckoutOwner
   private owners?: Map<string, Map<string, T>>;
   /** Thread identity key -> candidate, built lazily when ancestor lookups need it. */
   private candidatesByKey?: Map<string, T>;
+  /** Monotonic epoch callers bump across async yields to invalidate derived caches. */
+  private derivedCacheEpoch = 0;
 
   constructor(private readonly candidates: readonly T[]) {}
+
+  /** Current derived-cache epoch for callers memoizing live predicates per pass. */
+  get cacheEpoch(): number {
+    return this.derivedCacheEpoch;
+  }
+
+  /** Invalidates derived memoizations (e.g. live busy-state caches) after async yields. */
+  invalidateDerivedCaches(): void {
+    this.derivedCacheEpoch += 1;
+  }
 
   /** Whether a non-archived thread other than `candidate` lists `worktreePath`. */
   sharedWithAnotherThread(candidate: Pick<CheckoutOwnerCandidate, "thread">, worktreePath: string): boolean {
@@ -102,15 +114,19 @@ export class CheckoutPathOwners<T extends CheckoutOwnerCandidate = CheckoutOwner
  * continuations alone never let timers, I/O or IPC run. Concurrent workers
  * share the pacer: while a yield is pending, every caller waits for it, so
  * one worker yielding does not leave the others running in microtasks. */
-export function eventLoopPacer(every = 64): () => Promise<void> {
+export function eventLoopPacer(every = 64): () => Promise<boolean> {
   let calls = 0;
   let pending: Promise<void> | undefined;
   return async () => {
     // Every call counts toward the next yield, including one that waits.
     calls += 1;
-    if (pending) return await pending;
-    if (calls % every !== 0) return;
+    if (pending) {
+      await pending;
+      return true;
+    }
+    if (calls % every !== 0) return false;
     pending = new Promise<void>((resolve) => setImmediate(() => { pending = undefined; resolve(); }));
     await pending;
+    return true;
   };
 }

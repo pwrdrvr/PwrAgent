@@ -683,8 +683,14 @@ export class ThreadMaintenanceService {
         bestEligibleByPath.set(canonical, item);
       }
     }
-    const onDisk = listedRoots.filter((item): item is OnDisk =>
-      item !== undefined && (item.reason !== undefined || bestEligibleByPath.get(path.resolve(item.target)) === item));
+    // Drop every non-representative co-owner for a path that already has an
+    // eligible winner (including native sub-agents whose own keep reason is
+    // non-undefined), so one checkout is never both offered and excluded.
+    const onDisk = listedRoots.filter((item): item is OnDisk => {
+      if (!item) return false;
+      const winner = bestEligibleByPath.get(path.resolve(item.target));
+      return winner ? winner === item : true;
+    });
     const checkoutSpaces = new Map<string, Promise<ThreadMaintenanceSpace | undefined>>();
     progress.check("hibernate", onDisk.length);
     const evaluated = await mapLimit(onDisk, INSPECT_CONCURRENCY, progress.track(({ candidate }) => candidate.thread.title, async ({ candidate, target, reason }, lane) => {

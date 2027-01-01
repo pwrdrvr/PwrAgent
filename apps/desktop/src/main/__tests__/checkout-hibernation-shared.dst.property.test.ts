@@ -23,7 +23,7 @@ import {
   SETTLED_CHECKOUT_HIBERNATION_GRACE_MS,
 } from "../app-server/checkout-hibernation";
 import { CheckoutPathOwners } from "../app-server/checkout-path-owners";
-import { describeHibernatedThreadWorkspace } from "../app-server/missing-thread-workspace";
+import { describeHibernatedThreadWorkspace, detectMissingThreadWorkspace } from "../app-server/missing-thread-workspace";
 import {
   ThreadArchiveCoordinator,
   type ThreadArchiveCoordinatorHost,
@@ -671,6 +671,7 @@ describe("Scaling: O(k) shared-checkout eligibility and deduplicated maintenance
           const service = new ThreadMaintenanceService({
             getPolicy: () => DEFAULT_THREAD_ARCHIVE_POLICY,
             snapshotLimitBytes: 100 * 1024 * 1024,
+            now: () => now,
             listCandidates: async () => candidates,
             resolveProject: async () => REPO,
             refreshCandidate: async (candidate) => candidate,
@@ -699,5 +700,237 @@ describe("Scaling: O(k) shared-checkout eligibility and deduplicated maintenance
         }
       }
     }
+  });
+});
+
+describe("Review regression guards: native sub-agent tallies, live busy recheck, and local co-owner missing-workspace recovery", () => {
+  it("does not double-count a settled shared checkout when an idle native sub-agent precedes its parent", async () => {
+    const now = Date.UTC(2026, 11, 1, 12, 0, 0);
+    const settledAt = now - SETTLED_CHECKOUT_HIBERNATION_GRACE_MS - 60_000;
+    const parent: ThreadArchiveCandidate = {
+      thread: {
+        id: "parent-1",
+        source: "codex",
+        title: "Settled parent",
+        titleSource: "explicit",
+        projectKey: WORKTREE,
+        updatedAt: now - 60_000,
+        threadStatus: "notLoaded",
+        linkedDirectories: [{ id: WORKTREE, kind: "worktree", label: "repo", path: REPO, worktreePath: WORKTREE }],
+      },
+      overlay: {
+        backend: "codex",
+        threadId: "parent-1",
+        executionMode: "default",
+        extraLinkedDirectories: [],
+        settledAt,
+      },
+    };
+    const nativeChild: ThreadArchiveCandidate = {
+      thread: {
+        id: "native-1",
+        source: "codex",
+        title: "Native child",
+        titleSource: "explicit",
+        projectKey: WORKTREE,
+        updatedAt: now - 60_000,
+        threadStatus: "notLoaded",
+        codexNativeSubAgent: { parentThreadId: "parent-1" },
+        linkedDirectories: [{ id: WORKTREE, kind: "worktree", label: "repo", path: REPO, worktreePath: WORKTREE }],
+      },
+      overlay: {
+        backend: "codex",
+        threadId: "native-1",
+        executionMode: "default",
+        extraLinkedDirectories: [],
+      },
+    };
+    // Native sub-agent intentionally listed BEFORE its settled parent.
+    const candidates = [nativeChild, parent];
+    const isBusy = () => false;
+    const keepReason = (
+      candidate: ThreadArchiveCandidate,
+      _all: readonly ThreadArchiveCandidate[],
+      policy: DesktopCheckoutHibernationPolicy,
+      evalNow: number,
+      owners: CheckoutPathOwners<ThreadArchiveCandidate>,
+    ) => {
+      const target = hibernationTarget(candidate);
+      if ("keep" in target) return { keep: target.keep };
+      const shared = resolveSharedHibernationCoOwners(candidate, target.worktreePath, owners, evalNow, isBusy, { includeCoOwners: false });
+      return {
+        target: target.worktreePath,
+        keep: hibernationKeepReason(candidate, evalNow, policy, { busy: false, sharedPath: shared.shared }),
+      };
+    };
+
+    const sweeper = new ThreadArchiveSweeper({
+      listCandidates: async () => candidates,
+      onError: (error) => { throw error; },
+      hibernation: {
+        getPolicy: () => POLICY,
+        keepReason,
+        inspectWorkspace: async () => undefined,
+        hibernate: async () => true,
+      },
+    });
+    await sweeper.sweep({ manual: true });
+    expect(sweeper.getStatus().hibernation).toMatchObject({ checked: 1, hibernated: 1, kept: {} });
+
+    const service = new ThreadMaintenanceService({
+      getPolicy: () => DEFAULT_THREAD_ARCHIVE_POLICY,
+      snapshotLimitBytes: 100 * 1024 * 1024,
+      now: () => now,
+      listCandidates: async () => candidates,
+      resolveProject: async () => REPO,
+      refreshCandidate: async (candidate) => candidate,
+      isBusy,
+      auditArchivedCheckouts: async () => ({ candidates: [], kept: {}, emptyFolders: 0 }),
+      archiveFamily: async () => true,
+      removeArchivedCheckouts: async () => ({ removed: [], kept: [], failed: [], emptyFoldersRemoved: 0, emptyFoldersFailed: [] }),
+      isManagedCheckoutPath: () => true,
+      trashItem: async () => {},
+      hibernation: {
+        getPolicy: () => POLICY,
+        keepReason,
+        inspect: async () => ({ files: 0, bytes: 0 }),
+        hibernate: async () => true,
+      },
+    });
+    const scan = await service.scan({ steps: ["hibernate"] });
+    expect(scan.hibernate?.items.map((item) => item.threadId)).toEqual(["parent-1"]);
+    expect(scan.hibernate?.kept).toEqual({});
+    expect(scan.hibernate?.notIdleYet).toBe(0);
+    expect(scan.hibernate?.coverage?.excluded ?? []).toEqual([]);
+  });
+
+  it("re-evaluates live co-owner isBusy inside assertCurrent even when Date.now() does not advance", async () => {
+    const fixedNow = Date.UTC(2026, 11, 1, 12, 0, 0);
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      await fc.assert(
+        fc.asyncProperty(fc.scheduler(), async (scheduler) => {
+          let childBusy = false;
+          const harness = createDstCoordinator({ scheduler, now: () => fixedNow, initialHibernated: false });
+          const internalHost = (harness.coordinator as unknown as { host: () => ThreadArchiveCoordinatorHost }).host();
+          internalHost.threadHasActiveTurn = (threadId, backend) => backend === "claude" && threadId === "child-1" && childBusy;
+          // Flip child-1 to busy while inspectHibernationWorkspace runs, at the exact same timestamp.
+          inspectWorkspaceMock.mockImplementationOnce(async () => {
+            childBusy = true;
+            return { files: 0, bytes: 0 };
+          });
+          const parentCandidate: ThreadArchiveCandidate = {
+            thread: harness.threads.get("codex:parent-1")!,
+            overlay: harness.overlays.get("codex:parent-1"),
+          };
+          const coOwners: ThreadArchiveCandidate[] = [
+            { thread: harness.threads.get("claude:child-1")!, overlay: harness.overlays.get("claude:child-1") },
+            { thread: harness.threads.get("claude:child-2")!, overlay: harness.overlays.get("claude:child-2") },
+          ];
+          const boundary = harness.coordinator as unknown as {
+            hibernateIdleCheckout(
+              candidate: ThreadArchiveCandidate,
+              policy: DesktopCheckoutHibernationPolicy,
+              options?: { coOwners?: readonly ThreadArchiveCandidate[] },
+            ): Promise<boolean | string>;
+          };
+          let outcome: boolean | string | undefined;
+          let done = false;
+          void boundary.hibernateIdleCheckout(parentCandidate, POLICY, { coOwners })
+            .then((res) => { outcome = res; done = true; });
+          await drainSchedulerUntil(scheduler, () => done);
+          expect(outcome).toBe("Shared with another thread");
+          expect(harness.stats().hibernateRemoves).toBe(0);
+          expect(harness.stats().onDisk).toBe(true);
+        }),
+        { numRuns: 1 },
+      );
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it("invalidates derived shared-group cache across sweeper pace() yields under a frozen clock", async () => {
+    const fixedNow = Date.UTC(2026, 11, 1, 12, 0, 0);
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const settledAt = fixedNow - SETTLED_CHECKOUT_HIBERNATION_GRACE_MS - 60_000;
+      const fillers: ThreadArchiveCandidate[] = Array.from({ length: 64 }, (_, i) => ({
+        thread: {
+          id: `filler-${i}`,
+          source: "codex",
+          title: `Filler ${i}`,
+          titleSource: "explicit",
+          projectKey: `/fixture/filler-${i}`,
+          updatedAt: fixedNow - 60_000,
+          threadStatus: "notLoaded",
+          linkedDirectories: [{ id: `f-${i}`, kind: "local", label: "f", path: `/fixture/filler-${i}` }],
+        },
+      }));
+      const makeShared = (id: string): ThreadArchiveCandidate => ({
+        thread: {
+          id,
+          source: "codex",
+          title: id,
+          titleSource: "explicit",
+          projectKey: WORKTREE,
+          updatedAt: fixedNow - 60_000,
+          threadStatus: "notLoaded",
+          linkedDirectories: [{ id: WORKTREE, kind: "worktree", label: "repo", path: REPO, worktreePath: WORKTREE }],
+        },
+        overlay: { backend: "codex", threadId: id, executionMode: "default", extraLinkedDirectories: [], settledAt },
+      });
+      // First candidate populates the cache at fixedNow; 64 fillers trigger a pace() yield;
+      // second shared candidate runs after the yield while child flips busy at the exact same timestamp.
+      const first = makeShared("shared-a");
+      const second = makeShared("shared-b");
+      let busy = false;
+      const isBusy = (candidate: ThreadArchiveCandidate) => candidate.thread.id === "shared-a" && busy;
+      const seenShared: boolean[] = [];
+      const sweeper = new ThreadArchiveSweeper({
+        listCandidates: async () => [first, ...fillers, second],
+        onError: (error) => { throw error; },
+        hibernation: {
+          getPolicy: () => POLICY,
+          keepReason: (candidate, _all, _policy, evalNow, owners) => {
+            if (candidate.thread.id === "filler-62") busy = true;
+            const target = hibernationTarget(candidate);
+            if ("keep" in target) return { keep: target.keep };
+            const shared = resolveSharedHibernationCoOwners(candidate, target.worktreePath, owners, evalNow, isBusy, { includeCoOwners: false });
+            seenShared.push(shared.shared);
+            return { target: target.worktreePath, keep: shared.shared ? "Shared with another thread" : "Kept awake" };
+          },
+          inspectWorkspace: async () => undefined,
+          hibernate: async () => false,
+        },
+      });
+      await sweeper.sweep({ manual: true });
+      expect(seenShared).toEqual([false, true]);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it("reports a hibernated kind:\"local\" co-owner as missing only when includeHibernated is set after a failed restore", async () => {
+    const hibernatedAt = Date.UTC(2026, 11, 1, 12, 0, 0);
+    const localChild: AppServerThreadSummary = {
+      ...makeThreadSummary(MEMBERS[1]!, hibernatedAt - 60_000),
+      worktreeSnapshots: [makeHibernatedSnapshot(MEMBERS[1]!, hibernatedAt)],
+    };
+    expect(await detectMissingThreadWorkspace(localChild, {
+      pathExists: async (target) => path.resolve(target) === path.resolve(REPO),
+    })).toBeUndefined();
+
+    const missing = await detectMissingThreadWorkspace(localChild, {
+      includeHibernated: true,
+      pathExists: async (target) => path.resolve(target) === path.resolve(REPO),
+    });
+    expect(missing).toMatchObject({
+      worktreePath: WORKTREE,
+      repositoryPath: REPO,
+      repositoryAvailable: true,
+      branch: "fix/shared",
+      checkpoint: { snapshotRef: SNAPSHOT_REF, snapshotCommit: "deadbeef" },
+    });
   });
 });

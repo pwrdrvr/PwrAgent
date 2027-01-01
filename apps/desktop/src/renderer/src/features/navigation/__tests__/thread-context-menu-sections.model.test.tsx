@@ -248,11 +248,60 @@ it("offers Unsettle on a settled sub-thread inside a settled parent, and Settle 
   });
   const settledParentMenu = screen.getByRole("menu");
   expect(settledParentMenu.textContent).toContain("Unsettle Thread + Sub-Threads");
-  expect(settledParentMenu.textContent).toContain("Unsettle 3 threads");
+  expect(settledParentMenu.textContent).toContain("Unsettle 2 threads");
+  cleanup();
+
+  // Settled parent with only unsettled children shows plain "Unsettle".
+  const settledParentUnsettledOnly = [parent, unsettledChild];
+  const settledOnlyProject: NavigationDirectorySummary = {
+    ...project,
+    threadKeys: settledParentUnsettledOnly.map(threadSummaryIdentityKey),
+  };
+  render(
+    <Sidebar
+      backends={backends}
+      browseMode="directories"
+      directories={[settledOnlyProject]}
+      inboxThreads={settledParentUnsettledOnly}
+      loading={false}
+      selectedItemKey={threadSummaryIdentityKey(parent)}
+      threads={settledParentUnsettledOnly}
+      onBrowseModeChange={() => undefined}
+      onCreateThread={done}
+      onOpenLaunchpad={done}
+      onSelectThread={() => undefined}
+      onSetThreadSettled={done}
+      onArchiveThread={done}
+      onSetThreadParent={done}
+    />,
+  );
+  await act(async () => {
+    fireEvent.contextMenu(screen.getByRole("button", { name: /^Settled parent/ }), { clientX: 48, clientY: 32 });
+  });
+  const plainUnsettleItems = drawnMenu(screen.getByRole("menu"))
+    .flatMap((part) => part.kind === "section" ? part.items : []);
+  expect(plainUnsettleItems).toContain("Unsettle");
+  expect(plainUnsettleItems).not.toContain("Unsettle Thread + Sub-Threads");
   cleanup();
 
   const unsettledParent: NavigationThreadSummary = { ...parent, title: "Unsettled parent", settledAt: undefined };
-  const unsettledThreads = [unsettledParent, settledChild, unsettledChild];
+  const remoteChild: NavigationThreadSummary = {
+    id: "thread-remote-child",
+    title: "Remote child",
+    titleSource: "explicit",
+    source: "codex",
+    updatedAt: 1,
+    inbox: { inInbox: false },
+    linkedDirectories: [directory],
+    parentThreadId: parent.id,
+    federation: {
+      ref: { backend: "codex", target: { scope: "remote", instanceId: "peer-laptop" }, threadId: "thread-remote-child" },
+      instanceLabel: "Laptop",
+      peerStatus: "connected",
+      capabilities: ["turn_control", "thread_navigation", THREAD_SETTLE_FEDERATION_CAPABILITY],
+    },
+  };
+  const unsettledThreads = [unsettledParent, settledChild, unsettledChild, remoteChild];
   const unsettledProject: NavigationDirectorySummary = {
     ...project,
     threadKeys: unsettledThreads.map(threadSummaryIdentityKey),
@@ -279,8 +328,42 @@ it("offers Unsettle on a settled sub-thread inside a settled parent, and Settle 
     fireEvent.contextMenu(screen.getByRole("button", { name: /^Unsettled parent/ }), { clientX: 48, clientY: 32 });
   });
   const unsettledParentMenu = screen.getByRole("menu");
+  // Counts only same-owner unsettled descendants (excludes settledChild and remoteChild).
   expect(unsettledParentMenu.textContent).toContain("Settle Thread + Sub-Threads");
-  expect(unsettledParentMenu.textContent).toContain("Settle 3 threads");
+  expect(unsettledParentMenu.textContent).toContain("Settle 2 threads");
+  cleanup();
+
+  // Local parent with only a remote sub-thread shows plain "Settle".
+  const remoteOnlyThreads = [unsettledParent, remoteChild];
+  const remoteOnlyProject: NavigationDirectorySummary = {
+    ...project,
+    threadKeys: remoteOnlyThreads.map(threadSummaryIdentityKey),
+  };
+  render(
+    <Sidebar
+      backends={backends}
+      browseMode="directories"
+      directories={[remoteOnlyProject]}
+      inboxThreads={remoteOnlyThreads}
+      loading={false}
+      selectedItemKey={threadSummaryIdentityKey(unsettledParent)}
+      threads={remoteOnlyThreads}
+      onBrowseModeChange={() => undefined}
+      onCreateThread={done}
+      onOpenLaunchpad={done}
+      onSelectThread={() => undefined}
+      onSetThreadSettled={done}
+      onArchiveThread={done}
+      onSetThreadParent={done}
+    />,
+  );
+  await act(async () => {
+    fireEvent.contextMenu(screen.getByRole("button", { name: /^Unsettled parent/ }), { clientX: 48, clientY: 32 });
+  });
+  const plainSettleItems = drawnMenu(screen.getByRole("menu"))
+    .flatMap((part) => part.kind === "section" ? part.items : []);
+  expect(plainSettleItems).toContain("Settle");
+  expect(plainSettleItems).not.toContain("Settle Thread + Sub-Threads");
 });
 
 it("keeps one separator between every pair of sections, whatever the row offers", async () => {
