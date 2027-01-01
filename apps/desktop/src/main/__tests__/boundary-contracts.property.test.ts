@@ -7,7 +7,20 @@ import type {
   AppServerThreadActivityEntry,
   AppServerThreadImagePart,
   AppServerThreadMessage,
+  AppServerThreadMessageOrigin,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { tailCandidate, selectTail } from "@pwragent/owner-core/history-tail";
+import { projectHistoryWindow } from "@pwragent/owner-core/history-window";
+import { messageOrigin as messageOriginWireSchema } from "@pwragent/shared/contracts/pwf3-history-entry";
+import {
+  pickWindowMessageOrigin,
+  richSummaryWindowReply,
+  validWindowReply,
+  WINDOW_MESSAGE_ORIGIN_POLICY,
+  type WindowMessageOriginFieldPolicy,
+  type WindowRequest,
+} from "@pwragent/shared/contracts/pwf3-history-window";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import {
   AGENT_EVENT_FEDERATION_POLICY,
   FederationAccountingStream,
@@ -646,6 +659,253 @@ describe("TurnAssistantReplyMessage boundary contract", () => {
           }
         }
       }),
+    );
+  });
+});
+
+const arbBaseMessageOriginLeaf: fc.Arbitrary<AppServerThreadMessageOrigin> = fc.record({
+  kind: fc.constantFrom("agent" as const, "automation" as const, "messaging" as const, "pwragent" as const, "sub-agent" as const),
+  fullAccessCleared: fc.constant(true as const),
+  dependencyId: arbSafeSegment,
+  systemReason: fc.constantFrom(
+    "monitor-job-suggestion" as const,
+    "thread-correspondence" as const,
+    "app-restart" as const,
+    "compaction-recovery" as const,
+    "stack-notice" as const,
+    "auto-compaction" as const,
+    "turn-recovery" as const,
+    "thread-handoff" as const,
+    "dependency-notice" as const,
+  ),
+});
+
+const MESSAGE_ORIGIN_SCHEMA_ARBITRARY: SchemaArbitrary<AppServerThreadMessageOrigin> = {
+  kind: fc.constantFrom("agent" as const, "automation" as const, "messaging" as const, "pwragent" as const, "sub-agent" as const),
+  causalMessagingSource: fc.record({
+    ownerId: arbSafeSegment,
+    requestId: arbSafeSegment,
+    connectionId: arbSafeSegment,
+    surfaceSelector: arbSafeSegment,
+    instanceId: arbSafeSegment,
+  }),
+  causalMessagingAmbiguous: fc.boolean(),
+  fullAccessCleared: fc.constant(true as const),
+  dependencyId: arbSafeSegment,
+  stackNotice: fc.record({
+    opId: arbSafeSegment,
+    kind: fc.constantFrom("restack" as const, "sync" as const, "add_branch" as const, "adopt" as const, "remove" as const, "undo" as const),
+    stack: arbSafeSegment,
+    by: fc.record({
+      threadId: arbSafeSegment,
+      actor: fc.constantFrom("agent" as const, "automation" as const, "operator" as const),
+    }),
+    branch: arbSafeSegment,
+    from: fc.oneof(fc.constant(null), arbSafeSegment),
+    to: fc.oneof(fc.constant(null), arbSafeSegment),
+    parent: arbSafeSegment,
+    position: fc.tuple(fc.integer({ min: 1, max: 10 }), fc.integer({ min: 1, max: 10 })),
+    changedFiles: fc.array(arbSafeSegment, { minLength: 1, maxLength: 2 }),
+    proof: fc.record({
+      patchIdsMatch: fc.constant(true as const),
+      dropped: fc.array(arbSafeSegment, { minLength: 0, maxLength: 1 }),
+    }),
+    below: fc.array(
+      fc.record({
+        branch: arbSafeSegment,
+        added: fc.integer({ min: 0, max: 50 }),
+        removed: fc.integer({ min: 0, max: 50 }),
+        files: fc.array(arbSafeSegment, { minLength: 0, maxLength: 1 }),
+      }),
+      { minLength: 1, maxLength: 1 },
+    ),
+    staleReads: fc.array(arbSafeSegment, { minLength: 0, maxLength: 1 }),
+    worktree: fc.record({
+      followed: fc.constantFrom("reset --keep" as const, "not checked out" as const),
+      keptDirty: fc.array(arbSafeSegment, { minLength: 0, maxLength: 1 }),
+    }),
+    interruptedBy: fc.constant("operator" as const),
+    completion: fc.record({
+      child: arbSafeSegment,
+      provisioningAbandoned: fc.boolean(),
+      provisioningIssue: arbSafeSegment,
+    }),
+    undo: arbSafeSegment,
+  }),
+  systemReason: fc.constantFrom(
+    "monitor-job-suggestion" as const,
+    "thread-correspondence" as const,
+    "app-restart" as const,
+    "compaction-recovery" as const,
+    "stack-notice" as const,
+    "auto-compaction" as const,
+    "turn-recovery" as const,
+    "thread-handoff" as const,
+    "dependency-notice" as const,
+  ),
+  correspondenceRevision: fc.integer({ min: 1, max: 100 }),
+  operatorApproved: fc.boolean(),
+  sourceThread: fc.record({
+    messageId: arbSafeSegment,
+    turnId: arbSafeSegment,
+    rootTurnId: arbSafeSegment,
+    backend: arbBackend,
+    instanceId: arbSafeSegment,
+    instanceLabel: arbSafeSegment,
+    celestialIcon: fc.constantFrom("sun" as const, "moon" as const, "ringed-planet" as const),
+    threadId: arbSafeSegment,
+    title: arbSafeSegment,
+  }),
+  threadTodo: fc.record({
+    id: arbSafeSegment,
+    title: arbSafeSegment,
+  }),
+  messaging: fc.record({
+    platform: fc.constantFrom("slack" as const, "discord" as const, "telegram" as const),
+    sourceUrl: arbSafeSegment.map((seg) => `https://example.invalid/${seg}`),
+    surface: fc.record({
+      id: arbSafeSegment,
+      kind: fc.constantFrom("dm" as const, "channel" as const, "thread" as const, "topic" as const),
+      title: arbSafeSegment,
+      parentTitle: arbSafeSegment,
+      ancestorTitle: arbSafeSegment,
+    }),
+    actor: fc.record({
+      platformUserId: arbSafeSegment,
+      displayName: arbSafeSegment,
+      phoneNumber: arbSafeSegment,
+      username: arbSafeSegment,
+    }),
+  }),
+  subAgent: fc.record({
+    kind: fc.constant("monitor" as const),
+    monitorId: arbSafeSegment,
+    task: arbSafeSegment,
+    outcome: fc.constantFrom("success" as const, "failure" as const, "cancelled" as const),
+    summary: arbSafeSegment,
+  }),
+  reviewAutoFix: fc.record({
+    reviewId: arbSafeSegment,
+    title: arbSafeSegment,
+    findingCount: fc.integer({ min: 1, max: 20 }),
+  }),
+  deliveredMessages: fc.array(
+    fc.record({
+      origin: arbBaseMessageOriginLeaf,
+      receivedAt: fc.integer({ min: 1_700_000_000_000, max: 1_900_000_000_000 }),
+      inputItemCount: fc.integer({ min: 1, max: 5 }),
+    }),
+    { minLength: 2, maxLength: 2 },
+  ),
+  prAutomation: fc.record({
+    kind: fc.constantFrom("auto-fix" as const, "watch" as const),
+    prKey: arbSafeSegment.map((seg) => `owner/repo#${seg}`),
+    prNumber: fc.integer({ min: 1, max: 9999 }),
+    prTitle: arbSafeSegment,
+    failedCheckUrl: arbSafeSegment.map((seg) => `https://github.com/owner/repo/actions/runs/${seg}`),
+    headSha: arbSafeSegment,
+    eventKinds: fc.array(fc.constantFrom("ci-failure" as const, "merge-conflict" as const), { minLength: 1, maxLength: 2 }),
+    outcome: fc.constantFrom("success" as const, "failure" as const, "merged" as const, "closed" as const, "dequeued" as const),
+  }),
+};
+
+const arbFullyPopulatedMessageOrigin: fc.Arbitrary<AppServerThreadMessageOrigin> =
+  schemaCompleteRecord(MESSAGE_ORIGIN_SCHEMA_ARBITRARY, { alwaysPopulate: true });
+
+const ALL_MESSAGE_ORIGIN_KEYS = Object.keys(
+  WINDOW_MESSAGE_ORIGIN_POLICY,
+) as Array<keyof AppServerThreadMessageOrigin>;
+
+type MessageOriginWithExtraField = AppServerThreadMessageOrigin & {
+  hypotheticalOriginField?: string;
+};
+
+const _missingWindowOriginPolicyFails = {
+  ...WINDOW_MESSAGE_ORIGIN_POLICY,
+  // @ts-expect-error Adding a field to AppServerThreadMessageOrigin fails until classified in WINDOW_MESSAGE_ORIGIN_POLICY.
+} satisfies Record<keyof MessageOriginWithExtraField, WindowMessageOriginFieldPolicy>;
+
+// @ts-expect-error Adding a field to AppServerThreadMessageOrigin fails until SchemaArbitrary populates it.
+const _missingWindowOriginArbitraryFails: SchemaArbitrary<MessageOriginWithExtraField> =
+  MESSAGE_ORIGIN_SCHEMA_ARBITRARY;
+
+void _missingWindowOriginPolicyFails;
+void _missingWindowOriginArbitraryFails;
+
+describe("PWF3 thread.window messageOrigin boundary contract", () => {
+  it("matches the shared pwf3-history-entry messageOrigin wire schema fields exactly", () => {
+    const described = messageOriginWireSchema.describe();
+    expect(described.kind).toBe("recursive");
+    if (described.kind !== "recursive" || described.type.kind !== "record") {
+      throw new Error("Expected recursive record descriptor for messageOrigin");
+    }
+    const wireFields = described.type.fields.map((field) => field.name).sort();
+    const policyForwarded = ALL_MESSAGE_ORIGIN_KEYS
+      .filter((key) => WINDOW_MESSAGE_ORIGIN_POLICY[key] === "forward")
+      .sort();
+    expect(wireFields).toEqual(policyForwarded);
+  });
+
+  it("preserves every forwarded AppServerThreadMessageOrigin field across tail, window projection, and wire round-trip while stripping local-only fields", () => {
+    const signal = new AbortController().signal;
+    const windowReq: WindowRequest = {
+      thread: { threadId: "t-origin", backend: "acp:antigravity" },
+      screen: "wide",
+      summaries: true,
+      messageOrigins: true,
+    };
+    fc.assert(
+      fc.property(arbFullyPopulatedMessageOrigin, (rawOrigin) => {
+        const origin = JSON.parse(JSON.stringify(rawOrigin)) as AppServerThreadMessageOrigin;
+        const candidate = tailCandidate({
+          type: "message",
+          id: "u-1",
+          role: "user",
+          text: "Injected message",
+          origin,
+          turn: { id: "turn-1", status: "completed" },
+        });
+        const tail = selectTail(
+          { backend: "acp:antigravity", threadId: "t-origin", items: 8, bytes: 32 * 1024, signal },
+          { source: "replay", length: 1, at: () => candidate, before: () => undefined },
+        );
+        expect(tail.kind).toBe("page");
+        if (tail.kind !== "page") return;
+        const reply = projectHistoryWindow(
+          windowReq,
+          { entries: tail.entries },
+          { snapshot: { epoch: 1n, seq: 1n }, working: false },
+        );
+        const wire = encodeValue(richSummaryWindowReply, reply);
+        const decoded = decodeValue(richSummaryWindowReply, wire);
+        expect(validWindowReply(windowReq, decoded)).toBe(true);
+        const decodedItem = decoded.entries[0];
+        expect(decodedItem?.type).toBe("message");
+        if (!decodedItem || decodedItem.type !== "message") return;
+        const expected = pickWindowMessageOrigin(origin);
+        expect(decodedItem.origin).toBe(origin.kind);
+        expect(decodedItem.messageOrigin).toEqual(expected);
+        for (const key of ALL_MESSAGE_ORIGIN_KEYS) {
+          if (WINDOW_MESSAGE_ORIGIN_POLICY[key] === "forward") {
+            if (key === "deliveredMessages") {
+              expect(decodedItem.messageOrigin?.deliveredMessages).toEqual(
+                origin.deliveredMessages?.map((item) => ({
+                  ...item,
+                  origin: pickWindowMessageOrigin(item.origin),
+                })),
+              );
+              for (const nested of decodedItem.messageOrigin?.deliveredMessages ?? []) {
+                expect((nested.origin as Record<string, unknown>).fullAccessCleared).toBeUndefined();
+              }
+            } else {
+              expect(decodedItem.messageOrigin?.[key]).toEqual(origin[key]);
+            }
+          } else {
+            expect((decodedItem.messageOrigin as Record<string, unknown>)?.[key]).toBeUndefined();
+          }
+        }
+      }),
+      { numRuns: 50 },
     );
   });
 });

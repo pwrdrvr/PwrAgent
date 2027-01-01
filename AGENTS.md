@@ -29,7 +29,7 @@ Unless the operator overrides, use `manage_thread_reactions` on the work thread.
 
 - 👀 Add when starting all three audits on a committed branch. Run [DST](.agents/skills/dst-state-machine-audit/SKILL.md), [model-based bug hunting](.agents/skills/model-based-bug-hunt/SKILL.md) and [scaling](.agents/skills/pwragent-scaling-audit/SKILL.md) before PR.
 - 🚀 Add once review with auto-fix has run.
-- 🔭 For UX or workflow changes, use a same-worktree child for upfront design via the Claude provider, Opus 5.6 (1M, high). Use Antigravity only on operator request. Add after the same child reviews the implementation and you address its findings.
+- 🔭 For UX or workflow changes, Claude threads design and implement without a child. Other agents use a same-worktree Claude child, Opus 5.6 (1M, high), for upfront design and implementation review; Antigravity only on operator request. Add once design is done and findings are addressed.
 
 For major development, clear only affected reactions and restore them on rerun. Keep 🔭 for unrelated changes. CI fixes and conflict rebases alone require no reruns.
 

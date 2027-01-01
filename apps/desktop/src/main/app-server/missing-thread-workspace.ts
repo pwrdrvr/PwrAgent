@@ -5,6 +5,7 @@ import {
   type LinkedDirectorySummary,
   type ThreadHibernatedWorkspace,
   type ThreadMissingWorkspace,
+  type WorktreeSnapshotSummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { checkWorktreeDirectory } from "./worktree-directory-probe";
 
@@ -36,6 +37,27 @@ export function primaryThreadWorktree(
     : undefined;
 }
 
+function hibernatedThreadWorkspaceTarget(
+  thread: Pick<AppServerThreadSummary, "linkedDirectories" | "worktreeSnapshots">,
+): {
+  directory: LinkedDirectorySummary;
+  worktreePath: string;
+  repositoryPath: string;
+  snapshot: WorktreeSnapshotSummary;
+} | undefined {
+  const directory = thread.linkedDirectories.find(isWorkspaceHandoffDirectory)
+    ?? thread.linkedDirectories.find((candidate) => candidate.kind === "worktree")
+    ?? thread.linkedDirectories[0];
+  const workspacePath = directory?.worktreePath ?? directory?.path;
+  if (!directory || !workspacePath) return undefined;
+  const snapshot = (thread.worktreeSnapshots ?? []).find((candidate) =>
+    candidate.state === "hibernated"
+    && samePath(candidate.worktreePath, workspacePath)
+    && (directory.kind === "worktree" || !samePath(candidate.worktreePath, candidate.repositoryPath)));
+  if (!snapshot) return undefined;
+  return { directory, worktreePath: snapshot.worktreePath, repositoryPath: snapshot.repositoryPath, snapshot };
+}
+
 /**
  * Describes a thread with no directory at its recorded worktree path.
  * Read the main checkout only after confirming the worktree is absent.
@@ -53,23 +75,30 @@ export async function detectMissingThreadWorkspace(
 ): Promise<ThreadMissingWorkspace | undefined> {
   // Archiving a thread archives its worktree too, and Restore brings it back.
   if (thread.archivedAt !== undefined) return undefined;
-  const directory = primaryThreadWorktree(thread);
-  if (!directory) return undefined;
-  const hibernated = (thread.worktreeSnapshots ?? []).some((candidate) =>
-    candidate.state === "hibernated" && samePath(candidate.worktreePath, directory.worktreePath));
+  const primary = primaryThreadWorktree(thread);
+  const hibernatedFallback = !primary && probe.includeHibernated
+    ? hibernatedThreadWorkspaceTarget(thread)
+    : undefined;
+  const directory = primary ?? hibernatedFallback?.directory;
+  const worktreePath = primary?.worktreePath ?? hibernatedFallback?.worktreePath;
+  const repositoryPath = primary?.path ?? hibernatedFallback?.repositoryPath;
+  if (!directory || !worktreePath || !repositoryPath) return undefined;
+  const hibernated = Boolean(hibernatedFallback)
+    || (thread.worktreeSnapshots ?? []).some((candidate) =>
+      candidate.state === "hibernated" && samePath(candidate.worktreePath, worktreePath));
   // The next send restores it; the composer stays.
   if (hibernated && !probe.includeHibernated) return undefined;
   const pathExists = probe.pathExists;
   const checkDirectory = pathExists
     ? async (target: string) => await pathExists(target) ? "available" as const : "missing" as const
     : checkWorktreeDirectory;
-  const status = await checkDirectory(directory.worktreePath);
+  const status = await checkDirectory(worktreePath);
   if (status !== "missing" && status !== "not-directory") return undefined;
 
-  const repositoryAvailable = (await checkDirectory(directory.path)) === "available";
+  const repositoryAvailable = (await checkDirectory(repositoryPath)) === "available";
   const snapshot = [...(thread.worktreeSnapshots ?? [])]
     .filter((candidate) =>
-      samePath(candidate.worktreePath, directory.worktreePath)
+      samePath(candidate.worktreePath, worktreePath)
       && (candidate.state === "archived" || candidate.state === "present" || candidate.state === "hibernated"))
     .sort((left, right) => (right.hibernatedAt ?? right.archivedAt ?? right.createdAt)
       - (left.hibernatedAt ?? left.archivedAt ?? left.createdAt))[0];
@@ -78,16 +107,16 @@ export async function detectMissingThreadWorkspace(
     ?? namedBranch(thread.gitBranch)
     ?? namedBranch(thread.observedGitBranch);
   const mainCheckoutBranch = repositoryAvailable && probe.readBranch
-    ? await probe.readBranch(directory.path).catch(() => undefined)
+    ? await probe.readBranch(repositoryPath).catch(() => undefined)
     : undefined;
 
   const unrecorded = !snapshot && repositoryAvailable
-    ? await probe.findCheckpoint?.({ repositoryPath: directory.path, worktreePath: directory.worktreePath }).catch(() => undefined)
+    ? await probe.findCheckpoint?.({ repositoryPath, worktreePath }).catch(() => undefined)
     : undefined;
 
   return {
-    worktreePath: directory.worktreePath,
-    repositoryPath: directory.path,
+    worktreePath,
+    repositoryPath,
     repositoryAvailable,
     ...(branch ? { branch } : {}),
     ...(mainCheckoutBranch ? { mainCheckoutBranch } : {}),
@@ -111,11 +140,9 @@ export function describeHibernatedThreadWorkspace(
   restoring = false,
 ): ThreadHibernatedWorkspace | undefined {
   if (thread.archivedAt !== undefined) return undefined;
-  const directory = primaryThreadWorktree(thread);
-  if (!directory) return undefined;
-  const snapshot = (thread.worktreeSnapshots ?? []).find((candidate) =>
-    candidate.state === "hibernated" && samePath(candidate.worktreePath, directory.worktreePath));
-  if (!snapshot) return undefined;
+  const target = hibernatedThreadWorkspaceTarget(thread);
+  if (!target) return undefined;
+  const { snapshot } = target;
   const branch = namedBranch(snapshot.sourceBranch);
   return {
     worktreePath: snapshot.worktreePath,

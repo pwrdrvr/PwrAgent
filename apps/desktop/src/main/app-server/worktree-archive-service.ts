@@ -158,6 +158,15 @@ export class SnapshotLimitExceededError extends Error {
   }
 }
 
+/** The target is a repository's primary checkout, not a linked worktree.
+ * Archive cleanup never removes it and must not retry it. */
+export class PrimaryCheckoutArchiveError extends Error {
+  constructor(message = "Refusing to archive the primary checkout as a worktree.") {
+    super(message);
+    this.name = "PrimaryCheckoutArchiveError";
+  }
+}
+
 /** The repository a linked worktree's `.git` file points at, when that
  * repository is gone. A main checkout (a `.git` directory) is never orphaned. */
 export async function missingWorktreeRepository(worktreePath: string): Promise<{ repositoryPath: string; gitDirectory: string } | undefined> {
@@ -610,7 +619,7 @@ export class WorktreeArchiveService {
     // own .git entry. A bare repository is itself the Git directory.
     if (worktreePath !== gitDirectory) await requireArchiveGitEntry(worktreePath);
     if (gitDirectory === commonDirectory) {
-      throw new Error("Refusing to archive the primary checkout as a worktree.");
+      throw new PrimaryCheckoutArchiveError();
     }
     const registration = { worktreePath, gitDirectory, commonDirectory };
     await checkArchiveRegistration({ ...registration, approvedLockReason: params.approvedLockReason });

@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type {
   NavigationThreadSummary,
@@ -6,6 +7,7 @@ import type {
 } from "../contracts/navigation";
 import type { AppServerThreadSummary } from "../contracts/normalized-app-server";
 import {
+  mergeThreadLinkedDirectories,
   serializeNavigationSnapshotForHash,
   materializeNavigationThreads,
 } from "../navigation-state";
@@ -293,6 +295,34 @@ describe("materializeNavigationThreads", () => {
       parentThreadBackend: "codex",
       parentThreadInstanceId: "peer",
     });
+  });
+
+  // Rule: a local directory without an explicit worktreePath is promoted to a
+  // worktree only when it sits at a tool-managed worktree root, never when it
+  // is a nested directory (such as a fixture repository) inside a worktree.
+  it("keeps nested local directories inside tool-managed worktrees as local", () => {
+    const segment = fc.stringMatching(/^[A-Za-z0-9][A-Za-z0-9._-]{0,11}$/);
+    fc.assert(fc.property(
+      fc.constantFrom(".codex", ".pwragent"),
+      segment,
+      segment,
+      fc.array(segment, { minLength: 1, maxLength: 4 }),
+      (toolDir, hash, project, nested) => {
+        const worktreeRoot = `/Users/dev/${toolDir}/worktrees/${hash}/${project}`;
+        const nestedPath = `${worktreeRoot}/${nested.join("/")}`;
+
+        const [normalizedRoot] = mergeThreadLinkedDirectories([{
+          id: worktreeRoot, label: project, path: worktreeRoot, kind: "local",
+        }]);
+        expect(normalizedRoot).toMatchObject({ kind: "worktree", worktreePath: worktreeRoot });
+
+        const [normalizedNested] = mergeThreadLinkedDirectories([{
+          id: nestedPath, label: nested.at(-1)!, path: nestedPath, kind: "local",
+        }]);
+        expect(normalizedNested?.kind).toBe("local");
+        expect(normalizedNested?.worktreePath).toBeUndefined();
+      },
+    ), { numRuns: 100 });
   });
 });
 

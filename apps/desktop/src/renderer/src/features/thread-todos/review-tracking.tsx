@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type {
   ReviewAutoFixRun,
   ReviewAutoFixStatus,
@@ -10,7 +10,7 @@ import type {
 } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { reviewCouldNotRunReasonLabel } from "@pwragent/shared/review-output";
-import { BanIcon, CheckIcon, ClockIcon, ReviewIcon, TodoIcon } from "../../icons";
+import { BanIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, ClockIcon, ReviewIcon, TodoIcon } from "../../icons";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { useDesktopApi, type DesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
@@ -475,13 +475,11 @@ export function ReviewAutoFixArmedRow(props: {
           <PendingSpinner pairing="paired" size="sm" />
           {autoFix ? "Auto-fix armed" : "Next step armed"}
         </span>
-        <span className="review-status__note">
-          {!autoFix
-            ? `When the review ends: ${nextStep}`
-            : nextStep
-              ? `This thread's agent settles the findings, then: ${nextStep}`
-              : "This thread's agent settles the findings when the review ends."}
-        </span>
+        {autoFix ? (
+          <span className="review-status__note">
+            This thread's agent settles the findings when the review ends.
+          </span>
+        ) : null}
         <div className="review-status__actions">
           <button
             type="button"
@@ -492,9 +490,80 @@ export function ReviewAutoFixArmedRow(props: {
             {!autoFix ? "Cancel next step" : nextStep ? "Don't fix or continue" : "Don't auto-fix"}
           </button>
         </div>
+        {nextStep ? (
+          <ReviewNextStep label={autoFix ? "Then:" : "When the review ends:"} text={nextStep} />
+        ) : null}
       </div>
       {props.error ? <p className="review-status__error" role="alert">{props.error}</p> : null}
     </>
+  );
+}
+
+/**
+ * The instruction that follows a review. It is a whole prompt, often a page
+ * long, so it never shares a line with a status: it rests at two lines, and
+ * opens into a box that scrolls inside its own cap. The findings and the
+ * controls below it stay in reach either way.
+ */
+function ReviewNextStep(props: { label: string; text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const [cut, setCut] = useState(false);
+  const textRef = useRef<HTMLParagraphElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const revealToggleRef = useRef(false);
+  const textId = useId();
+
+  // Measured, not guessed from the length: the clamp cuts at the width, which
+  // the rail, the transcript corner and the transcript each set differently.
+  useLayoutEffect(() => {
+    const text = textRef.current;
+    if (expanded || !text) return;
+    // A box closed mid-scroll keeps its offset, and would rest on a middle line.
+    text.scrollTop = 0;
+    const measure = () => setCut(text.scrollHeight > text.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, [expanded, props.label, props.text]);
+
+  // A keyboard user's focus stays on the toggle, which opening moves down.
+  useLayoutEffect(() => {
+    if (!revealToggleRef.current) return;
+    revealToggleRef.current = false;
+    toggleRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [expanded]);
+
+  return (
+    <div className="review-next-step">
+      <p
+        ref={textRef}
+        id={textId}
+        className={`review-next-step__text${expanded ? " is-expanded" : ""}`}
+        {...(expanded ? { role: "region", "aria-label": "Next step", tabIndex: 0 } : {})}
+      >
+        <strong>{props.label}</strong> {props.text}
+      </p>
+      {cut || expanded ? (
+        <button
+          type="button"
+          className="thread-todo-card__more"
+          ref={toggleRef}
+          aria-expanded={expanded}
+          aria-controls={textId}
+          aria-label={expanded ? "Show less of the next step" : "Show more of the next step"}
+          onClick={(event) => {
+            // Enter and Space dispatch a click with no pointer presses.
+            revealToggleRef.current = event.detail === 0;
+            setExpanded((current) => !current);
+          }}
+        >
+          {expanded ? <ChevronUpIcon size={11} /> : <ChevronDownIcon size={11} />}
+          {expanded ? "Show less" : "Show more"}
+        </button>
+      ) : null}
+    </div>
   );
 }
 
@@ -506,30 +575,21 @@ export function ReviewAutoFixArmedRow(props: {
  */
 export function ReviewAutoFixLine(props: { run: ReviewAutoFixRun | undefined; openCount: number; nextStep?: string }) {
   const { run } = props;
-  const then = props.nextStep ? ` · then: ${props.nextStep}` : "";
   if (!run) return null;
-  if (run.phase === "running") {
+  if (run.phase === "running" || run.phase === "queued") {
+    const held = run.phase === "queued" && run.hold;
     return (
-      <p className="review-todo__auto" data-phase="running">
-        <PendingSpinner pairing="paired" size="sm" />
-        <span><strong>Auto-fixing</strong> · started when the review finished{then}</span>
-      </p>
-    );
-  }
-  if (run.phase === "queued" && run.hold) {
-    return (
-      <p className="review-todo__auto" data-phase="queued" data-held="">
-        <ClockIcon size={12} />
-        <span><strong>Auto-fix waiting</strong> · {run.hold}{then}</span>
-      </p>
-    );
-  }
-  if (run.phase === "queued") {
-    return (
-      <p className="review-todo__auto" data-phase="queued">
-        <ClockIcon size={12} />
-        <span><strong>Auto-fix queued</strong> · sends when the current turn ends{then}</span>
-      </p>
+      <>
+        <p className="review-todo__auto" data-phase={run.phase} data-held={held ? "" : undefined}>
+          {run.phase === "running" ? <PendingSpinner pairing="paired" size="sm" /> : <ClockIcon size={12} />}
+          {run.phase === "running"
+            ? <span><strong>Auto-fixing</strong> · started when the review finished</span>
+            : held
+              ? <span><strong>Auto-fix waiting</strong> · {held}</span>
+              : <span><strong>Auto-fix queued</strong> · sends when the current turn ends</span>}
+        </p>
+        {props.nextStep ? <ReviewNextStep label="Then:" text={props.nextStep} /> : null}
+      </>
     );
   }
   if (run.phase === "failed") {

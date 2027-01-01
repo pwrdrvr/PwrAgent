@@ -90,7 +90,7 @@ import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import {
   ThreadInfoStore,
 } from "./thread-info-store";
-import { isFactoryWorktreeSnapshot, MissingArchiveGitEntryError, MissingArchiveRepositoryError, MissingArchiveWorktreeError, SnapshotLimitExceededError, SnapshotTreeMismatchError, WorktreeArchiveService } from "./worktree-archive-service";
+import { isFactoryWorktreeSnapshot, MissingArchiveGitEntryError, MissingArchiveRepositoryError, MissingArchiveWorktreeError, PrimaryCheckoutArchiveError, SnapshotLimitExceededError, SnapshotTreeMismatchError, WorktreeArchiveService } from "./worktree-archive-service";
 import { WorktreeRecoveryService } from "./worktree-recovery-service";
 import { WorktreeLockedError } from "./worktree-volume-lock";
 import { isInManagedWorktreeRoot } from "./managed-worktree-ownership";
@@ -105,6 +105,7 @@ import {
   checkoutHibernationLastActivity,
   hibernationTarget,
   isArchivedCheckoutCandidate,
+  resolveSharedHibernationCoOwners,
   type HibernationContext,
 } from "./checkout-hibernation";
 import { HIBERNATION_WORKSPACE_KEEP_REASONS, inspectHibernationWorkspace } from "./checkout-hibernation-workspace";
@@ -939,7 +940,8 @@ export class ThreadArchiveCoordinator {
             signal, limitBytes: policy.maxSnapshotMb * 1024 * 1024, removeRebuildableOutput: policy.removeRebuildableOutput,
           })).keep;
         },
-        hibernate: async (candidate, policy) => await this.hibernateIdleCheckout(candidate, policy),
+        hibernate: async (candidate, policy, coOwners) =>
+          await this.hibernateIdleCheckout(candidate, policy, { coOwners }),
       },
       onError: (error, threadId) => backendRegistryLog.warn("hourly thread sweep failed", {
         threadId, error: error instanceof Error ? error.message : String(error),
@@ -1149,19 +1151,38 @@ export class ThreadArchiveCoordinator {
     }
   }
 
+  private readonly boundCheckoutHibernationIsBusy = (candidate: ThreadArchiveCandidate): boolean =>
+    this.checkoutHibernationIsBusy(candidate);
+
+  private checkoutHibernationIsBusy(candidate: ThreadArchiveCandidate): boolean {
+    const runtime = candidate.overlay?.codexEnvironmentRuntime ?? candidate.thread.codexEnvironmentRuntime;
+    return this.autoArchiveCandidateIsBusy(candidate)
+      || runtime?.actionStatus === "started"
+      || runtime?.actionRuns?.some((run) => run.status === "started") === true;
+  }
+
   /** Computed on read: `hibernationKeepReason` asks only once every rule
    * the thread row decides has passed, and most candidates stop earlier.
    * `owners` indexes the same candidate list the caller holds. */
-  private checkoutHibernationContext(candidate: ThreadArchiveCandidate, owners: CheckoutPathOwners): HibernationContext {
-    const busy = () => {
-      const runtime = candidate.overlay?.codexEnvironmentRuntime ?? candidate.thread.codexEnvironmentRuntime;
-      return this.autoArchiveCandidateIsBusy(candidate)
-        || runtime?.actionStatus === "started"
-        || runtime?.actionRuns?.some((run) => run.status === "started") === true;
-    };
+  private checkoutHibernationContext(
+    candidate: ThreadArchiveCandidate,
+    owners: CheckoutPathOwners<ThreadArchiveCandidate>,
+    now = Date.now(),
+    options?: { useCache?: boolean },
+  ): HibernationContext {
+    const busy = () => this.checkoutHibernationIsBusy(candidate);
     const sharedPath = () => {
       const target = hibernationTarget(candidate);
-      return "keep" in target ? false : owners.sharedWithAnotherThread(candidate, target.worktreePath);
+      return "keep" in target
+        ? false
+        : resolveSharedHibernationCoOwners(
+            candidate,
+            target.worktreePath,
+            owners,
+            now,
+            this.boundCheckoutHibernationIsBusy,
+            { includeCoOwners: false, ...(options?.useCache === false ? { useCache: false } : {}) },
+          ).shared;
     };
     return {
       get busy() { return busy(); },
@@ -1182,37 +1203,85 @@ export class ThreadArchiveCoordinator {
     }
   }
 
+  private async persistWorktreeSnapshots(
+    entries: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string; snapshot: WorktreeSnapshotSummary }>,
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    if (entries.length === 1) {
+      await this.context.stores.archive.upsertWorktreeSnapshot(entries[0]!);
+      return;
+    }
+    if (this.context.stores.archive.upsertWorktreeSnapshots) {
+      await this.context.stores.archive.upsertWorktreeSnapshots(entries);
+      return;
+    }
+    for (const entry of entries) await this.context.stores.archive.upsertWorktreeSnapshot(entry);
+  }
+
   /**
    * Hibernates one idle thread's checkout: snapshot, re-check, remove, then
-   * one SQLite commit for the snapshot record. Housekeeping order matches
-   * automatic archive: the reservation (which any operator action on the
-   * thread cancels), then its lifecycle lock, then the workspace write.
-   * Resolves true when hibernated, false when cancelled, or a keep reason.
+   * one SQLite commit for the snapshot record (covering all settled co-owners
+   * when a settled group shares the checkout). Housekeeping order matches
+   * automatic archive: the reservation (which any operator action on any
+   * locked thread cancels), then their lifecycle locks in sorted order, then
+   * the workspace write. Resolves true when hibernated, false when cancelled,
+   * or a keep reason.
    */
   private async hibernateIdleCheckout(
     candidate: ThreadArchiveCandidate,
     policy: DesktopCheckoutHibernationPolicy,
-    options: { reviewed?: boolean; context?: ArchiveCleanupContext; onStage?: (stage: ThreadMaintenanceRunStage) => void } = {},
+    options: {
+      reviewed?: boolean;
+      context?: ArchiveCleanupContext;
+      onStage?: (stage: ThreadMaintenanceRunStage) => void;
+      coOwners?: readonly ThreadArchiveCandidate[];
+    } = {},
   ): Promise<boolean | string> {
     const target = hibernationTarget(candidate);
     if ("keep" in target) return target.keep;
     if (await this.isFactoryPoolPath(target.worktreePath)) return "Factory worktree pool checkout";
     const { source: backend, id: threadId } = candidate.thread;
     const key = buildThreadIdentityKey(backend, threadId);
-    if (this.automaticArchiveReservations.has(key)) return false;
-    const reservation = { cancelled: false, worktreePath: target.worktreePath };
-    this.automaticArchiveReservations.set(key, reservation);
-    const policyKey = JSON.stringify(policy);
     const paths = (item: ThreadArchiveCandidate) => JSON.stringify(
       [...item.thread.linkedDirectories, ...item.overlay?.extraLinkedDirectories ?? []]
         .map((directory) => directory.worktreePath ?? directory.path).sort());
+    const initialByKey = new Map<string, ThreadArchiveCandidate>([[key, candidate]]);
+    for (const coOwner of options.coOwners ?? []) {
+      const coOwnerKey = buildThreadIdentityKey(coOwner.thread.source, coOwner.thread.id);
+      if (!initialByKey.has(coOwnerKey)) initialByKey.set(coOwnerKey, coOwner);
+    }
+    const lockKeys = [...initialByKey.keys()].sort();
+    const lockedKeySet = new Set(lockKeys);
+    if (lockKeys.some((memberKey) => this.automaticArchiveReservations.has(memberKey))) return false;
+    const reservation = { cancelled: false, worktreePath: target.worktreePath };
+    for (const memberKey of lockKeys) this.automaticArchiveReservations.set(memberKey, reservation);
+    const policyKey = JSON.stringify(policy);
+    const initialActivityByKey = new Map([...initialByKey].map(([memberKey, member]) => [
+      memberKey, checkoutHibernationLastActivity(member),
+    ]));
+    const initialPathsByKey = new Map([...initialByKey].map(([memberKey, member]) => [
+      memberKey, paths(member),
+    ]));
+    const lockIdentities = lockKeys.map((memberKey) => {
+      const member = initialByKey.get(memberKey)!;
+      return { backend: member.thread.source, threadId: member.thread.id };
+    });
+    const withLocks = async <T>(index: number, work: () => Promise<T>): Promise<T> =>
+      index < lockKeys.length
+        ? await this.host().threadLifecycleLocks.run(lockKeys[index]!, async () => await withLocks(index + 1, work))
+        : await work();
+    const withGoalHibernations = async <T>(index: number, work: () => Promise<T>): Promise<T> =>
+      index < lockIdentities.length
+        ? await this.host().withGoalHibernation(lockIdentities[index]!, async () => await withGoalHibernations(index + 1, work))
+        : await work();
     try {
-      return await this.host().threadLifecycleLocks.run(key, async () => {
+      return await withLocks(0, async () => {
         if (reservation.cancelled) return false;
         let snapshot: WorktreeSnapshotSummary;
         // The last probe before removal. The tree check below proves the
         // snapshot holds exactly these files.
         let saved: Extract<Awaited<ReturnType<typeof inspectHibernationWorkspace>>, { keep?: undefined }> | undefined;
+        let hibernatedMembers: ThreadArchiveCandidate[] = [candidate];
         try {
           const hibernate = () => this.withHibernatingCheckout(key, target.worktreePath, async () => await this.host().worktreeArchiveService.hibernate({
             backend, threadId,
@@ -1232,7 +1301,7 @@ export class ThreadArchiveCoordinator {
                 await this.cleanupInventory.readPacedArchiveCleanupInventory({ backend, threadId, context: options.context, ownershipScope: target.worktreePath })) : undefined;
               // Membership is authoritative even when an archived provider
               // row has no archivedAt timestamp. Only active owners hold it.
-              const all: Array<Pick<ThreadArchiveCandidate, "thread" | "finishedMonitorWorker" | "unreadable">> = inventory
+              const all: ThreadArchiveCandidate[] = inventory
                 ? inventory.activeThreads.map((thread) => ({ thread }))
                 : await this.readAutoArchiveCandidates(undefined, undefined, () => {
                     if (reservation.cancelled) throw new AutomaticArchiveCancelledError();
@@ -1243,11 +1312,32 @@ export class ThreadArchiveCoordinator {
                 throw new CheckoutHibernationKeptError("Thread state unreadable");
               }
               if (inventory) await this.markFinishedMonitorWorkers(all);
-              current.managedWorktreePath = await this.managedMaintenanceCheckout(current.thread,
-                inventory ?? this.maintenanceOwnershipInventory(all, current));
+              const ownership = inventory ?? this.maintenanceOwnershipInventory(all, current);
+              current.managedWorktreePath = await this.managedMaintenanceCheckout(current.thread, ownership);
               // Indexed from the list just read, never the pass that chose
               // this candidate: sharing is decided again here.
-              const owners = new CheckoutPathOwners(all);
+              const rawOwners = new CheckoutPathOwners<ThreadArchiveCandidate>(all);
+              const rawCoOwners = rawOwners.coOwners(current, target.worktreePath);
+              const refreshedCoOwners: ThreadArchiveCandidate[] = [];
+              let owners = rawOwners;
+              if (rawCoOwners.length > 0) {
+                for (const coOwner of rawCoOwners) {
+                  const coOwnerKey = buildThreadIdentityKey(coOwner.thread.source, coOwner.thread.id);
+                  if (!lockedKeySet.has(coOwnerKey)) {
+                    throw new CheckoutHibernationKeptError(HIBERNATION_KEEP_REASONS.shared);
+                  }
+                }
+                const refreshedByKey = new Map<string, ThreadArchiveCandidate>([[key, current]]);
+                for (const coOwner of rawCoOwners) {
+                  const refreshedCoOwner = await this.refreshAutoArchiveCandidate(coOwner, { deferOwnership: true });
+                  refreshedCoOwner.managedWorktreePath = await this.managedMaintenanceCheckout(refreshedCoOwner.thread, ownership);
+                  refreshedCoOwners.push(refreshedCoOwner);
+                  refreshedByKey.set(buildThreadIdentityKey(refreshedCoOwner.thread.source, refreshedCoOwner.thread.id), refreshedCoOwner);
+                }
+                owners = new CheckoutPathOwners<ThreadArchiveCandidate>(
+                  all.map((entry) => refreshedByKey.get(buildThreadIdentityKey(entry.thread.source, entry.thread.id)) ?? entry),
+                );
+              }
               const assertCurrent = () => {
                 options.context?.assertCurrent();
                 // A reviewed run uses the policy it was reviewed under, so a
@@ -1256,12 +1346,29 @@ export class ThreadArchiveCoordinator {
                   || (!options.reviewed && JSON.stringify(this.readCheckoutHibernationPolicy()) !== policyKey)) {
                   throw new AutomaticArchiveCancelledError();
                 }
-                const reason = hibernationKeepReason(current, Date.now(), policy, this.checkoutHibernationContext(current, owners));
+                const now = Date.now();
+                const reason = hibernationKeepReason(
+                  current,
+                  now,
+                  policy,
+                  this.checkoutHibernationContext(current, owners, now, { useCache: false }),
+                );
                 if (reason) throw new CheckoutHibernationKeptError(reason);
                 if (checkoutHibernationLastActivity(current) > checkoutHibernationLastActivity(candidate)) {
                   throw new CheckoutHibernationKeptError(HIBERNATION_KEEP_REASONS.recentlyActive);
                 }
                 if (paths(current) !== paths(candidate)) throw new CheckoutHibernationKeptError("Workspace moved");
+                for (const coOwner of refreshedCoOwners) {
+                  const coOwnerKey = buildThreadIdentityKey(coOwner.thread.source, coOwner.thread.id);
+                  const priorActivity = initialActivityByKey.get(coOwnerKey);
+                  if (priorActivity !== undefined && checkoutHibernationLastActivity(coOwner) > priorActivity) {
+                    throw new CheckoutHibernationKeptError(HIBERNATION_KEEP_REASONS.recentlyActive);
+                  }
+                  const priorPaths = initialPathsByKey.get(coOwnerKey);
+                  if (priorPaths !== undefined && paths(coOwner) !== priorPaths) {
+                    throw new CheckoutHibernationKeptError("Workspace moved");
+                  }
+                }
                 // Never close an operator's terminal to hibernate.
                 if (hasWorktreeTerminalsOpenIn(target.worktreePath)) throw new CheckoutHibernationKeptError("Terminal open");
               };
@@ -1273,11 +1380,12 @@ export class ThreadArchiveCoordinator {
               });
               if (workspace.keep !== undefined) throw new CheckoutHibernationKeptError(workspace.keep);
               saved = workspace;
+              hibernatedMembers = [current, ...refreshedCoOwners];
               assertCurrent();
               return assertCurrent;
             },
           }));
-          snapshot = await this.host().withGoalHibernation({ backend, threadId }, hibernate);
+          snapshot = await withGoalHibernations(0, hibernate);
         } catch (error) {
           if (error instanceof AutomaticArchiveCancelledError) return false;
           if (error instanceof CheckoutHibernationKeptError) return error.reason;
@@ -1296,26 +1404,42 @@ export class ThreadArchiveCoordinator {
         // The one commit a hibernation makes. Recorded even if the operator
         // acted meanwhile: the checkout is gone and this is its only record.
         options.onStage?.("recording");
-        await this.context.stores.archive.upsertWorktreeSnapshot({ backend, threadId, snapshot });
-        this.checkoutRestoreFailures.delete(key);
-        this.undeliveredCheckoutRestoreFailures.delete(key);
+        const memberSnapshots = hibernatedMembers.map((member) => ({
+          member,
+          identity: { backend: member.thread.source, threadId: member.thread.id },
+          snapshot: { ...snapshot, backend: member.thread.source, threadId: member.thread.id },
+        }));
+        await this.persistWorktreeSnapshots(memberSnapshots.map(({ identity, snapshot: memberSnapshot }) => ({
+          ...identity, snapshot: memberSnapshot,
+        })));
         backendRegistryLog.info("idle checkout hibernated", {
           backend, threadId, worktreePath: snapshot.worktreePath, snapshotRef: snapshot.snapshotRef,
+          ...(memberSnapshots.length > 1 ? { coOwners: memberSnapshots.length - 1 } : {}),
         });
-        await this.publishCheckoutHibernation({ backend, threadId }, {
-          workspace: describeHibernatedThreadWorkspace({ linkedDirectories: [target.directory], worktreeSnapshots: [snapshot],
-            codexEnvironmentRuntime: candidate.overlay?.codexEnvironmentRuntime ?? candidate.thread.codexEnvironmentRuntime }) ?? null,
-        });
-        this.host().invalidateThreadListCache(backend, true, threadId);
-        this.host().threadInfoStore.invalidateSummaries({ backend, threadId });
-        await this.host().publishLocalEvent({ backend, notification: {
-          method: "navigation/threadDirectories/updated",
-          params: { reason: "selected-thread", threadIds: [threadId] },
-        } });
+        for (const { member, identity, snapshot: memberSnapshot } of memberSnapshots) {
+          const memberKey = buildThreadIdentityKey(identity.backend, identity.threadId);
+          this.checkoutRestoreFailures.delete(memberKey);
+          this.undeliveredCheckoutRestoreFailures.delete(memberKey);
+          await this.publishCheckoutHibernation(identity, {
+            workspace: describeHibernatedThreadWorkspace({
+              linkedDirectories: [target.directory],
+              worktreeSnapshots: [memberSnapshot],
+              codexEnvironmentRuntime: member.overlay?.codexEnvironmentRuntime ?? member.thread.codexEnvironmentRuntime,
+            }) ?? null,
+          });
+          this.host().invalidateThreadListCache(identity.backend, true, identity.threadId);
+          this.host().threadInfoStore.invalidateSummaries(identity);
+          await this.host().publishLocalEvent({ backend: identity.backend, notification: {
+            method: "navigation/threadDirectories/updated",
+            params: { reason: "selected-thread", threadIds: [identity.threadId] },
+          } });
+        }
         return true;
       });
     } finally {
-      if (this.automaticArchiveReservations.get(key) === reservation) this.automaticArchiveReservations.delete(key);
+      for (const memberKey of lockKeys) {
+        if (this.automaticArchiveReservations.get(memberKey) === reservation) this.automaticArchiveReservations.delete(memberKey);
+      }
     }
   }
 
@@ -1509,12 +1633,20 @@ export class ThreadArchiveCoordinator {
       ? await this.activeHibernatedSnapshot(identity, overlay)
       : overlay?.worktreeSnapshots?.find((candidate) => candidate.id === snapshotId && candidate.state === "hibernated");
     if (!snapshot) return;
-    let setupRuntime = overlay?.codexEnvironmentRuntime;
-    if (snapshotId !== undefined && setupRuntime && (await this.activeHibernatedSnapshot(identity, overlay))?.id !== snapshotId) {
-      setupRuntime = undefined;
-    }
-    await this.withCheckoutRecovery(snapshot.worktreePath,
-      () => this.restoreHibernatedSnapshot(identity, snapshot, setupRuntime, snapshotId === undefined));
+    await this.withCheckoutRecovery(snapshot.worktreePath, async () => {
+      // Another thread sharing this hibernated checkout may have restored it
+      // while we waited for recovery. Re-read before touching disk.
+      const currentOverlay = await this.context.stores.threads.getThreadOverlayState(identity);
+      const currentSnapshot = snapshotId === undefined
+        ? await this.activeHibernatedSnapshot(identity, currentOverlay)
+        : currentOverlay?.worktreeSnapshots?.find((candidate) => candidate.id === snapshotId && candidate.state === "hibernated");
+      if (!currentSnapshot) return;
+      let setupRuntime = currentOverlay?.codexEnvironmentRuntime;
+      if (snapshotId !== undefined && setupRuntime && (await this.activeHibernatedSnapshot(identity, currentOverlay))?.id !== snapshotId) {
+        setupRuntime = undefined;
+      }
+      await this.restoreHibernatedSnapshot(identity, currentSnapshot, setupRuntime, snapshotId === undefined);
+    });
   }
 
   private async restoreHibernatedSnapshot(
@@ -1592,25 +1724,102 @@ export class ThreadArchiveCoordinator {
       return await fail("The saved changes did not apply to the restored checkout. They are kept in its snapshot.");
     }
     const restoredAt = Date.now();
-    await this.context.stores.archive.upsertWorktreeSnapshot({ ...identity, snapshot: { ...effectiveSnapshot, state: "restored", restoredAt, detachedFrom } });
-    this.checkoutRestoreFailures.delete(key);
-    this.undeliveredCheckoutRestoreFailures.delete(key);
+    const restoredWorktreePath = path.resolve(effectiveSnapshot.worktreePath);
+    const restoredEntries: Array<{ backend: AppServerBackendKind; threadId: string; snapshot: WorktreeSnapshotSummary }> = [{
+      ...identity,
+      snapshot: { ...effectiveSnapshot, state: "restored", restoredAt, detachedFrom },
+    }];
+    const localSetupTargets: Array<{
+      identity: { backend: AppServerBackendKind; threadId: string };
+      runtime: CodexThreadEnvironmentRuntime;
+    }> = [];
+    if (setupRuntime?.environmentId && setupRuntime.executionTarget === "local") {
+      localSetupTargets.push({ identity, runtime: setupRuntime });
+    }
+    // Co-owners that hibernated this same checkout together share its snapshot
+    // ref. Mark every still-hibernated sibling restored in the same commit, and
+    // collect any sibling local environment runtime so waking via a non-Codex
+    // co-owner still re-runs setup for a restored Codex co-owner.
+    if (this.context.stores.archive.listThreadArchiveStatesFor) {
+      const states = await this.context.stores.archive.listThreadArchiveStatesFor([identity], [effectiveSnapshot.snapshotRef])
+        .catch(() => [] as ThreadOverlayState[]);
+      const seen = new Set<string>([key]);
+      for (const state of states) {
+        const siblingKey = buildThreadIdentityKey(state.backend, state.threadId);
+        if (seen.has(siblingKey)) continue;
+        const siblingSnapshot = (state.worktreeSnapshots ?? []).find((candidate) =>
+          candidate.state === "hibernated"
+          && path.resolve(candidate.worktreePath) === restoredWorktreePath
+          && candidate.snapshotRef === effectiveSnapshot.snapshotRef);
+        if (!siblingSnapshot) continue;
+        seen.add(siblingKey);
+        restoredEntries.push({
+          backend: state.backend,
+          threadId: state.threadId,
+          snapshot: { ...siblingSnapshot, repositoryPath: effectiveRepositoryPath, state: "restored", restoredAt, detachedFrom },
+        });
+        if (state.codexEnvironmentRuntime?.environmentId && state.codexEnvironmentRuntime.executionTarget === "local") {
+          localSetupTargets.push({
+            identity: { backend: state.backend, threadId: state.threadId },
+            runtime: state.codexEnvironmentRuntime,
+          });
+        }
+      }
+    }
+    await this.persistWorktreeSnapshots(restoredEntries);
+    for (const entry of restoredEntries) {
+      const entryKey = buildThreadIdentityKey(entry.backend, entry.threadId);
+      this.checkoutRestoreFailures.delete(entryKey);
+      this.undeliveredCheckoutRestoreFailures.delete(entryKey);
+    }
     backendRegistryLog.info("hibernated checkout restored", { ...identity, worktreePath: snapshot.worktreePath,
+      ...(restoredEntries.length > 1 ? { coOwners: restoredEntries.length - 1 } : {}),
       ...(detachedFrom ? { detachedFrom: detachedFrom.reason } : {}) });
-    await this.rerunEnvironmentSetupAfterRestore(identity, setupRuntime, snapshot.worktreePath, async () => {
+    let setupStarted = false;
+    const onSetupStart = async () => {
+      if (setupStarted) return;
+      setupStarted = true;
       const setup = { ...progress, restorePhase: "setup" as const };
       this.checkoutRestoreProgress.set(key, setup);
       await this.publishCheckoutHibernation(identity, { workspace: setup });
-    });
+    };
+    const targetsByEnvironmentId = new Map<string, typeof localSetupTargets>();
+    for (const target of localSetupTargets) {
+      const envId = target.runtime.environmentId!;
+      const group = targetsByEnvironmentId.get(envId);
+      if (group) group.push(target);
+      else targetsByEnvironmentId.set(envId, [target]);
+    }
+    for (const group of targetsByEnvironmentId.values()) {
+      const [primaryTarget, ...sameEnvSiblings] = group;
+      if (!primaryTarget) continue;
+      const applied = await this.rerunEnvironmentSetupAfterRestore(
+        primaryTarget.identity,
+        primaryTarget.runtime,
+        snapshot.worktreePath,
+        onSetupStart,
+      );
+      if (applied && sameEnvSiblings.length > 0) {
+        for (const sibling of sameEnvSiblings) {
+          await this.context.stores.workspaces.setThreadCodexEnvironmentRuntime?.({
+            ...sibling.identity,
+            codexEnvironmentRuntime: { ...applied },
+          });
+        }
+      }
+    }
     this.checkoutRestoreProgress.delete(key);
-    await this.publishCheckoutHibernation(identity, { workspace: null,
-      ...(detachedFrom ? { restoredDetached: { worktreePath: snapshot.worktreePath, detachedFrom } } : {}) });
-    this.host().invalidateThreadListCache(identity.backend, true, identity.threadId);
-    this.host().threadInfoStore.invalidateSummaries(identity);
-    await this.host().publishLocalEvent({ backend: identity.backend, notification: {
-      method: "navigation/threadDirectories/updated",
-      params: { reason: "selected-thread", threadIds: [identity.threadId] },
-    } });
+    for (const entry of restoredEntries) {
+      const targetIdentity = { backend: entry.backend, threadId: entry.threadId };
+      await this.publishCheckoutHibernation(targetIdentity, { workspace: null,
+        ...(detachedFrom ? { restoredDetached: { worktreePath: snapshot.worktreePath, detachedFrom } } : {}) });
+      this.host().invalidateThreadListCache(targetIdentity.backend, true, targetIdentity.threadId);
+      this.host().threadInfoStore.invalidateSummaries(targetIdentity);
+      await this.host().publishLocalEvent({ backend: targetIdentity.backend, notification: {
+        method: "navigation/threadDirectories/updated",
+        params: { reason: "selected-thread", threadIds: [targetIdentity.threadId] },
+      } });
+    }
     if (missingSources && result.warnings.length) {
       await this.context.emit({ backend: identity.backend, notification: {
         method: "warning", params: { threadId: identity.threadId, message: result.warnings.join(" ") },
@@ -1626,8 +1835,8 @@ export class ThreadArchiveCoordinator {
     sourceRuntime: CodexThreadEnvironmentRuntime | undefined,
     cwd: string,
     onSetupStart?: () => Promise<void>,
-  ): Promise<void> {
-    if (!sourceRuntime?.environmentId || sourceRuntime.executionTarget !== "local") return;
+  ): Promise<CodexThreadEnvironmentRuntime | undefined> {
+    if (!sourceRuntime?.environmentId || sourceRuntime.executionTarget !== "local") return undefined;
     let runtime: CodexThreadEnvironmentRuntime | undefined;
     try {
       const options = await listCodexEnvironmentOptions(cwd).catch((error) => {
@@ -1646,7 +1855,7 @@ export class ThreadArchiveCoordinator {
         });
       });
       const environment = options.find((candidate) => candidate.id === sourceRuntime.environmentId);
-      if (!environment?.setupScript) return;
+      if (!environment?.setupScript) return undefined;
       await onSetupStart?.();
       runtime = await this.host().buildForkedCodexEnvironmentRuntime({
         cwd, restoredEnvironment: environment, owner: identity, sourceRuntime, workMode: "worktree",
@@ -1657,6 +1866,7 @@ export class ThreadArchiveCoordinator {
       backendRegistryLog.warn("environment setup failed after checkout restore", { ...identity, error: error.message });
     }
     if (runtime) await this.context.stores.workspaces.setThreadCodexEnvironmentRuntime?.({ ...identity, codexEnvironmentRuntime: runtime });
+    return runtime;
   }
 
   private async refreshAutoArchiveCandidate(candidate: ThreadArchiveCandidate, options: { deferOwnership?: boolean } = {}): Promise<ThreadArchiveCandidate> {
@@ -3651,17 +3861,30 @@ export class ThreadArchiveCoordinator {
     candidates: readonly ThreadArchiveCandidate[],
     policy: DesktopCheckoutHibernationPolicy,
     now: number,
-    owners: CheckoutPathOwners = new CheckoutPathOwners(candidates),
+    owners: CheckoutPathOwners<ThreadArchiveCandidate> = new CheckoutPathOwners<ThreadArchiveCandidate>(candidates),
   ): { target?: string; keep?: string } {
     const target = hibernationTarget(candidate);
     if ("keep" in target) return { target: primaryThreadWorktree(candidate.thread)?.worktreePath, keep: target.keep };
-    return { target: target.worktreePath,
-      keep: hibernationKeepReason(candidate, now, policy, this.checkoutHibernationContext(candidate, owners)) };
+    const isBusy = this.boundCheckoutHibernationIsBusy;
+    const keep = hibernationKeepReason(candidate, now, policy, {
+      get busy() { return isBusy(candidate); },
+      get sharedPath() {
+        return resolveSharedHibernationCoOwners(
+          candidate,
+          target.worktreePath,
+          owners,
+          now,
+          isBusy,
+          { includeCoOwners: false },
+        ).shared;
+      },
+    });
+    return { target: target.worktreePath, keep };
   }
 
   /** Hibernate one reviewed checkout, with every check run again first. */
   async hibernateReviewedCheckout(candidate: ThreadArchiveCandidate, policy: DesktopCheckoutHibernationPolicy,
-    onStage?: (stage: ThreadMaintenanceRunStage) => void): Promise<boolean | string> {
+    onStage?: (stage: ThreadMaintenanceRunStage) => void, coOwners?: readonly ThreadArchiveCandidate[]): Promise<boolean | string> {
     const target = hibernationTarget(candidate);
     if ("keep" in target) return target.keep;
     const { source: backend, id: threadId } = candidate.thread;
@@ -3672,7 +3895,7 @@ export class ThreadArchiveCoordinator {
       onStage?.("waiting");
       outcome = await context.withWorktree!(target.worktreePath, async () => {
         onStage?.("checking");
-        return await this.hibernateIdleCheckout(candidate, policy, { reviewed: true, context, onStage });
+        return await this.hibernateIdleCheckout(candidate, policy, { reviewed: true, context, onStage, coOwners });
       });
       return { backend, threadId, archivedAt: Date.now(), cleanup: [] };
     });
@@ -4171,9 +4394,30 @@ export class ThreadArchiveCoordinator {
 
     if (params.deferredWorktrees) {
       const canonical = canonicalWorktreePaths();
-      const requested = new Set(await Promise.all(params.deferredWorktrees.map((row) => canonical(row.worktreePath))));
-      const selected = await Promise.all(uniqueCandidates.map(async (candidate) => requested.has(await canonical(candidate.worktreePath))));
-      for (let index = uniqueCandidates.length - 1; index >= 0; index -= 1) if (!selected[index]) uniqueCandidates.splice(index, 1);
+      const requestedRows = await Promise.all(params.deferredWorktrees.map(async (row) => ({
+        row,
+        canonicalPath: await canonical(row.worktreePath),
+      })));
+      const requested = new Set(requestedRows.map((entry) => entry.canonicalPath));
+      const candidateCanonicalPaths = await Promise.all(uniqueCandidates.map((candidate) => canonical(candidate.worktreePath)));
+      const matchedCanonicalPaths = new Set<string>();
+      for (let index = uniqueCandidates.length - 1; index >= 0; index -= 1) {
+        const canonicalPath = candidateCanonicalPaths[index]!;
+        if (requested.has(canonicalPath)) matchedCanonicalPaths.add(canonicalPath);
+        else uniqueCandidates.splice(index, 1);
+      }
+      const ownerKey = buildThreadIdentityKey(params.backend, params.thread.id);
+      let releasedSiblings = false;
+      for (const { row, canonicalPath } of requestedRows) {
+        if (!row.snapshot && !matchedCanonicalPaths.has(canonicalPath)) {
+          if (await this.archiveWorktreeReferences.forget(ownerKey, row.worktreePath, { releaseSiblings: true })) {
+            releasedSiblings = true;
+          }
+        }
+      }
+      if (releasedSiblings) {
+        queueMicrotask(() => this.dispatchReleasedArchiveCleanups(this.archiveWorktreeReferences.readyIntents()));
+      }
     }
 
     if (uniqueCandidates.length === 0) {
@@ -4575,6 +4819,27 @@ export class ThreadArchiveCoordinator {
             removedWorktree: false,
             deletedBranch: false,
             skippedReason: `${error.message.replace(/\.$/, "")} and will not be retried.`,
+          };
+        }
+        if (error instanceof PrimaryCheckoutArchiveError && !removedSnapshot) {
+          // A primary checkout never becomes a linked worktree on its own, so
+          // retrying it at each launch fails the same way and reports it again.
+          // Leave it in place and retire every owner's pending retry for it.
+          await this.archiveWorktreeReferences.forgetCheckout(candidate.worktreePath);
+          backendRegistryLog.warn("archive thread worktree cleanup refused primary checkout", {
+            backend: params.backend,
+            threadId: params.thread.id,
+            repositoryPath: candidate.repositoryPath,
+            worktreePath: candidate.worktreePath,
+            error: error.message,
+          });
+          return {
+            worktreePath: candidate.worktreePath,
+            branch: params.thread.observedGitBranch ?? params.thread.gitBranch,
+            removedWorktree: false,
+            deletedBranch: false,
+            worktreeState: "present",
+            error: error.message,
           };
         }
         const changed = removalAdmission?.scope.changedThreadKeys() ?? [];

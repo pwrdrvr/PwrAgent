@@ -2,6 +2,10 @@ import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThread
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { checkTailBounds, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
 import {
+  sanitizeWindowMessageOrigin,
+  validWindowMessageOriginKind,
+} from "@pwragent/shared/contracts/pwf3-history-window";
+import {
   latestRecordedFailure, latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
 } from "@pwragent/shared/turn-error";
 import { scriptGatewayAvailable, scriptRequestAllowed, type ScriptPolicy } from "../scripts/script-access";
@@ -10690,20 +10694,127 @@ export class DesktopBackendRegistry {
     const { backend, threadId } = request;
     this.assertOrdinaryThread(backend, threadId);
     checkTailBounds(request);
+    let result: TailResult;
     if (backend === "codex") {
       if (!this.codexClient.readHistoryTail) return { kind: "unavailable", reason: "unsupported" };
-      return withCodexRequestActivity({ countsAsActivity: false }, () => this.codexClient.readHistoryTail!(request));
-    }
-    if (backend === "acp:antigravity" && parseAntigravityTranscriptId(threadId)) {
+      result = await withCodexRequestActivity({ countsAsActivity: false }, () => this.codexClient.readHistoryTail!(request));
+    } else if (backend === "acp:antigravity" && parseAntigravityTranscriptId(threadId)) {
       return { kind: "unavailable", reason: "unsupported" };
-    }
-    if (isAcpBackendId(backend)) return this.acpBackend.readHistoryTail(backend, request);
-    // A subagent transcript may need a separate SDK reader process. It
-    // remains on its existing explicit read path.
-    if (backend !== "claude" || parseClaudeSubAgentTranscriptThreadId(threadId)) {
+    } else if (isAcpBackendId(backend)) {
+      result = await this.acpBackend.readHistoryTail(backend, request);
+    } else if (backend !== "claude" || parseClaudeSubAgentTranscriptThreadId(threadId)) {
+      // A subagent transcript may need a separate SDK reader process. It
+      // remains on its existing explicit read path.
       return { kind: "unavailable", reason: "unsupported" };
+    } else {
+      result = await this.claudeBackend.readHistoryTail(request);
     }
-    return this.claudeBackend.readHistoryTail(request);
+    return this.attachTailMessageOrigins(backend, threadId, request, result);
+  }
+
+  private async attachTailMessageOrigins(
+    backend: AppServerBackendKind,
+    threadId: string,
+    request: TailRequest,
+    result: TailResult,
+  ): Promise<TailResult> {
+    if (
+      result.kind !== "page"
+      || typeof this.overlayStore.readThreadMessageOrigins !== "function"
+    ) {
+      return result;
+    }
+    const { signal } = request;
+    const firstEntryTurnId = result.entries[0]?.turnId;
+    const firstTurnMayHaveEarlierItems =
+      Boolean(request.at)
+      || (result.firstTurnIncomplete ?? Boolean(
+        result.before && (
+          result.before.turnId === undefined || result.before.turnId === firstEntryTurnId
+        ),
+      ));
+    const startsAtThreadBeginning =
+      result.startsAtThreadBeginning ?? (!request.at && !result.before && result.entries.length > 0);
+    const messageIdSet = new Set<string>();
+    let firstUserEntry: Extract<TailResult, { kind: "page" }>["entries"][number] | undefined;
+    for (const entry of result.entries) {
+      if (entry.type !== "message" || entry.role !== "user") continue;
+      if (!firstUserEntry) firstUserEntry = entry;
+      messageIdSet.add(entry.id);
+      if (
+        entry.turnId
+        && !(entry.turnId === firstEntryTurnId && firstTurnMayHaveEarlierItems)
+      ) {
+        messageIdSet.add(buildTurnUserMessageOriginId(entry.turnId));
+      }
+    }
+    if (messageIdSet.size === 0) return result;
+    const persistedOrigins = await this.overlayStore.readThreadMessageOrigins({
+      backend,
+      threadId,
+      messageIds: [...messageIdSet],
+    });
+    signal.throwIfAborted();
+    let origins = persistedOrigins;
+    const firstUserTurnFallbackId =
+      firstUserEntry?.type === "message"
+      && firstUserEntry.turnId
+      && !(firstUserEntry.turnId === firstEntryTurnId && firstTurnMayHaveEarlierItems)
+        ? buildTurnUserMessageOriginId(firstUserEntry.turnId)
+        : undefined;
+    if (
+      startsAtThreadBeginning
+      && firstUserEntry?.type === "message"
+      && !origins[firstUserEntry.id]
+      && !(firstUserTurnFallbackId && origins[firstUserTurnFallbackId])
+      && typeof this.overlayStore.getThreadOverlayState === "function"
+    ) {
+      const overlay = await this.overlayStore.getThreadOverlayState({ backend, threadId });
+      signal.throwIfAborted();
+      if (overlay?.handoffOrigin) {
+        origins = {
+          ...origins,
+          [firstUserEntry.id]: {
+            kind: "agent",
+            sourceThread: {
+              backend: overlay.handoffOrigin.sourceBackend,
+              threadId: overlay.handoffOrigin.sourceThreadId,
+              ...(overlay.handoffOrigin.sourceTitle
+                ? { title: overlay.handoffOrigin.sourceTitle }
+                : {}),
+            },
+          },
+        };
+      }
+    }
+    if (Object.keys(origins).length === 0) return result;
+    const firstUserMessageByTurn = new Map<string, string>();
+    let changed = false;
+    const entries = result.entries.map((entry) => {
+      if (entry.type !== "message" || entry.role !== "user") return entry;
+      const firstId = entry.turnId ? firstUserMessageByTurn.get(entry.turnId) : undefined;
+      const isFirstInPageForTurn = Boolean(entry.turnId && (firstId === undefined || firstId === entry.id));
+      if (entry.turnId && firstId === undefined) firstUserMessageByTurn.set(entry.turnId, entry.id);
+      const allowTurnFallback =
+        isFirstInPageForTurn
+        && !(entry.turnId === firstEntryTurnId && firstTurnMayHaveEarlierItems);
+      const resolved =
+        origins[entry.id]
+        ?? (allowTurnFallback ? origins[buildTurnUserMessageOriginId(entry.turnId)] : undefined);
+      if (!resolved) return entry;
+      const sanitized = sanitizeWindowMessageOrigin(resolved);
+      const fallbackKind = sanitized?.kind ?? validWindowMessageOriginKind(
+        resolved && typeof resolved === "object" ? (resolved as { kind?: unknown }).kind : undefined,
+      );
+      if (!sanitized && !fallbackKind) return entry;
+      changed = true;
+      return Object.freeze({
+        ...entry,
+        ...(fallbackKind ? { origin: fallbackKind } : {}),
+        ...(sanitized ? { messageOrigin: sanitized } : {}),
+      });
+    });
+    return changed ? Object.freeze({ ...result, entries: Object.freeze(entries) }) : result;
   }
 
   async readThread(request: RegistryReadThreadRequest): Promise<AppServerReadThreadResponse> {
@@ -26707,14 +26818,14 @@ export class DesktopBackendRegistry {
     candidates: readonly ThreadArchiveCandidate[],
     policy: DesktopCheckoutHibernationPolicy,
     now: number,
-    owners: CheckoutPathOwners = new CheckoutPathOwners(candidates),
+    owners: CheckoutPathOwners<ThreadArchiveCandidate> = new CheckoutPathOwners<ThreadArchiveCandidate>(candidates),
   ): { target?: string; keep?: string } {
     return this.threadArchiveCoordinator.checkoutHibernationKeepReason(candidate, candidates, policy, now, owners);
   }
 
   hibernateReviewedCheckout(candidate: ThreadArchiveCandidate, policy: DesktopCheckoutHibernationPolicy,
-    onStage?: (stage: ThreadMaintenanceRunStage) => void): Promise<boolean | string> {
-    return this.threadArchiveCoordinator.hibernateReviewedCheckout(candidate, policy, onStage);
+    onStage?: (stage: ThreadMaintenanceRunStage) => void, coOwners?: readonly ThreadArchiveCandidate[]): Promise<boolean | string> {
+    return this.threadArchiveCoordinator.hibernateReviewedCheckout(candidate, policy, onStage, coOwners);
   }
 
   withArchiveCleanupBatch<T>(work: () => Promise<T>): Promise<T> {

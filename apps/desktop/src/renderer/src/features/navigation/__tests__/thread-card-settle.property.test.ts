@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { THREAD_SETTLE_FEDERATION_CAPABILITY } from "@pwragent/shared/contracts/thread-settle";
+import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
+import { countSettleGroup } from "../archive-group-counts";
 import { resolveThreadCardSettleButtonState } from "../thread-card-settle";
 
 type PeerStatus = NonNullable<NavigationThreadSummary["federation"]>["peerStatus"];
@@ -164,6 +166,83 @@ describe("resolveThreadCardSettleButtonState (five hover card states)", () => {
         BASE_NOW,
       ),
     ).toBeUndefined();
+  });
+
+  it("reports parent + sub-threads count in Settle and Unsettle tooltips whenever a thread has sub-threads", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 20 }),
+        fc.integer({ min: 0, max: 20 }),
+        fc.boolean(),
+        fc.boolean(),
+        (childCount, extraGrandchildren, exact, settled) => {
+          const threadCount = 1 + childCount + extraGrandchildren;
+          const state = resolveThreadCardSettleButtonState(
+            makeThread(settled ? { settledAt: BASE_NOW - 60_000 } : {}),
+            BASE_NOW,
+            { group: { childCount, threadCount, exact } },
+          );
+          const countText = `${exact ? "" : "at least "}${threadCount} threads`;
+          expect(state?.primaryTooltip).toBe(
+            settled
+              ? `Unsettle thread + sub-threads (${countText})`
+              : `Settle thread + sub-threads (${countText})`,
+          );
+        },
+      ),
+      { numRuns: 100 },
+    );
+
+    expect(
+      resolveThreadCardSettleButtonState(makeThread(), BASE_NOW, {
+        group: { childCount: 0, threadCount: 1, exact: true },
+      })?.primaryTooltip,
+    ).toBe("Settle thread");
+    expect(
+      resolveThreadCardSettleButtonState(makeThread({ settledAt: BASE_NOW - 60_000 }), BASE_NOW, {
+        group: { childCount: 0, threadCount: 1, exact: true },
+      })?.primaryTooltip,
+    ).toBe("Move back to Unpinned");
+  });
+
+  it("counts only same-owner descendants whose settlement state changes in countSettleGroup", () => {
+    const childSpecArb = fc.record({
+      remote: fc.boolean(),
+      settled: fc.boolean(),
+    });
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.array(childSpecArb, { minLength: 0, maxLength: 6 }),
+        (settling, specs) => {
+          const parent = makeThread({
+            id: "root",
+            ...(settling ? {} : { settledAt: BASE_NOW - 60_000 }),
+          });
+          const children = specs.map((spec, index): NavigationThreadSummary => {
+            const id = `c-${index}`;
+            const base = spec.remote
+              ? makePeerThread("connected", ["thread_navigation", THREAD_SETTLE_FEDERATION_CAPABILITY], { id })
+              : makeThread({ id });
+            return {
+              ...base,
+              parentThreadId: parent.id,
+              ...(spec.settled ? { settledAt: BASE_NOW - 30_000 } : {}),
+            };
+          });
+          const all = [parent, ...children];
+          const byKey = new Map(all.map((t) => [threadSummaryIdentityKey(t), t]));
+          const counts = countSettleGroup(parent, all, byKey, { settled: settling });
+          const expectedChildren = specs.filter((spec) => !spec.remote && (settling ? !spec.settled : spec.settled)).length;
+          expect(counts).toEqual({
+            childCount: expectedChildren,
+            threadCount: 1 + expectedChildren,
+            exact: true,
+          });
+        },
+      ),
+      { numRuns: 100 },
+    );
   });
 
   it("obeys the state-to-button mapping invariants across arbitrary thread combinations", () => {

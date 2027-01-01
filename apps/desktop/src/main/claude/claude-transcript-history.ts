@@ -310,6 +310,11 @@ export class ClaudeTranscriptHistory {
         if (latest && latest.turn?.id !== row.turn?.id) return undefined;
         return tailCandidate(latest ?? settle(this.settle(row)));
       },
+      earlierTurnId: i => {
+        if (end <= i) return undefined;
+        const prior = rowAt(end - 1 - i);
+        return prior.turn?.id ?? prior.id;
+      },
       before: i => i >= end ? undefined : i === 0 ? request.before : { beforeItem: rowAt(end - i).id },
     });
   }

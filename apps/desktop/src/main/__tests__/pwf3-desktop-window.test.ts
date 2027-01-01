@@ -2,6 +2,13 @@ import { expect, it, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import { DesktopRemoteBackend } from "../federation/pwf3-desktop-engine";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import {
+  historyWindowOriginBudget,
+  validWindowReply,
+  type WindowReply,
+  type WindowRequest,
+} from "@pwragent/shared/contracts/pwf3-history-window";
+import type { AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { network } from "./helpers/pwf3-desktop-network";
 import { NativeEventSubscriptionManager } from "../federation/pwf3-desktop-remote-services";
@@ -487,4 +494,278 @@ it.each([false, true])("falls back to PWF3 thread.history on ERR_PROFILE_UNSUPPO
   } finally {
     watch.clearAll();
   }
+});
+
+it.each([false, true])("preserves rich AppServerThreadMessageOrigin metadata over bounded thread.window without thread.history (relay=%s)", async routed => {
+  const calls: unknown[] = [];
+  const graph = await network(routed, false, undefined, (receiver, _, frame) => {
+    if (receiver === "owner" && frame.lane === 2 && frame.frameType === 1) calls.push(body(frame.payload).get(1));
+  });
+  const { owner, openBackend, legacy } = graph;
+  const full = vi.spyOn(owner.desktop.registry, "readThread");
+
+  const richOrigins: Array<{ id: string; text: string; origin: AppServerThreadMessageOrigin; expectedOrigin?: AppServerThreadMessageOrigin }> = [
+    {
+      id: "u-pr-watch",
+      text: "PR watch completed for #42.",
+      origin: {
+        kind: "pwragent",
+        fullAccessCleared: true,
+        prAutomation: {
+          kind: "watch",
+          prKey: "pwrdrvr/PwrAgent#42",
+          prNumber: 42,
+          prTitle: "Preserve bounded window message origins",
+          headSha: "abc1234",
+          outcome: "success",
+        },
+      },
+      expectedOrigin: {
+        kind: "pwragent",
+        prAutomation: {
+          kind: "watch",
+          prKey: "pwrdrvr/PwrAgent#42",
+          prNumber: 42,
+          prTitle: "Preserve bounded window message origins",
+          headSha: "abc1234",
+          outcome: "success",
+        },
+      },
+    },
+    {
+      id: "u-compaction",
+      text: "Context compacted automatically.",
+      origin: {
+        kind: "pwragent",
+        systemReason: "auto-compaction",
+      },
+    },
+    {
+      id: "u-dependency",
+      text: "Dependency finished; resuming work.",
+      origin: {
+        kind: "pwragent",
+        dependencyId: "dep-99",
+        systemReason: "dependency-notice",
+      },
+    },
+    {
+      id: "u-review-autofix",
+      text: "Fix findings from review rev-7.",
+      origin: {
+        kind: "pwragent",
+        reviewAutoFix: { reviewId: "rev-7", title: "Security review", findingCount: 2 },
+      },
+    },
+    {
+      id: "u-stack-notice",
+      text: "Restacked branch feature-b onto feature-a.",
+      origin: {
+        kind: "pwragent",
+        systemReason: "stack-notice",
+        stackNotice: {
+          opId: "op-1",
+          kind: "restack",
+          stack: "main-stack",
+          by: { threadId: "t", actor: "agent" },
+          branch: "feature-b",
+          from: "aaa111",
+          to: "bbb222",
+          changedFiles: ["src/index.ts"],
+          undo: "git reset --hard aaa111",
+        },
+      },
+    },
+    {
+      id: "u-subagent",
+      text: "Monitor finished.",
+      origin: {
+        kind: "sub-agent",
+        subAgent: {
+          kind: "monitor",
+          monitorId: "mon-1",
+          task: "Wait for CI",
+          outcome: "success",
+          summary: "All checks passed",
+        },
+      },
+    },
+    {
+      id: "u-messaging",
+      text: "Please check the deploy logs.",
+      origin: {
+        kind: "messaging",
+        messaging: {
+          platform: "slack",
+          sourceUrl: "https://slack.example.invalid/archives/C1/p1",
+          surface: { id: "C1", kind: "channel", title: "#ops" },
+          actor: { platformUserId: "U1", displayName: "Harold" },
+        },
+      },
+    },
+    {
+      id: "u-source-delivered",
+      text: "Combined follow-up from coordinator.",
+      origin: {
+        kind: "agent",
+        sourceThread: {
+          backend: "acp:antigravity",
+          threadId: "coord-1",
+          title: "Coordinator",
+          instanceId: "inst-1",
+          instanceLabel: "Studio Mac",
+          celestialIcon: "sun",
+        },
+        deliveredMessages: [
+          { origin: { kind: "agent", sourceThread: { backend: "codex", threadId: "w-1", title: "Worker 1" } }, receivedAt: 1000, inputItemCount: 1 },
+          { origin: { kind: "pwragent", systemReason: "dependency-notice", dependencyId: "dep-1" }, receivedAt: 2000, inputItemCount: 1 },
+        ],
+      },
+    },
+  ];
+
+  owner.entries.splice(
+    0,
+    owner.entries.length,
+    ...richOrigins.map((item, idx) => ({
+      type: "message" as const,
+      role: "user" as const,
+      id: item.id,
+      text: item.text,
+      origin: item.origin,
+      turn: { id: `turn-${idx}`, status: "completed" as const },
+    })),
+  );
+
+  const cold = await openBackend().readThread(view);
+  expect(calls).toEqual(["thread.window"]);
+  expect(full).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+  expect(cold.replay.entries.map((entry) => entry.type === "message" ? entry.origin : undefined)).toEqual(
+    richOrigins.map((item) => item.expectedOrigin ?? item.origin),
+  );
+  expect(cold.replay.messages.map((msg) => msg.origin)).toEqual(
+    richOrigins.map((item) => item.expectedOrigin ?? item.origin),
+  );
+
+  // Warm reopen returns unchanged with 0 resent text bytes while preserving all rich origins.
+  resetPwf3Telemetry();
+  const warm = await openBackend().readThread(view);
+  expect(snapshotPwf3Telemetry().history["window.unchanged"]).toBe(1);
+  expect(snapshotPwf3Telemetry().history["head.textBytes"] ?? 0).toBe(0);
+  expect(warm.replay.entries.map((entry) => entry.type === "message" ? entry.origin : undefined)).toEqual(
+    richOrigins.map((item) => item.expectedOrigin ?? item.origin),
+  );
+});
+
+it.each([false, true])("negotiates cleanly with older v20 owners without requesting messageOrigins (relay=%s)", async routed => {
+  const calls: Array<{ method: unknown; hasMessageOrigins: boolean }> = [];
+  const graph = await network(
+    routed,
+    false,
+    undefined,
+    (receiver, _, frame) => {
+      if (receiver === "owner" && frame.lane === 2 && frame.frameType === 1) {
+        const envelope = body(frame.payload);
+        const params = envelope.get(3);
+        calls.push({
+          method: envelope.get(1),
+          hasMessageOrigins: params instanceof Map && params.has(9),
+        });
+      }
+    },
+    20,
+  );
+  const { owner, openBackend, legacy } = graph;
+  const full = vi.spyOn(owner.desktop.registry, "readThread");
+
+  owner.entries.splice(
+    0,
+    owner.entries.length,
+    {
+      type: "message",
+      role: "user",
+      id: "u-watch",
+      text: "PR watch completed.",
+      origin: {
+        kind: "pwragent",
+        prAutomation: { kind: "watch", prKey: "org/repo#9", prNumber: 9, headSha: "deadbeef", outcome: "success" },
+      },
+      turn: { id: "turn-1", status: "completed" },
+    },
+    {
+      type: "activity",
+      id: "act-1",
+      summary: "Ran pnpm test",
+      details: [],
+      turn: { id: "turn-1", status: "completed" },
+    },
+  );
+
+  const result = await openBackend().readThread(view);
+  expect(calls).toEqual([{ method: "thread.window", hasMessageOrigins: false }]);
+  expect(full).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+  expect(result.replay.messages[0]?.origin).toEqual({ kind: "pwragent" });
+  expect(result.replay.entries[1]).toMatchObject({ type: "activity", summary: "Ran pnpm test" });
+});
+
+it("enforces bounded window origin byte budgets without failing thread.window on oversized origins", async () => {
+  const graph = await network(true);
+  const { owner, openBackend, legacy } = graph;
+  const hugeStackOrigin: AppServerThreadMessageOrigin = {
+    kind: "pwragent",
+    systemReason: "stack-notice",
+    stackNotice: {
+      opId: "op-huge",
+      kind: "restack",
+      stack: "giant",
+      by: { threadId: "t", actor: "agent" },
+      branch: "b",
+      from: "a",
+      to: "b",
+      changedFiles: Array.from({ length: 1200 }, (_, i) => `src/deep/nested/file-${i}.ts`),
+      undo: "git reset",
+    },
+  };
+  const recentWatchOrigin: AppServerThreadMessageOrigin = {
+    kind: "pwragent",
+    prAutomation: { kind: "watch", prKey: "org/repo#77", prNumber: 77, headSha: "1234567", outcome: "merged" },
+  };
+  owner.entries.splice(
+    0,
+    owner.entries.length,
+    { type: "message", role: "user", id: "u-huge", text: "Huge stack notice", origin: hugeStackOrigin, turn: { id: "t1", status: "completed" } },
+    { type: "message", role: "user", id: "u-recent", text: "Merged PR #77", origin: recentWatchOrigin, turn: { id: "t2", status: "completed" } },
+  );
+
+  const result = await openBackend().readThread(view);
+  expect(legacy).not.toHaveBeenCalled();
+  // Oversized older origin degrades to kind-only while the newest message keeps its rich origin.
+  expect(result.replay.messages[0]?.origin).toEqual({ kind: "pwragent" });
+  expect(result.replay.messages[1]?.origin).toEqual(recentWatchOrigin);
+
+  // Hostile reply exceeding historyWindowOriginBudget is rejected by validWindowReply.
+  const digest = "A".repeat(43);
+  const req: WindowRequest = { thread: { threadId: "t", backend: "codex" }, screen: "wide", messageOrigins: true };
+  const oversizedReply: WindowReply = {
+    kind: "replace",
+    membership: digest,
+    snapshot: { epoch: 1n, seq: 1n },
+    entries: [{
+      type: "message",
+      id: "u-huge",
+      turnId: "t1",
+      role: "user",
+      key: digest,
+      digest,
+      bytes: 4,
+      trailingBytes: 0,
+      body: "text",
+      origin: "pwragent",
+      messageOrigin: hugeStackOrigin,
+    }],
+  };
+  expect(JSON.stringify(hugeStackOrigin).length).toBeGreaterThan(historyWindowOriginBudget);
+  expect(validWindowReply(req, oversizedReply)).toBe(false);
 });

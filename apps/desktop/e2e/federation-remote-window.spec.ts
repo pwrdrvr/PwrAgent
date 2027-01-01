@@ -14,6 +14,7 @@ import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { generateFederationIdentityKeyPair } from "../src/main/federation/federation-identity";
 import { generateFederationNoiseStaticKeyPair } from "../src/main/federation/federation-noise";
 import { applyDesktopSettingsPatch } from "../src/main/settings/desktop-config";
+import { AcpRolloutStore } from "../src/main/acp/acp-rollout-store";
 import { SqliteOverlayStore } from "../src/main/state/overlay-store-sqlite";
 import { StateDb } from "../src/main/state/state-db";
 import { launchElectronApp, rightClickThreadRow } from "./fixtures/electron-app";
@@ -2782,6 +2783,266 @@ test.describe("federation remote window", () => {
       }
       await viewer?.close();
       await owner?.close();
+      await rm(fixtureRoot, { force: true, recursive: true });
+    }
+  });
+
+  test("renders rich messageOrigin cards identically on local owner and remote PWF3 bounded window viewer", async () => {
+    test.setTimeout(180_000);
+    const threadId = "acp-rich-origins";
+    const threadTitle = "ACP rich origin thread";
+    const instanceLabel = "Rich origin owner";
+    const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), "pwragent-pwf3-rich-origin-e2e-"));
+    const ownerDir = path.join(fixtureRoot, "workspace");
+    await mkdir(ownerDir, { recursive: true });
+    const ownerFixture = await createLocalControlFixture({ threadId: "owner-local-control", threadTitle: "Owner local control" });
+    const viewerFixture = await createLocalControlFixture({ threadId: "viewer-local-control", threadTitle: "Viewer local control" });
+    const prWatchOrigin = {
+      kind: "pwragent" as const,
+      prAutomation: {
+        kind: "watch" as const,
+        prKey: "pwrdrvr/PwrAgent#42",
+        prNumber: 42,
+        prTitle: "Preserve bounded window origins",
+        headSha: "abc1234",
+        outcome: "success" as const,
+      },
+    };
+    const compactionOrigin = {
+      kind: "pwragent" as const,
+      systemReason: "auto-compaction" as const,
+    };
+    const dependencyOrigin = {
+      kind: "pwragent" as const,
+      dependencyId: "dep-99",
+      systemReason: "dependency-notice" as const,
+    };
+
+    let owner: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
+    let viewer: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
+    try {
+      owner = await launchElectronApp({
+        fixturePath: ownerFixture.fixturePath,
+        secretStorage: "memory",
+        preLaunchHook: async (homeRoot) => {
+          const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
+          await mkdir(path.join(profile, "state"), { recursive: true });
+          const fakeKimi = await seedFakeKimiExecutable(homeRoot);
+          await writeFile(
+            path.join(profile, "config.toml"),
+            [
+              "[acp_agents.kimi]",
+              `cli_path = ${JSON.stringify(fakeKimi.executablePath)}`,
+              "",
+              "[federation]",
+              'mode = "gateway"',
+              'protocol_mode = "auto"',
+              `instance_label = ${JSON.stringify(instanceLabel)}`,
+              'listen_host = "127.0.0.1"',
+              "listen_port = 0",
+              "",
+            ].join("\n"),
+            "utf8",
+          );
+          await seedInstalledKimiParent({
+            homeRoot,
+            fakeKimiPath: fakeKimi.executablePath,
+            directoryPath: ownerDir,
+            sessionId: threadId,
+            title: threadTitle,
+          });
+          const rolloutStore = new AcpRolloutStore(path.join(profile, "state", "acp-rollouts"));
+          rolloutStore.appendUpdate({
+            backendId: "acp:kimi",
+            sessionId: threadId,
+            receivedAt: 1_000,
+            update: { kind: "pwragent_user_prompt", turnId: "turn-pr-watch", prompt: "Watch completed for PR #42." },
+          });
+          rolloutStore.appendUpdate({
+            backendId: "acp:kimi",
+            sessionId: threadId,
+            receivedAt: 1_500,
+            update: { session_update: "agent_message_chunk", content: { type: "text", text: "PR watch reply confirmed." } },
+          });
+          rolloutStore.appendUpdate({
+            backendId: "acp:kimi",
+            sessionId: threadId,
+            receivedAt: 2_000,
+            update: { kind: "pwragent_user_prompt", turnId: "turn-compact", prompt: "Context compacted automatically." },
+          });
+          rolloutStore.appendUpdate({
+            backendId: "acp:kimi",
+            sessionId: threadId,
+            receivedAt: 2_500,
+            update: { session_update: "agent_message_chunk", content: { type: "text", text: "Resuming after compaction." } },
+          });
+          rolloutStore.appendUpdate({
+            backendId: "acp:kimi",
+            sessionId: threadId,
+            receivedAt: 3_000,
+            update: { kind: "pwragent_user_prompt", turnId: "turn-dep", prompt: "Prerequisite thread finished." },
+          });
+          rolloutStore.appendUpdate({
+            backendId: "acp:kimi",
+            sessionId: threadId,
+            receivedAt: 3_500,
+            update: { session_update: "agent_message_chunk", content: { type: "text", text: "Continuing dependent work." } },
+          });
+          rolloutStore.flushAll();
+
+          const db = StateDb.open(path.join(profile, "state", "state.db"));
+          try {
+            const overlayStore = new SqliteOverlayStore(db);
+            await overlayStore.updateThreadMetadata(
+              { backend: "acp:kimi", threadId },
+              {
+                title: { text: threadTitle, source: "explicit" },
+                cwd: ownerDir,
+              },
+            );
+            await overlayStore.upsertThreadMessageOrigin({
+              backend: "acp:kimi",
+              threadId,
+              messageId: "user:turn-pr-watch",
+              origin: prWatchOrigin,
+            });
+            await overlayStore.upsertThreadMessageOrigin({
+              backend: "acp:kimi",
+              threadId,
+              messageId: "user:turn-compact",
+              origin: compactionOrigin,
+            });
+            await overlayStore.upsertThreadMessageOrigin({
+              backend: "acp:kimi",
+              threadId,
+              messageId: "user:turn-dep",
+              origin: dependencyOrigin,
+            });
+          } finally {
+            db.close();
+          }
+        },
+      });
+      await expect.poll(async () => owner!.window.evaluate(async () => {
+        const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
+        const response = await api.listBackends?.();
+        return response?.backends.some(
+          (backend) => backend.kind === "acp:kimi" && backend.available,
+        ) ?? false;
+      }), { timeout: 60_000 }).toBe(true);
+      await restoreE2eFederationIdentity({
+        page: owner.window,
+        identityPrivateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+        noiseStaticPrivateKeyBase64: generateFederationNoiseStaticKeyPair().privateKeyBase64,
+        restartMode: "gateway",
+      });
+      await expect.poll(async () => owner!.window.evaluate(async () =>
+        (await (window as unknown as { pwragent: DesktopApi }).pwragent.readFederationHealth!()).health),
+      { timeout: 30_000 }).toMatchObject({ status: "listening" });
+      const { instanceId, invite } = await owner.window.evaluate(async () => {
+        const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
+        return {
+          instanceId: (await api.readFederationHealth!()).health.instanceId!,
+          invite: (await api.generateFederationInvite!()).invite,
+        };
+      });
+
+      viewer = await launchElectronApp({
+        fixturePath: viewerFixture.fixturePath,
+        secretStorage: "memory",
+        preLaunchHook: async (homeRoot) => {
+          const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
+          await mkdir(profile, { recursive: true });
+          await writeFile(
+            path.join(profile, "config.toml"),
+            [
+              "[federation]",
+              'mode = "client"',
+              'protocol_mode = "auto"',
+              "",
+            ].join("\n"),
+            "utf8",
+          );
+        },
+      });
+      await restoreE2eFederationIdentity({
+        page: viewer.window,
+        identityPrivateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+        noiseStaticPrivateKeyBase64: generateFederationNoiseStaticKeyPair().privateKeyBase64,
+      });
+      await viewer.window.evaluate(async (encodedInvite) => {
+        await (window as unknown as { pwragent: DesktopApi }).pwragent.importFederationInvite!({ invite: encodedInvite });
+      }, invite);
+      await expect.poll(async () => viewer!.window.evaluate(async () =>
+        (await (window as unknown as { pwragent: DesktopApi }).pwragent.readFederationHealth!()).health),
+      { timeout: 30_000 }).toMatchObject({
+        status: "connected",
+        gatewayProtocol: expect.objectContaining({ negotiated: "pwf3" }),
+      });
+
+      await viewer.window.evaluate(async ({ instanceId, threadId, threadTitle, instanceLabel }) => {
+        const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
+        const ref = { backend: "acp:kimi" as const, threadId, target: { scope: "remote" as const, instanceId } };
+        await api.addRemoteThreadPin!({
+          ref,
+          instanceLabel,
+          summary: {
+            id: threadId,
+            source: "acp:kimi",
+            title: threadTitle,
+            titleSource: "explicit",
+            linkedDirectories: [],
+            inbox: { inInbox: true },
+            updatedAt: 4_000,
+            federation: { ref, instanceLabel, peerStatus: "connected" },
+          },
+        });
+      }, { instanceId, threadId, threadTitle, instanceLabel });
+
+      const assertRichOriginCards = async (page: Page, switchToUpdated = false) => {
+        if (switchToUpdated) {
+          await page.getByRole("tab", { name: "Updated", exact: true }).click();
+        }
+        await page.getByRole("region", { name: "Thread browser" })
+          .getByRole("button", { name: threadTitle, exact: true })
+          .click();
+        await expect(page.getByText("Continuing dependent work.", { exact: true })).toBeVisible({ timeout: 30_000 });
+        const prCard = page.locator(".transcript-message--pr-automation");
+        await expect(prCard).toHaveCount(1);
+        await expect(prCard.getByRole("button", { name: "PR watch completed", exact: true })).toBeVisible();
+        await expect(prCard.getByText("pwrdrvr/PwrAgent#42 · Preserve bounded window origins")).toBeVisible();
+        await expect(prCard.getByText("Success", { exact: true })).toBeVisible();
+        await expect(page.getByText("PwrAgent System - Auto-compaction", { exact: true })).toBeVisible();
+        await expect(page.getByText("PwrAgent System - Continue After", { exact: true })).toBeVisible();
+        // Verify none of the three injected notices fell back to plain User prompt headers.
+        await expect(page.locator(".transcript-message--user")).toHaveCount(0);
+      };
+
+      await assertRichOriginCards(owner.window, true);
+      await assertRichOriginCards(viewer.window);
+
+      // Confirm the remote viewer served the transcript via bounded thread.window (not full thread.history).
+      const remoteReplay = await viewer.window.evaluate(async ({ instanceId, threadId }) => {
+        const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
+        return await api.readThread!({
+          backend: "acp:kimi",
+          threadId,
+          federationTarget: { scope: "remote", instanceId },
+          readReason: "thread-view",
+          display: { resource: "transcript", deferActivityDetails: true, deferReasoningBodies: true },
+        });
+      }, { instanceId, threadId });
+      expect(remoteReplay.replay.pagination.window).toBeTruthy();
+      expect(remoteReplay.replay.messages.filter((m) => m.role === "user").map((m) => m.origin)).toEqual([
+        prWatchOrigin,
+        compactionOrigin,
+        dependencyOrigin,
+      ]);
+    } finally {
+      await viewer?.close();
+      await owner?.close();
+      await ownerFixture.cleanup();
+      await viewerFixture.cleanup();
       await rm(fixtureRoot, { force: true, recursive: true });
     }
   });

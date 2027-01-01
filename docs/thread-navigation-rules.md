@@ -298,9 +298,15 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     ten minutes after Settle, so the next sweep can hibernate it. Because
     settling a parent sets `settledAt` on its local descendants too (and an
     upgrade backfill stamps existing live settled trays once), sub-threads in
-    a settled tray with their own checkouts qualify for the same ten-minute
-    grace. Every other hibernation protection still applies, and the
-    restore-on-send setting brings it back.
+    a settled tray qualify for the same ten-minute grace—both for their own
+    checkouts and when they share the parent's worktree. When every
+    non-archived thread using a worktree is settled past the ten-minute grace
+    (including idle native sub-agents of a settled owner) and clear of every
+    hibernation protection, the checkout hibernates once and records its
+    recovery snapshot on every co-owner in a single SQLite commit; waking any
+    co-owner restores the checkout and transitions all co-owners together.
+    Every other hibernation protection still applies, and the restore-on-send
+    setting brings it back.
   - The release runs after Settle answers. A thread an Undo, Unsettle or
     turn start has un-settled by then keeps its wakes and its dependents'
     waits. Settle keeps three kinds of wait. A compaction-recovery hook

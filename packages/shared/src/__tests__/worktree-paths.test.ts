@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   isToolManagedWorktreePath,
+  isToolManagedWorktreeRootPath,
   setConfiguredWorktreeFolder,
   toolWorktreeRootOwner,
 } from "../worktree-paths";
@@ -38,24 +39,26 @@ describe("worktree path recognition", () => {
           ? (value.startsWith(folder) ? folder.toUpperCase() + value.slice(folder.length) : value).replace(/\\/g, "/")
           : value;
 
-        const cases: Array<[string, "codex" | "pwragent" | undefined]> = [
-          [join(folder, hash, project, ...inside), configured ? "pwragent" : undefined],
-          [join(folder, "codex", hash, project, ...inside), configured ? "codex" : undefined],
-          [folder, undefined],
-          [join(folder, hash), undefined],
-          [join(folder, "codex"), undefined],
-          [join(folder, "codex", hash), undefined],
-          [join(folder, `.${hash}`, project), undefined],
-          [join(`${folder}-other`, hash, project), undefined],
-          [join(folder, ".pwragent", "worktrees", hash, project), "pwragent"],
+        const cases: Array<[string, "codex" | "pwragent" | undefined, boolean]> = [
+          [join(folder, hash, project, ...inside), configured ? "pwragent" : undefined, configured && inside.length === 0],
+          [join(folder, "codex", hash, project, ...inside), configured ? "codex" : undefined, configured && inside.length === 0],
+          [folder, undefined, false],
+          [join(folder, hash), undefined, false],
+          [join(folder, "codex"), undefined, false],
+          [join(folder, "codex", hash), undefined, false],
+          [join(folder, `.${hash}`, project), undefined, false],
+          [join(`${folder}-other`, hash, project), undefined, false],
+          [join(folder, ".pwragent", "worktrees", hash, project), "pwragent", true],
           // The folder is the first root in this path, so it decides.
-          [join(folder, hash, project, ".codex", "worktrees", hash, project), configured ? "pwragent" : "codex"],
-          [join(windows ? "C:\\Users\\me" : "/Users/me", ".codex", "worktrees", hash, project), "codex"],
+          [join(folder, hash, project, ".codex", "worktrees", hash, project), configured ? "pwragent" : "codex", !configured],
+          [join(windows ? "C:\\Users\\me" : "/Users/me", ".codex", "worktrees", hash, project), "codex", true],
+          [join(windows ? "C:\\Users\\me" : "/Users/me", ".codex", "worktrees", hash, project, "nested", "fixture"), "codex", false],
         ];
-        for (const [value, owner] of cases) {
+        for (const [value, owner, isRoot] of cases) {
           for (const spelled of [value, spell(value)]) {
             expect(toolWorktreeRootOwner(spelled), spelled).toBe(owner);
             expect(isToolManagedWorktreePath(spelled), spelled).toBe(owner !== undefined);
+            expect(isToolManagedWorktreeRootPath(spelled), spelled).toBe(isRoot);
           }
         }
       },

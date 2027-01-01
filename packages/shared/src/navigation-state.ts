@@ -23,7 +23,7 @@ import {
   isAcpBackendId,
 } from "./contracts/navigation.js";
 import {
-  isToolManagedWorktreePath,
+  isToolManagedWorktreeRootPath,
 } from "./worktree-paths.js";
 import { deriveInboxState, rankInboxThreadKeys } from "./inbox";
 import { isThreadCheckoutHibernated } from "./checkout-hibernation-policy";
@@ -112,7 +112,7 @@ function normalizeLinkedDirectoryKind(
 ): LinkedDirectorySummary {
   if (
     directory.kind === "local" &&
-    (directory.worktreePath?.trim() || isToolManagedWorktreePath(directory.path))
+    (directory.worktreePath?.trim() || isToolManagedWorktreeRootPath(directory.path))
   ) {
     const worktreePath = directory.worktreePath?.trim() || directory.path;
     return {

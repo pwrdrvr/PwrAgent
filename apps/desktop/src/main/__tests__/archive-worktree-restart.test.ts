@@ -112,7 +112,7 @@ async function createFixture(managed: boolean | "claude" = false) {
     registries.push(registry);
     return { db, store, client, registry, acpAgentStore, acpSessionStore };
   };
-  return { root, claudeStore, repo, worktree, directory, git, reopen, codexHome, container: path.dirname(worktree) };
+  return { root, claudeStore, repo, worktree, directory, git, reopen, codexHome, container: path.dirname(worktree), dbPath };
 }
 
 async function createSharedArchiveFixture(otherBackend: "claude" | "codex", archived: boolean) {
@@ -1774,5 +1774,106 @@ describe("archive cleanup and finished helper threads", () => {
 
     expect(retry).toEqual([expect.objectContaining({ removedWorktree: false })]);
     expect(retry[0]?.unchanged).toBe(same ? true : undefined);
+  }, 30_000);
+
+  // Rule: a standalone primary Git checkout nested inside a tool-managed
+  // worktree (e.g. a test fixture repo) is local, never an archivable worktree.
+  // Archiving or repairing its thread must not fail or retain a retry row, and
+  // a legacy checkpoint pointing at it must be retired at startup without error.
+  it("treats a primary checkout nested inside a tool-managed worktree as local and retires legacy checkpoints", async () => {
+    const fixture = await createFixture();
+    const nestedPrimary = path.join(
+      fixture.root, ".codex", "worktrees", "mxrvjtbj", "PwrAgnt",
+      ".local", "workflow-acceptance", "fixtures", "private", "fixture-a",
+    );
+    await mkdir(path.dirname(nestedPrimary), { recursive: true });
+    await cp(seedRepo, nestedPrimary, { recursive: true });
+    const nestedLocal = {
+      id: nestedPrimary,
+      kind: "local" as const,
+      label: "fixture-a",
+      path: nestedPrimary,
+    };
+    ArchiveWorktreeTransport.threads = [{ id: "nested-fixture", cwd: nestedPrimary, source: "cli", archived: false }];
+    const reopenNested = () => {
+      const db = StateDb.open(fixture.dbPath);
+      databases.push(db);
+      const store = new SqliteOverlayStore(db);
+      const checkpointStore = new ArchiveCleanupCheckpointStore(db.raw, { processAlive: () => false });
+      const client = new CodexAppServerClient({ directoryResolver: async (cwd) => cwd === nestedPrimary ? [nestedLocal] : [] });
+      const registry = createDesktopBackendRegistry({
+        codexClient: client, overlayStore: store, messagingStore: null, threadTitleGenerationService: null,
+        runtimeInstanceId: `nested-${registries.length}`, resolveLiveProfileRuntimeInstanceIds: () => [],
+        archiveCleanupCheckpointStore: checkpointStore,
+        claudeBackendOptions: { store: fixture.claudeStore },
+        acpAgentStore: new AcpAgentStore(db), acpSessionStore: new AcpSessionStore(db),
+        discoverLocalAcpAgents: async () => [],
+        acpWorktreeRepositoryResolver: async () => undefined,
+        managedWorktreeRoots: async () => [path.join(fixture.root, ".pwragent", "worktrees")],
+      });
+      registries.push(registry);
+      return { db, registry, checkpointStore };
+    };
+
+    const first = reopenNested();
+    const result = await first.registry.archiveThread({ backend: "codex", threadId: "nested-fixture" });
+    expect(result.cleanup).toEqual([]);
+    expect(await readFile(path.join(nestedPrimary, "file.txt"), "utf8")).toBe("original\n");
+
+    const dryRepair = await registryModules(first.registry).threadArchiveCoordinator.repairArchivedThreadWorktrees({ dryRun: true });
+    expect(dryRepair.candidates).toEqual([]);
+    expect(dryRepair.cleanup).toEqual([]);
+
+    const repair = await registryModules(first.registry).threadArchiveCoordinator.repairArchivedThreadWorktrees();
+    expect(repair.candidates).toEqual([]);
+    expect(repair.cleanup).toEqual([]);
+
+    // Simulate a persisted checkpoint saved by an earlier build that tried to
+    // clean up the nested primary checkout and retained it for retry on launch.
+    first.checkpointStore.save("previous-launch", [{
+      backend: "codex", threadId: "nested-fixture", archivedAt: Date.now(), codexRolloutMissing: false, messagingCleanup: {},
+      deferredWorktrees: [{ worktreePath: nestedPrimary, repositoryPath: nestedPrimary, blockers: [] }],
+    }]);
+    await first.registry.close();
+    first.db.close();
+    databases.splice(databases.indexOf(first.db), 1);
+
+    const second = reopenNested();
+    const completions: Array<Record<string, unknown>> = [];
+    second.registry.onEvent((event) => {
+      if (event.notification.method === "thread/archiveCleanup/completed") completions.push(event.notification.params);
+    });
+    await second.registry.resumeArchiveCleanupsAtStartup();
+    expect(completions.flatMap((entry) => (entry.cleanup as Array<{ error?: string }> | undefined) ?? [])).toEqual([]);
+    expect(completions.every((entry) => entry.error === undefined)).toBe(true);
+    await second.registry.close();
+    second.db.close();
+    databases.splice(databases.indexOf(second.db), 1);
+
+    // The retired checkpoint must not reappear on the following launch.
+    const third = reopenNested();
+    expect(third.checkpointStore.recover("next-launch", () => [])).toEqual([]);
+  }, 30_000);
+
+  // Rule: a primary checkout never becomes a linked worktree on its own, so a
+  // mislabeled primary checkout refusal must not be retried at the next launch.
+  it("does not retry a mislabeled primary checkout refusal at the next launch", async () => {
+    const fixture = await createFixture();
+    ArchiveWorktreeTransport.threads = [{ id: "old-target", cwd: fixture.repo, source: "cli", archived: false }];
+    const mislabeled = { ...fixture.directory, worktreePath: fixture.repo };
+    const first = fixture.reopen(mislabeled, true);
+
+    const result = await first.registry.archiveThread({ backend: "codex", threadId: "old-target" });
+
+    expect(result.cleanup[0]?.removedWorktree).toBe(false);
+    expect(result.cleanup[0]?.error).toContain("primary checkout");
+    expect(await readFile(path.join(fixture.repo, "file.txt"), "utf8")).toBe("original\n");
+    await first.registry.close();
+    const saved = new ArchiveCleanupCheckpointStore(first.db.raw, { processAlive: () => false })
+      .recover("inspect-after-first", () => []);
+    first.db.close();
+    databases.splice(databases.indexOf(first.db), 1);
+
+    expect(saved).toEqual([]);
   }, 30_000);
 });
