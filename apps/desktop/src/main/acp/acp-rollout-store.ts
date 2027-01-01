@@ -120,9 +120,15 @@ function isOverlay(record: AcpRolloutRecord): boolean {
   return record.update.kind === ACP_WORKSPACE_HANDOFF_RECORD || isPwrAgentSyntheticAcpUpdate(record.update);
 }
 
+function isAntigravityProviderHistoryRecord(record: AcpRolloutRecord): boolean {
+  return usesAntigravityProviderHistory(record.update)
+    || record.update.pwragentHadAssistantOutput === true;
+}
+
 type CachedRolloutRecords = RolloutStat & {
   records: AcpRolloutRecord[];
   overlays?: AcpRolloutRecord[];
+  hasProviderOnlyHistory?: boolean;
   tail?: RolloutReplayParams & {
     through: number; bytes: bigint; normalizer: AcpSessionReplayNormalizer; provisional?: string;
   };
@@ -380,8 +386,12 @@ export class AcpRolloutStore {
     const length = records.length;
     const overlays = cached?.overlays ?? records.filter(isOverlay);
     if (cached) cached.overlays = overlays;
+    const hasProviderOnlyHistory = cached?.hasProviderOnlyHistory
+      ?? records.some(isAntigravityProviderHistoryRecord);
+    if (cached) cached.hasProviderOnlyHistory = hasProviderOnlyHistory;
     return {
       overlays: overlays.concat(pending.filter(isOverlay)),
+      hasProviderOnlyHistory: hasProviderOnlyHistory || pending.some(isAntigravityProviderHistoryRecord),
       replay: () => {
         signal.throwIfAborted();
         if (records.length !== length || pending.length > 1) {
@@ -641,6 +651,9 @@ export class AcpRolloutStore {
       ) {
         cached.records.push(record);
         if (cached.overlays && isOverlay(record)) cached.overlays.push(record);
+        if (cached.hasProviderOnlyHistory === false && isAntigravityProviderHistoryRecord(record)) {
+          cached.hasProviderOnlyHistory = true;
+        }
         if (cached.tail?.provisional) {
           if (cached.tail.provisional === line) cached.tail.provisional = undefined;
           else cached.tail = undefined;

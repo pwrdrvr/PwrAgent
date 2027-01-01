@@ -30,6 +30,7 @@ import {
   readDesktopSettingsConfig,
 } from "../../src/main/settings/desktop-config";
 import {
+  E2E_EPHEMERAL_SECRET_STORAGE_ENV,
   E2E_MEMORY_SECRET_STORAGE_ENV,
   SECRET_STORAGE_DISABLED_ENV,
 } from "../../src/main/settings/desktop-secret-store";
@@ -314,8 +315,11 @@ type LaunchElectronAppParams = {
    * Secret-store presentation for the launched E2E app. The default reports
    * storage as unavailable while preventing native keychain access. `memory`
    * keeps storage writable without safeStorage for production-facing captures.
+   * `ephemeral` uses a process-ephemeral in-memory AES-256-GCM key so
+   * encrypted production paths (including shipping PWF3) run without Keychain
+   * UI or writing a key file to disk.
    */
-  secretStorage?: "disabled" | "memory";
+  secretStorage?: "disabled" | "memory" | "ephemeral";
   /**
    * Whether to seed `onboarding.completed = true` into the config.toml
    * of the profile this launch will actually open — resolved from the
@@ -1341,8 +1345,15 @@ export async function rightClickThreadRow(
 
 export function configureElectronE2eSecretStorageEnv(
   env: Record<string, string>,
-  mode: "disabled" | "memory" = "disabled",
+  mode: "disabled" | "memory" | "ephemeral" = "disabled",
 ): void {
+  if (mode === "ephemeral") {
+    delete env[SECRET_STORAGE_DISABLED_ENV];
+    delete env[E2E_MEMORY_SECRET_STORAGE_ENV];
+    env[E2E_EPHEMERAL_SECRET_STORAGE_ENV] = "1";
+    return;
+  }
+  delete env[E2E_EPHEMERAL_SECRET_STORAGE_ENV];
   env[SECRET_STORAGE_DISABLED_ENV] = "1";
   if (mode === "memory") {
     env[E2E_MEMORY_SECRET_STORAGE_ENV] = "1";

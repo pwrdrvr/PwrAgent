@@ -351,14 +351,15 @@ it("counterexample: turn completion during capture does not resurrect completed 
   expect(result.replay.entries.map(entry => entry.id)).toEqual(["msg", "m1"]);
 
   // Now a subsequent turn t2 streams text before its turn/started arrives.
-  // With dead t1 resurrected, feed silently ignores t2 (no reset, no resnapshot).
-  // Without resurrection, feed rotates cleanly so the subscriber re-snapshots t2.
+  // With dead t1 resurrected, feed silently ignores t2 (no delta, no reset).
+  // Without resurrection, feed synthesizes t2 and streams its pre-start delta live.
   received.length = 0;
   activeTurn = { turnId: "t2" };
   owner.entries.push(makeMessage("m2", "t2", "second-turn", "assistant"));
   emit({ backend: "codex", notification: { method: "item/agentMessage/delta", params: { threadId: "t", turnId: "t2", itemId: "m2", delta: "second-turn" } } });
   stream.flush();
-  await vi.waitFor(() => expect(installed).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(received).toContainEqual({ turnId: "t2", text: "second-turn" }));
+  expect(installed).toHaveBeenCalledTimes(1);
   sub.suspend();
   expect(failed).not.toHaveBeenCalled();
 });

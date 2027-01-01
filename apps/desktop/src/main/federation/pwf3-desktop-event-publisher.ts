@@ -251,6 +251,10 @@ export function createDesktopEventPublisher({
     let pendingMidTurnTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
     const admitted = "pending:" + scope.threadId;
+    const compactAdmitted = "pending:compact:" + scope.threadId;
+    function isPlaceholder(turnId: string | undefined): boolean {
+      return turnId === admitted || turnId === compactAdmitted;
+    }
     function clearPendingMidTurnRotate() {
       if (pendingMidTurnTimer !== undefined) {
         clearTimeout(pendingMidTurnTimer);
@@ -342,7 +346,7 @@ export function createDesktopEventPublisher({
     // The owner records a provider's start before it reports it. The turn's
     // first text does not wait for that, and proves the start as well.
     function replaces(turnId: string | undefined): turnId is string {
-      return active === admitted && !!turnId && turnId !== active && turnId !== ended;
+      return isPlaceholder(active) && !!turnId && turnId !== active && turnId !== ended;
     }
     function arrived(turnId: string | undefined) {
       if (replaces(turnId)) start(turnId);
@@ -350,7 +354,7 @@ export function createDesktopEventPublisher({
     // Every admission reuses the placeholder, so its end says nothing about
     // the next one.
     function end(turnId: string) {
-      if (turnId !== admitted) ended = turnId;
+      if (!isPlaceholder(turnId)) ended = turnId;
     }
     function reset() {
       clearPendingMidTurnRotate();
@@ -387,13 +391,23 @@ export function createDesktopEventPublisher({
           return;
         }
         case "item/agentMessage/delta": {
-          arrived(notification.params.turnId ?? undefined);
-          const { itemId, delta, turnId = active } = notification.params;
-          if (active && turnId && turnId !== active) return;
-          if (typeof itemId !== "string" || typeof delta !== "string" || !turnId || turnId !== active) return reset();
+          const { itemId, delta, turnId: reportedTurnId } = notification.params;
           // History keeps the first segment at an offset. An empty segment
           // would shadow the next real text at that same byte position.
-          if (!delta) return;
+          if (typeof itemId === "string" && typeof delta === "string" && !delta) return;
+          // A provider can stream its first delta before turn/started arrives,
+          // including on an idle feed whose admission did not emit pending:<id>.
+          if (!active && typeof itemId === "string" && typeof delta === "string"
+            && typeof reportedTurnId === "string" && reportedTurnId
+            && !isPlaceholder(reportedTurnId) && reportedTurnId !== ended) {
+            start(reportedTurnId);
+          } else {
+            arrived(reportedTurnId ?? undefined);
+          }
+          const turnId = reportedTurnId ?? active;
+          if (active && turnId && turnId !== active) return;
+          if (!active && turnId && turnId === ended) return;
+          if (typeof itemId !== "string" || typeof delta !== "string" || !turnId || turnId !== active) return reset();
           streamed?.update(delta);
           const offset = window.append(itemId, delta);
           for (const item of historySegments([{ itemId, offset, content: delta, role: "assistant", origin: "message" }])) {
@@ -448,7 +462,7 @@ export function createDesktopEventPublisher({
           if (turnId === ended) return;
           // A queued admission can complete before a provider start arrives.
           // Never let another completion replace a concrete active turn.
-          const pending = active === admitted;
+          const pending = isPlaceholder(active);
           if (active && turnId !== active && !pending) return;
           end(turnId);
           const status = "status" in turn ? turn.status : undefined;
@@ -478,7 +492,7 @@ export function createDesktopEventPublisher({
         case "turn/failed":
         case "turn/cancelled": {
           const { turnId } = notification.params;
-          if (turnId && (turnId === ended || (active && turnId !== active && active !== admitted))) return;
+          if (turnId && (turnId === ended || (active && turnId !== active && !isPlaceholder(active)))) return;
           if (turnId) end(turnId);
           return reset();
         }

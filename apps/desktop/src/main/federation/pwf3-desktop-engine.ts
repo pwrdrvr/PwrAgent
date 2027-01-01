@@ -2332,17 +2332,22 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           const binding = reads.viewport?.();
           if (invalidate && binding) {
             if (!binding.current()) throw new CommandError(E.ERR_SCOPE_DENIED);
-            const page = unwrap(await current.window({ thread, screen: "wide", cursorOnly: true }, 5000, signal));
-            signal.throwIfAborted();
-            if (!binding.current() || !page.snapshot) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-            reads.observed(thread, page.snapshot, "install");
-            invalidate();
-            return { cursor: page.snapshot, state: null };
+            const result = await current.window({ thread, screen: "wide", cursorOnly: true }, 5000, signal);
+            if (result.ok || result.error.code !== E.ERR_PROFILE_UNSUPPORTED) {
+              const page = unwrap(result);
+              signal.throwIfAborted();
+              if (!binding.current() || !page.snapshot) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+              reads.observed(thread, page.snapshot, "install");
+              invalidate();
+              return { cursor: page.snapshot, state: null };
+            }
           }
           const page = unwrap(await current.read({ thread, limit: 1 }, 5000, signal));
           signal.throwIfAborted();
+          if (invalidate && binding && !binding.current()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
           reads.observed(thread, page.snapshot, "install");
-          install?.(structuredClone(page));
+          if (invalidate) invalidate();
+          else install?.(structuredClone(page));
           return { cursor: page.snapshot, state: null };
         },
         apply(_state, batch) {
@@ -3788,9 +3793,20 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       let current = client;
       for (let moves = 0; ; moves++) {
         try {
-          return await current.shareRead(request, (commit, assertLive) => bounded
-            ? this.readViewport(current, request, startedAt, retries, commit)
-            : this.readNativeThread(current, request, startedAt, retries, commit, assertLive));
+          return await current.shareRead(request, async (commit, assertLive) => {
+            if (!bounded) return this.readNativeThread(current, request, startedAt, retries, commit, assertLive);
+            try {
+              return await this.readViewport(current, request, startedAt, retries, commit);
+            } catch (error) {
+              // Threads that cannot serve a passive bounded window (e.g., cold
+              // Antigravity sessions, older/ephemeral Codex, or sub-agents)
+              // fall back to PWF3 thread.history on head reads, never legacy.
+              if (!request.before && error instanceof Error && "code" in error && error.code === E.ERR_PROFILE_UNSUPPORTED) {
+                return this.readNativeThread(current, request, startedAt, retries, commit, assertLive);
+              }
+              throw error;
+            }
+          });
         } catch (error) {
           if (error instanceof Error && "code" in error) {
             if (error.code === E.ERR_DEADLINE_EXCEEDED) countHistory("viewer.deadline");
@@ -3820,7 +3836,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const before = point ? undefined : request.before?.slice(windowPrefix.length);
     if (request.before && !before && !at) throw new CommandError(E.ERR_CURSOR_EXPIRED);
     const pending = binding.windows.prepare(binding.identity, thread, "wide", before, binding.current, at, { summaries });
-    if (!request.before) countHistory(pending.request.coverage ? "viewer.warm" : "viewer.cold");
     const budget = 30000 - Math.floor(performance.now() - startedAt);
     if (budget <= 0) throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
     const signal = AbortSignal.timeout(budget);
@@ -3840,6 +3855,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       });
     };
     const verified = await open(pending);
+    if (!request.before) countHistory(pending.request.coverage ? "viewer.warm" : "viewer.cold");
     // A newest message that ends just past a piece also needs the piece
     // before it. Its handle is known only once the head is committed.
     const partial = !request.before && verified.page.entries[0]?.type === "message" && verified.page.entries[0].partial;

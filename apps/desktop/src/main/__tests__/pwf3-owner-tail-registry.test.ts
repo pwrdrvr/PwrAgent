@@ -5,7 +5,7 @@ import { replayTail, type TailRequest } from "@pwragent/owner-core/history-tail"
 import { claudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
-import { AcpRolloutStore } from "../acp/acp-rollout-store";
+import { AcpRolloutStore, retainAntigravityHistoryUpdate } from "../acp/acp-rollout-store";
 import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { ownerHistory } from "../app-server/owner-capabilities";
 import { codexRequestCountsAsActivity } from "../codex-app-server/request-activity";
@@ -259,6 +259,115 @@ it("uses only a visible passive ACP replay and rechecks visibility after the rea
     expect(acpClient.loadSession).not.toHaveBeenCalled();
     expect(acpClient.startSession).not.toHaveBeenCalled();
     expect(startPrompt).not.toHaveBeenCalled();
+  } finally {
+    await registry.close();
+  }
+});
+
+it("marks cold Antigravity rollouts with provider-owned history unsupported for passive tails, while serving warm and archived snapshots", async () => {
+  const { tempDir } = profile();
+  const store = new AcpRolloutStore(tempDir);
+  const archivedAt = 1_700_000_000_000;
+  const { registry, acpClient } = createKimiAcpRegistry({
+    acpBackendId: "acp:antigravity",
+    sessions: [
+      {
+        sessionId: "cold-flagged", backendId: "acp:antigravity", status: "idle", executionMode: "default",
+        title: "cold flagged", titleSource: "explicit", createdAt: 1, updatedAt: 1, hasConversationHistory: true,
+      },
+      {
+        sessionId: "cold-rollout-only", backendId: "acp:antigravity", status: "idle", executionMode: "default",
+        title: "cold rollout only", titleSource: "explicit", createdAt: 1, updatedAt: 1,
+      },
+      {
+        sessionId: "brand-new", backendId: "acp:antigravity", status: "idle", executionMode: "default",
+        title: "brand new", titleSource: "explicit", createdAt: 1, updatedAt: 1,
+      },
+      {
+        sessionId: "archived", backendId: "acp:antigravity", status: "idle", executionMode: "default",
+        title: "archived", titleSource: "explicit", createdAt: 1, updatedAt: 1, hasConversationHistory: true, archivedAt,
+      },
+    ],
+    acpRolloutStore: store,
+  });
+  try {
+    for (const sessionId of ["cold-flagged", "cold-rollout-only"]) {
+      const userPrompt = retainAntigravityHistoryUpdate({
+        kind: "pwragent_user_prompt", turnId: "t1", prompt: "Explain the diff",
+      });
+      const turnFinished = retainAntigravityHistoryUpdate({
+        kind: "turn_finished", turnId: "t1", stopReason: "end_turn", outputText: "The provider-owned reply.",
+      });
+      expect(userPrompt).toBeDefined();
+      expect(turnFinished).toBeDefined();
+      store.appendUpdate({ backendId: "acp:antigravity", sessionId, receivedAt: 1, update: userPrompt! });
+      store.appendUpdate({ backendId: "acp:antigravity", sessionId, receivedAt: 2, update: turnFinished! });
+    }
+    await store.writeArchiveReplay({
+      backendId: "acp:antigravity",
+      sessionId: "archived",
+      archivedAt,
+      replay: {
+        entries: [
+          { type: "message", id: "u1", role: "user", text: "Archive question", turn: { id: "t1", status: "completed" } },
+          { type: "message", id: "a1", role: "assistant", text: "Archived assistant reply", turn: { id: "t1", status: "completed" } },
+        ],
+        messages: [
+          { id: "u1", role: "user", text: "Archive question" },
+          { id: "a1", role: "assistant", text: "Archived assistant reply" },
+        ],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+        threadStatus: "idle",
+      },
+    });
+
+    // Cold Antigravity sessions whose rollout omits provider-owned assistant text
+    // must NOT masquerade as a complete passive page.
+    expect(await registry.readHistoryTail({ ...params, backend: "acp:antigravity", threadId: "cold-flagged" }))
+      .toEqual({ kind: "unavailable", reason: "unsupported" });
+    expect(await registry.readHistoryTail({ ...params, backend: "acp:antigravity", threadId: "cold-rollout-only" }))
+      .toEqual({ kind: "unavailable", reason: "unsupported" });
+    // A genuinely empty Antigravity session without provider history stays passive.
+    expect(await registry.readHistoryTail({ ...params, backend: "acp:antigravity", threadId: "brand-new" }))
+      .toMatchObject({ kind: "page", entries: [] });
+    // An archived Antigravity session with an archive snapshot stays passive and complete.
+    expect(await registry.readHistoryTail({ ...params, backend: "acp:antigravity", threadId: "archived" }))
+      .toMatchObject({
+        kind: "page",
+        entries: [{ role: "user", text: "Archive question" }, { role: "assistant", text: "Archived assistant reply" }],
+      });
+    expect(acpClient.initialize).not.toHaveBeenCalled();
+
+    // Once warm in memory with entries, passive tail serves the full warm replay,
+    // while another cold-rollout-only session on the same warmed client still
+    // refuses passive rollout fallback.
+    await registry["acpBackend"].getClient("acp:antigravity");
+    acpClient.readReplay
+      .mockReturnValueOnce({
+        entries: [
+          { type: "message", id: "u1", role: "user", text: "Explain the diff", turn: { id: "t1", status: "completed" } },
+          { type: "message", id: "a1", role: "assistant", text: "The provider-owned reply.", turn: { id: "t1", status: "completed" } },
+        ],
+        messages: [
+          { id: "u1", role: "user", text: "Explain the diff" },
+          { id: "a1", role: "assistant", text: "The provider-owned reply." },
+        ],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+        threadStatus: "idle",
+      })
+      .mockReturnValueOnce({
+        entries: [],
+        messages: [],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+        threadStatus: "idle",
+      });
+    expect(await registry.readHistoryTail({ ...params, backend: "acp:antigravity", threadId: "cold-flagged" }))
+      .toMatchObject({
+        kind: "page",
+        entries: [{ role: "user", text: "Explain the diff" }, { role: "assistant", text: "The provider-owned reply." }],
+      });
+    expect(await registry.readHistoryTail({ ...params, backend: "acp:antigravity", threadId: "cold-rollout-only" }))
+      .toEqual({ kind: "unavailable", reason: "unsupported" });
   } finally {
     await registry.close();
   }
