@@ -363,3 +363,51 @@ it("surfaces real bounded activity summaries on v20 peers and omits empty Activi
   // Empty reasoning never produces a bare "Reasoning" or "Activity" stub row.
   expect(result.replay.entries.some((entry) => entry.id === "rs-empty")).toBe(false);
 });
+
+it.each([false, true])("falls back to PWF3 thread.history on ERR_PROFILE_UNSUPPORTED for head reads and subscriptions without legacy traffic (relay=%s)", async routed => {
+  const graph = await network(routed);
+  const { owner, client, backend, legacy } = graph;
+  owner.entries.splice(
+    0,
+    owner.entries.length,
+    { type: "message", role: "user", id: "u-1", text: "Where is my reply?", turn: { id: "t-1", status: "completed" } },
+    { type: "message", role: "assistant", id: "a-1", text: "Recovered via PWF3 thread.history.", turn: { id: "t-1", status: "completed" } },
+  );
+  vi.mocked(owner.desktop.registry.readHistoryTail).mockResolvedValue({ kind: "unavailable", reason: "unsupported" });
+
+  const full = await backend.readThread(view);
+  expect(full.replay.entries.map((entry) => entry.type === "message" ? `${entry.role}:${entry.text}` : entry.type))
+    .toEqual(["user:Where is my reply?", "assistant:Recovered via PWF3 thread.history."]);
+  expect(graph.methods).toContain("thread.window");
+  expect(graph.methods).toContain("thread.history");
+  expect(legacy).not.toHaveBeenCalled();
+
+  // Anchored window cursors never fall back to thread.history.
+  await expect(backend.readThread({ ...view, before: "pwf3:window:stale" }))
+    .rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+
+  // Native thread subscriptions also fall back to thread.history instead of dying permanently.
+  const ready = Promise.withResolvers<void>();
+  const events: AgentEvent[] = [];
+  const watch = new NativeEventSubscriptionManager({
+    onEvent: (event) => events.push(event),
+    onStreamReady: () => ready.resolve(),
+    onStreamCleared: () => ready.reject(new Error("unexpected stream clear")),
+  });
+  watch.sync("owner", client, {
+    eventClasses: new Set(["transcript"]),
+    threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId: "t" }] },
+  });
+  try {
+    await ready.promise;
+    emit(graph, "item/agentMessage/delta", { turnId: "active", itemId: "a-live", delta: "Live after fallback." });
+    await vi.waitFor(() => {
+      expect(events.some((event) =>
+        event.notification.method === "item/agentMessage/delta"
+        && event.notification.params.delta === "Live after fallback.")).toBe(true);
+    });
+    expect(legacy).not.toHaveBeenCalled();
+  } finally {
+    watch.clearAll();
+  }
+});

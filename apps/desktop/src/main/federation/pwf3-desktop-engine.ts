@@ -2332,17 +2332,21 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           const binding = reads.viewport?.();
           if (invalidate && binding) {
             if (!binding.current()) throw new CommandError(E.ERR_SCOPE_DENIED);
-            const page = unwrap(await current.window({ thread, screen: "wide", cursorOnly: true }, 5000, signal));
-            signal.throwIfAborted();
-            if (!binding.current() || !page.snapshot) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-            reads.observed(thread, page.snapshot, "install");
-            invalidate();
-            return { cursor: page.snapshot, state: null };
+            const result = await current.window({ thread, screen: "wide", cursorOnly: true }, 5000, signal);
+            if (result.ok || result.error.code !== E.ERR_PROFILE_UNSUPPORTED) {
+              const page = unwrap(result);
+              signal.throwIfAborted();
+              if (!binding.current() || !page.snapshot) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+              reads.observed(thread, page.snapshot, "install");
+              invalidate();
+              return { cursor: page.snapshot, state: null };
+            }
           }
           const page = unwrap(await current.read({ thread, limit: 1 }, 5000, signal));
           signal.throwIfAborted();
           reads.observed(thread, page.snapshot, "install");
-          install?.(structuredClone(page));
+          if (invalidate) invalidate();
+          else install?.(structuredClone(page));
           return { cursor: page.snapshot, state: null };
         },
         apply(_state, batch) {
@@ -3784,9 +3788,20 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       let current = client;
       for (let moves = 0; ; moves++) {
         try {
-          return await current.shareRead(request, (commit, assertLive) => bounded
-            ? this.readViewport(current, request, startedAt, retries, commit)
-            : this.readNativeThread(current, request, startedAt, retries, commit, assertLive));
+          return await current.shareRead(request, async (commit, assertLive) => {
+            if (!bounded) return this.readNativeThread(current, request, startedAt, retries, commit, assertLive);
+            try {
+              return await this.readViewport(current, request, startedAt, retries, commit);
+            } catch (error) {
+              // Threads that cannot serve a passive bounded window (e.g., cold
+              // Antigravity sessions, older/ephemeral Codex, or sub-agents)
+              // fall back to PWF3 thread.history on head reads, never legacy.
+              if (!request.before && error instanceof Error && "code" in error && error.code === E.ERR_PROFILE_UNSUPPORTED) {
+                return this.readNativeThread(current, request, startedAt, retries, commit, assertLive);
+              }
+              throw error;
+            }
+          });
         } catch (error) {
           if (error instanceof Error && "code" in error) {
             if (error.code === E.ERR_DEADLINE_EXCEEDED) countHistory("viewer.deadline");

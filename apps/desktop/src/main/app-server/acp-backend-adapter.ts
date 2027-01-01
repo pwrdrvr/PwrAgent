@@ -270,6 +270,7 @@ const SLOW_ACP_REPLAY_READ_MS = 250;
 type PassiveTail = {
   source?: Awaited<ReturnType<AcpRolloutStore["passiveSource"]>>;
   headItems?: number;
+  usedRollout?: boolean;
 };
 
 type AcpReplayReadTiming = {
@@ -3307,13 +3308,24 @@ export class AcpBackendAdapter {
     const invalid = check();
     if (invalid) return invalid;
     if (store && !source) return { kind: "unavailable", reason: "changed" };
+    const tail: PassiveTail = { source, headItems: request.before || request.at ? undefined : request.items };
     const replay = await this.readReplayFromClient(backend, threadId, {
       allowProviderWake: false,
-      tail: { source, headItems: request.before || request.at ? undefined : request.items },
+      tail,
     });
-    return check() ?? (replay.pagination.hasPreviousPage
+    const after = check();
+    if (after) return after;
+    // Antigravity strips provider-owned assistant messages from rollout.jsonl.
+    // When a passive read falls back to rollout instead of warm memory or an
+    // archive snapshot, refuse the window so callers fall back to thread.history
+    // instead of displaying an assistant-less transcript.
+    if (backend === "acp:antigravity" && tail.usedRollout
+      && (acpSessionHasConversationHistory(session) || source?.hasProviderOnlyHistory)) {
+      return { kind: "unavailable", reason: "unsupported" };
+    }
+    return replay.pagination.hasPreviousPage
       ? { kind: "unavailable", reason: "unsupported" }
-      : replayTail(request, replay.entries));
+      : replayTail(request, replay.entries);
   }
 
   async readReplay(
@@ -4524,6 +4536,7 @@ export class AcpBackendAdapter {
     source: string,
     tail?: PassiveTail,
   ): AppServerThreadReplay {
+    if (tail) tail.usedRollout = true;
     const replay = tail?.source?.replay() ??
       this.acpRolloutStore?.readReplay({
         backendId: session.backendId,

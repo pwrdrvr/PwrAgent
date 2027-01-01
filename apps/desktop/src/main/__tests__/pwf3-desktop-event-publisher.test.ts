@@ -1371,3 +1371,56 @@ it("keeps followers moving when later reads continuously overlap an older cut", 
     vi.useRealTimers();
   }
 });
+
+it("streams first text deltas arriving before turn/started from an idle feed or compact placeholder without resetting", async () => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  const from = feed.cursor();
+  const live = await watch("a", "thread", thread, from);
+  const emit = (method: string, params: object) => publisher.agent("a", {
+    backend,
+    notification: { method, params: { threadId, ...params } },
+  } as AgentEvent);
+  try {
+    // Feed is idle (active === undefined). Provider emits delta before turn/started.
+    emit("item/agentMessage/delta", { turnId: "t-idle", itemId: "m1", delta: "first " });
+    emit("turn/started", { turnId: "t-idle", turn: { id: "t-idle", status: "in_progress" } });
+    emit("item/agentMessage/delta", { turnId: "t-idle", itemId: "m1", delta: "second" });
+    emit("turn/completed", {
+      turnId: "t-idle",
+      turn: { id: "t-idle", status: "completed", output: [{ type: "text", text: "first second" }] },
+    });
+    // Late delta for the already-ended turn while idle must be ignored without resetting.
+    const afterEnd = feed.cursor();
+    emit("item/agentMessage/delta", { turnId: "t-idle", itemId: "m1", delta: "stale" });
+    expect(feed.cursor()).toEqual(afterEnd);
+
+    // Compaction placeholder followed by concrete turn delta before provider turn/started.
+    emit("turn/started", { turnId: "pending:compact:" + threadId, turn: { id: "pending:compact:" + threadId } });
+    emit("item/agentMessage/delta", { turnId: "t-compact", itemId: "m2", delta: "compacted" });
+    emit("turn/started", { turnId: "t-compact", turn: { id: "t-compact" } });
+    emit("turn/completed", {
+      turnId: "t-compact",
+      turn: { id: "t-compact", status: "completed", output: [{ type: "text", text: "compacted" }] },
+    });
+
+    const { seq } = feed.cursor();
+    await vi.waitFor(() => expect((live.batches().at(-1) as { newSeq: bigint } | undefined)?.newSeq).toBe(seq));
+    expect(live.reasons()).toEqual([]);
+    expect(feed.cursor().epoch).toBe(from.epoch);
+    const events = live.batches().flatMap(batch =>
+      (batch as { events: { turnId: string; status?: string; items: { offset: number; content?: string }[] }[] }).events);
+    expect(events.flatMap(({ turnId, items }) => items.map(item => [turnId, item.offset, item.content]))).toEqual([
+      ["t-idle", 0, "first "],
+      ["t-idle", 6, "second"],
+      ["t-compact", 0, "compacted"],
+    ]);
+    expect(events.filter(({ turnId, status }) => turnId === "t-idle" && status).map(({ status }) => status))
+      .toEqual(["inProgress", "completed"]);
+    expect(events.filter(({ turnId, status }) => turnId === "t-compact" && status).map(({ status }) => status))
+      .toEqual(["inProgress", "completed"]);
+  } finally {
+    publisher.dispose();
+  }
+});
