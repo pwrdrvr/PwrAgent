@@ -8,7 +8,7 @@ import {
   type FactoryWorkflowCompletedStep,
 } from "@pwragent/shared/factory-workflow";
 import type { FactoryLaunchInput, FactoryLaunchResult } from "../factory-automatic-scheduler";
-import { factoryLaunchChecks, type FactoryCheckPorts, type FactoryCheckTarget } from "./factory-launch-checks";
+import { factoryLaunchChecks, verificationWorktree, type FactoryCheckPorts, type FactoryCheckTarget } from "./factory-launch-checks";
 import { FactoryCheckError, insideDirectory } from "./factory-launch-inputs";
 
 export interface FactoryRecoveryVerifyInput extends FactoryCheckTarget {
@@ -152,7 +152,7 @@ export async function runFactoryChecks(
   for (const args of commands) {
     await authorize();
     input.assertClaim?.();
-    const output = await checks.run(input.worktreePath, args, input.signal);
+    const output = await checks.run(input.worktreePath, args, input.signal, input.baseOid, () => input.assertClaim?.());
     const command = ["pnpm", ...args].join(" ");
     record({
       command, exitCode: output.exitCode, outputDigest: digest(JSON.stringify([output.stdout, output.stderr])),
@@ -192,7 +192,7 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
     checkCancellation(input);
     const recover = Boolean(existing || input.resume);
     if (!recover) await mkdir(dir, { recursive: true, mode: 0o700 });
-    if (insideDirectory(await realpath(input.worktreePath), await realpath(dir))) {
+    if (insideDirectory(await verificationWorktree(input.worktreePath), await realpath(dir))) {
       throw new FactoryCheckError("Factory evidence must be outside the candidate checkout.");
     }
     const key = await signingKey(dir, !recover);
