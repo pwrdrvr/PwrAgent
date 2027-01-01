@@ -50,7 +50,7 @@ export function setConfiguredWorktreeFolder(directory: string | undefined): void
   ];
 }
 
-function configuredRootOwner(value: string): "codex" | "pwragent" | undefined {
+function configuredRootMatch(value: string): { owner: "codex" | "pwragent"; exact: boolean } | undefined {
   if (configuredRoots.length === 0) return undefined;
   const target = comparablePath(value);
   for (const root of configuredRoots) {
@@ -58,8 +58,9 @@ function configuredRootOwner(value: string): "codex" | "pwragent" | undefined {
     if (!candidate.startsWith(root.prefix)) continue;
     // The first root that contains the path decides: `<folder>/codex/<hash>`
     // is a Codex hash folder, not a PwrAgent worktree named `<hash>`.
-    const [hash, project] = candidate.slice(root.prefix.length).split("/");
-    return hash && project && !hash.startsWith(".") ? root.owner : undefined;
+    const parts = candidate.slice(root.prefix.length).split("/");
+    const [hash, project] = parts;
+    return hash && project && !hash.startsWith(".") ? { owner: root.owner, exact: parts.length === 2 } : undefined;
   }
   return undefined;
 }
@@ -70,8 +71,8 @@ function configuredRootOwner(value: string): "codex" | "pwragent" | undefined {
  * checkout holds a `.codex/worktrees` of its own. */
 export function toolWorktreeRootOwner(value: string | undefined): "codex" | "pwragent" | undefined {
   if (!value?.trim()) return undefined;
-  const configured = configuredRootOwner(value);
-  if (configured !== undefined) return configured;
+  const configured = configuredRootMatch(value);
+  if (configured !== undefined) return configured.owner;
   const owner = TOOL_WORKTREE_ROOT.exec(value)?.[1];
   return owner === undefined ? undefined : owner === "codex" ? "codex" : "pwragent";
 }
@@ -81,5 +82,21 @@ export function isToolManagedWorktreePath(value: string | undefined): boolean {
     return false;
   }
 
-  return TOOL_WORKTREE_PATH.test(value) || configuredRootOwner(value) !== undefined;
+  return TOOL_WORKTREE_PATH.test(value) || configuredRootMatch(value) !== undefined;
+}
+
+/** True only when `value` is a tool-managed worktree root itself
+ * (`<root>/<hash>/<project>`), never a nested path inside one (such as a
+ * standalone fixture repository or subdirectory). */
+export function isToolManagedWorktreeRootPath(value: string | undefined): boolean {
+  if (!value?.trim()) {
+    return false;
+  }
+  const configured = configuredRootMatch(value);
+  if (configured !== undefined) {
+    return configured.exact;
+  }
+  const { path: normalized } = comparablePath(value);
+  const match = TOOL_WORKTREE_ROOT.exec(normalized);
+  return Boolean(match && match.index + match[0].length === normalized.length);
 }

@@ -120,7 +120,7 @@ import {
   detectProviderResponseBlock,
 } from "@pwragent/shared/provider-response-block";
 import { isCodexHardwareKeyReauthenticationRequired } from "@pwragent/shared/codex-authentication";
-import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
+import { isToolManagedWorktreeRootPath } from "@pwragent/shared/worktree-paths";
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { normalizeCodexAsyncQuestions } from "@pwragent/shared/codex-async-questions";
 import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
@@ -2920,7 +2920,7 @@ function buildProjectKeyLinkedDirectories(
   const resolvedPath = path.isAbsolute(directoryPath)
     ? directoryPath
     : path.resolve(directoryPath);
-  const isWorktree = isToolManagedWorktreePath(resolvedPath);
+  const isWorktree = isToolManagedWorktreeRootPath(resolvedPath);
 
   return [
     {

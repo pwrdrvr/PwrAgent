@@ -1,7 +1,7 @@
 import { access, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import type { LinkedDirectorySummary } from "@pwragent/shared/contracts/normalized-app-server";
-import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
+import { isToolManagedWorktreeRootPath } from "@pwragent/shared/worktree-paths";
 import { buildPwrAgentChildProcessEnv } from "../../child-process-env";
 import { getMainLogger } from "../../log";
 import { runGitCommand } from "../../app-server/git-executable";
@@ -64,7 +64,7 @@ export async function runGit(
 
 export function buildFallbackLinkedDirectory(currentPath: string): LinkedDirectorySummary {
   const directoryPath = path.resolve(currentPath);
-  const isManagedWorktree = isToolManagedWorktreePath(directoryPath);
+  const isManagedWorktree = isToolManagedWorktreeRootPath(directoryPath);
   return {
     id: toDirectoryId(directoryPath),
     path: toDirectoryId(directoryPath),
@@ -277,7 +277,7 @@ export async function loadThreadDirectoryEnrichment(
       ? gitFileRepositoryPath
       : primaryPath;
 
-    if (gitMetadata && isToolManagedWorktreePath(currentPath) && !isWorktree) {
+    if (gitMetadata && isToolManagedWorktreeRootPath(currentPath) && !isWorktree) {
       threadDirectoryLog.warn("managed worktree path classified as local by git", {
         projectKey,
         currentPath,
