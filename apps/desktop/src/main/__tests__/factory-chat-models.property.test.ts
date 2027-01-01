@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { setupPreferences } from "../agent-tools/factory-project-setup-validation";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { factoryModelChoices, factoryModelPlan, factorySetupModelCatalog, projectSetupSnapshot } from "../factory/factory-project-setup";
 import { projectAutomationFields, readProjectAutomation, setupDigest } from "../settings/factory-project-automation";
@@ -95,6 +96,23 @@ it.each(["gpt-5-mini", "nano", "claude-haiku-4", "gemini-flash", "jev-latest", "
     expect(factoryModelPlan({ ...models, investigation: id }, backends, decision).holds.join()).toContain("investigation");
   },
 );
+
+it("keeps startup parsing of saved alternatives in step with the first-use tool validator", () => {
+  const choice = { backend: " codex ", model: " coder ", accountRef };
+  const full = { ...choice, reasoningEffort: " high ", contextWindow: 200000 };
+  const row = projectAutomationFields({ workflowId: "pr-late", automation: { ...resolveFactoryProjectAutomation(), models } });
+  for (const alternatives of [
+    [choice], [choice, full], [choice, full, choice], [choice, full, choice, full], [], null, [null],
+    ...[{ extra: true }, { backend: " " }, { model: "x".repeat(129) }, { accountRef: "bad" },
+      { reasoningEffort: "x".repeat(65) }, { contextWindow: 0 }, { contextWindow: 1.5 },
+      { contextWindow: Number.MAX_SAFE_INTEGER + 1 }].map(patch => [choice, { ...full, ...patch }]),
+  ]) {
+    const result = setupPreferences.safeParse({ modelOptions: { investigation: { alternatives } } });
+    const saved = readProjectAutomation({ ...row, investigation_alternatives: JSON.stringify(alternatives) });
+    if (result.success) expect(saved.automation?.modelOptions).toEqual(result.data.modelOptions);
+    else expect(saved.automation).toMatchObject({ mode: "observe", paused: true, models: {} });
+  }
+});
 
 it("binds the ordered role list to the plan across storage and rejects a partial account", () => {
   const backend = "codex";

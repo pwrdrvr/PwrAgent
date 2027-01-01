@@ -1,6 +1,7 @@
 import type { FactoryProjectModelRole } from "@pwragent/shared/factory-workflow";
 
 export const modelSelectionDescriptions = {
+  alternatives: "Additional approved choices in order. Only eligible before dispatch. Copy each exact account from modelChoices.",
   models: "Exact IDs from modelChoices. Review is independent. Include context suffixes.",
   accountRef: "Full opaque reference from this owner's modelChoices.",
 };
@@ -22,8 +23,12 @@ const ordered = {
     ...coding.properties,
     alternatives: {
       type: "array", minItems: 1, maxItems: 3,
-      description: "Additional approved choices in order. Only eligible before dispatch. Copy each exact account from modelChoices.",
-      items: { ...coding, properties: { ...coding.properties, backend: model, model }, required: ["backend", "model", "accountRef"] },
+      description: modelSelectionDescriptions.alternatives,
+      items: {
+        ...coding,
+        properties: { ...coding.properties, backend: model, model, reasoningEffort: { ...model, maxLength: 64 } },
+        required: ["accountRef", "backend", "model"],
+      },
     },
   },
 };

@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
@@ -10,7 +9,7 @@ import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopil
 import type { FactoryFleetEnrollment, FactoryFleetRecord } from "@pwragent/shared/factory-fleet";
 import {
   resolveFactoryProjectAutomation, type FactoryModelOptions, type FactoryProjectAutomation, type FactoryProjectModelRole,
-  type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
+  type FactoryRoleAlternative, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { isSpendAmount } from "@pwragent/shared/setup-proposal";
 
@@ -153,13 +152,28 @@ export function projectAutomationFields({ automation, attestedPlanDigest, decisi
   return Object.assign(row, modelOptionValues(automation.modelOptions));
 }
 
-export const factoryAlternatives = z.array(z.strictObject({
-  backend: z.string().trim().min(1).max(128),
-  model: z.string().trim().min(1).max(128),
-  accountRef: z.string().regex(/^[a-f0-9]{64}$/),
-  reasoningEffort: z.string().trim().min(1).max(64).optional(),
-  contextWindow: z.int().positive().optional(),
-})).min(1).max(3);
+// Profile settings load during headless startup, before first-use tool validators.
+const alternativeFields = new Set(["backend", "model", "accountRef", "reasoningEffort", "contextWindow"]);
+
+function parseAlternatives(value: unknown): FactoryRoleAlternative[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 3) throw new Error("Expected one to three alternative models.");
+  return value.map((entry: unknown) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)
+      || Object.keys(entry).some(key => !alternativeFields.has(key))) throw new Error("Invalid model alternative.");
+    const { backend, model, accountRef, reasoningEffort, contextWindow } = entry as Record<string, unknown>;
+    if (typeof backend !== "string" || !backend.trim() || backend.trim().length > 128
+      || typeof model !== "string" || !model.trim() || model.trim().length > 128 || !isDigest(accountRef)
+      || (reasoningEffort !== undefined && (typeof reasoningEffort !== "string" || !reasoningEffort.trim() || reasoningEffort.trim().length > 64))
+      || (contextWindow !== undefined && (typeof contextWindow !== "number" || !Number.isSafeInteger(contextWindow) || contextWindow <= 0))) {
+      throw new Error("Invalid model alternative.");
+    }
+    return {
+      backend: backend.trim(), model: model.trim(), accountRef,
+      ...(reasoningEffort !== undefined && { reasoningEffort: reasoningEffort.trim() }),
+      ...(contextWindow !== undefined && { contextWindow }),
+    };
+  });
+}
 
 export function readModelOptions(row: Record<string, unknown>, models: FactoryProjectAutomation["models"]) {
   const modelOptions: FactoryModelOptions = {};
@@ -176,7 +190,7 @@ export function readModelOptions(row: Record<string, unknown>, models: FactoryPr
     if (raw !== undefined) {
       if (role === "fallback" || !models[role] || typeof raw !== "string" || raw.length > 8192) return undefined;
       try {
-        modelOptions[role] = { alternatives: factoryAlternatives.parse(JSON.parse(raw)) };
+        modelOptions[role] = { alternatives: parseAlternatives(JSON.parse(raw)) };
       } catch {
         return undefined;
       }
@@ -199,7 +213,7 @@ export function modelOptionValues(modelOptions: FactoryModelOptions | undefined)
   for (const role of modelRoles) {
     const options = modelOptions?.[role];
     if (options && "alternatives" in options && options.alternatives?.length) {
-      row[role + "_alternatives"] = JSON.stringify(factoryAlternatives.parse(options.alternatives));
+      row[role + "_alternatives"] = JSON.stringify(parseAlternatives(options.alternatives));
     }
     if (options?.accountRef) row[role + "_account_ref"] = options.accountRef;
     if (options && "reasoningEffort" in options && options.reasoningEffort) row[role + "_reasoning_effort"] = options.reasoningEffort;

@@ -56,7 +56,9 @@ const codingOptions = z.strictObject({
   reasoningEffort: stepId.optional(), contextWindow: z.int().positive().optional(), accountRef: accountRef.optional(),
 });
 const orderedOptions = codingOptions.extend({
-  alternatives: z.array(codingOptions.extend({ backend: stepId, model: stepId, accountRef })).min(1).max(3).optional(),
+  alternatives: z.array(codingOptions.extend({
+    backend: stepId, model: stepId, accountRef, reasoningEffort: stepId.max(64).optional(),
+  })).min(1).max(3).describe(modelSelectionDescriptions.alternatives).optional(),
 });
 const selection = z.strictObject({
   models: z.strictObject({
