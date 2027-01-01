@@ -6,7 +6,11 @@ import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { generateFederationIdentityKeyPair } from "../src/main/federation/federation-identity";
 import { generateFederationNoiseStaticKeyPair } from "../src/main/federation/federation-noise";
 import { launchElectronApp } from "./fixtures/electron-app";
-import { ControlledCodexProvider } from "./fixtures/controlled-codex-provider";
+import {
+  CONTROLLED_CODEX_STREAMING_VERSION,
+  CONTROLLED_CODEX_WINDOW_VERSION,
+  ControlledCodexProvider,
+} from "./fixtures/controlled-codex-provider";
 
 /**
  * End-to-end coverage closing the gap between:
@@ -176,7 +180,7 @@ test.describe("federation live remote transcript", () => {
       const remoteThreadId = `controlled-remote-${topology}`;
       const remoteTitle = `Controlled ${topology} transcript`;
       const seededPrompt = "Seeded question before live turn";
-      const seededReply = `Seeded ${topology} assistant reply from PWF3 window.`;
+      const seededReply = `Seeded ${topology} assistant reply from PWF3.`;
       const localThreadId = `local-control-${topology}`;
       const localTitle = `Local control ${topology}`;
       const localMessage = `Local baseline ready (${topology}).`;
@@ -189,6 +193,7 @@ test.describe("federation live remote transcript", () => {
       const expectedFinalAnswer = preStartDelta + overtakenDelta + closingDelta;
 
       const provider = await ControlledCodexProvider.create({
+        version: CONTROLLED_CODEX_STREAMING_VERSION,
         threads: [
           {
             id: remoteThreadId,
@@ -426,24 +431,25 @@ test.describe("federation live remote transcript", () => {
         expect(turn.prompt).toBe(livePrompt);
         const answerItemId = `assistant-${turn.turnId}`;
 
-        // Emit the first assistant text delta BEFORE turn/started and BEFORE turn/start finishes.
-        provider.emitAgentDelta(remoteThreadId, turn.turnId, answerItemId, preStartDelta);
+        // Emit the first assistant text delta BEFORE turn/started and BEFORE turn/start finishes,
+        // without recording it in stored history yet so only live PWF3 Lane 3 delivery can render it.
+        provider.emitAgentDelta(remoteThreadId, turn.turnId, answerItemId, preStartDelta, { updateStoredTurn: false });
         turn.accept();
 
         // Turn is still running: stop button is visible AND streamed assistant text is visibly rendered.
         await expect(page.getByTestId("composer-stop-turn")).toBeVisible({ timeout: 15_000 });
         await expect(transcript.getByText(preStartDelta.trim(), { exact: false })).toBeVisible({ timeout: 15_000 });
 
-        // Delayed turn/started arrives after the first delta — streamed text must remain visible.
+        // Persist the already-streamed prefix in the controlled provider and emit delayed turn/started.
+        provider.recordStoredAssistantText(remoteThreadId, turn.turnId, answerItemId, preStartDelta);
         provider.emitTurnStarted(remoteThreadId, turn.turnId);
         await expect(transcript.getByText(preStartDelta.trim(), { exact: false })).toBeVisible();
 
         // 3. Delayed history read overtaken by a live delta (#5950).
         // A mid-turn tool completion forces a PWF3 subscription reset:
-        // - flight #1 (cursorOnly: true) re-installs the live subscription immediately (`skip: 1`)
-        // - flight #2 (renderer readThread -> thread.window head) pauses at our barrier with
-        //   the stale pre-delta snapshot (`preStartDelta` only)
-        const delayedRead = provider.holdNextItemsList({ skip: 1 });
+        // - flight #1 (subscription reinstall) re-installs the live subscription immediately (`skip: 1`)
+        // - flight #2 (renderer readThread) pauses at our barrier with the stale pre-delta snapshot
+        const delayedRead = provider.holdNextItemsList({ turnId: turn.turnId, skip: 1 });
         provider.emitCompletedCommandTool(remoteThreadId, turn.turnId, `tool-${turn.turnId}`, "echo verify");
         await delayedRead.arrived;
 
@@ -524,4 +530,242 @@ test.describe("federation live remote transcript", () => {
       }
     });
   }
+
+  test("renders bounded PWF3 thread.window viewport, transient refusal recovery, running reply, and reopen over relayed PWF3", async () => {
+    test.setTimeout(180_000);
+
+    const remoteThreadId = "controlled-remote-window-relayed";
+    const remoteTitle = "Controlled relayed window transcript";
+    const seededPrompt = "Seeded question before bounded window turn";
+    const seededReply = "Seeded relayed assistant reply from bounded PWF3 thread.window.";
+    const localThreadId = "local-control-window-relayed";
+    const localTitle = "Local control window relayed";
+    const localMessage = "Local baseline ready (window relayed).";
+    const ownerLabel = "Controlled relayed window owner";
+
+    const livePrompt = "Verify relayed PWF3 thread.window delivery";
+    const midTurnReply = "Mid-turn moderated assistant update visible while running.";
+    const expectedFinalAnswer = "Final bounded thread.window answer delivered once.";
+
+    const provider = await ControlledCodexProvider.create({
+      version: CONTROLLED_CODEX_WINDOW_VERSION,
+      threads: [
+        {
+          id: remoteThreadId,
+          title: remoteTitle,
+          turns: [
+            {
+              id: "turn-window-seeded-1",
+              status: "completed",
+              startedAt: 1_700_000_000,
+              completedAt: 1_700_000_004,
+              items: [
+                {
+                  id: "msg-window-seeded-user",
+                  type: "userMessage",
+                  content: [{ type: "text", text: seededPrompt }],
+                  startedAtMs: 1_700_000_001_000,
+                },
+                {
+                  id: "msg-window-seeded-assistant",
+                  type: "agentMessage",
+                  text: seededReply,
+                  phase: "final",
+                  startedAtMs: 1_700_000_002_000,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    const viewerFixture = await createLocalControlFixture({
+      threadId: localThreadId,
+      threadTitle: localTitle,
+      threadMessage: localMessage,
+    });
+    const gatewayFixture = await createLocalControlFixture({
+      threadId: "gateway-control-window-thread",
+      threadTitle: "Relay gateway window control",
+      threadMessage: "Relay gateway window online.",
+    });
+
+    let gateway: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
+    let owner: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
+    let viewer: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
+
+    try {
+      gateway = await launchElectronApp({
+        fixturePath: gatewayFixture.fixturePath,
+        secretStorage: "file-key",
+        preLaunchHook: async (homeRoot) => {
+          const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
+          await mkdir(profile, { recursive: true });
+          await writeFile(
+            path.join(profile, "config.toml"),
+            [
+              "[federation]",
+              'mode = "gateway"',
+              'protocol_mode = "auto"',
+              'instance_label = "Controlled Window Relay Gateway"',
+              'listen_host = "127.0.0.1"',
+              "listen_port = 0",
+              "",
+            ].join("\n"),
+            "utf8",
+          );
+        },
+      });
+      await restoreFederationIdentity({ page: gateway.window, restartMode: "gateway" });
+      const gatewayInstanceId = (await waitForGatewayListening(gateway.window)).instanceId;
+
+      owner = await launchElectronApp({
+        requiresReplayDriver: false,
+        secretStorage: "file-key",
+        preLaunchHook: async (homeRoot) => {
+          const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
+          await mkdir(profile, { recursive: true });
+          await writeFile(
+            path.join(profile, "config.toml"),
+            [
+              "[models.codex]",
+              `path = ${JSON.stringify(provider.executablePath)}`,
+              "",
+              "[federation]",
+              'mode = "client"',
+              'protocol_mode = "auto"',
+              `instance_label = ${JSON.stringify(ownerLabel)}`,
+              "",
+            ].join("\n"),
+            "utf8",
+          );
+        },
+      });
+      await provider.waitForMethod("thread/list");
+      await restoreFederationIdentity({ page: owner.window });
+      const ownerInvite = await generateInvite(gateway.window);
+      const ownerInstanceId = (await enrollClient(owner.window, ownerInvite)).instanceId;
+
+      viewer = await launchElectronApp({
+        fixturePath: viewerFixture.fixturePath,
+        secretStorage: "file-key",
+        preLaunchHook: async (homeRoot) => {
+          const profile = path.join(homeRoot, ".pwragent", "profiles", "default");
+          await mkdir(profile, { recursive: true });
+          await writeFile(
+            path.join(profile, "config.toml"),
+            [
+              "[federation]",
+              'protocol_mode = "auto"',
+              "",
+            ].join("\n"),
+            "utf8",
+          );
+        },
+      });
+      await restoreFederationIdentity({ page: viewer.window });
+      const viewerInvite = await generateInvite(gateway.window);
+      await enrollClient(viewer.window, viewerInvite);
+
+      await expect.poll(
+        async () =>
+          viewer!.window.evaluate(async (targetId) => {
+            const snapshot = await (window as unknown as { pwragent: DesktopApi }).pwragent.readFederationHealth!();
+            const target = snapshot.health.peers.find((peer) => peer.id === targetId);
+            const gatewayPeer = snapshot.health.peers.find((peer) => peer.role === "gateway");
+            return {
+              status: target?.status,
+              viaPeerId: target?.viaPeerId ?? null,
+              transportProtocol: target?.transportProtocol ?? gatewayPeer?.transportProtocol ?? null,
+            };
+          }, ownerInstanceId),
+        { timeout: 30_000 },
+      ).toEqual({
+        status: "connected",
+        viaPeerId: gatewayInstanceId,
+        transportProtocol: "pwf3",
+      });
+
+      await viewer.window.evaluate(
+        async ({ instanceId, threadId, title, instanceLabel }) => {
+          const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
+          const ref = {
+            backend: "codex" as const,
+            threadId,
+            target: { scope: "remote" as const, instanceId },
+          };
+          await api.addRemoteThreadPin!({
+            ref,
+            instanceLabel,
+            summary: {
+              id: threadId,
+              source: "codex",
+              title,
+              titleSource: "explicit",
+              linkedDirectories: [],
+              inbox: { inInbox: true },
+              updatedAt: 2_000,
+              federation: { ref, instanceLabel, peerStatus: "connected" },
+            },
+          });
+        },
+        { instanceId: ownerInstanceId, threadId: remoteThreadId, title: remoteTitle, instanceLabel: ownerLabel },
+      );
+
+      const page = viewer.window;
+      const browser = page.getByRole("region", { name: "Thread browser" });
+      const transcript = page.getByRole("region", { name: "Transcript" });
+
+      // 1. Bounded thread.window (#5954) + transient ERR_BACKEND_UNAVAILABLE refusal recovery (#5950).
+      const refusal = provider.armTransientRefusal(2);
+      await browser.getByRole("button", { name: remoteTitle, exact: true }).click();
+      await refusal.refused;
+      await expect(transcript.getByText(seededReply, { exact: false })).toBeVisible({ timeout: 30_000 });
+      expect(provider.deferOutputCount()).toBeGreaterThanOrEqual(1);
+      expect(provider.fullThreadReadCount()).toBe(0);
+
+      // 2. Live turn over bounded thread.window: assistant text visible while turn is still running.
+      await page.getByRole("textbox", { name: "Reply", exact: true }).fill(livePrompt);
+      await page.getByRole("button", { name: "Send" }).click();
+
+      const turn = await provider.waitForTurnStart(remoteThreadId);
+      expect(turn.prompt).toBe(livePrompt);
+      turn.accept();
+      provider.emitTurnStarted(remoteThreadId, turn.turnId);
+      provider.emitCompletedAgentMessage(remoteThreadId, turn.turnId, `commentary-${turn.turnId}`, midTurnReply, "commentary");
+
+      await expect(page.getByTestId("composer-stop-turn")).toBeVisible({ timeout: 15_000 });
+      await expect(transcript.getByText(midTurnReply, { exact: false })).toBeVisible({ timeout: 15_000 });
+
+      // 3. Final answer once on completion, and once again after reload + reopen over thread.window.
+      const deferCountBeforeComplete = provider.deferOutputCount();
+      provider.completeTurn(remoteThreadId, turn.turnId, `final-${turn.turnId}`, expectedFinalAnswer);
+      await expect(page.getByTestId("composer-stop-turn")).toHaveCount(0, { timeout: 15_000 });
+      await expect(transcript.getByText(expectedFinalAnswer, { exact: false })).toBeVisible({ timeout: 15_000 });
+      expect(countOccurrences(await transcript.innerText(), expectedFinalAnswer)).toBe(1);
+
+      await browser.getByRole("button", { name: localTitle, exact: true }).click();
+      await expect(transcript.getByText(localMessage, { exact: false })).toBeVisible({ timeout: 15_000 });
+      await expect(transcript.getByText(expectedFinalAnswer, { exact: false })).toHaveCount(0);
+
+      await page.reload();
+      await expect(browser.getByRole("button", { name: remoteTitle, exact: true })).toBeVisible({ timeout: 30_000 });
+      await browser.getByRole("button", { name: remoteTitle, exact: true }).click();
+      await expect(transcript.getByText(expectedFinalAnswer, { exact: false })).toBeVisible({ timeout: 30_000 });
+      expect(countOccurrences(await transcript.innerText(), expectedFinalAnswer)).toBe(1);
+      expect(provider.deferOutputCount()).toBeGreaterThan(deferCountBeforeComplete);
+      expect(provider.fullThreadReadCount()).toBe(0);
+    } catch (error) {
+      console.error("[federation-live-transcript:window-relayed] providerRequests=", JSON.stringify(provider.requestLog()));
+      throw error;
+    } finally {
+      await viewer?.close();
+      await owner?.close();
+      await gateway?.close();
+      await viewerFixture.cleanup();
+      await gatewayFixture.cleanup();
+      await provider.close();
+    }
+  });
 });

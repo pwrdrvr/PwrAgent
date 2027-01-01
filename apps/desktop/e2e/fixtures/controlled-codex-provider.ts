@@ -13,7 +13,9 @@ import path from "node:path";
  * barriers over a loopback TCP NDJSON control socket.
  */
 
-export const CONTROLLED_CODEX_VERSION = "0.174.0";
+export const CONTROLLED_CODEX_STREAMING_VERSION = "0.173.0";
+export const CONTROLLED_CODEX_WINDOW_VERSION = "0.174.0";
+export const CONTROLLED_CODEX_VERSION = CONTROLLED_CODEX_STREAMING_VERSION;
 
 export type ControlledCodexItem =
   | {
@@ -75,6 +77,7 @@ type TurnStartHandle = {
 
 type PendingHistoryHold = {
   skipRemaining: number;
+  turnId?: string;
   arrived: PromiseWithResolvers<void>;
   release: PromiseWithResolvers<void>;
 };
@@ -107,12 +110,12 @@ async function writeWindowsSpawnableShim(targetPath: string): Promise<string> {
   return `${targetPath}.cmd`;
 }
 
-function buildBridgeScript(port: number): string {
+function buildBridgeScript(port: number, version: string): string {
   return `#!/usr/bin/env node
 const net = require("node:net");
 const readline = require("node:readline");
 
-const VERSION = ${JSON.stringify(CONTROLLED_CODEX_VERSION)};
+const VERSION = ${JSON.stringify(version)};
 const CONTROL_PORT = ${port};
 
 if (process.argv.includes("--version")) {
@@ -233,6 +236,7 @@ function platformOs(): string {
 
 export class ControlledCodexProvider {
   readonly executablePath: string;
+  readonly version: string;
   private readonly rootDir: string;
   private readonly server: net.Server;
   private readonly sockets = new Set<net.Socket>();
@@ -245,15 +249,20 @@ export class ControlledCodexProvider {
   private activeSocket: net.Socket | undefined;
   private turnCounter = 0;
   private transientRefusalsRemaining = 0;
+  private transientRefusalMessage = "temporary provider history refusal";
   private refusalDeferred: PromiseWithResolvers<void> | undefined;
   private historyHold: PendingHistoryHold | undefined;
+  private deferredOutputItemsCount = 0;
+  private fullHistoryThreadReadCount = 0;
 
   private constructor(params: {
+    version: string;
     rootDir: string;
     executablePath: string;
     server: net.Server;
     threads: ControlledCodexThreadSeed[];
   }) {
+    this.version = params.version;
     this.rootDir = params.rootDir;
     this.executablePath = params.executablePath;
     this.server = params.server;
@@ -263,8 +272,10 @@ export class ControlledCodexProvider {
   }
 
   static async create(params: {
+    version?: string;
     threads: ControlledCodexThreadSeed[];
   }): Promise<ControlledCodexProvider> {
+    const version = params.version ?? CONTROLLED_CODEX_STREAMING_VERSION;
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-controlled-codex-"));
     const server = net.createServer();
     await new Promise<void>((resolve, reject) => {
@@ -277,11 +288,12 @@ export class ControlledCodexProvider {
     }
     const rawTarget = path.join(rootDir, "bin", "codex");
     await mkdir(path.dirname(rawTarget), { recursive: true });
-    await writeFile(rawTarget, buildBridgeScript(address.port), "utf8");
+    await writeFile(rawTarget, buildBridgeScript(address.port, version), "utf8");
     await chmod(rawTarget, 0o755);
     const executablePath = await writeWindowsSpawnableShim(rawTarget);
 
     const provider = new ControlledCodexProvider({
+      version,
       rootDir,
       executablePath,
       server,
@@ -293,6 +305,14 @@ export class ControlledCodexProvider {
 
   methodCount(method: string): number {
     return this.counts.get(method) ?? 0;
+  }
+
+  deferOutputCount(): number {
+    return this.deferredOutputItemsCount;
+  }
+
+  fullThreadReadCount(): number {
+    return this.fullHistoryThreadReadCount;
   }
 
   requestLog(): ReadonlyArray<{ seq: number; method: string; detail?: string }> {
@@ -314,8 +334,12 @@ export class ControlledCodexProvider {
    * maps to `{ kind: "unavailable", reason: "offline" }` and `readOwnerWindow`
    * maps to PWF3 `ERR_BACKEND_UNAVAILABLE` (retryable).
    */
-  armTransientRefusal(count: number): RefusalBarrier {
+  armTransientRefusal(count: number, options?: { errorMessage?: string }): RefusalBarrier {
     this.transientRefusalsRemaining = count;
+    this.transientRefusalMessage = options?.errorMessage
+      ?? (this.version === CONTROLLED_CODEX_WINDOW_VERSION
+        ? "thread/turns/list unavailable before first user message"
+        : "temporary provider history refusal");
     const deferred = Promise.withResolvers<void>();
     this.refusalDeferred = deferred;
     return {
@@ -327,16 +351,17 @@ export class ControlledCodexProvider {
   }
 
   /**
-   * Hold the next `thread/items/list` request (after skipping `skip` calls) at
-   * a deterministic barrier. The turn's items are snapshotted when the request
-   * arrives, so releasing after live deltas mutate stored state delivers the
-   * genuine stale pre-delta snapshot.
+   * Hold the next matching `thread/items/list` request (after skipping `skip`
+   * matching calls) at a deterministic barrier. The turn's items are snapshotted
+   * when the request arrives, so releasing after live deltas mutate stored state
+   * delivers the genuine stale pre-delta snapshot.
    */
-  holdNextItemsList(options?: { skip?: number }): HeldBarrier {
+  holdNextItemsList(options?: { skip?: number; turnId?: string }): HeldBarrier {
     const arrived = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     this.historyHold = {
       skipRemaining: options?.skip ?? 0,
+      turnId: options?.turnId,
       arrived,
       release,
     };
@@ -394,6 +419,48 @@ export class ControlledCodexProvider {
       turnId,
       itemId,
       delta,
+    });
+  }
+
+  recordStoredAssistantText(threadId: string, turnId: string, itemId: string, text: string): void {
+    this.appendStoredAssistantText(threadId, turnId, itemId, text);
+  }
+
+  emitCompletedAgentMessage(
+    threadId: string,
+    turnId: string,
+    itemId: string,
+    text: string,
+    phase: "commentary" | "final" = "commentary",
+  ): void {
+    const turn = this.findTurn(threadId, turnId);
+    if (turn) {
+      const existing = turn.items.find(
+        (item): item is Extract<ControlledCodexItem, { type: "agentMessage" }> =>
+          item.type === "agentMessage" && item.id === itemId,
+      );
+      if (existing) {
+        existing.text = text;
+        existing.phase = phase;
+      } else {
+        turn.items.push({
+          id: itemId,
+          type: "agentMessage",
+          text,
+          phase,
+          startedAtMs: Date.now(),
+        });
+      }
+    }
+    this.emitNotification("item/completed", {
+      threadId,
+      turnId,
+      item: {
+        id: itemId,
+        type: "agentMessage",
+        text,
+        phase,
+      },
     });
   }
 
@@ -583,7 +650,7 @@ export class ControlledCodexProvider {
       status: active ? { type: "active", activeFlags: [] } : { type: "idle" },
       path: null,
       cwd: thread.cwd ?? this.rootDir,
-      cliVersion: CONTROLLED_CODEX_VERSION,
+      cliVersion: this.version,
       source: { type: "cli" },
       gitInfo: null,
       extra: null,
@@ -612,7 +679,7 @@ export class ControlledCodexProvider {
       case "initialize": {
         const codexHome = process.env.CODEX_HOME || path.join(process.env.HOME || os.tmpdir(), ".codex");
         this.sendResponse(socket, id, {
-          userAgent: `codex_app_server_controlled/${CONTROLLED_CODEX_VERSION}`,
+          userAgent: `codex_app_server_controlled/${this.version}`,
           codexHome,
           platformFamily: platformFamily(),
           platformOs: platformOs(),
@@ -675,8 +742,12 @@ export class ControlledCodexProvider {
           this.sendError(socket, id, -32004, `Thread ${threadId} not found`);
           return;
         }
+        const includeTurns = params.includeTurns !== false && params.excludeTurns !== true;
+        if (includeTurns) {
+          this.fullHistoryThreadReadCount += 1;
+        }
         this.sendResponse(socket, id, {
-          thread: this.formatThread(thread, params.includeTurns !== false),
+          thread: this.formatThread(thread, includeTurns),
         });
         return;
       }
@@ -684,7 +755,7 @@ export class ControlledCodexProvider {
         if (this.transientRefusalsRemaining > 0) {
           this.transientRefusalsRemaining -= 1;
           this.refusalDeferred?.resolve();
-          this.sendError(socket, id, -32000, "thread/turns/list unavailable before first user message");
+          this.sendError(socket, id, -32000, this.transientRefusalMessage);
           return;
         }
         const threadId = typeof params.threadId === "string" ? params.threadId : "";
@@ -746,7 +817,11 @@ export class ControlledCodexProvider {
         });
         const nextCursor = startIndex + slice.length < ordered.length ? String(startIndex + slice.length) : null;
 
-        if (this.historyHold) {
+        const deferOutput = params.deferOutput as { commandExecution?: unknown } | undefined;
+        if (deferOutput?.commandExecution === true) {
+          this.deferredOutputItemsCount += 1;
+        }
+        if (this.historyHold && (!this.historyHold.turnId || this.historyHold.turnId === turnId)) {
           if (this.historyHold.skipRemaining > 0) {
             this.historyHold.skipRemaining -= 1;
           } else {
