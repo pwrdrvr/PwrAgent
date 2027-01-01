@@ -8290,6 +8290,66 @@ it("queues one accessible earlier request behind a head read and uses its curren
   expect(app.detail.textContent).toContain("Earlier answer");
 });
 
+it("releases an abandoned compact retry after switching to full details", async () => {
+  const windowReader = vi.fn(async (_cache, _thread, cursor) => {
+    if (cursor) throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    return compactPage("last", "Latest answer", "compact-only");
+  });
+  const app = await remotePhone({ windowReader, advertised: [true], answer(method, _owner, args) {
+    if (method !== "thread.history") return;
+    return tuple([tuple("full", [tuple("full", "assistant", "Full answer", "message", 0)])], args.has(3) ? undefined : "full-only");
+  } });
+  app.thread("Task A").click();
+  await app.tick(300);
+  earlierButton(app.detail).click();
+  await app.tick();
+  [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Load details").click();
+  await app.tick(300);
+  expect(earlierButton(app.detail).getAttribute("aria-disabled")).toBe("false");
+  earlierButton(app.detail).click();
+  await app.tick();
+  expect(app.routed.filter(([method]) => method === "thread.history").map(([, , args]) => args.get(3)))
+    .toEqual([undefined, "full-only"]);
+  expect(windowReader).toHaveBeenCalledTimes(2);
+});
+
+it("queues a pull while a head read is pending", async () => {
+  const pending = Promise.withResolvers();
+  let heads = 0;
+  const windowReader = vi.fn(async (_cache, _thread, cursor) => {
+    if (cursor) return compactPage("first", "Earlier answer");
+    if (++heads === 2) await pending.promise;
+    return compactPage("last", "Latest answer", "older-" + heads);
+  });
+  const app = await remotePhone({ windowReader, advertised: [true] });
+  app.thread("Task A").click();
+  await app.tick(300);
+  document.getElementById("refresh").click();
+  await app.tick();
+  pullHistory(app.detail.querySelector("article"));
+  pending.resolve();
+  await app.tick(300);
+  expect(windowReader.mock.calls.map(args => args[2])).toEqual([undefined, undefined, "older-2"]);
+});
+
+it("clears cursor recovery copy and focuses the newly prepended first message", async () => {
+  let expired = false;
+  const windowReader = vi.fn(async (_cache, _thread, cursor) => {
+    if (cursor && !expired) { expired = true; throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED); }
+    return cursor ? compactPage("first", "Earlier answer") : compactPage("last", "Latest answer", "older");
+  });
+  const app = await remotePhone({ windowReader, advertised: [true] });
+  app.thread("Task A").click();
+  await app.tick(300);
+  earlierButton(app.detail).click();
+  await app.tick(2500);
+  expect(app.detail.textContent).not.toContain("Checking the newest messages first");
+  earlierButton(app.detail).focus();
+  earlierButton(app.detail).click();
+  await app.tick();
+  expect(document.activeElement).toBe(app.detail.querySelector('article[data-key="first"]'));
+});
+
 it("keeps full details across refresh, expiry recovery and earlier pulls", async () => {
   let reads = 0;
   const readWindow = vi.fn(async () => compactPage("last", "Compact answer", "compact-only"));

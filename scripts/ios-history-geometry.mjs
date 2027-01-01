@@ -29,6 +29,8 @@ try {
       });
       const idle = await measure();
       assert.ok(idle.targetHeight >= 44 && idle.targetWidth >= 44);
+      await page.evaluate(() => { document.querySelector(".history-controls [role=status]").textContent = "Loading earlier messages"; });
+      assert.equal((await measure()).height, idle.height, "live announcement stays outside transcript layout");
       for (const [kind, y] of [["touchstart", 180], ["touchmove", 240], ["touchmove", 310]]) {
         await page.evaluate(({ kind, y }) => {
           const node = document.querySelector("#detail-main article");

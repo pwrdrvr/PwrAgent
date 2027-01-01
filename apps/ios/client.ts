@@ -4736,7 +4736,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let closing = gapPages, climbing = false;
   let windowed = false, offerDetails = false, manualPages = false, changedBytes = true;
   let fullDetails = false, queuedEarlier: boolean | undefined, explicitEarlier = false, hadEarlier = false;
-  let earlierResult = "", earlierError = false;
+  let earlierResult = "", earlierError = false, checkingEarlier = false;
   // An older page failed. The same read again would most likely fail as well,
   // so it waits for the person, or for something else to succeed.
   let stalled = false;
@@ -6167,10 +6167,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const busy = explicitEarlier || queuedEarlier !== undefined || loading && readingOlder || owedOlder !== undefined;
     const offline = !viewer || away;
     const exhausted = !copy.earlier && hadEarlier;
-    if (exhausted && document.activeElement === more) {
-      const first = displayed.values().next().value?.node;
-      if (first) { first.tabIndex = -1; first.focus({ preventScroll: true }); }
-    }
     more.hidden = exhausted;
     historyStart.hidden = !exhausted;
     historyControls.setAttribute("aria-busy", String(busy));
@@ -6189,7 +6185,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       return;
     }
     // No cursor must never accidentally mean 'read the newest page'.
-    if (copy.next === undefined) return;
+    if (copy.next === undefined) { paintEarlier(); return; }
     if (olderRetry.waitingForOwner) { paintEarlier(); return; }
     explicitEarlier = true;
     climbing = false;
@@ -6200,7 +6196,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     void load(copy.next);
   }
   pullEarlier(detailContent, signal,
-    () => !!viewer && !away && !denied && copy.next !== undefined && !loading && !explicitEarlier && queuedEarlier === undefined,
+    () => !!viewer && !away && !denied && copy.next !== undefined && (!loading || !readingOlder) && !explicitEarlier && queuedEarlier === undefined,
     paintEarlier, askEarlier);
   const signInNote = element("div", "", "notice sign-in");
   signInNote.append(element("p", "Sign in to Cloudflare to reach " + displayName(host) + " at " + host.hostname + "."),
@@ -6215,6 +6211,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
    * message in view stays where it is unless the person is at the bottom.
    */
   function draw(head = false) {
+    const focusEarlier = document.activeElement === more;
     const anchor = stick ? undefined : inView(new Set(copy.rows.map(({ key }) => key)));
     const { scrollTop: top, scrollHeight: height } = detailContent;
     // Until all of a saved copy is drawn, this starts at its first drawn message.
@@ -6254,6 +6251,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (at === node) at = at.nextElementSibling;
       else detailContent.insertBefore(node, at);
     }
+    if (focusEarlier && !copy.earlier) {
+      const first = displayed.values().next().value?.node;
+      if (first) { first.tabIndex = -1; first.focus({ preventScroll: true }); }
+    }
     drawMarks();
     if (stick) return toBottom();
     if (anchor) putAt(anchor);
@@ -6292,6 +6293,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (copy.next === undefined || owedOlder.compact !== windowed || !windowed && owedOlder.cursor !== copy.next) {
         owedOlder = undefined;
         olderRetry.reset();
+        explicitEarlier = false;
+        earlierError = false;
+        earlierResult = "";
+        historySaid.textContent = "";
+        paintEarlier();
       } else {
         if (!olderRetry.pending) void load(copy.next);
         return;
@@ -6507,6 +6513,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       await restored;
       if (signal.aborted || revision !== version) return;
       if (!cursor) attempts = 0;
+      if (!cursor && checkingEarlier) {
+        checkingEarlier = false;
+        earlierResult = "";
+        earlierError = false;
+        historySaid.textContent = "Earlier messages are ready";
+      }
       stalled = false;
       retryPage = undefined;
       const seen = new Set<string>(), fresh: Row[] = page instanceof Map ? [] : compactRows(page);
@@ -6621,6 +6633,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           return activeDashboard?.catalog.clear(chosen);
         }
         const expired = code === WireErrorCode.ERR_CURSOR_EXPIRED;
+        if (cursor && expired) checkingEarlier = true;
         if (cursor && explicitEarlier) {
           explicitEarlier = code === WireErrorCode.ERR_DEADLINE_EXCEEDED
             || code === WireErrorCode.ERR_OVERLOADED_BUSY || code === WireErrorCode.ERR_RATE_LIMITED;
@@ -6661,8 +6674,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (version === revision) {
         loading = false;
         paintEarlier();
-        if (dirty) changed();
-        else readInView();
+        const again = dirty;
+        if (queuedEarlier !== undefined) readInView();
+        if (again) changed();
+        else if (!loading) readInView();
       }
     }
   }
