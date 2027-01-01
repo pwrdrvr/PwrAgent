@@ -1,5 +1,5 @@
 import { parseCodexAsyncQuestionReply } from "../../packages/shared/src/codex-async-questions";
-import { codexAssistantMarkdown } from "../../packages/shared/src/codex-file-citations";
+import { codexAssistantMarkdown } from "../../packages/shared/src/codex-inline-directives";
 import { assistantTextWithoutVisualizations } from "../../packages/shared/src/codex-git-action-directives";
 import { parseThreadUrl } from "../../packages/shared/src/contracts/thread-link";
 import { parseLinearPaste, type LinearPasteLayout } from "../../packages/shared/src/linear-paste";

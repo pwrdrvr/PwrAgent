@@ -19490,7 +19490,8 @@ describe("MessagingController", () => {
           item: {
             id: "item-1",
             type: "agentMessage",
-            text: 'Summary: :codex-file-citation{path="/workspace/out/report.pdf" purpose="output"}',
+            text: 'Summary: :codex-file-citation{path="/workspace/out/report.pdf" purpose="output"}\n\n'
+              + ':codex-followup[Add **charts**]{prompt="Add a revenue chart"}',
           },
         },
       },
@@ -19499,7 +19500,7 @@ describe("MessagingController", () => {
     expect(harness.delivered[0]).toMatchObject({
       kind: "message",
       role: "assistant",
-      parts: [{ type: "text", text: "Summary: `report.pdf`" }],
+      parts: [{ type: "text", text: "Summary: `report.pdf`\n\nAdd **charts**" }],
     });
   });
 

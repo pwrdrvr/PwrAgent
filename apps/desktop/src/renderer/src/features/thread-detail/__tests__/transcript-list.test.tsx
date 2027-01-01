@@ -2256,6 +2256,34 @@ Implementation notes remain in a readable bubble.`;
     });
   });
 
+  it("shows and copies a Codex follow-up as its label", async () => {
+    const copyText = vi.fn(async () => undefined);
+    const { container } = render(
+      <TranscriptList
+        desktopApi={{ copyText }}
+        entries={[
+          {
+            type: "message",
+            id: "message-followup",
+            role: "assistant",
+            text: "Next:\n\n- :codex-followup[Format `Sheet1`]{prompt=\"Format the sheet\"}\n- :codex-followup[Add",
+          },
+        ]}
+        loading={false}
+        loadingMore={false}
+        onLoadOlder={async () => undefined}
+      />
+    );
+
+    expect(screen.getByText("Sheet1").closest("li")).toHaveTextContent(/^Format Sheet1$/);
+    expect(container).not.toHaveTextContent(/codex-followup|Format the sheet|Add/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledWith("Next:\n\n- Format `Sheet1`\n- ");
+    });
+  });
+
   it("hides Codex Desktop git directives from assistant messages and copied text", async () => {
     const copyText = vi.fn(async () => undefined);
     const visibleText =
