@@ -183,6 +183,7 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
     // Without the operator, a stopped turn is only checked again. The owner refuses until a later one completes.
     if ((!retry && (current?.status !== "current" || failed)) || item.review.status === "running"
       || (!approval && !disposition.auto && !disposition.stoppedTurn)) return;
+    if (approval?.override === "skip" && (!retry || step.kind !== "prompt" || step.id === "investigate")) return;
     if (approval) {
       if (approval.stepId !== step.id || (!retry && (step.kind !== "open_pr" || factoryOpenPrAuthority(step) !== "ask"))) return;
       approved = true;
@@ -356,6 +357,16 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       if (!previous) {
         const at = now();
         const base = item.run ?? { backend, threadId, workflowId: item.workflowId, done: [], resumedGates: [], updatedAt: at };
+        if (approval?.override === "skip") {
+          if (setup.workflow.source !== "customized" || !setup.assignment.override?.steps.some(row =>
+            row.kind === "prompt" && row.id === step.id && row.enabled !== false)) return;
+          const resumedGates = [...base.resumedGates.filter(entry => entry.stepId !== step.id),
+            { stepId: step.id, headOid, baseOid, policyKey, at, skipped: true as const }];
+          const skipped = append({ ...base, resumedGates, failed: undefined }, step, "skipped", headOid, at, "Skipped by operator");
+          if (!store.compareAndSet(item.run, skipped)) return;
+          request();
+          return { status: "skipped" as const };
+        }
         if (selection.gate) {
           const resumedGates = [...base.resumedGates.filter((entry) => entry.stepId !== step.id),
             { stepId: step.id, headOid, baseOid, policyKey, at }];
@@ -579,12 +590,13 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
     dispose() { disposed = true; requested = false; },
     async approve(payload: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> {
       if (!payload.approval || payload.instanceId || payload.ownerProjectKey && payload.ownerProjectKey !== payload.projectKey
-        || (payload.override && payload.override !== "continue_gate") || payload.draft || disposed) throw new Error("A local operator approval is required.");
+        || (payload.override && payload.override !== "continue_gate" && payload.override !== "skip") || payload.draft || disposed) throw new Error("A local operator approval is required.");
       const find = async () => (await ports.discover()).find((entry) => entry.projectKey === payload.projectKey
         && entry.backend === payload.backend && entry.threadId === payload.threadId);
       let item = await find();
       if (!item) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
       const stopped = item.disposition.stoppedTurn;
+      if (stopped && payload.override === "skip") throw new Error("Resolve the stopped turn before skipping a prompt.");
       if (stopped && !payload.override) {
         const { approval, stepId } = payload;
         if (item.disposition.nextStep?.step.id !== stepId || approval.headOid !== item.headOid
@@ -603,7 +615,7 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       }
       if (!result) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
       if (result.status === "blocked" || result.status === "deferred") throw new Error(result.reason);
-      if (result.status === "gate_resumed") return { ok: true, action: result.status };
+      if (result.status === "gate_resumed" || result.status === "skipped") return { ok: true, action: result.status };
       if (payload.stepId === "verify") return { ok: true, action: result.status === "running" ? "verifying" : "verified_locally" };
       if (item.plan.find((entry) => entry.step.id === payload.stepId)?.step.kind !== "open_pr") return { ok: true, action: "step_started" };
       if (result.status === "running") return { ok: true, action: "opening_pr" };

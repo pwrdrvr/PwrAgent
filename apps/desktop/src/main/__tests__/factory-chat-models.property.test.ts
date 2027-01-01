@@ -95,3 +95,24 @@ it.each(["gpt-5-mini", "nano", "claude-haiku-4", "gemini-flash", "jev-latest", "
     expect(factoryModelPlan({ ...models, investigation: id }, backends, decision).holds.join()).toContain("investigation");
   },
 );
+
+it("binds the ordered role list to the plan across storage and rejects a partial account", () => {
+  const backend = "codex";
+  const backends = [{ ...catalog[0]!, launchpadOptions: { models: ["coder", "one", "two"].map(id => ({
+    ...catalog[0]!.launchpadOptions.models[0]!, id,
+  })) } }];
+  const alternatives = ["one", "two"].map(model => ({ model, backend, ...options }));
+  const selection = { investigation: { ...options, alternatives } };
+  const plan = factoryModelPlan(models, backends, decision, selection);
+  expect(plan.holds).toEqual([]);
+  const row = projectAutomationFields({ workflowId: "pr-late", automation: {
+    ...resolveFactoryProjectAutomation(), models, modelOptions: selection,
+  } });
+  const saved = readProjectAutomation(row).automation!;
+  expect(saved.modelOptions).toEqual(selection);
+  expect(factoryModelPlan(models, backends, decision, saved.modelOptions).digest).toBe(plan.digest);
+  alternatives.reverse();
+  expect(factoryModelPlan(models, backends, decision, selection).digest).not.toBe(plan.digest);
+  row.investigation_alternatives = JSON.stringify([{ ...alternatives[0], accountRef: "abc" }]);
+  expect(readProjectAutomation(row).automation).toBeUndefined();
+});

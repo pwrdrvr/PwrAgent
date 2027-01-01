@@ -470,6 +470,8 @@ export interface FactoryWorkflowRunningStep {
 }
 
 export interface FactoryWorkflowResumedGate {
+  /** One operator-added prompt waived at this range. Never a successful turn receipt. */
+  skipped?: true;
   baseOid?: string;
   policyKey?: string;
   stepId: string;
@@ -602,6 +604,7 @@ export const FACTORY_FEDERATION_CAPABILITY = "factory_federation_v1" satisfies F
 export const FACTORY_PEER_LOCAL_ITEMS_LIMIT = 100;
 
 export interface FactoryLocalItem {
+  canSkipPrompt?: boolean;
   /** Stable row key (`thread:${backend}:${threadId}` or federated variant). */
   key: `thread:${string}`;
   projectKey: string;
@@ -1319,7 +1322,7 @@ function pendingWorkflowPause(
     if (!entry.pauseScope) continue;
     resumed ??= new Map(run?.resumedGates.map((gate) => [gate.stepId, gate]));
     const gate = resumed.get(entry.step.id);
-    if (!head || !gate || normalizedOid(gate.headOid) !== head || gate.policyKey !== entry.pauseScope.policyKey
+    if (!head || !gate || gate.skipped || normalizedOid(gate.headOid) !== head || gate.policyKey !== entry.pauseScope.policyKey
       || gate.baseOid !== entry.pauseScope.baseOid) return entry;
   }
   // Other workflows pause only after the most recent completed step.
@@ -1363,6 +1366,10 @@ export function deriveLocalPrePrPlan(
   const badges: FactoryLocalBadge[] = [];
   let prevDone = true;
 
+  const skips = new Set(late && run?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+    ? run.resumedGates.filter(gate => gate.skipped && head && base && thread.policyKey
+      && gate.headOid === head && gate.baseOid === base && gate.policyKey === thread.policyKey).map(gate => gate.stepId)
+    : []);
   const records = new Map<string, FactoryWorkflowCompletedStep>();
   const duplicate = new Set<string>();
   for (const record of run?.done ?? []) {
@@ -1505,7 +1512,10 @@ export function deriveLocalPrePrPlan(
         break;
       }
       case "prompt": {
-        if (step.when === "logic" && !hasLogicChangedFiles(changedFiles)) {
+        if (step.id !== "investigate" && skips.has(step.id)) {
+          status = "skipped";
+          subLabel = "Skipped by operator at this commit";
+        } else if (step.when === "logic" && !hasLogicChangedFiles(changedFiles)) {
           status = "skipped";
           subLabel = "No Logic changes";
         } else if (doneAtCurrentHead) {

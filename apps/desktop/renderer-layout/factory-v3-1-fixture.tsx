@@ -9,7 +9,7 @@ import type {
 type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
-import { resolveEffectiveProjectWorkflow, resolveFactoryProjectAutomation, type FactoryLocalItem, type FactoryPlannedStep } from "@pwragent/shared/factory-workflow";
+import { deriveLocalPrePrPlan, disposeLocalThread, resolveEffectiveProjectWorkflow, resolveFactoryProjectAutomation, type FactoryLocalItem, type FactoryPlannedStep } from "@pwragent/shared/factory-workflow";
 import { NAVIGATION_QUERY_PROTOCOL_VERSION } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
@@ -613,6 +613,27 @@ const localItems: FactoryLocalItem[] = [
   },
 ];
 
+if (params.has("late-failure")) {
+  const item = localItems[0]!;
+  const baseOid = HEAD_OID(40);
+  const policyKey = "d".repeat(64);
+  const headOid = item.headOid!;
+  const workflowId = "pr-late";
+  const workflow = resolveEffectiveProjectWorkflow(item.projectKey, {
+    assignments: { [item.projectKey]: { workflowId } }, snippets: [], workflows: [],
+  });
+  Object.assign(item, {
+    workflowId, workflowName: "PR Late", policyKey, prMode: "late", detached: false,
+    worktreePath: "/sample/aster", branch: "fix/checksum", agentRunning: true,
+    harnessLabel: "Antigravity", backend: "acp:antigravity",
+  });
+  item.git.baseTipCommit = baseOid;
+  item.run = { backend: item.backend, threadId: item.threadId, workflowId, done: [], resumedGates: [], updatedAt: NOW,
+    failed: { stepId: "investigate", headOid, baseOid, policyKey, reason: "Implementing session is pinned to its provider.", at: NOW } };
+  item.plan = deriveLocalPrePrPlan({ ...item, headOid }, workflow.steps, item.run).plan;
+  item.disposition = disposeLocalThread({ ...item, autopilotMode: "semi_auto", now: NOW });
+}
+
 const api: Partial<DesktopApi> = {
   readFactoryWorkflowLibrary: budgetOnly ? async () => ({
     workflows: [], snippets: [],
@@ -638,6 +659,12 @@ const api: Partial<DesktopApi> = {
     return {
       projectKey, assignment, workflow, profileWorkflow: workflow, tracked: true, revision: "a".repeat(64),
       owner: { instanceId: "isolated", label: "Aster" }, effectiveMode: "observe",
+      codingChoices: [
+        { backend: "codex", model: "gpt-6.3-astra", roles: ["investigation", "review", "repair"],
+          reasoningEfforts: ["low", "medium", "high"], accountRef: "a".repeat(64) },
+        { backend: "claude", model: "opus[1m]", roles: ["investigation", "repair"],
+          reasoningEfforts: ["high"], accountRef: "b".repeat(64) },
+      ],
       plan: { digest: "fixture", summaries: [], holds: ["Select a decision model."] },
       ownership: { complete: false, warnings: ["Peer inventory exceeded the limit."] },
       eligibleThreadRefs: ["pwragent://thread/local?backend=codex"], openPrAuthority: "ask",

@@ -85,6 +85,24 @@ test.describe("Factory decision surfaces at 650px", () => {
     await expectNoAxeViolations(page, "pr-decision-drawer");
   });
 
+  test("an active turn keeps PR Late recovery readable and actionable", async ({ page }) => {
+    await open(page, "&local=1&late-failure&pr-late");
+    await selectRailRow(page, "Stream checksum validation");
+    const drawer = page.getByTestId("factory-local-drawer");
+    const recovery = drawer.getByRole("button", { name: /Choose models/ });
+    await expect(drawer).toContainText("Implementing session is pinned to its provider.");
+    await recovery.scrollIntoViewIfNeeded();
+    await expect(recovery).toBeInViewport();
+    await expectSheet(page, {
+      surface: "PR Late recovery",
+      root: "[data-testid='factory-local-drawer']",
+      primary: "[data-testid='factory-local-drawer'] .button--primary",
+      scroller: "[data-testid='factory-local-drawer'] .factory-drawer-v3__scroll",
+    });
+    await recovery.click();
+    await expect(page.getByRole("dialog", { name: "PR Late setup" })).toBeVisible();
+  });
+
   test("the Local drawer is a full-width sheet with a pinned action bar", async ({ page }) => {
     await open(page, "&local=1");
     await selectRailRow(page, "Stream checksum validation");

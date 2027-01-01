@@ -57,6 +57,7 @@ function FactoryLocalDrawerSheet(props: {
   drawerRef: RefObject<HTMLElement | null>;
   titleRef: RefObject<HTMLHeadingElement | null>;
   onClose: () => void;
+  onForgeSettings?: () => void;
   onOpenThread: (threadRef: string) => void;
   onEditWorkflow: () => void;
   onSetupSemiAuto?: () => void;
@@ -538,6 +539,14 @@ function FactoryLocalDrawerSheet(props: {
               <button type="button" className="factory-link-btn" onClick={onEditWorkflow}>
                 Choose models or exclude this thread
               </button>
+              {props.onForgeSettings && <button type="button" className="factory-link-btn" onClick={props.onForgeSettings}>
+                Agent forge tools
+              </button>}
+              {approval && !stoppedTurn && !pausedAfter && nextStep?.step.id === issue.step.id && issue.step.kind === "prompt"
+                && issue.step.id !== "investigate" && item.canSkipPrompt && <button type="button" className="factory-link-btn" disabled={busy}
+                  onClick={() => onAdvanceStep({ stepId: issue.step.id, approval, override: "skip" })}>
+                  Skip {issue.step.label} for this commit
+                </button>}
               <p>Exclusion stops automation for this thread. To open just one PR, push this commit and request
                 {" "}<code>create_pull_request</code> in the owning thread. Confirm the branch and commit on the approval card.
                 Unfinished steps stay unfinished.</p>

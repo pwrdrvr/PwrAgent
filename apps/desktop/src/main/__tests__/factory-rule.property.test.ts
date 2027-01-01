@@ -5,6 +5,7 @@ import { parseTurnRoutingRule, type StoredTurnRoutingRule } from "@pwragent/shar
 import { PlanLimitStore } from "../app-server/plan-limit-store";
 import { selectFactoryCoding } from "../factory-selection";
 import { factoryCodingAccountRef, factoryUsage, type CodingOwner, type CodingRequest } from "../factory/factory-selection-policy";
+import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
 import { setupDigest } from "../settings/factory-project-automation";
 import { usageAccountKey } from "../usage-account-identity";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -233,4 +234,43 @@ it.each([
   request.automation.models.review = model;
   request.automation.modelOptions!.review = { reasoningEffort };
   expect(Boolean((await f.choose([])).effective)).toBe(eligible);
+});
+
+it.each([true, false])("never interprets a Factory choice as human dispatch on Antigravity (restricted=%s)", async restricted => {
+  const f = fixture();
+  const kind = "acp:antigravity";
+  const acp = structuredClone(f.backends[0]!);
+  acp.kind = kind;
+  acp.launchpadOptions!.models = [{ ...acp.launchpadOptions!.models![0]!, id: "gemini-pro" }];
+  f.backends.push(acp);
+  f.request.backend = kind;
+  const alternate = { backend: kind, model: "gemini-pro", accountRef: factoryCodingAccountRef(acp)!, reasoningEffort: "high" };
+  f.request.automation.modelOptions!.investigation = { alternatives: [alternate] };
+  setProviderAutomationPoliciesResolver(() => restricted ? {
+    [kind]: { provider: kind, mode: "require_human_dispatch" },
+  } : {});
+  try {
+    const result = await f.choose([]);
+    if (restricted) {
+      expect(result.effective).toBeUndefined();
+      expect(result.diagnostics.join()).toContain("human dispatch");
+    } else expect(result.effective).toMatchObject(alternate);
+  } finally {
+    setProviderAutomationPoliciesResolver(undefined);
+  }
+});
+
+it.each([32, 64, 128])("resolves ordered choices once for %i rules", async count => {
+  const f = fixture();
+  const alternate = { backend, model: "alternate", accountRef: factoryCodingAccountRef(f.backends[0]!)!, reasoningEffort: "high" };
+  f.request.automation.modelOptions!.investigation = { alternatives: [alternate] };
+  f.request.automation.models.investigation = "missing";
+  delete f.request.automation.models.fallback;
+  const preferences = Array.from({ length: count }, (_, i) => ({ ...f.stored, id: String(i),
+    group: [{ backend, model: "unapproved" }], priority: i }));
+  const decision = await f.choose(preferences);
+  expect(decision.effective).toMatchObject(alternate);
+  expect(decision.chosenIndex).toBe(1);
+  expect(decision.skipped).toHaveLength(count + 1);
+  expect(f.counts()).toEqual({ catalogs: 1, readings: 0 });
 });

@@ -291,3 +291,48 @@ it("holds one paid claim across repeated observations until UX confirmation", as
     removeTempStateDbDir(tempDir);
   }
 });
+
+it("skips only a failed added prompt once and never turns the waiver into a successful turn", async () => {
+  const previous = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const { dbPath, tempDir } = createTempStateDb("factory-skip-");
+  const db = StateDb.open(dbPath);
+  try {
+    const { ports, setup, item, identity, projectKey, checkout } = automaticFixture();
+    ports.store = new SqliteFactoryWorkflowRunStore(db);
+    const extra = { kind: "prompt", id: "extra", text: "Check labels", label: "Labels", gate: "auto" } as const;
+    setup.workflow.steps.splice(2, 0, extra);
+    setup.workflow.source = "customized";
+    setup.assignment.override = { basedOnRevision: 1, steps: setup.workflow.steps };
+    const complete = ports.owner.advance;
+    ports.owner.advance = async input => input.step.id === "extra"
+      ? { status: "blocked", reason: "Unavailable model" } : complete(input);
+    const scheduler = createFactoryAutomaticScheduler(ports);
+    scheduler.request();
+    await scheduler.drain();
+    const before = item();
+    expect(before.run?.failed?.stepId).toBe("extra");
+    const request = { ...identity, projectKey, stepId: "extra", override: "skip" as const,
+      approval: { headOid: before.headOid!, baseOid: before.git.baseTipCommit!, policyKey: before.policyKey! } };
+    await expect(scheduler.approve({ ...request, stepId: "investigate" })).rejects.toThrow("stale");
+    // Stop discovery after the operator decision to measure only the waiver.
+    ports.discover = async () => item().run?.failed ? [item()] : [];
+    const { writes } = await measureSqliteWrites(async () => {
+      await expect(scheduler.approve(request)).resolves.toMatchObject({ action: "skipped" });
+      await scheduler.drain();
+      await expect(scheduler.approve(request)).rejects.toThrow("stale");
+    });
+    scheduler.dispose();
+    expect(item().plan.find(entry => entry.step.id === "extra")?.status).toBe("skipped");
+    expect(item().run?.done.some(row => row.stepId === "extra")).toBe(false);
+    expect(item().run?.log?.at(-1)?.event).toBe("skipped");
+    checkout.headOid = "d".repeat(40);
+    expect(item().plan.find(entry => entry.step.id === "extra")?.status).not.toBe("skipped");
+    expectSqliteWriteBudget({ scenario: "factory-operator-skip", note: "One range-bound prompt waiver. Replay writes nothing.", writes });
+  } finally {
+    db.close();
+    if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
+    removeTempStateDbDir(tempDir);
+  }
+});

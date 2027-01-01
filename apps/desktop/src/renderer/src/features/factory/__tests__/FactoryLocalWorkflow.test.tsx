@@ -400,6 +400,22 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     expect(screen.queryByText(/Continue to Investigate/)).toBeNull();
   });
 
+  it("keeps recovery visible without offering a retry during the implementing turn", () => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    item.workflowId = "pr-late";
+    item.agentRunning = true;
+    item.plan.push({ step: { id: "investigate", label: "Investigate", kind: "prompt", gate: "auto" },
+      status: "pending", phase: "pre_pr", currentFailure: "Provider requires human dispatch." });
+    const edit = vi.fn();
+    render(<FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
+      drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
+      onOpenThread={vi.fn()} onEditWorkflow={edit} onAdvanceStep={vi.fn()} />);
+    expect(screen.getByText("Provider requires human dispatch.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Retry/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Choose models/ }));
+    expect(edit).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ["prompt", "Investigate"], ["review", "Review"], ["rebase", "Refresh base"], ["verify", "Verify"],
   ] as const)("offers a failed %s step again and drops consent on a stale head, base, policy or missing failure pin", (kind, label) => {

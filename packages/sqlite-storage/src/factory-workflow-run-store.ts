@@ -73,6 +73,8 @@ function serializeRunPayload(run: FactoryWorkflowRun) {
         role: entry.attempt.role,
         turnId: entry.attempt.turnId,
         model: entry.attempt.model,
+        provider: entry.attempt.provider,
+        ...(entry.attempt.unlimitedCoding ? { unlimitedCoding: true } : {}),
         reasoningEffort: entry.attempt.reasoningEffort,
         reservedUsd: entry.attempt.reservedUsd,
       } } : {}),
