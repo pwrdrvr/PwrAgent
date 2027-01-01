@@ -684,6 +684,8 @@ export interface FactoryLaunchUxActionState {
   childThreadRef?: string;
   designHeadOid?: string;
   designTurnId?: string;
+  /** True for a `pending` turn that stopped without a recorded result. Only the operator can continue it. */
+  stalled?: boolean;
   /** Durable local Git ref where existing commits were preserved during a clean restart. */
   preservedRef?: string;
   /** Commit OID preserved at `preservedRef` during a clean restart. */
@@ -2013,10 +2015,10 @@ export function disposeLocalThread(params: {
   // An explicitly approved Factory UX child turn is currently running in this worktree.
   if (uxAction?.kind === "pending" && !agentRunning && !isHeld) {
     return {
-      lane: "pre_pr",
+      lane: uxAction.stalled ? "needs_you" : "pre_pr",
       reasonRank: 2,
       pill: uxAction.designHeadOid ? "UX review" : "UX design",
-      pillKind: "running",
+      pillKind: uxAction.stalled ? "decision" : "running",
       reasonLine: uxAction.explanation,
       auto: false,
       nextStep,
@@ -2026,8 +2028,9 @@ export function disposeLocalThread(params: {
   // A finished paid turn waiting on the design child is not still coding.
   if (run?.running?.uxHold && !agentRunning && !isHeld) {
     return {
-      lane: "needs_you", reasonRank: 2, pill: "UX review", pillKind: "decision",
-      reasonLine: run.running.uxHold, auto: false, nextStep,
+      lane: "needs_you", reasonRank: 2,
+      pill: uxAction && uxAction.kind !== "review_implementation" ? "UX design" : "UX review", pillKind: "decision",
+      reasonLine: uxAction?.explanation ?? run.running.uxHold, auto: false, nextStep,
     };
   }
 

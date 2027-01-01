@@ -2800,7 +2800,7 @@ function FactoryWorkspace(props: {
       item.projectKey === localItem.projectKey && item.localItem?.threadRef === localItem.threadRef
     ))?.localItem;
     if (localItem.peer || prePrReadState.loading || prePrReadState.error || !matchesLaunchUxRequest(current, request)) {
-      showToast("Refresh Factory and review the current UX evidence before approving.");
+      showToast("This branch changed. Review the current UX action before you approve it.");
       return;
     }
     const runUx = api?.runFactoryLaunchUxAction;
@@ -2809,9 +2809,9 @@ function FactoryWorkspace(props: {
     setLocalStepError(undefined);
     const canonicalItemId = factoryLocalQueueItemId(localItem);
     const verb = request.action === "restart_baseline"
-      ? "Clean restart for UX design"
+      ? "Restart branch for UX design"
       : request.action === "start_design"
-        ? "Approve Factory UX design"
+        ? "Approve UX design"
         : "Approve UX review";
     const ownerLabel = guided.localHost.label;
     const actionKey = `workflow-ux:${canonicalItemId}:${request.action}`;
@@ -2832,16 +2832,16 @@ function FactoryWorkspace(props: {
     try {
       const result = await runUx(request);
       const label = result.action === "restarted_baseline"
-        ? `Reset to ${result.headOid.slice(0, 7)} · commits preserved at ${result.preservedRef ?? "local ref"}`
+        ? `Restarted from ${result.headOid.slice(0, 10)} · earlier commits kept at ${result.preservedRef ?? "a local ref"}`
         : result.action === "ux_design_started"
-          ? `Started Factory UX design (${result.childThreadId ?? "Claude"})`
-          : `Started same-child UX review (${result.childThreadId ?? "Claude"})`;
+          ? "UX design started in a Claude subthread"
+          : "UX review started in the design subthread";
       actionReceipts.ack(receipt.id, ownerLabel);
       actionReceipts.materialize(receipt.id, { label, itemId: canonicalItemId });
       showToast(label);
       setLocalRefreshNonce((n) => n + 1);
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : "Could not complete Factory UX action.";
+      const message = cause instanceof Error ? cause.message : "Could not complete the UX action.";
       actionReceipts.fail({
         id: receipt.id,
         failedAt: 1,

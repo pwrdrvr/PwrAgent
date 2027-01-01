@@ -21,6 +21,7 @@ import {
   executeFactoryLaunchUxAction,
   projectUxActionState,
   resolveUxPolicy,
+  UX_UNCONFIRMED_REFUSAL,
   type FactoryLaunchUxHandoffPorts,
   type UxChild,
   type UxRecord,
@@ -102,7 +103,7 @@ export function factoryLaunchUx(
       handoffPorts?.onUxUpdated?.();
     } else {
       file.write({ ...current, pending: undefined, completed: undefined, review: undefined,
-        refusal: "Confirm the clean planning branch, full HEAD, same child and final FACTORY_UX_DESIGN or FACTORY_UX_CLEAR line." });
+        refusal: UX_UNCONFIRMED_REFUSAL });
       handoffPorts?.onUxUpdated?.();
     }
   }
@@ -190,6 +191,7 @@ export function factoryLaunchUx(
         policyKey: item.policyKey,
         record,
         evaluation,
+        childTurnActive: record?.pending ? handoffPorts?.isChildTurnActive?.(record.pending.threadId) : undefined,
       });
     } catch {
       return undefined;

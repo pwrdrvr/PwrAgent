@@ -20,7 +20,7 @@ import { nextRovingIndex } from "../../lib/roving-index";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryActionBarHost, FactoryActionBarScope, FactoryActionBarSlot } from "./FactoryActionBar";
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
-import { isPublicationWorkflow, launchApproval, stalledLaunchStep } from "./factory-launch-policy";
+import { isPublicationWorkflow, launchApproval, launchUxActionState, stalledLaunchStep } from "./factory-launch-policy";
 import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
 import { FactoryLaunchUxActionCard } from "./FactoryLaunchUxActionCard";
 import { FactoryStageTrace } from "./FactoryStageTrace";
@@ -123,6 +123,9 @@ function FactoryLocalDrawerSheet(props: {
   const approval = decision?.request.approval;
   const recovery = factoryVerifyRecovery(item);
   const recoveryStatus = useRef<HTMLParagraphElement>(null);
+  const ux = launchUxActionState(item);
+  // Later steps cannot pass until the operator settles the UX action, so its card holds the one primary button.
+  const uxNeedsOperator = Boolean(ux && (ux.kind !== "pending" || ux.stalled));
   const isLanding = nextStep?.step.kind === "land_local" && !pausedAfter && !item.agentRunning;
   const landingHead = item.headOid;
   const landingBase = item.git.baseTipCommit;
@@ -605,11 +608,12 @@ function FactoryLocalDrawerSheet(props: {
             </p>
             {item.localLandingWarning && <p className="factory-field__help" role="status">{item.localLandingWarning}</p>}
           </div>}
-          <FactoryActionBarSlot>
+          {/* Remounting with the UX card keeps its actions first in the pinned bar. */}
+          <FactoryActionBarSlot key={ux ? "after-ux" : "only"}>
             <div className="factory-decision-card__actions">
               <button
                 type="button"
-                className="button button--primary"
+                className={`button ${uxNeedsOperator ? "button--secondary" : "button--primary"}`}
                 disabled={busy || (isLanding && (!landingHead || !landingBase || totalDirty > 0 || nextStep.status !== "current"))}
                 onClick={event => {
                   if (recovery && event.detail > 1) return;

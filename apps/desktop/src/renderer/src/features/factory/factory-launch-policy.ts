@@ -210,16 +210,33 @@ export function launchApproval(item: FactoryLocalItem) {
   };
 }
 
+/** The UX action this window can offer. A peer's UX action belongs to the owning machine. */
+export function launchUxActionState(item: FactoryLocalItem) {
+  return !item.peer && isPublicationWorkflow(item) && item.prMode === "late" ? item.uxAction : undefined;
+}
+
+/** What the operator must settle before a UX action can run, or undefined when nothing blocks it. */
+export function launchUxActionBlocker(item: FactoryLocalItem): string | undefined {
+  const ux = launchUxActionState(item);
+  if (!ux || ux.kind === "pending") return undefined;
+  if (item.agentRunning) return "Wait for the current turn in this thread to finish.";
+  if (item.git.rebaseInProgress || item.git.conflictedFiles?.length) return "Finish or abort the rebase first.";
+  const dirty = item.git.dirtyFiles + item.git.untrackedFiles;
+  if (dirty > 0) return `Commit or remove ${dirty === 1 ? "the uncommitted file" : `the ${dirty} uncommitted files`} first.`;
+  if (ux.kind === "restart_design" && item.run?.running && !item.run.running.uxHold) {
+    return "Wait for the running Factory step to finish.";
+  }
+  return undefined;
+}
+
 export function matchesLaunchUxRequest(
   item: FactoryLocalItem | undefined,
   request: FactoryLaunchUxActionRequestPayload,
 ): boolean {
-  const ux = item?.uxAction;
-  if (!item || !ux || item.peer || !isPublicationWorkflow(item) || item.prMode !== "late"
-    || item.agentRunning || request.instanceId
-    || item.projectKey !== request.projectKey || item.backend !== request.backend || item.threadId !== request.threadId
-    || item.git.dirtyFiles + item.git.untrackedFiles > 0
-    || item.git.rebaseInProgress || Boolean(item.git.conflictedFiles?.length)) return false;
+  const ux = item && launchUxActionState(item);
+  if (!item || !ux || request.instanceId || launchUxActionBlocker(item)
+    || item.projectKey !== request.projectKey || item.backend !== request.backend
+    || item.threadId !== request.threadId) return false;
   if (request.action === "restart_baseline") {
     const consent = request.restartConsent;
     return ux.kind === "restart_design"

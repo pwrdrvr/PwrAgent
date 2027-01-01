@@ -124,7 +124,7 @@ describe("FactoryLaunchUxActionCard in FactoryLocalDrawer", () => {
     renderDrawer(item, onRunUxAction);
 
     expect(screen.getByTestId("factory-ux-action-card")).toHaveTextContent(/clean restart is necessary/i);
-    expect(screen.getByTestId("factory-ux-action-card")).toHaveTextContent(/uxReview: auto \(unchanged/i);
+    expect(screen.getByTestId("factory-ux-action-card")).toHaveTextContent(/UX review: auto\. This action does not change it/i);
 
     // Clicking Prepare opens separate consent; Decline triggers nothing.
     fireEvent.click(screen.getByTestId("factory-ux-prepare-restart"));
@@ -169,11 +169,10 @@ describe("FactoryLaunchUxActionCard in FactoryLocalDrawer", () => {
     }, { headOid: BASE });
 
     const { rerender } = renderDrawer(initial, onRunUxAction);
-    expect(screen.getByTestId("factory-ux-action-card")).toHaveTextContent("opus[1m]");
     expect(screen.getByTestId("factory-ux-action-card")).toHaveTextContent("refs/pwragent/ux-preserved/feat-ux-control-aaaaaaaaaaaa-1234");
 
     fireEvent.click(screen.getByTestId("factory-ux-prepare-design"));
-    expect(screen.getByTestId("factory-ux-design-confirm")).toBeInTheDocument();
+    expect(screen.getByTestId("factory-ux-confirm")).toHaveTextContent(/paid Claude turn.*opus\[1m\] at high effort/i);
 
     // Head changes while approval box is open -> stale confirmation closes automatically!
     const movedHead = "c".repeat(40);
@@ -200,7 +199,7 @@ describe("FactoryLaunchUxActionCard in FactoryLocalDrawer", () => {
         onRunUxAction={onRunUxAction}
       />,
     );
-    expect(screen.queryByTestId("factory-ux-design-confirm")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("factory-ux-confirm")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("factory-ux-prepare-design"));
     fireEvent.click(screen.getByTestId("factory-ux-confirm-design"));
@@ -234,7 +233,7 @@ describe("FactoryLaunchUxActionCard in FactoryLocalDrawer", () => {
     });
 
     const { rerender } = renderDrawer(reviewItem, onRunUxAction, onOpenThread);
-    fireEvent.click(screen.getByRole("button", { name: /Open UX child/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Open UX thread/i }));
     expect(onOpenThread).toHaveBeenCalledWith("pwragent://thread/claude-child-7?backend=claude");
 
     fireEvent.click(screen.getByTestId("factory-ux-prepare-review"));
@@ -282,7 +281,7 @@ describe("FactoryLaunchUxActionCard in FactoryLocalDrawer", () => {
     );
     expect(screen.queryByTestId("factory-ux-prepare-design")).not.toBeInTheDocument();
     expect(screen.queryByTestId("factory-ux-prepare-review")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Open UX child/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Open UX thread/i })).toBeInTheDocument();
 
     // Remote peer never shows the local approval card.
     const peerItem = buildDrawerItem(reviewItem.uxAction, {
@@ -304,5 +303,80 @@ describe("FactoryLaunchUxActionCard in FactoryLocalDrawer", () => {
       />,
     );
     expect(screen.queryByTestId("factory-ux-action-card")).not.toBeInTheDocument();
+  });
+
+  const restart: FactoryLaunchUxActionState = {
+    kind: "restart_design",
+    policy: "auto",
+    headOid: HEAD,
+    baseOid: BASE,
+    policyKey: POLICY_KEY,
+    restartBaselineOid: BASE,
+    preservedCommitCount: 2,
+    explanation: "A clean restart is necessary.",
+  };
+
+  it("moves focus into the confirmation and back to the button that opened it", () => {
+    renderDrawer(buildDrawerItem(restart));
+    screen.getByTestId("factory-ux-prepare-restart").focus();
+    fireEvent.click(screen.getByTestId("factory-ux-prepare-restart"));
+    const confirmation = screen.getByRole("group", { name: /^Restart feat\/ux-control from b{10}\?$/ });
+    expect(confirmation).toHaveFocus();
+
+    screen.getByTestId("factory-ux-decline").focus();
+    fireEvent.click(screen.getByTestId("factory-ux-decline"));
+    expect(screen.getByTestId("factory-ux-prepare-restart")).toHaveFocus();
+  });
+
+  it("does not carry restart consent over to a different baseline", () => {
+    const props = {
+      showRepo: false, snippets: [], skills: [], drawerRef: createRef<HTMLElement>(), titleRef: createRef<HTMLHeadingElement>(),
+      onClose: vi.fn(), onOpenThread: vi.fn(), onEditWorkflow: vi.fn(), onAdvanceStep: vi.fn(), onRunUxAction: vi.fn(),
+    };
+    const { rerender } = render(<FactoryLocalDrawer {...props} item={buildDrawerItem(restart)} />);
+    fireEvent.click(screen.getByTestId("factory-ux-prepare-restart"));
+    fireEvent.click(screen.getByRole("checkbox"));
+    rerender(<FactoryLocalDrawer {...props} item={buildDrawerItem({ ...restart, restartBaselineOid: "c".repeat(40) })} />);
+    expect(screen.queryByTestId("factory-ux-confirm")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("factory-ux-prepare-restart"));
+    expect(screen.getByRole("checkbox")).not.toBeChecked();
+    expect(screen.getByTestId("factory-ux-confirm-restart")).toBeDisabled();
+  });
+
+  it("says why an action is unavailable", () => {
+    const clean = buildDrawerItem(restart);
+    const cases: Array<[Partial<FactoryLocalItem>, RegExp]> = [
+      [{ agentRunning: true }, /current turn in this thread/i],
+      [{ git: { ...clean.git, dirtyFiles: 2, untrackedFiles: 1 } }, /the 3 uncommitted files/i],
+      [{ git: { ...clean.git, rebaseInProgress: true } }, /finish or abort the rebase/i],
+      [{
+        run: {
+          backend: "codex", threadId: "t-ux", workflowId: BUILTIN_PR_LATE_WORKFLOW_ID, done: [], resumedGates: [], updatedAt: 1,
+          running: { stepId: "investigate", startedAt: 1, turnId: "paid" },
+        },
+      }, /running Factory step/i],
+    ];
+    for (const [overrides, reason] of cases) {
+      renderDrawer({ ...clean, ...overrides });
+      expect(screen.getByTestId("factory-ux-action-card")).toHaveTextContent(reason);
+      expect(screen.getByTestId("factory-ux-prepare-restart")).toBeDisabled();
+      cleanup();
+    }
+  });
+
+  it("keeps one primary button while the UX action needs the operator", () => {
+    const child = { childThreadId: "child", childThreadRef: "pwragent://thread/child?backend=claude" };
+    const states: FactoryLaunchUxActionState[] = [
+      restart,
+      { ...restart, kind: "start_design" },
+      { ...restart, ...child, kind: "review_implementation", designHeadOid: BASE, designTurnId: "turn" },
+      { ...restart, ...child, kind: "pending", stalled: true },
+      { ...restart, ...child, kind: "pending" },
+    ];
+    for (const state of states) {
+      const { container } = renderDrawer(buildDrawerItem(state));
+      expect(container.querySelectorAll(".button--primary"), state.kind).toHaveLength(1);
+      cleanup();
+    }
   });
 });

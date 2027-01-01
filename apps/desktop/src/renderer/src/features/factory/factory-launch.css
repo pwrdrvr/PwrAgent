@@ -155,69 +155,73 @@
   white-space: nowrap;
 }
 
-.factory-ux-action-card {
-  display: grid;
-  gap: 8px;
-}
-
-.factory-ux-action__copy {
-  margin: 0;
-  color: var(--text-primary);
-  font-size: 13px;
-  line-height: 1.45;
-}
-
-.factory-ux-action__note {
-  margin: 0;
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.factory-ux-action__meta {
-  margin: 0;
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.45;
+.factory-ux-action {
+  grid-template-columns: minmax(0, 1fr);
   overflow-wrap: anywhere;
 }
 
-.factory-ux-action__meta code,
-.factory-ux-action__confirm code {
+.factory-ux-action p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.factory-ux-action .factory-ux-action__copy {
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.factory-ux-action .factory-ux-action__meta {
+  color: var(--text-muted);
+}
+
+.factory-ux-action code {
   font-family: var(--font-mono);
 }
 
+/* A divider, not a nested card. Its buttons follow it, or sit in the pinned bar when narrow. */
 .factory-ux-action__confirm {
   display: grid;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  background: var(--bg-panel);
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding-top: 12px;
+  scroll-margin: 12px;
+  outline-offset: 4px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.45;
-  color: var(--text-secondary);
 }
 
-.factory-ux-action__confirm p {
+.factory-ux-action__confirm strong {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.factory-ux-action__confirm ul {
+  display: grid;
+  gap: 4px;
   margin: 0;
+  padding-inline-start: 18px;
 }
 
 .factory-ux-action__consent {
   display: flex;
   align-items: flex-start;
   gap: 8px;
+  min-height: 24px;
   color: var(--text-primary);
   cursor: pointer;
 }
 
-.factory-ux-action__consent input[type="checkbox"] {
-  margin-top: 2px;
-  accent-color: var(--accent);
+.factory-ux-action__consent span {
+  min-width: 0;
 }
 
-.factory-ux-action__confirm-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+.factory-ux-action__consent input[type="checkbox"] {
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
 }

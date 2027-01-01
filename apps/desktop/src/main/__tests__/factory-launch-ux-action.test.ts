@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -17,7 +17,8 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import type { ThreadHandoffOrigin } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { factoryLaunchUx } from "../factory/factory-launch-ux";
-import type { FactoryLaunchUxHandoffPorts } from "../factory/factory-launch-ux-action";
+import { preserveCommitsAndResetBaseline, type FactoryLaunchUxHandoffPorts } from "../factory/factory-launch-ux-action";
+import { localDeliveryGit } from "../factory/factory-local-delivery";
 import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
 
 const tempRoots: string[] = [];
@@ -673,7 +674,7 @@ describe("Factory UX evidence action", () => {
       headOid: impl3,
       childThreadId: design.childThreadId,
     });
-    expect(afterMovedHead?.refusal).toMatch(/FACTORY_UX_CLEAR/i);
+    expect(afterMovedHead?.refusal).toMatch(/did not clear this branch/i);
   });
 
   it("blocks duplicate concurrent and sequential requests without launching extra paid turns", async () => {
@@ -889,5 +890,87 @@ describe("Factory UX evidence action", () => {
       baselineOid: harness.baseOid,
       preservedRef: restarted.preservedRef!,
     }]);
+  });
+
+  const designRequest = (harness: ReturnType<typeof createSyntheticUxHarness>): FactoryLaunchUxActionRequestPayload => ({
+    action: "start_design",
+    projectKey: harness.projectKey,
+    backend: "codex",
+    threadId: "parent-thread",
+    approval: { headOid: harness.git("rev-parse", "HEAD"), baseOid: harness.baseOid, policyKey: harness.policyKey },
+  });
+
+  it("keeps a recorded design when a later turn in the same child ends without a marker", async () => {
+    for (const uxReview of ["auto", "required"] as const) {
+      const harness = createSyntheticUxHarness({ uxReview });
+      const { threadId } = await harness.injectSyntheticHandoff({
+        turnId: "design",
+        reply: `Plan\nFACTORY_UX_DESIGN ${harness.baseOid}`,
+      });
+      await harness.injectSyntheticHandoff({ threadId, turnId: "question", reply: "The dialog uses the same width." });
+
+      // The evidence is still valid, so Factory must not offer or start a second paid design.
+      expect(await harness.ux.inspect(harness.buildItem())).toBeUndefined();
+      await expect(harness.ux.runAction(harness.buildItem(), designRequest(harness))).rejects.toThrow(/already recorded/i);
+      expect(harness.startedDesigns).toHaveLength(0);
+    }
+  });
+
+  it("asks for the operator when a UX turn stopped without a result", async () => {
+    const harness = createSyntheticUxHarness({ uxReview: "required" });
+    const started = await harness.ux.runAction(harness.buildItem(), designRequest(harness));
+    const disposition = async () => {
+      const item = harness.buildItem();
+      const uxAction = await harness.ux.inspect(item);
+      return { uxAction, ...disposeLocalThread({
+        plan: item.plan, autopilotMode: "semi_auto", headOid: item.headOid, agentRunning: false, uxAction,
+      }) };
+    };
+    expect(await disposition()).toMatchObject({ lane: "pre_pr", pillKind: "running", uxAction: { kind: "pending" } });
+    expect((await disposition()).uxAction?.stalled).toBeUndefined();
+
+    // The app quit during the turn, so no terminal event arrived.
+    harness.activeChildren.delete(started.childThreadId!);
+    expect(await disposition()).toMatchObject({
+      lane: "needs_you",
+      pill: "UX design",
+      pillKind: "decision",
+      uxAction: { kind: "pending", stalled: true, childThreadId: started.childThreadId },
+    });
+    expect(harness.startedDesigns).toHaveLength(1);
+  });
+
+  it("describes a review with findings in product language", async () => {
+    const harness = createSyntheticUxHarness({ uxReview: "required" });
+    const { threadId } = await harness.injectSyntheticHandoff({
+      turnId: "design",
+      reply: `FACTORY_UX_DESIGN ${harness.baseOid}`,
+    });
+    harness.commit("src/components/View.tsx", "export const view = 1;\n");
+    await harness.injectSyntheticHandoff({ threadId, turnId: "review", reply: "The Cancel button has no focus ring." });
+
+    const state = await harness.ux.inspect(harness.buildItem());
+    expect(state).toMatchObject({ kind: "review_implementation", childThreadId: threadId });
+    expect(state?.refusal).toMatch(/findings/i);
+    expect(`${state?.explanation} ${state?.refusal}`).not.toMatch(/FACTORY_UX_|synthetic-child|full HEAD/);
+  });
+
+  it("never discards a file that appears between the clean check and the restart", async () => {
+    const harness = createSyntheticUxHarness({ uxReview: "auto" });
+    const headOid = harness.commit("README.md", "implementation\n");
+    const readme = path.join(harness.cwd, "README.md");
+    await expect(preserveCommitsAndResetBaseline({
+      cwd: harness.cwd,
+      branch: harness.branch,
+      headOid,
+      baseOid: harness.baseOid,
+      baselineOid: harness.baseOid,
+      git: async (cwd, args) => {
+        if (args[0] === "reset") writeFileSync(readme, "unsaved operator edit\n");
+        return await localDeliveryGit(cwd, args);
+      },
+    })).rejects.toThrow();
+    expect(readFileSync(readme, "utf8")).toBe("unsaved operator edit\n");
+    expect(harness.git("rev-parse", "HEAD")).toBe(headOid);
   });
 });

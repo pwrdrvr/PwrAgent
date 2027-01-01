@@ -157,16 +157,17 @@ describe("Factory UX action invariants", () => {
     fc.assert(
       fc.property(
         fc.constantFrom<"pending" | "start_design">("pending", "start_design"),
+        fc.boolean(),
         oidArb,
         oidArb,
-        (kind, headOid, baseOid) => {
+        (kind, stalled, headOid, baseOid) => {
           const ux: FactoryLaunchUxActionState = {
             kind,
             policy: "required",
             headOid,
             baseOid,
             policyKey: "policy-1",
-            ...(kind === "pending" ? { childThreadId: "child-1" } : {}),
+            ...(kind === "pending" ? { childThreadId: "child-1", stalled } : {}),
             explanation: "Waiting on UX",
           };
           const item = makeItem(ux, {
@@ -184,7 +185,9 @@ describe("Factory UX action invariants", () => {
           });
           expect(item.disposition.auto).toBe(false);
           if (kind === "pending") {
-            expect(item.disposition.pillKind).toBe("running");
+            // Only a live child may say "running". A stopped one waits for the operator.
+            expect(item.disposition.pillKind).toBe(stalled ? "decision" : "running");
+            expect(item.disposition.lane).toBe(stalled ? "needs_you" : "pre_pr");
           } else {
             expect(item.disposition.lane).toBe("needs_you");
             expect(item.disposition.pill).toBe("UX design");
