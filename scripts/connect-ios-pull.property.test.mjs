@@ -61,3 +61,53 @@ it("requests once only after an armed release, for generated travel and cancella
     }
   }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
+
+it("allows pull when iOS 26.2 leaves visualViewport.scale stale after keyboard dismissal, but still blocks real pinch-zoom", () => {
+  const f = fixture();
+  Object.defineProperty(document.documentElement, "clientWidth", { configurable: true, value: 402 });
+  Object.defineProperty(document.documentElement, "clientHeight", { configurable: true, value: 812 });
+
+  // Observed iOS 26.2 post-keyboard state: visualViewport covers 100% of the
+  // layout viewport (WKScrollView.zoomScale === 1) while scale stays stuck at
+  // Math.fround(812 / 410).
+  window.visualViewport = { scale: 1.9804878234863281, width: 402, height: 812, offsetLeft: 0, offsetTop: 0 };
+  f.touch("touchstart", 200, 240);
+  f.touch("touchmove", 200, 408);
+  f.touch("touchend", 200, 408);
+  expect(f.reads()).toBe(1);
+
+  // Observed iOS 26.2 real pinch-zoom state: visualViewport shrinks relative to
+  // documentElement client dimensions and stays blocked.
+  window.visualViewport = { scale: 3.324742078781128, width: 119, height: 241, offsetLeft: 140, offsetTop: 217 };
+  f.touch("touchstart", 200, 240);
+  f.touch("touchmove", 200, 408);
+  f.touch("touchend", 200, 408);
+  expect(f.reads()).toBe(1);
+});
+
+it("treats non-1 visualViewport.scale as unzoomed only when visual geometry matches the full layout viewport", () => {
+  const f = fixture();
+  let layoutW = 402, layoutH = 812;
+  Object.defineProperty(document.documentElement, "clientWidth", { configurable: true, get: () => layoutW });
+  Object.defineProperty(document.documentElement, "clientHeight", { configurable: true, get: () => layoutH });
+  fc.assert(fc.property(
+    fc.integer({ min: 320, max: 1400 }),
+    fc.integer({ min: 480, max: 1400 }),
+    fc.double({ min: 1.02, max: 5, noNaN: true }),
+    fc.boolean(),
+    fc.oneof(fc.constant(0), fc.integer({ min: 0, max: 2 }), fc.integer({ min: 2, max: 120 })),
+    fc.oneof(fc.constant(0), fc.integer({ min: 0, max: 2 }), fc.integer({ min: 2, max: 120 })),
+    (w, h, scale, stale, offsetLeft, offsetTop) => {
+      layoutW = w;
+      layoutH = h;
+      const before = f.reads();
+      window.visualViewport = stale
+        ? { scale, width: w, height: h, offsetLeft, offsetTop }
+        : { scale, width: w / scale, height: h / scale, offsetLeft: 0, offsetTop: 0 };
+      f.touch("touchstart", 150, 180);
+      f.touch("touchmove", 150, 320);
+      f.touch("touchend", 150, 320);
+      expect(f.reads() - before).toBe(Number(stale && offsetLeft <= 1 && offsetTop <= 1));
+    },
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 25) });
+});
