@@ -169,7 +169,8 @@ test("a remote queued message becomes a private viewer draft before edited input
     expect((await queue()).entries).toEqual([]);
     expect(await readFile(path.join(outpost.env.PWRAGENT_TEST_DATA!, "calls.jsonl"), "utf8")).not.toContain("Locally changed.");
     expect((await outpost.client.resolveThreadAdmissionState(identity)).activeTurn?.turnId).toBe(active.turnId);
-    await app.window.locator(".composer__send-submit-button").click();
+    await app.window.getByRole("button", { name: "Send options", exact: true }).click();
+    await app.window.getByRole("menuitem", { name: /^Queue\b/ }).click();
     await expect.poll(async () => (await queue()).entries.length).toBe(1);
     const replacement = (await queue()).entries[0]!;
     expect(replacement.queueEntryId).not.toBe(accepted.queueEntryId);
