@@ -41,6 +41,15 @@ main, #detail-main {
   overflow-wrap: anywhere; touch-action: pan-y pinch-zoom;
 }
 #detail:has(> footer:not([hidden])) #detail-main { padding-bottom: 12px; }
+#detail-main { overscroll-behavior-y: contain; }
+.history-controls { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 44px 48px; }
+.history-controls > button { justify-self: start; min-width: 168px; min-height: 44px; text-align: left; }
+.history-note { color: var(--secondary); font-size: .8rem; line-height: 20px; }
+.history-start { align-self: center; color: var(--secondary); }
+.history-controls > .visually-hidden {
+  position: absolute; width: 1px; height: 1px; padding: 0; border: 0;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
 #detail-status { padding: 10px 16px; font-size: .85rem; color: var(--secondary); }
 #status {
   display: block; width: 100%; text-align: left; min-height: 0; padding: 10px 16px;

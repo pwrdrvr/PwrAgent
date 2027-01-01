@@ -254,7 +254,7 @@ const step = fc.oneof(
   { weight: 4, arbitrary: fc.record({ op: fc.constant("open"), thread }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("back") }) },
   { weight: 3, arbitrary: fc.record({ op: fc.constant("scroll"), to: fc.nat(10) }) },
-  { weight: 2, arbitrary: fc.record({ op: fc.constant("earlier") }) },
+  { weight: 2, arbitrary: fc.record({ op: fc.constantFrom("earlier", "pull") }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("type"), text: fc.constantFrom("one", "two", "") }) },
   { weight: 4, arbitrary: fc.record({ op: fc.constant("add"), thread, count: fc.integer({ min: 1, max: 25 }) }) },
   { weight: 3, arbitrary: fc.record({ op: fc.constant("grow"), thread }) },
@@ -323,7 +323,19 @@ async function replay(steps, delays) {
     else if (now.op === "scroll" && id) {
       pane().scrollTop = (pane().scrollHeight - viewHeight) * now.to / 10;
       pane().dispatchEvent(new window.Event("scroll"));
-    } else if (now.op === "earlier") [...pane().querySelectorAll(":scope > button")].find(node => !node.disabled)?.click();
+    } else if (now.op === "earlier") [...pane().querySelectorAll(":scope > .history-controls button, :scope > button")].find(node => !node.disabled && !node.hidden && node.getAttribute("aria-disabled") !== "true")?.click();
+    else if (now.op === "pull" && id) {
+      pane().scrollTop = 0;
+      pane().dispatchEvent(new window.Event("scroll"));
+      await tick(300);
+      const node = pane().querySelector("article") ?? pane();
+      for (const [kind, y] of [["touchstart", 180], ["touchmove", 300], ["touchend", 300]]) {
+        const event = new window.Event(kind, { bubbles: true });
+        const finger = { identifier: 0, clientX: 150, clientY: y };
+        Object.defineProperty(event, "touches", { value: kind === "touchend" ? [] : [finger] });
+        node.dispatchEvent(event);
+      }
+    }
     else if (now.op === "type" && id && !document.querySelector("footer").hidden) {
       const editor = document.querySelector("footer textarea");
       editor.value = now.text;
@@ -394,7 +406,7 @@ async function replay(steps, delays) {
     await tick(2000);
     // Read on to the first message, as a person does.
     for (let i = 0; i < 80; i++) {
-      const next = [...pane().querySelectorAll(":scope > button, :scope > .gap button")].find(node => !node.disabled);
+      const next = [...pane().querySelectorAll(":scope > .history-controls button, :scope > button, :scope > .gap button")].find(node => !node.disabled && !node.hidden && node.getAttribute("aria-disabled") !== "true");
       if (!next) break;
       next.click();
       await tick(500);
@@ -465,7 +477,7 @@ it("does not repeat a failed read of older messages by itself", async () => {
   for (let i = 0; i < 40; i++) world.computer.add("a");
   await openPage();
   await tick(500);
-  const older = () => [...pane().querySelectorAll(":scope > button")].find(node => !node.disabled);
+  const older = () => [...pane().querySelectorAll(":scope > .history-controls button, :scope > button")].find(node => !node.disabled && !node.hidden && node.getAttribute("aria-disabled") !== "true");
   [...document.querySelectorAll("#main .thread")].find(node => node.textContent.includes("Thread a")).click();
   await tick(500);
   while (older()) {
@@ -496,7 +508,7 @@ async function openLong(count) {
   await tick(500);
   [...document.querySelectorAll("#main .thread")].find(node => node.textContent.includes("Thread a")).click();
   await tick(500);
-  for (let next; next = [...pane().querySelectorAll(":scope > button")].find(node => !node.disabled);) {
+  for (let next; next = [...pane().querySelectorAll(":scope > .history-controls button, :scope > button")].find(node => !node.disabled && !node.hidden && node.getAttribute("aria-disabled") !== "true");) {
     next.click();
     await tick(100);
   }
@@ -552,6 +564,7 @@ it.each([["at the end", undefined], ["further up", 60]])("draws a long saved thr
   if (place !== undefined) scrollTo(place * rowHeight + 30);
   await tick(3000);
   const last = seen();
+  const firstVisible = world.computer.threads.a.items.findIndex(item => "m" + item.n === last.reading?.split("@")[0]);
   visible(false);
   await tick(10);
   endPage();
@@ -565,7 +578,7 @@ it.each([["at the end", undefined], ["further up", 60]])("draws a long saved thr
   }).observe(pane(), { childList: true });
   await tick(200);
   // From the first step on, the person sees what they left.
-  expect(steps[0].count).toBeLessThanOrEqual(place === undefined ? 30 : 120 - place + 10);
+  expect(steps[0].count).toBeLessThanOrEqual(place === undefined ? 30 : 120 - firstVisible + 10);
   expect(steps.length).toBeGreaterThan(1);
   expect(steps.every(step => step.reading === last.reading)).toBe(true);
   expect(seen()).toEqual(last);
