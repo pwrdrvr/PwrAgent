@@ -30,11 +30,11 @@ function evidence(input: FactoryLaunchInput, attempt: LaunchAttempt, detail: str
 }
 
 function running(attempt: LaunchAttempt): Extract<Result, { status: "running" }> {
-  const model = attempt.reasoningEffort ? `${attempt.model} (${attempt.reasoningEffort})` : attempt.model;
+  const model = (attempt.provider ? attempt.provider + " / " : "") + (attempt.reasoningEffort ? `${attempt.model} (${attempt.reasoningEffort})` : attempt.model);
   return {
     status: "running", turnId: attempt.turnId,
     attempt: {
-      turnId: attempt.turnId, role: attempt.role, model: attempt.model,
+      turnId: attempt.turnId, role: attempt.role, model: attempt.model, provider: attempt.provider,
       reasoningEffort: attempt.reasoningEffort, reservedUsd: attempt.maxUsd,
       ...(attempt.unlimitedCoding ? { unlimitedCoding: true } : {}),
     },
@@ -123,7 +123,7 @@ async function dispatch(
   }
   const reasoningEffort = target?.reasoningEffort ?? factoryReasoningEffort(model);
   const base = {
-    id, claimId: input.claimId, headOid: input.headOid, round, role, model, reasoningEffort, maxUsd: maxUsd!,
+    id, claimId: input.claimId, headOid: input.headOid, round, role, provider, model, reasoningEffort, maxUsd: maxUsd!,
     ...(unlimitedCoding ? { unlimitedCoding: true } : {}),
   };
   let submitting = false;

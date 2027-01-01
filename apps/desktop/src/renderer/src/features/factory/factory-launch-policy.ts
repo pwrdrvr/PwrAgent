@@ -134,6 +134,14 @@ export function isPublicationWorkflow(item: FactoryLocalItem) {
   return item.workflowId === preset.id && item.prMode !== "local";
 }
 
+export function stalledLaunchStep(item: FactoryLocalItem, now: number) {
+  const running = item.run?.running;
+  if (!running || !isPublicationWorkflow(item) || running.uxHold || running.quotaHold
+    || item.agentRunning || item.review.status === "running"
+    || (item.peer && (!item.peerReportsHolds || item.peer.status !== "connected"))) return;
+  if (now - Math.max(running.startedAt, item.lastActivityAt) >= 10 * 60_000) return running;
+}
+
 export function launchApproval(item: FactoryLocalItem) {
   const headOid = item.headOid;
   const baseOid = item.git.baseTipCommit;

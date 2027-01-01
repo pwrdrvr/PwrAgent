@@ -239,9 +239,9 @@ function reviewDiscovery(): Witness[] {
 }
 
 function verifyRetryCases(marked: boolean): Witness[] {
-  const gate = { change: "verifyRetry", profile: 8, floor: 2, plain: !marked };
+  const gate = { change: "verifyRetry", profile: 8, floor: 3, plain: !marked };
   const query = tuple([]);
-  if (marked) query.set(3, tuple("codex", ""));
+  if (marked) query.set(4, tuple("codex", ""));
   const target = tuple("project", "x");
   const action = tuple("x", "codex", "x").set(5, "x");
   if (marked) action.set(10, tuple("x", "x", "x", 0));
@@ -273,6 +273,9 @@ function settingsCommands(tag: "thread.model" | "execution.set"): Witness[] {
 
 const witnesses: Witness[] = [
   ...verifyRetryCases(false), ...verifyRetryCases(true),
+  { change: "verifyRetry", profile: 8, floor: 3, grant: 1025n, method: "domain.read",
+    request: tuple("factory.items", tuple("x").set(4, tuple([]).set(3, true).set(4, tuple("codex", "")))),
+    reply: tuple([], undefined, tuple([])) },
   ...settingsCommands("thread.model"), ...settingsCommands("execution.set"),
   { change: "threadSettings", profile: 13, floor: 30, grant: 3n, method: "connect.settings",
     request: tuple("x", tuple("x", "x")),
@@ -301,6 +304,10 @@ const witnesses: Witness[] = [
   { ...mcpEventDiscovery, request: decode(conditional["domain.read/mcp.describe"][4]!), reply: tuple([]) },
   { ...mcpEventDiscovery, request: tuple("mcp.describe", tuple(thread).set(4, true).set(5, true).set(6, true)),
     reply: mcpReply(new Map(mcpConnection).set(9, tuple("late", "available"))) },
+  { change: "factoryRecovery", profile: 8, floor: 2, grant: 1025n, method: "domain.read", plain: true,
+    request: decode(conditional["domain.read/factory.items"][2]!), reply: tuple([], undefined, tuple([])) },
+  { change: "factoryRecovery", profile: 8, floor: 2, grant: 1025n, method: "domain.read",
+    request: tuple("factory.items", tuple("x").set(4, tuple([]).set(3, true))), reply: tuple([], undefined, tuple([])) },
   ...reviewSteps(false), ...reviewSteps(true), ...reviewDiscovery(),
   voiceMerge(false), voiceMerge(true),
   { change: "placement", profile: 13, floor: 24, grant: 15n, method: "connect.placement",

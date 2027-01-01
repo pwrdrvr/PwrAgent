@@ -1194,6 +1194,7 @@ export async function collectFactoryLocalItems(
       review,
       workflowId: effectiveWorkflow.workflowId,
       workflowName: effectiveWorkflow.workflowName,
+      ...(late && effectiveWorkflow.source === "customized" ? { canSkipPrompt: true } : {}),
       ...(policyKey ? { policyKey } : {}),
       prMode: effectiveWorkflow.prMode,
       ...(localLandingWarning ? { localLandingWarning } : {}),

@@ -2,6 +2,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import * as profile from "../profile";
+import * as threadGit from "../app-server/thread-git-actions";
+import type { OperatorPublication } from "../factory-operator-publication";
 import * as runtime from "../storage/desktop-runtime-storage";
 import * as registry from "../app-server/backend-registry";
 import { gitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
@@ -14,7 +17,7 @@ import { resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workfl
 import { afterEach, expect, it, vi } from "vitest";
 import type { FactoryLocalItem, FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
-import { reconcileSettledWorkflowRun } from "../factory/factory-local-threads";
+import { reconcileSettledWorkflowRun, resolveFactoryLaunchPlan } from "../factory/factory-local-threads";
 import * as leases from "../runtime-lease-manager";
 import * as settings from "../settings/desktop-settings-singleton";
 
@@ -183,8 +186,86 @@ async function linkedOwner(root: string) {
   };
   appServerService.installFactoryLaunchOwner(ports.owner);
   const read = () => ports.store.get(identity.backend, identity.threadId);
-  return { state, fixture, key, linked, base, git, authorized, read };
+  return { state, fixture, key, linked, base, git, authorized, read, backend, root };
 }
+
+it("rechecks the owning turn, grant, review and dispatch lease after PR confirmation", () =>
+  withLinkedOwner(async ({ state, fixture, key, linked, base, git, backend, root }) => {
+    vi.spyOn(profile, "resolveActiveProfileDir").mockReturnValue(root);
+    vi.spyOn(settings, "getDesktopSettingsService").mockReturnValue({ isForgeEnabled: () => true } as never);
+    await appServerService.requestFactoryLaunch();
+    const repository = { provider: "github", host: "github.com", owner: "example", repo: "project" } as const;
+    const head = git(linked, "rev-parse", "HEAD");
+    const localGit = threadGit.defaultThreadGitRunner;
+    vi.spyOn(threadGit, "defaultThreadGitRunner").mockImplementation(async (cwd, args, options) => {
+      if (args[0] === "ls-remote") return head + "\trefs/heads/topic\n" + base + "\trefs/heads/main";
+      if (args.includes("--format=%G?")) return "G";
+      return localGit(cwd, args, options);
+    });
+    const attach = vi.fn(async () => ({ ok: true }));
+    Object.assign(backend, {
+      getActiveTurnForThread: () => state.active ? { turnId: state.latestTurnId } : undefined,
+      prepareOperatorPullRequestPolicy: async () => () => {},
+      attachThreadPullRequest: attach,
+    });
+    Object.assign(fixture.checkout, { worktreePath: linked, headOid: head });
+    fixture.git.baseTipCommit = base;
+    fixture.activity.agentRunning = true;
+    const item = fixture.item();
+    item.policyKey = resolveFactoryLaunchPlan(key, linked, "topic", "main", fixture.library, fixture.setup.workflow).policyKey;
+    const send = vi.fn();
+    let revokeAtDispatch = false;
+    Object.assign(appServerService, {
+      resolveCanonicalRepositoryKeyForProject: async () => "github.com/example/project",
+      readLocalOnlyFactoryItems: async () => [item],
+      forgePrToolScope: async () => ({ branch: "topic", directories: [linked] }),
+      factoryLaunchPublicationPorts: () => ({ requestGithub: async () => [] }),
+      forgePrToolService: (_context: unknown, prepare?: Parameters<OperatorPublication["execute"]>[0]) => ({
+        resolveRepository: () => repository,
+        prepare: async () => ({ repository }),
+        execute: async () => {
+          const check = await prepare!(repository, "topic");
+          if (revokeAtDispatch) state.granted = false;
+          check();
+          send();
+          return { pullRequest: {
+            number: 73, title: "Changes", url: "https://github.com/example/project/pull/73", state: "open", draft: false,
+            head: { ref: "topic", sha: head, repository: "example/project" }, base: { ref: "main", sha: base },
+          } };
+        },
+      }),
+    });
+    const caller = { ...fixture.identity, turnId: "implement", transport: "mcp" as const };
+    const args = { repository, head: "topic", base: "main", title: "Changes", body: "Details" };
+    const prepare = async () => {
+      const result = await appServerService.prepareForgePrToolForAgent("create_pull_request", args, caller);
+      expect(result.factoryHandback?.message).toContain(head);
+      return result.factoryHandback!;
+    };
+    await expect(appServerService.runForgePrToolForAgent("create_pull_request", args, caller)).rejects.toThrow("PR Late");
+    const stale = await prepare();
+    state.latestTurnId = "next";
+    await expect(stale.run()).rejects.toThrow("owner");
+    state.latestTurnId = "implement";
+    const paused = await prepare();
+    fixture.setup.automation.paused = true;
+    await expect(paused.run()).rejects.toThrow("paused");
+    fixture.setup.automation.paused = false;
+    const reviewed = await prepare();
+    state.open = true;
+    await expect(reviewed.run()).rejects.toThrow("review");
+    state.open = false;
+    const revoked = await prepare();
+    revokeAtDispatch = true;
+    await expect(revoked.run()).rejects.toThrow("ownership");
+    expect(send).not.toHaveBeenCalled();
+    expect(attach).not.toHaveBeenCalled();
+    revokeAtDispatch = false;
+    state.granted = true;
+    await expect((await prepare()).run()).resolves.toMatchObject({ number: 73, attachedToThread: true });
+    expect(send).toHaveBeenCalledOnce();
+    expect(attach).toHaveBeenCalledOnce();
+  }));
 
 it("starts without a Factory window and rechecks a real linked checkout and the implementing turn", () =>
   withLinkedOwner(async ({ state, fixture, key, linked, base, git, authorized, read }) => {

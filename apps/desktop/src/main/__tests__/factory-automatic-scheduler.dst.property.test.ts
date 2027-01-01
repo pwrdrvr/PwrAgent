@@ -874,3 +874,45 @@ it.each([5, 10, 20])("checks %i threads behind a stopped turn once, not on every
   expect(work).toEqual({ setups: 8 * count, checks: 8 * count });
   owner.dispose();
 });
+
+it("an operator retry supplies one-call forge consent even when the configured gate is automatic", async () => {
+  const { ports, item, identity, projectKey } = automaticFixture();
+  const complete = ports.owner.advance;
+  const approvals: boolean[] = [];
+  ports.owner.advance = async input => {
+    if (input.step.kind === "open_pr") {
+      approvals.push(Boolean(input.approved));
+      if (!input.approved) return { status: "blocked", reason: "Operator approval required" };
+    }
+    return complete(input);
+  };
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  const current = item();
+  expect(current.run?.failed?.stepId).toBe("open_pr");
+  await owner.approve({ ...identity, projectKey, stepId: "open_pr", approval: {
+    headOid: current.headOid!, baseOid: current.git.baseTipCommit!, policyKey: current.policyKey!,
+  } });
+  expect(approvals).toEqual([false, true]);
+  owner.dispose();
+});
+
+it("reports denied admission only on its range and clears it when the plan is approved", async () => {
+  const { ports, item, setup, checkout, events } = automaticFixture();
+  setup.plan.holds.push("Confirm model accounts");
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  expect(owner.lastDenial(item())).toBe("Confirm model accounts");
+  expect(events).toHaveLength(0);
+  checkout.headOid = "b".repeat(40);
+  expect(owner.lastDenial(item())).toBeUndefined();
+  checkout.headOid = "a".repeat(40);
+  setup.plan.holds = [];
+  owner.request();
+  await owner.drain();
+  expect(events.length).toBeGreaterThan(0);
+  expect(owner.lastDenial(item())).toBeUndefined();
+  owner.dispose();
+});

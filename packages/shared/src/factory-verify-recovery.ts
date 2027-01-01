@@ -76,7 +76,7 @@ export function currentFactoryFailure(item: FactoryLocalItem) {
     || !failure || !headOid || !item.git.baseTipCommit || !policyKey
     || failure.headOid !== headOid || failure.baseOid !== item.git.baseTipCommit || failure.policyKey !== policyKey) return;
   const step = item.plan.find(entry => entry.step.id === failure.stepId)?.step;
-  if (!step || (step.kind !== "review" && step.kind !== "verify")) return;
+  if (!step) return;
   return { step, kind: step.kind, headOid, failure } as const;
 }
 

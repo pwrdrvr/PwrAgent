@@ -19,7 +19,7 @@ import { nextRovingIndex } from "../../lib/roving-index";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryActionBarHost, FactoryActionBarScope, FactoryActionBarSlot } from "./FactoryActionBar";
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
-import { isPublicationWorkflow, launchApproval } from "./factory-launch-policy";
+import { isPublicationWorkflow, launchApproval, stalledLaunchStep } from "./factory-launch-policy";
 import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
 import { FactoryStageTrace } from "./FactoryStageTrace";
 import { FactoryRepoPill } from "./FactoryQueueView";
@@ -58,6 +58,7 @@ function FactoryLocalDrawerSheet(props: {
   drawerRef: RefObject<HTMLElement | null>;
   titleRef: RefObject<HTMLHeadingElement | null>;
   onClose: () => void;
+  onForgeSettings?: () => void;
   onOpenThread: (threadRef: string) => void;
   onEditWorkflow: () => void;
   onSetupSemiAuto?: () => void;
@@ -109,6 +110,9 @@ function FactoryLocalDrawerSheet(props: {
   const nextStep = item.disposition.nextStep;
   const { pausedAfter, stoppedTurn } = item.disposition;
   const protectedLate = isPublicationWorkflow(item);
+  const issue = protectedLate && item.plan.find(entry => entry.currentFailure);
+  const running = item.run?.running;
+  const stalled = stalledLaunchStep(item, Date.now());
   const localOnly = item.prMode === "local";
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
   const decision = props.canApprove === false ? undefined : launchApproval(item);
@@ -453,11 +457,11 @@ function FactoryLocalDrawerSheet(props: {
           </div>
           <ol className="factory-prepr-stepper__list">
             {item.plan.map((entry, idx) => (
-              <li key={entry.step.id} className="factory-prepr-step" data-status={entry.status}>
+              <li key={entry.step.id} className="factory-prepr-step" data-status={entry.currentFailure ? "blocked" : entry.status}>
                 <span className="factory-prepr-step__dot" aria-hidden="true">
                   {entry.status === "done"
                     ? "✓"
-                    : entry.status === "blocked"
+                    : entry.status === "blocked" || entry.currentFailure
                       ? "✕"
                       : entry.status === "skipped"
                         ? "–"
@@ -531,7 +535,36 @@ function FactoryLocalDrawerSheet(props: {
               {" "}with policy <code>{approval.policyKey}</code>.
             </p>
           )}
-          {protectedLate && !item.run?.failed && nextStep?.blockedReason && <p>{nextStep.blockedReason}</p>}
+          {protectedLate && !item.disposition.auto && item.disposition.pillKind === "blocked"
+            && !nextStep?.blockedReason && <p className="factory-field__help" role="status">{item.disposition.reasonLine}</p>}
+          {issue && <div className="factory-stage-trace">
+            <strong>{issue.step.label} failed · {item.headOid?.slice(0, 10)}</strong>
+            <p role="status">{issue.currentFailure}</p>
+            {item.agentRunning && <p>A turn is running. Retry becomes available when it ends and the branch is clean.</p>}
+            {item.peer ? <p>Act on {item.peer.instanceLabel}.</p> : <>
+              {(issue.step.kind === "prompt" || issue.step.kind === "review") && <p>
+                Investigation and repair stay on {item.harnessLabel ?? item.backend}. Human-only providers cannot run this step automatically.
+                A separate turn does not complete it.
+              </p>}
+              <button type="button" className="factory-link-btn" onClick={onEditWorkflow}>
+                Choose models or exclude this thread
+              </button>
+              {props.onForgeSettings && <button type="button" className="factory-link-btn" onClick={props.onForgeSettings}>
+                Agent forge tools
+              </button>}
+              {approval && !stoppedTurn && !pausedAfter && nextStep?.step.id === issue.step.id && issue.step.kind === "prompt"
+                && issue.step.id !== "investigate" && item.canSkipPrompt && <button type="button" className="factory-link-btn" disabled={busy}
+                  onClick={() => onAdvanceStep({ stepId: issue.step.id, approval, override: "skip" })}>
+                  Skip {issue.step.label} for this commit
+                </button>}
+              <p>Exclusion stops this thread’s automation. For one PR, push this commit and request
+                {" "}<code>create_pull_request</code> here. Confirm the exact branch and commit. Unfinished steps stay unfinished.</p>
+            </>}
+          </div>}
+          {protectedLate && running?.uxHold && <p>{running.uxHold}</p>}
+          {stalled && <p role="status">{item.plan.find(row => row.step.id === stalled.stepId)?.step.label ?? "Step"} has no active turn.
+            Check the thread and the forge before starting more work.</p>}
+          {protectedLate && !issue && nextStep?.blockedReason && <p>{nextStep.blockedReason}</p>}
           <div className="factory-decision-card__eyebrow">{eyebrow}</div>
           {resolvedNextPrompt ? (
             <div className="factory-decision-card__quote">

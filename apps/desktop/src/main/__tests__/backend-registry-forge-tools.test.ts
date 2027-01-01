@@ -510,6 +510,32 @@ describe("backend forge tool dispatch", () => {
     expect(github).toHaveBeenCalledWith("create_pull_request", { title: "Fix", head: "fix/pushed", repository }, expect.anything());
   });
 
+  it.each(["ask", "allow", "auto", "off"] as const)("requires one trusted answer for a Factory handback under %s", async access => {
+    policy.access.pull_requests = access;
+    registryModules(registry).turnState.acceptExecution("thread-1:turn-1", "full-access");
+    const repository = { provider: "github" as const, host: "github.com", owner: "fixture", repo: "project" };
+    const run = vi.fn(async () => ({ created: true }));
+    registry.setForgePrToolHandler(github, async (_, args) => ({ repository, args, factoryHandback: { message: "Confirm head abc", run } }));
+    const call = (id: string) => internals.handleServerRequest("codex", request("create_pull_request",
+      { title: "Operator approved this", head: "feature" }, id));
+    if (access === "off") {
+      expect((await call("disabled")).success).toBe(false);
+      expect(run).not.toHaveBeenCalled();
+      return;
+    }
+    for (const action of ["decline", "accept"] as const) {
+      const prompt = nextApproval();
+      const result = call(action);
+      const card = await prompt;
+      expect(card.params.message).toContain("Confirm head abc");
+      expect(run).not.toHaveBeenCalled();
+      await answer(card, action);
+      expect((await result).success).toBe(action === "accept");
+    }
+    expect(run).toHaveBeenCalledOnce();
+    expect(github).not.toHaveBeenCalled();
+  });
+
   it("does not run a declined write", async () => {
     const prompt = nextApproval();
     const pending = internals.handleServerRequest("codex", request("update_pull_request", { number: 9, title: "New title" }, "call-decline"));

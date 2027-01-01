@@ -1105,6 +1105,10 @@ const researchItem = row({ itemId: id, runId: id, title: label, text: body, upda
 const notification = row({ requestId: id, thread: threadKey, text: body, createdAtMs: u64 });
 const destination = row({ platform: id, channelId: id, bindingId: opt(id) });
 const factory = row({ projectKey: id, runId: id, step: id, generation: u64 });
+const factoryItemsReply = (recovery: boolean) => row({
+  items: array(factory, 200), nextCursor: opt(cursor), peerResult: opt(factoryReads.factoryPeerLocalItemsResponse(recovery)),
+});
+const previousFactoryItemsReply = factoryItemsReply(false);
 const access = row({ peerId: peer, role: one(...Object.values(PeerRole)), revision });
 const flag = row({ enabled: bool });
 
@@ -1435,7 +1439,7 @@ function buildQueries() {
     "admin.peers": admin(listing, list(access)),
     "admin.probe": admin(ownerTarget, row({ reachable: bool, latencyMs: u32 })),
     "factory.items": production(row({ projectKey: id, ...page, peerQuery: opt(factoryReads.factoryPeerLocalItemsRequest) }),
-      row({ items: array(factory, 200), nextCursor: opt(cursor), peerResult: opt(factoryReads.factoryPeerLocalItemsResponse) })),
+      factoryItemsReply(true)),
     "factory.prStates": production(row({ projectKey: id, ...page, peerQuery: opt(factoryReads.factoryPeerPrStatesRequest) }),
       row({ items: array(pr, 200), nextCursor: opt(cursor), peerResult: opt(factoryReads.factoryPeerPrStatesResponse) })),
     "factory.projects": production(row({ ...page, projectSelection: opt(row({ includeUntracked: opt(bool) })) }),
@@ -2887,12 +2891,17 @@ function buildRegistry() {
         selector.projectSelection ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
-    if (tag === "factory.items" || tag === "factory.prStates") {
+    if (tag === "factory.items") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => ({
+        ...(selector.peerQuery && { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: q.mask | 1n }),
+        profileVersion: selector.peerQuery?.verifyThread ? 3 : selector.peerQuery?.recovery ? 2 : 1,
+        ...(!selector.peerQuery?.recovery && { responseSchema: previousFactoryItemsReply }),
+      }));
+      continue;
+    }
+    if (tag === "factory.prStates") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
-        selector.peerQuery ? {
-          profileVersion: "verifyThread" in selector.peerQuery ? 2 : 1,
-          additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n,
-        } : {});
+        selector.peerQuery ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
       continue;
     }
     if (tag === "thread.backends") {
@@ -3196,7 +3205,7 @@ function buildRegistry() {
       if ("recentScope" in v.typedInput || "mcpOptions" in v.typedInput || "agentEdit" in v.typedInput || "memoryEdit" in v.typedInput
         || "rewindRequest" in v.typedInput || "undoDetails" in v.typedInput) return { profileVersion: 5 };
       if ("factoryAction" in v.typedInput) return {
-        profileVersion: "verifyRetry" in v.typedInput.factoryAction ? 2 : 1,
+        profileVersion: "verifyRetry" in v.typedInput.factoryAction ? 3 : 1,
         additionalProfiles: [...additionalProfiles, [2, 5] as const], requiredGrantScopes: mask | 4n,
       };
       if ("groupAction" in v.typedInput || "collapseDetails" in v.typedInput || "mount" in v.typedInput) return { profileVersion: 5 };

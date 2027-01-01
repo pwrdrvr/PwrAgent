@@ -1,3 +1,6 @@
+import { factoryPeerLocalItemsResponse } from "@pwragent/shared/contracts/pwf3-factory-reads";
+import { projectValue, decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
@@ -106,8 +109,21 @@ describe("PWF3 Factory gateway grants and two-peer ownership reads", () => {
       issueReferences: [],
       pullRequests: [{ number: 5721, repositoryKey: REPO, title: "Ownership fix", headBranch: "feat/ownership" }],
     };
+    const local = automaticFixture().item();
+    local.repositoryKey = REPO;
+    local.canSkipPrompt = true;
+    local.plan[0]!.currentFailure = "Account or plan unverified.";
+    local.run = {
+      backend: local.backend, threadId: local.threadId, workflowId: local.workflowId, updatedAt: 20, done: [],
+      running: { stepId: "review", startedAt: 15, uxHold: "Awaiting UX", quotaHold: "Awaiting quota" },
+      resumedGates: [{ stepId: "extra", headOid: local.headOid!, at: 15, skipped: true }],
+      log: [{ stepId: "review", stepLabel: "Review", event: "started", at: 19, attempt: {
+        role: "review", provider: "codex", model: "gpt-6.3-astra", reasoningEffort: "high",
+        turnId: "review-1", unlimitedCoding: true, reservedUsd: 0,
+      } }],
+    };
     const itemsHandler = vi.fn(async (request: { repositoryKeys: string[]; deliveryOwnership?: true }) => ({
-      items: [],
+      items: [local],
       deliveryOwnership: Object.fromEntries(request.repositoryKeys.map((key) => [key, [ownershipRow]])),
     }));
     const policy = {
@@ -145,6 +161,15 @@ describe("PWF3 Factory gateway grants and two-peer ownership reads", () => {
       { repositoryKeys: ["github.com/PwrDrvr/PwrAgnt"], deliveryOwnership: true },
       { deadlineAt: Date.now() + 8_000 },
     );
+    expect(response.items).toEqual([{ ...local, peerReportsHolds: true }]);
+    const previous = factoryPeerLocalItemsResponse(false);
+    const legacyItem = decodeValue(previous, projectValue(previous, response).wire).items[0]!;
+    expect(legacyItem.run?.running).toEqual({ stepId: "review", startedAt: 15 });
+    expect(legacyItem.canSkipPrompt).toBeUndefined();
+    expect(legacyItem.run?.log?.[0]?.attempt).toEqual({ role: "review", model: "gpt-6.3-astra",
+      turnId: "review-1", reasoningEffort: "high", reservedUsd: 0 });
+    expect(legacyItem.plan[0]?.currentFailure).toBeUndefined();
+    expect(legacyItem.run?.resumedGates[0]?.skipped).toBeUndefined();
     expect(checkedPeerInventory(response, REPO, "M2 Max")).toEqual([ownershipRow]);
 
     const peerPolicies = await gatewayToPeer.readFactoryPeerPolicies(

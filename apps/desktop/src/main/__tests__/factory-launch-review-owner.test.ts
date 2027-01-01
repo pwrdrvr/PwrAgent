@@ -116,6 +116,7 @@ it("checks the whole signed range and rejects in-tree signer trust or an unsigne
 
 const thread = { backend: "codex" as const, threadId: "author" };
 const model = "gpt-6.1-terra";
+const reviewModel = "gpt-6.2-sol";
 
 async function ownerFixture(investigate = false) {
   const { dbPath, tempDir } = createTempStateDb("factory-implementation-");
@@ -126,6 +127,7 @@ async function ownerFixture(investigate = false) {
   setDesktopOverlayStoreForTests(overlayStore);
   vi.spyOn(runtime, "getThreadReviewService").mockReturnValue(reviews);
   const models = [{ id: model, label: "Terra", current: true, supportsReasoning: true, reasoningEfforts: ["medium", "high"] },
+    { id: reviewModel, label: "Sol", current: false, supportsReasoning: true, reasoningEfforts: ["medium", "high"] },
     { id: "alternative", label: "Alternative", current: false, supportsReasoning: true, reasoningEfforts: ["medium", "high"] }];
   const codexClient = new MockBackendClient({
     initializeResult: { methods: ["thread/start", "turn/start", "review/start", "thread/resume"] },
@@ -166,7 +168,7 @@ async function ownerFixture(investigate = false) {
     resume: false, openPrAuthority: "ask",
     step: { kind: "review", id: "review", gate: "auto", label: "Review" },
     automation: { mode: "live", paused: false, excludedThreadRefs: [] as string[], spendUsd: 5, turnMaxUsd: 0,
-      models: { review: model, repair: model, investigation: model }, mergeAuthority: "observe", repairAuthority: "ask" },
+      models: { review: reviewModel, repair: model, investigation: model }, mergeAuthority: "observe", repairAuthority: "ask" },
     item: {
       ...thread, key: "thread:codex:author", threadRef: "codex:author", projectKey: "directory:" + cwd, projectLabel: "Repo",
       title: "Test", worktreePath: cwd, branch: "topic", detached: false, baseBranch: "main", headOid, agentRunning: false,
@@ -339,9 +341,20 @@ it.each(["admit", "cancel", "exclude"])("pins the selected PR Late model before 
   } finally { await close(); }
 });
 
+it("refuses a below-floor Codex reviewer before reserving spend or starting a child", async () => {
+  const { owner, input, close, spend, codexClient } = await ownerFixture();
+  try {
+    input.automation.models.review = model;
+    expect(await owner().advance(input)).toMatchObject({ status: "blocked", reason: expect.stringContaining("GPT-6.2-Sol") });
+    expect(spend.reserveSpend).not.toHaveBeenCalled();
+    expect(codexClient.startTurnCallCount).toBe(0);
+  } finally { await close(); }
+});
+
 it("holds Terra before reserving spend when the owner's catalog omits medium", async () => {
   const { owner, input, registry, close, spend, codexClient } = await ownerFixture();
   try {
+    input.step = { kind: "prompt", id: "investigate", label: "Audit", gate: "auto", text: "Inspect" };
     const providers = await registry.listBackends();
     providers.backends[0]!.launchpadOptions!.models![0]!.reasoningEfforts = ["high"];
     expect(await owner().advance(input)).toMatchObject({ status: "blocked", reason: expect.stringContaining("medium") });
@@ -443,7 +456,7 @@ it("delivers the repair to the author at Terra medium and records signed settlem
     const route = vi.fn(async () => ({ model: "unattested", reasoningEffort: "high" }));
     vi.spyOn(registry, "turnRouting", "get").mockReturnValue({ route, accepted: vi.fn() } as unknown as typeof registry.turnRouting);
     expect(await owner().advance(input)).toMatchObject({ status: "running", turnId: "review-turn" });
-    expect(codexClient.lastStartTurnParams).toMatchObject({ model, reasoningEffort: "medium", cwd, threadId: "independent" });
+    expect(codexClient.lastStartTurnParams).toMatchObject({ model: reviewModel, reasoningEffort: "high", cwd, threadId: "independent" });
     await completeChild(true);
     input.resume = true;
     expect(await owner().advance(input)).toMatchObject({ status: "running", turnId: "fix" });

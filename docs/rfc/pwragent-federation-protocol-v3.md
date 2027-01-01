@@ -554,7 +554,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x7ded` | `{1:2,2:26,3:1,4:1,5:4,6:1,7:3,8:2,9:1,10:1,11:4,12:1,13:30}` | 8191 |
+| Current desktop | `0x7ded` | `{1:2,2:26,3:1,4:1,5:4,6:1,7:3,8:3,9:1,10:1,11:4,12:1,13:30}` | 8191 |
 | Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:30}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
@@ -650,7 +650,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 5 WORKSPACE_GIT v4 | 14 on phone routes | 19 (23 on phone routes) | Q | R→O via optional G | attached review pages with CONNECT 21 |
 | 6 SCHEDULED_ACTIONS | — | 1 / 8 | `collection.read` / D | R→O | actions / upsert, cancel, run |
 | 7 MESSAGING | — | 2048 | Q, D | R→O | destinations and bindings / delivery |
-| 8 FACTORY | — | 1024 | Q, D | R→O | projects, runs and policies / steps and fencing |
+| 8 FACTORY | — | 1024 | Q, D | R→O | projects, runs and policies / steps and fencing. Version 2 adds optional `peerQuery.recovery` on `factory.items` for attempt provider and budget, UX and quota holds, current failure and skipped prompts. Omit the flag to receive the version 1 reply. |
 | 9 RESEARCH | — | 3 / 1028 | Q / D | R→O | runs and items / work and harness |
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
@@ -658,7 +658,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do, v17 authorized viewer services and durable inbox decisions (§6.1), v18 steps of a slow thread start, v19 voice playback completion (phone ingress only), v20 Dreaming and Factory summaries, v21 attached review pages, v22 voice start admission, v23 sibling phone grants and v24 placement (desktop only), v25 computer picker (phone ingress only), v26 Factory board, v27 Full Access voice launch (phone ingress only), v28 files that a reply links, v29 same-session voice text and pending-open receipts (phone ingress only), v30 existing-thread settings | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
-FACTORY v2 adds the selected thread read (`factory.items` with `peerQuery.verifyThread`) and an operator retry of one failed Verify attempt (`factory.step` with `factoryAction.verifyRetry`). Both require THREADS_CORE v5. The read requires scopes 1025 and the retry requires 1028 plus the existing operator checks. Requests without these fields retain their v1 behavior.
+FACTORY v3 adds the selected thread read (`factory.items` with `peerQuery.verifyThread`) and an operator retry of one failed Verify attempt (`factory.step` with `factoryAction.verifyRetry`). Both require THREADS_CORE v5. The read requires scopes 1025 and the retry requires 1028 plus the existing operator checks. Requests without these fields retain the negotiated v1 or v2 behavior.
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
 

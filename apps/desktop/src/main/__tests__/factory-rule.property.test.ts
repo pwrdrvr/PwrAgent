@@ -1,3 +1,5 @@
+import { approvedTurnCost } from "../factory-launch-owner";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { factoryPreferenceProblem, FACTORY_USAGE_TTL_MS, matchingTurnRules } from "@pwragent/owner-core/turn-routing-engine";
@@ -5,6 +7,7 @@ import { parseTurnRoutingRule, type StoredTurnRoutingRule } from "@pwragent/shar
 import { PlanLimitStore } from "../app-server/plan-limit-store";
 import { selectFactoryCoding } from "../factory-selection";
 import { factoryCodingAccountRef, factoryUsage, type CodingOwner, type CodingRequest } from "../factory/factory-selection-policy";
+import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
 import { setupDigest } from "../settings/factory-project-automation";
 import { usageAccountKey } from "../usage-account-identity";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -152,6 +155,8 @@ it("requires exact account, context and plan while keeping review independent of
   expect((await f.choose()).source).toBe("held");
   request.stepKind = "review";
   request.role = "review";
+  request.automation.models.review = "gpt-6.3-astra";
+  backends[0]!.launchpadOptions!.models![0]!.id = "gpt-6.3-astra";
   expect((await f.choose()).effective?.backend).toBe("codex");
   request.automation.models.review = "large[1m]";
   expect((await f.choose()).diagnostics.join()).toMatch(/independent/);
@@ -198,4 +203,83 @@ it("does not redirect a pinned Codex provider, inherit foreign efforts or spend 
   f.request.automation.excludedThreadRefs = [];
   f.backends[0]!.account = undefined;
   expect((await f.choose()).source).toBe("held");
+});
+
+it.each(["investigation", "repair"] as const)("claims the first compatible attested %s row on a pinned Claude thread", async role => {
+  const f = fixture();
+  const { request, backends, owner } = f;
+  request.role = role;
+  request.stepKind = role === "repair" ? "review" : "prompt";
+  request.backend = "claude";
+  request.automation.models[role] = "primary";
+  const alternate = { backend: "claude" as const, model: "large[1m]", accountRef: factoryCodingAccountRef(backends[1]!)!,
+    reasoningEffort: "high", contextWindow: 1_000_000 };
+  request.automation.modelOptions![role] = { alternatives: [alternate] };
+  expect((await f.choose([])).effective).toMatchObject({ slot: role, backend: "claude", model: alternate.model, reasoningEffort: "high" });
+  owner.factoryClaudeAccount = () => undefined;
+  expect((await f.choose([])).effective).toBeUndefined();
+  owner.factoryClaudeAccount = () => f.account.accountId;
+  alternate.accountRef = "f".repeat(64);
+  expect((await f.choose([])).effective).toBeUndefined();
+});
+
+it.each([
+  ["gpt-6.2-sol", "low", false], ["gpt-6.2-sol", "medium", false], ["gpt-6.1", "high", false],
+  ["gpt-6.2-sol", "high", true], ["gpt-6.3-astra", "high", true],
+] as const)("enforces the independent review floor on %s %s", async (model, reasoningEffort, eligible) => {
+  const f = fixture();
+  const { request, backends } = f;
+  const offered = backends[0]!.launchpadOptions!.models![0]!;
+  Object.assign(offered, { id: model, reasoningEfforts: ["low", "medium", "high"] });
+  request.role = "review";
+  request.stepKind = "review";
+  request.automation.models.review = model;
+  request.automation.modelOptions!.review = { reasoningEffort };
+  expect(Boolean((await f.choose([])).effective)).toBe(eligible);
+});
+
+it.each([true, false])("never interprets a Factory choice as human dispatch on Antigravity (restricted=%s)", async restricted => {
+  const f = fixture();
+  const kind = "acp:antigravity";
+  const acp = structuredClone(f.backends[0]!);
+  acp.kind = kind;
+  acp.launchpadOptions!.models = [{ ...acp.launchpadOptions!.models![0]!, id: "gemini-pro" }];
+  f.backends.push(acp);
+  f.request.backend = kind;
+  const alternate = { backend: kind, model: "gemini-pro", accountRef: factoryCodingAccountRef(acp)!, reasoningEffort: "high" };
+  f.request.automation.modelOptions!.investigation = { alternatives: [alternate] };
+  setProviderAutomationPoliciesResolver(() => restricted ? {
+    [kind]: { provider: kind, mode: "require_human_dispatch" },
+  } : undefined);
+  try {
+    const result = await f.choose([]);
+    if (restricted) {
+      expect(result.effective).toBeUndefined();
+      expect(result.diagnostics.join()).toContain("human dispatch");
+    } else expect(result.effective).toMatchObject(alternate);
+  } finally {
+    setProviderAutomationPoliciesResolver(undefined);
+  }
+});
+
+it.each([32, 64, 128])("resolves ordered choices once for %i rules", async count => {
+  const f = fixture();
+  const alternate = { backend, model: "alternate", accountRef: factoryCodingAccountRef(f.backends[0]!)!, reasoningEffort: "high" };
+  f.request.automation.modelOptions!.investigation = { alternatives: [alternate] };
+  f.request.automation.models.investigation = "missing";
+  delete f.request.automation.models.fallback;
+  const preferences = Array.from({ length: count }, (_, i) => ({ ...f.stored, id: String(i),
+    group: [{ backend, model: "unapproved" }], priority: i }));
+  const decision = await f.choose(preferences);
+  expect(decision.effective).toMatchObject(alternate);
+  expect(decision.chosenIndex).toBe(1);
+  expect(decision.skipped).toHaveLength(count + 1);
+  expect(f.counts()).toEqual({ catalogs: 1, readings: 0 });
+});
+
+it("binds the capped owner cost to the selected role, including alternatives", () => {
+  const { setup: { automation } } = automaticFixture();
+  automation.modelOptions = { repair: { alternatives: [{ model: "strong", accountRef: "a", backend: "claude" }] } };
+  expect(approvedTurnCost(automation, "repair", "strong")).toBe(2);
+  expect(approvedTurnCost(automation, "review", "strong")).toBeUndefined();
 });

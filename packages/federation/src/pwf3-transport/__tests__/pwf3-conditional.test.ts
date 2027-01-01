@@ -39,7 +39,11 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(203);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(701);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(702);
+  expect(fingerprint("domain.read/factory.items", baseline["domain.read/factory.items"].slice(1, 3)))
+    .toBe("WWk7uXf/z7lONWIS+mPdAtaNA9xpu5Kkhv4NtudzdWk=");
+  expect(fingerprint("domain.read/factory.items", baseline["domain.read/factory.items"].slice(1, 4)))
+    .toBe("RV8NlqdFXAsBag8S09sjgEBjOM/R6qFZoZw5/7YkvbY=");
   // The usage timeline appends one decision. A plain usage window keeps its admission and reply.
   expect(fingerprint("domain.read/usage.activity", baseline["domain.read/usage.activity"].slice(1, -1)))
     .toBe("A8VXdkT9Aolpy1e5ugqQbB5/J+Gk5w8oTKNanbOmjbs=");
@@ -214,8 +218,9 @@ it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional w
   // Review steps add 15 more cases.
   // CONNECT 29 adds text, receipt and pending-open selectors.
   // CONNECT 30 adds six marked dispatch candidates and two receipt candidates.
-  // Factory 2 adds the selected Verify read and the attempt-bound retry.
-  expect(nonMinimal).toBe(4418);
+  // Factory 2 adds one peer read with recovery details.
+  // Factory 3 adds the selected Verify read and the attempt-bound retry.
+  expect(nonMinimal).toBe(4419);
   expect(result).toEqual(baseline);
 });
 

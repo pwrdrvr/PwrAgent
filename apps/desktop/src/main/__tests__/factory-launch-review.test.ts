@@ -800,6 +800,7 @@ it.each([
       checkout.headOid = headOid;
       git.baseTipCommit = baseOid;
       review.threadId = item().threadId;
+      entry.reviewer = { backend: "codex", model: "gpt-6.3-astra", reasoningEffort: "high" };
       entry.context!.workspacePath = checkout.worktreePath;
       reviewPorts.startReview = vi.fn(async input => ({
         backend: input.backend, threadId: input.threadId, turnId: "r", reviewThreadId: "child",
@@ -807,13 +808,13 @@ it.each([
       const backend = (lost: boolean) => ({
         kind: "codex", available: true, capabilities: { startTurn: true, reviewRunner: true },
         account: { type: "chatgpt", planType: "pro", accountId: lost && boundary.startsWith("identity") ? "other" : "one" },
-        launchpadOptions: { models: [{ id: "gpt-6" }] },
+        launchpadOptions: { models: [{ id: "gpt-6" }, { id: "gpt-6.3-astra", supportsReasoning: true, reasoningEfforts: ["high"] }] },
         rateLimits: [
           ...(lost && boundary === "missing" ? [] : [{ name: "5-hour", usedPercent: lost ? 100 : 40 }]),
           { name: "Extra usage", limitId: "extra_usage", usedPercent: lost && boundary.startsWith("overage") ? 5 : 0 },
         ],
       } as BackendSummary);
-      setup.automation.models = { investigation: "gpt-6", review: "gpt-6", repair: "gpt-6", decision: "jev-latest" };
+      setup.automation.models = { investigation: "gpt-6", review: "gpt-6.3-astra", repair: "gpt-6", decision: "jev-latest" };
       setup.automation.codingBudgetMode = "unlimited";
       delete setup.automation.turnMaxUsd;
       const snapshot = (lost: boolean) => {

@@ -184,15 +184,17 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
     // Without the operator, a stopped turn is only checked again. The owner refuses until a later one completes.
     if ((!retry && (current?.status !== "current" || failed)) || item.review.status === "running"
       || (!approval && !disposition.auto && !disposition.stoppedTurn)) return;
+    if (approval?.override === "skip" && (!retry || step.kind !== "prompt" || step.id === "investigate")) return;
     if (approval) {
       if (approval.stepId !== step.id || (!retry && (step.kind !== "open_pr" || factoryOpenPrAuthority(step) !== "ask"))) return;
-      approved = step.kind !== "open_pr" || factoryOpenPrAuthority(step) === "ask";
+      approved = true;
     }
     if (step.kind === "open_pr" && run?.done.some((done) => done.stepId === step.id && done.headOid === item.headOid
       && done.baseOid === git.baseTipCommit && done.policyKey === item.policyKey)) return;
   }
   if (!reconcileOnly && step.kind === "open_pr"
-    && (step.draft || factoryOpenPrAuthority(step) !== (approved ? "ask" : "auto_ready"))) return;
+    && (step.draft || (factoryOpenPrAuthority(step) !== "auto_ready"
+      && !(approved && factoryOpenPrAuthority(step) === "ask")))) return;
   return {
     // A Verify retry never consents to a stopped turn, even one first discovered by confirm().
     reconcileOnly, resume: Boolean(claim), gate,
@@ -218,7 +220,8 @@ function admission(setup: FactoryProjectSetupSnapshot, item: FactoryLocalItem, s
     && Boolean(plan.digest) && !plan.holds.length && plan.digest === setup.assignment.attestedPlanDigest
     && workflow.workflowId === item.workflowId && workflow.prMode === item.prMode
     && isDeepStrictEqual(effective, step)
-    && (step.kind !== "open_pr" || setup.openPrAuthority === (approved ? "ask" : "auto_ready"));
+    && (step.kind !== "open_pr" || (setup.openPrAuthority === factoryOpenPrAuthority(step)
+      && (setup.openPrAuthority === "auto_ready" || (approved && setup.openPrAuthority === "ask"))));
   if (!granted) return "denied";
   if ((step.kind === "prompt" || step.kind === "review") && setup.codingBudget?.mode === "unlimited"
     && !setup.codingBudget.effectiveUnlimited) return quotaOnlyHold(setup) ? "quota" : "denied";
@@ -292,6 +295,9 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
   let pending: Promise<void> | undefined;
   const busy = new Set<string>();
   const retries = new Set<Promise<void>>();
+  const denials = new Map<string, string>();
+  const scope = (item: FactoryLocalItem) => JSON.stringify([item.key, item.headOid, item.git.baseTipCommit,
+    item.policyKey, item.disposition.nextStep?.step.id, item.run?.updatedAt]);
   /** Rows already checked behind their current stopped turn. A check lists every thread and asks peers and Git. */
   const refusals = new Map<string, { row: string; at: number }>();
   const read = (item: FactoryLocalItem) => store.get(item.backend, item.threadId);
@@ -328,15 +334,21 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
           return waitForQuota(item.run!, step, headOid);
         }
         if (decision !== "allowed") {
-          if (!approval?.verifyRetry) return;
-          const reason = !setup.tracked ? "Track this project on the owner before retrying."
+          const retryReason = !approval?.verifyRetry ? undefined
+            : !setup.tracked ? "Track this project on the owner before retrying."
             : !setup.ownership.complete ? "Resolve project ownership in Factory Setup."
             : setup.automation.paused ? "Resume Factory on the owner before retrying."
             : !setup.eligibleThreadRefs.includes(item.threadRef) || setup.automation.excludedThreadRefs.includes(item.threadRef)
               ? "This thread is excluded from the active workflow. Check Factory Setup on the owner."
               : "The active Factory plan no longer allows Verify. Review Factory Setup on the owner.";
-          return { status: "blocked" as const, reason };
+          if (denials.size >= 512) denials.clear();
+          const reason = retryReason ?? setup.plan.holds[0] ?? setup.ownership.warnings[0] ?? setup.codingBudget?.holdReason
+            ?? (setup.automation.paused ? "Automation is paused."
+              : "Check the thread, owner, grants and confirmed plan in PR Late setup.");
+          denials.set(scope(item), reason);
+          return approval?.verifyRetry ? { status: "blocked" as const, reason } : undefined;
         }
+        denials.delete(scope(item));
       }
       if (selection.reconcileOnly && (!setup.tracked || !setup.ownership.complete || setup.automation.mode !== "live"
         || setup.automation.paused || !setup.eligibleThreadRefs.includes(item.threadRef)
@@ -368,6 +380,16 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         // A failed retry at the same range must have a new identity even under a frozen or corrected clock.
         const at = Math.max(now(), (approval?.verifyRetry?.failedAt ?? -1) + 1);
         const base = item.run ?? { backend, threadId, workflowId: item.workflowId, done: [], resumedGates: [], updatedAt: at };
+        if (approval?.override === "skip") {
+          if (setup.workflow.source !== "customized" || !setup.assignment.override?.steps.some(row =>
+            row.kind === "prompt" && row.id === step.id && row.enabled !== false)) return;
+          const resumedGates = [...base.resumedGates.filter(entry => entry.stepId !== step.id),
+            { stepId: step.id, headOid, baseOid, policyKey, at, skipped: true as const }];
+          const skipped = append({ ...base, resumedGates, failed: undefined }, step, "skipped", headOid, at, "Skipped by operator");
+          if (!store.compareAndSet(item.run, skipped)) return;
+          request();
+          return { status: "skipped" as const };
+        }
         if (selection.gate) {
           const resumedGates = [...base.resumedGates.filter((entry) => entry.stepId !== step.id),
             { stepId: step.id, headOid, baseOid, policyKey, at }];
@@ -588,18 +610,20 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
 
   return {
     request,
+    lastDenial: (item: FactoryLocalItem) => denials.get(scope(item)),
     async drain() {
       while (pending || retries.size) await Promise.all([pending, ...retries]);
     },
     dispose() { disposed = true; requested = false; },
     async approve(payload: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> {
       if (!payload.approval || payload.instanceId || payload.ownerProjectKey && payload.ownerProjectKey !== payload.projectKey
-        || (payload.override && payload.override !== "continue_gate") || payload.draft || disposed) throw new Error("A local operator approval is required.");
+        || (payload.override && payload.override !== "continue_gate" && payload.override !== "skip") || payload.draft || disposed) throw new Error("A local operator approval is required.");
       const find = async () => (await ports.discover()).find((entry) => entry.projectKey === payload.projectKey
         && entry.backend === payload.backend && entry.threadId === payload.threadId);
       let item = await find();
       if (!item) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
       const stopped = item.disposition.stoppedTurn;
+      if (stopped && payload.override === "skip") throw new Error("Resolve the stopped turn before skipping a prompt.");
       const { stoppedTurnId } = payload.approval;
       if (stoppedTurnId !== undefined || (stopped && item.disposition.nextStep?.step.kind === "verify"
         && item.disposition.nextStep.status === "blocked")) {
@@ -655,7 +679,7 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       }
       if (!result) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
       if (result.status === "blocked" || result.status === "deferred") throw new Error(result.reason);
-      if (result.status === "gate_resumed") return { ok: true, action: result.status };
+      if (result.status === "gate_resumed" || result.status === "skipped") return { ok: true, action: result.status };
       if (payload.stepId === "verify") return { ok: true, action: result.status === "running" ? "verifying" : "verified_locally" };
       if (item.plan.find((entry) => entry.step.id === payload.stepId)?.step.kind !== "open_pr") return { ok: true, action: "step_started" };
       if (result.status === "running") return { ok: true, action: "opening_pr" };

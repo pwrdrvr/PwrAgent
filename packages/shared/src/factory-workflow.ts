@@ -123,7 +123,27 @@ export type FactoryProjectModelRole = "decision" | "investigation" | "review" | 
 
 export type FactoryCodingRole = Exclude<FactoryProjectModelRole, "decision">;
 
+export function reviewFloor(backend: string, model: string, effort?: string) {
+  if (backend === "codex") {
+    if (!["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"].includes(model) || !["high", "xhigh", "max", "ultra"].includes(effort ?? "")) {
+      return "Choose GPT-6.2-Sol or GPT-6.3-Astra at High or higher for Codex review.";
+    }
+  } else if (effort && /^(none|minimal|low)$/i.test(effort)) {
+    return "Choose at least Medium effort for independent review.";
+  }
+}
+
+export interface FactoryRoleAlternative {
+  backend: string;
+  model: string;
+  accountRef: string;
+  reasoningEffort?: string;
+  contextWindow?: number;
+}
+
 export type FactoryModelOptions = Partial<Record<FactoryCodingRole, {
+  /** Additional operator-attested choices in dispatch order. Never tried after submission. */
+  alternatives?: FactoryRoleAlternative[];
   reasoningEffort?: string;
   /** Constraint on the advertised model, never a request to enlarge its window. */
   contextWindow?: number;
@@ -309,6 +329,15 @@ export interface FactoryProjectSetupSnapshot {
   codingBudget?: FactoryCodingBudgetState;
   /** Present on operator and Agent readback only. Schedulers decide from the authority itself. */
   dispatchHolds?: FactoryProjectDispatchHold[];
+  codingChoices?: {
+    backend: string;
+    model: string;
+    accountRef: string;
+    roles: string[];
+    reasoningEfforts: string[];
+    contextWindow?: number;
+    sessionRequirement?: string;
+  }[];
   /** Present only while the saved approval matches the current model and account. */
   decisionCalls?: FactoryDecisionCallApproval;
   projectKey: string;
@@ -451,6 +480,8 @@ export interface FactoryWorkflowRunningStep {
 }
 
 export interface FactoryWorkflowResumedGate {
+  /** One operator-added prompt waived at this range. Never a successful turn receipt. */
+  skipped?: boolean;
   baseOid?: string;
   policyKey?: string;
   stepId: string;
@@ -462,6 +493,7 @@ export interface FactoryWorkflowLogEntry {
   /** Keep the admission separate from the step receipt, which a signed repair can replace. */
   attempt?: {
     role: "investigation" | "review" | "repair";
+    provider?: string;
     turnId: string;
     model: string;
     reasoningEffort?: string;
@@ -502,6 +534,8 @@ export type FactoryPlannedStepStatus =
   | "pending";
 
 export interface FactoryPlannedStep {
+  /** A turn can move the cursor back to Commit while this exact range still has a failure. */
+  currentFailure?: string;
   /** Includes inferred checkpoints, which need no stored completion. */
   pauseScope?: { baseOid: string; policyKey: string };
   step: FactoryWorkflowStep;
@@ -580,6 +614,9 @@ export const FACTORY_FEDERATION_CAPABILITY = "factory_federation_v1" satisfies F
 export const FACTORY_PEER_LOCAL_ITEMS_LIMIT = 100;
 
 export interface FactoryLocalItem {
+  /** Viewer-only. A missing hold is meaningful only with a negotiated recovery response. */
+  peerReportsHolds?: true;
+  canSkipPrompt?: boolean;
   /** Stable row key (`thread:${backend}:${threadId}` or federated variant). */
   key: `thread:${string}`;
   projectKey: string;
@@ -1304,7 +1341,7 @@ function pendingWorkflowPause(
     if (!entry.pauseScope) continue;
     resumed ??= new Map(run?.resumedGates.map((gate) => [gate.stepId, gate]));
     const gate = resumed.get(entry.step.id);
-    if (!head || !gate || normalizedOid(gate.headOid) !== head || gate.policyKey !== entry.pauseScope.policyKey
+    if (!head || !gate || gate.skipped || normalizedOid(gate.headOid) !== head || gate.policyKey !== entry.pauseScope.policyKey
       || gate.baseOid !== entry.pauseScope.baseOid) return entry;
   }
   // Other workflows pause only after the most recent completed step.
@@ -1348,6 +1385,10 @@ export function deriveLocalPrePrPlan(
   const badges: FactoryLocalBadge[] = [];
   let prevDone = true;
 
+  const skips = new Set(late && run?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+    ? run.resumedGates.filter(gate => gate.skipped && head && base && thread.policyKey
+      && gate.headOid === head && gate.baseOid === base && gate.policyKey === thread.policyKey).map(gate => gate.stepId)
+    : []);
   const records = new Map<string, FactoryWorkflowCompletedStep>();
   const duplicate = new Set<string>();
   for (const record of run?.done ?? []) {
@@ -1490,7 +1531,10 @@ export function deriveLocalPrePrPlan(
         break;
       }
       case "prompt": {
-        if (step.when === "logic" && !hasLogicChangedFiles(changedFiles)) {
+        if (step.id !== "investigate" && skips.has(step.id)) {
+          status = "skipped";
+          subLabel = "Skipped by operator at this commit";
+        } else if (step.when === "logic" && !hasLogicChangedFiles(changedFiles)) {
           status = "skipped";
           subLabel = "No Logic changes";
         } else if (doneAtCurrentHead) {
@@ -1588,6 +1632,11 @@ export function deriveLocalPrePrPlan(
     }
   }
 
+  if (late && failureApplies && run?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+    && failed.headOid === head && failed.baseOid === base && failed.policyKey === thread.policyKey) {
+    const entry = plan.find(row => row.step.id === failed.stepId);
+    if (entry && entry.status !== "done" && entry.status !== "skipped") entry.currentFailure = failed.reason;
+  }
   return { plan, badges };
 }
 
@@ -1876,6 +1925,14 @@ export function disposeLocalThread(params: {
     return {
       lane: "needs_you", reasonRank: 2, pill: "UX review", pillKind: "decision",
       reasonLine: run.running.uxHold, auto: false, nextStep,
+    };
+  }
+
+  if (agentRunning && run?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID) {
+    const issue = plan.find(entry => entry.currentFailure);
+    if (issue) return {
+      lane: "pre_pr", reasonRank: 2, pill: issue.step.label + " failed · turn running", pillKind: "running",
+      reasonLine: issue.currentFailure!, auto: false, nextStep,
     };
   }
 

@@ -21,7 +21,8 @@ import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/p
 import {
   ptyStreamAck, workspacePageError, type commands, type queries, type ReplayCursor, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
-import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { factoryPeerLocalItemsResponse } from "@pwragent/shared/contracts/pwf3-factory-reads";
+import { encodeValue, projectValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { AgentNotificationsSnapshot } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
@@ -50,6 +51,8 @@ type Write = OwnerContext & CommandWork;
 type Selector<K extends keyof typeof queries> = Infer<(typeof queries)[K]["selector"]>;
 type Input<K extends keyof typeof commands> = Infer<(typeof commands)[K]["input"]>;
 type Result<K extends keyof typeof commands> = Infer<(typeof commands)[K]["result"]>;
+const previousFactoryItems = factoryPeerLocalItemsResponse(false);
+
 export type TodoScope = Selector<"todo.review">;
 type FileEntry = { path: string; size: number | bigint };
 type Status = { id: string; status: string; version: string | number };
@@ -788,7 +791,8 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     async factoryItems(s, c) {
       if (!s.peerQuery) return page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s);
       if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
-      const result = await factory.peerItems?.(s.peerQuery, { signal: c.signal, deadlineAt: wallDeadline(c) })
+      const { recovery, ...query } = s.peerQuery;
+      const result = await factory.peerItems?.(query, { signal: c.signal, deadlineAt: wallDeadline(c) })
         ?? reject(E.ERR_PROFILE_UNSUPPORTED);
       const requested = new Set(s.peerQuery.repositoryKeys
         .map(key => normalizeCanonicalRepositoryKey(key))
@@ -796,7 +800,8 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       if (result.items.some(item => item.peer || !item.repositoryKey || !requested.has(item.repositoryKey))
         || (result.deliveryOwnership && (!s.peerQuery.deliveryOwnership
           || Object.keys(result.deliveryOwnership).some(key => !requested.has(key))))) reject();
-      return { items: [], peerResult: omitUndefinedFields(result) };
+      const peer = omitUndefinedFields(result);
+      return { items: [], peerResult: recovery ? peer : projectValue(previousFactoryItems, peer).value };
     },
     async factoryPrStates(s, c) {
       if (!s.peerQuery) return page([...await factory.pulls(s.projectKey, c)], s);

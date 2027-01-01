@@ -90,7 +90,10 @@ function completed(input: FactoryLaunchInput, detail: string, headOid = input.he
 
 // The run owns admission. An exclusive owner-profile receipt also fences distinct
 // runs targeting one branch and survives a lost response or a process restart.
-function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: FactoryLaunchInput) {
+export function publicationReceipts(
+  dir: string, target: FactoryLaunchTarget,
+  input: Pick<FactoryLaunchInput, "backend" | "threadId" | "ownerProjectKey" | "worktreePath" | "headOid" | "baseOid" | "policyKey" | "baseBranch" | "claimId">,
+) {
   const { host, owner, repo } = target.origin;
   const branch = [host.toLowerCase(), owner.toLowerCase(), repo.toLowerCase(), target.branch];
   const digest = (values: unknown[]) => createHash("sha256").update(JSON.stringify(values)).digest("hex");
@@ -100,6 +103,11 @@ function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: Fa
   const thread = [input.backend, input.threadId, input.ownerProjectKey, input.worktreePath];
   const pushOwner = digest(thread);
   const identity = digest([...thread, input.headOid, input.baseOid, input.policyKey, input.baseBranch, input.claimId]);
+  // Only the caller that made this reservation may undo it, and only for
+  // evidence that the create never ran or was definitively refused.
+  const cancelUnsent = async (effect: string) => {
+    if (await prior(effect) === identity) await unlink(path(effect));
+  };
   const prior = async (effect: string) => {
     try {
       return await readFile(path(effect), "utf8");
@@ -132,6 +140,7 @@ function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: Fa
   const deliver = async (
     suffix: string, publication: FactoryLaunchPublication,
     attach: () => Promise<void>, observe: PublisherPorts["observePublication"],
+    beforeAttach?: () => Promise<unknown>,
   ) => {
     const value = identity + ":" + publication.prNumber;
     let compromised = false;
@@ -161,6 +170,7 @@ function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: Fa
         )) throw new Error("The recorded PR identity changed.");
         original = saved.publication;
       } else {
+        await beforeAttach?.();
         check();
         await attach().catch(() => { throw new PendingPublication("Retrying attachment of the confirmed ready PR."); });
         check();
@@ -181,15 +191,16 @@ function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: Fa
       if (await prior(effect) === identity) await unlink(path(effect));
     };
   };
-  return { identity, pushOwner, prior, reserve, reserveRefresh, generation, deliver };
+  return { identity, pushOwner, prior, reserve, cancelUnsent, reserveRefresh, generation, deliver };
 }
 
 async function publishFactoryLaunch(
   ports: PublisherPorts, input: FactoryLaunchInput, target: FactoryLaunchTarget, git: ThreadGitRunner,
 ): Promise<FactoryLaunchResult> {
   const review = reviewFor(input);
-  const authority = input.approved ? "ask" : "auto_ready";
-  if (input.step.draft || input.openPrAuthority !== authority || factoryOpenPrAuthority(input.step) !== authority) {
+  const authority = factoryOpenPrAuthority(input.step);
+  if (input.step.draft || input.openPrAuthority !== authority
+    || (authority !== "auto_ready" && !(authority === "ask" && input.approved))) {
     return { status: "blocked", reason: `Approve one ready PR for ${input.headOid} against ${input.baseOid} in Factory.` };
   }
   const authorize = async () => {
