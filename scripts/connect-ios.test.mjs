@@ -1545,7 +1545,7 @@ it.each([
   expect(detail.textContent).toContain("From remote-a");
 });
 
-it("keeps a moving live window and checks one saved page per Earlier tap", async () => {
+it("keeps a moving live window and reads through already-visible pages", async () => {
   let newest = 10;
   const range = end => Array.from({ length: 10 }, (_, index) => String(end - 9 + index));
   const { thread, tick, detail, invalidateThread } = await remotePhone({ answer(_method, _owner, params) {
@@ -1564,8 +1564,8 @@ it("keeps a moving live window and checks one saved page per Earlier tap", async
   }
   earlierButton(detail).click();
   await tick();
-  // One bounded request checks the saved page; another pull can continue above it.
-  expect(visible()).toEqual([...range(10), ...range(20)]);
+  // One bounded request reads through the saved page to the first new messages.
+  expect(visible()).toEqual([...range(0), ...range(10), ...range(20)]);
   expect(detail.textContent).toContain("Pull down or tap");
 });
 
@@ -8332,18 +8332,13 @@ it("queues a pull while a head read is pending", async () => {
   expect(windowReader.mock.calls.map(args => args[2])).toEqual([undefined, undefined, "older-2"]);
 });
 
-it("clears cursor recovery copy and focuses the newly prepended first message", async () => {
-  let expired = false;
+it("focuses the newly prepended first message at the start of the thread", async () => {
   const windowReader = vi.fn(async (_cache, _thread, cursor) => {
-    if (cursor && !expired) { expired = true; throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED); }
     return cursor ? compactPage("first", "Earlier answer") : compactPage("last", "Latest answer", "older");
   });
   const app = await remotePhone({ windowReader, advertised: [true] });
   app.thread("Task A").click();
   await app.tick(300);
-  earlierButton(app.detail).click();
-  await app.tick(2500);
-  expect(app.detail.textContent).not.toContain("Checking the newest messages first");
   earlierButton(app.detail).focus();
   earlierButton(app.detail).click();
   await app.tick();
@@ -8485,7 +8480,7 @@ it("keeps the head retry deadline when an earlier cursor expires", async () => {
   await app.tick(9999);
   expect(reads).toEqual(["head", "head", "older"]);
   await app.tick(1);
-  expect(reads).toEqual(["head", "head", "older", "head"]);
+  expect(reads).toEqual(["head", "head", "older", "head", "older"]);
 });
 
 it.each(["head", "older"])("preserves both reads when the %s times out across another request", async first => {
@@ -8531,7 +8526,7 @@ it("shortens local delays on a network change but honors owner retry hints", asy
   expect(header).toHaveBeenCalledTimes(2);
 });
 
-it.each([false, true])("uses one bounded window per user request, including empty pages (routed=%s)", async routed => {
+it.each([false, true])("continues through empty windows until a message is added (routed=%s)", async routed => {
   const windowReader = vi.fn(async (_cache, thread, before, access) => {
     expect(thread.remote).toBe(routed ? "remote-a" : undefined);
     expect(access()).toBe(7);
@@ -8550,10 +8545,8 @@ it.each([false, true])("uses one bounded window per user request, including empt
   button("Earlier messages").click();
   button("Earlier messages").click();
   await app.tick(500);
-  expect(windowReader).toHaveBeenCalledTimes(2);
+  expect(windowReader).toHaveBeenCalledTimes(3);
   expect(app.detail.textContent).toContain("Last text");
-  button("Earlier messages").click();
-  await app.tick(500);
   expect(windowReader.mock.calls.map(args => args[2])).toEqual([undefined, "work", "earlier"]);
   expect([...app.detail.querySelectorAll("article")].map(node => node.dataset.key)).toEqual(["first", "last"]);
   const count = () => (app.routed ?? app.reads).filter(([method]) => method === "thread.history").length;
@@ -8641,4 +8634,127 @@ it("keeps the original pending steer through a lost answer and a different paylo
   await tick(400);
   expect(receipt()).toBeUndefined();
   expect(commands(routed)).toEqual([["turn.start", "remote-a", "remote-a"]]);
+});
+
+it("resumes an explicit request once after confirming a fresh cursor", async () => {
+  let expired = false;
+  const readWindow = vi.fn(async (_c, _t, cursor) => {
+    if (cursor && !expired) { expired = true; throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED); }
+    return cursor ? compactPage("first", "Earlier answer") : compactPage("last", "Latest answer", "older");
+  });
+  const app = await remotePhone({ windowReader: readWindow, advertised: [true] });
+  app.thread("Task A").click();
+  await app.tick(300);
+  pullHistory(app.detail.querySelector("article"));
+  await app.tick(10000);
+  expect([...app.detail.querySelectorAll("article")].map(node => node.dataset.key)).toEqual(["first", "last"]);
+});
+
+it("stops automatic cursor recovery after one resumed earlier read", async () => {
+  const windowReader = vi.fn(async (_cache, _thread, cursor) => {
+    if (cursor) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+    return compactPage("last", "Latest answer", "older");
+  });
+  const app = await remotePhone({ windowReader, advertised: [true] });
+  app.thread("Task A").click();
+  await app.tick(300);
+  pullHistory(app.detail.querySelector("article"));
+  await app.tick(10000);
+  expect(windowReader.mock.calls.map(args => args[2])).toEqual([undefined, "older", undefined, "older", undefined]);
+  expect(app.detail.querySelector(".history-note").textContent).toContain("Messages changed again");
+  expect(earlierButton(app.detail).getAttribute("aria-disabled")).toBe("false");
+});
+
+it("offers a tap while editing and blanks the note during a pull", async () => {
+  const app = await remotePhone({ advertised: [true], windowReader: async () => compactPage("last", "Latest answer", "older") });
+  app.thread("Task A").click();
+  await app.tick(300);
+  const note = () => app.detail.querySelector(".history-note").textContent;
+  const editor = document.querySelector("footer textarea");
+  editor.focus();
+  expect(note()).toBe("Tap to load");
+  editor.blur();
+  expect(note()).toBe("Pull down or tap");
+  const node = app.detail.querySelector("article");
+  historyTouch(node, "touchstart", 150, 180);
+  historyTouch(node, "touchmove", 150, 240);
+  expect(note()).toBe("");
+  historyTouch(node, "touchmove", 150, 300);
+  expect(note()).toBe("");
+  historyTouch(node, "touchcancel", 150, 300);
+  expect(note()).toBe("Pull down or tap");
+});
+
+it.each([1, 9, 10, 11])("bounds one pull to 10 reads and stops at the first new row (new row on page %s)", async firstNew => {
+  const windowReader = vi.fn(async (_cache, _thread, cursor) => {
+    if (!cursor) return compactPage("last", "Latest answer", "page-1");
+    const page = Number(cursor.split("-")[1]);
+    return page === firstNew ? compactPage("first", "Earlier answer") : compactPage("last", "Latest answer", "page-" + (page + 1));
+  });
+  const app = await remotePhone({ windowReader, advertised: [true] });
+  app.thread("Task A").click();
+  await app.tick(300);
+  const last = app.detail.querySelector("article");
+  pullHistory(last);
+  await app.tick(300);
+  expect(windowReader.mock.calls.slice(1).map(args => args[2])).toEqual(Array.from({ length: Math.min(firstNew, 10) }, (_, i) => "page-" + (i + 1)));
+  expect(app.detail.querySelector('article[data-key="last"]')).toBe(last);
+  if (firstNew > 10) {
+    expect(app.detail.querySelector(".history-note").textContent).toContain("No new messages after 10 pages");
+    expect(app.detail.querySelectorAll("article")).toHaveLength(1);
+    pullHistory(last);
+    await app.tick(300);
+    expect(windowReader.mock.calls.at(-1)[2]).toBe("page-11");
+  }
+  expect([...app.detail.querySelectorAll("article")].map(node => node.dataset.key)).toEqual(["first", "last"]);
+});
+
+it("stops a no-progress sweep when the owner repeats its cursor", async () => {
+  const windowReader = vi.fn(async () => compactPage("last", "Latest answer", "same"));
+  const app = await remotePhone({ windowReader, advertised: [true] });
+  app.thread("Task A").click();
+  await app.tick(300);
+  pullHistory(app.detail.querySelector("article"));
+  await app.tick(300);
+  expect(windowReader).toHaveBeenCalledTimes(2);
+  expect(app.detail.querySelector(".history-note").textContent).toContain("No new messages after 1 page");
+});
+
+it("coalesces a ten-page sweep into one saved-copy transaction request", async () => {
+  const store = savedStore();
+  store.handle = vi.fn(store.handle.bind(store));
+  const windowReader = vi.fn(async (_cache, _thread, cursor) => {
+    const page = cursor ? Number(cursor) : 0;
+    return compactPage("last", "Latest answer", String(page + 1));
+  });
+  const app = await phone({ store, configureViewer(viewer) { viewer.historyWindow = true; viewer.readWindow = windowReader; } });
+  app.main.querySelector(".thread").click();
+  await app.tick(300);
+  const puts = () => store.handle.mock.calls.filter(([message]) => message.saved === "put").length;
+  const before = puts();
+  pullHistory(app.detail.querySelector("article"));
+  await app.tick(6000);
+  expect(windowReader).toHaveBeenCalledTimes(11);
+  // Saved.swift's put handles each request in exactly one transaction.
+  expect(puts() - before).toBe(1);
+});
+
+it("counts oversized legacy-page fallback reads against the same ten-read budget", async () => {
+  let olderReads = 0;
+  const app = await remotePhone({ answer(method, _owner, params) {
+    if (method !== "thread.history") return;
+    const cursor = params.get(3);
+    if (cursor) {
+      olderReads++;
+      if (params.get(2) === 10) throw new ReadError(WireErrorCode.ERR_ITEM_TOO_LARGE);
+    }
+    return tuple([tuple("last", [tuple("last", "assistant", "Latest answer", "message", 0)])], String(Number(cursor ?? 0) + 1));
+  } });
+  app.thread("Task A").click();
+  await app.tick(300);
+  pullHistory(app.detail.querySelector("article"));
+  await app.tick(1000);
+  expect(olderReads).toBe(10);
+  expect(app.detail.querySelectorAll("article")).toHaveLength(1);
+  expect(app.detail.querySelector(".history-note").textContent).toContain("No new messages after 10 pages");
 });

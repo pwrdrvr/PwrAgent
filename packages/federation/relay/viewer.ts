@@ -724,7 +724,7 @@ export async function readSteps(viewer: Awaited<ReturnType<typeof openViewer>>,
 
 export async function readHistory(viewer: Awaited<ReturnType<typeof openViewer>>,
   thread: { id: string; backend: string; remote?: string }, before?: string | Uint8Array, images?: "count" | "name",
-  working = false, activity = false) {
+  working = false, activity = false, allowSizeRetry?: () => boolean) {
   const request = (limit: number) => {
     const params = tuple(tuple(thread.id, thread.backend), limit, before);
     // The wire refuses a map whose keys are out of order.
@@ -739,6 +739,7 @@ export async function readHistory(viewer: Awaited<ReturnType<typeof openViewer>>
     // A page can exceed the frame limit even when its newest message fits.
     // Only an explicit size refusal permits one smaller read at this anchor.
     if (!(error instanceof ReadError) || error.code !== WireErrorCode.ERR_ITEM_TOO_LARGE) throw error;
+    if (allowSizeRetry && !allowSizeRetry()) throw error;
     return viewer.read("thread.history", request(1), thread.remote);
   }
 }
