@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import fc from "fast-check";
 import { useMemo, type ComponentProps } from "react";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AgentEvent, SteerTurnResponse } from "@pwragent/shared/contracts/agent";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
@@ -11,6 +11,10 @@ import { applyScheduledActionProjection, syncScheduledActionProjections } from "
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { Composer as ProductionComposer } from "../Composer";
 import { buildThreadComposerScopeKey, useComposerDraftStore } from "../useComposerDraftStore";
+import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
+
+// The operator chose Queue, so the accelerator steers.
+beforeEach(() => setFollowUpBehaviorForTests("queue"));
 
 function Composer(props: ComponentProps<typeof ProductionComposer>) {
   const desktopApi = useMemo<DesktopApi>(() => ({

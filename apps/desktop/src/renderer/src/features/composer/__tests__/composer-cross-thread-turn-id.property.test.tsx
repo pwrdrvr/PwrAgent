@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import fc from "fast-check";
 import { useCallback, useMemo, useState, type ComponentProps } from "react";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type {
   AgentEvent,
   CompactThreadResponse,
@@ -20,6 +20,10 @@ import { useThreadSessionState } from "../../../lib/useThreadSessionState";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { Composer as ProductionComposer } from "../Composer";
 import { buildThreadComposerScopeKey, useComposerDraftStore } from "../useComposerDraftStore";
+import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
+
+// The operator chose Queue, so the accelerator steers.
+beforeEach(() => setFollowUpBehaviorForTests("queue"));
 
 function Composer(props: ComponentProps<typeof ProductionComposer>) {
   const desktopApi = useMemo<DesktopApi>(() => ({

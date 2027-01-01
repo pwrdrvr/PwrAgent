@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Editor } from "@tiptap/react";
@@ -17,6 +17,7 @@ import {
   modelSettingsPill,
   openModelSettings,
 } from "../../../test/model-settings";
+import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ProviderAccessModeOption } from "@pwragent/shared/provider-access-mode";
 import {
@@ -597,16 +598,103 @@ describe("CompactComposer", () => {
     async function pressEnter(
       modifiers: { ctrlKey?: boolean; metaKey?: boolean },
       props: Partial<Parameters<typeof CompactComposer>[0]> = { busy: true },
+      text = "also check the logs",
     ) {
       const onSteer = vi.fn();
       const { onSend } = renderComposer({ onSteer, ...props });
       const input = screen.getByRole("textbox", { name: "Message Thread t1" });
-      fireEvent.change(input, { target: { value: "also check the logs" } });
+      fireEvent.change(input, { target: { value: text } });
       await act(async () => {
         fireEvent.keyDown(input, { key: "Enter", ...modifiers });
       });
       return { onSend, onSteer };
     }
+
+    it.each([false, true])("Follow-up behavior Steer: respects Ctrl on Windows (ctrlKey=%s)", async (ctrlKey) => {
+      (window as PwrWindow).pwragent = { platform: "win32" };
+      setFollowUpBehaviorForTests("steer");
+      try {
+        const { onSend, onSteer } = await pressEnter({ ctrlKey });
+        expect(onSend).toHaveBeenCalledTimes(ctrlKey ? 1 : 0);
+        expect(onSteer).toHaveBeenCalledTimes(ctrlKey ? 0 : 1);
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
+    it.each([
+      ["cannot steer", { busy: true, canSteer: false }],
+      ["knows a steer would fail", { busy: true, steerBlockedReason: "Kimi can't take messages mid-turn" }],
+    ])("Follow-up behavior Steer: queues on either key when the host %s", async (_state, props) => {
+      (window as PwrWindow).pwragent = { platform: "darwin" };
+      setFollowUpBehaviorForTests("steer");
+      try {
+        for (const metaKey of [false, true]) {
+          const { onSend, onSteer } = await pressEnter({ metaKey }, props);
+          expect(onSend).toHaveBeenCalledTimes(1);
+          expect(onSteer).not.toHaveBeenCalled();
+          expect(screen.getByRole("button", { name: "Queue" })).toBeTruthy();
+          cleanup();
+        }
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
+    it("Follow-up behavior Steer: queues a highlighted slash command, as its button says", async () => {
+      (window as PwrWindow).pwragent = { platform: "darwin" };
+      setFollowUpBehaviorForTests("steer");
+      try {
+        const { onSend, onSteer } = await pressEnter({}, {
+          busy: true,
+          mentionSources: {
+            commands: [{ name: "simplify", description: "Simplify the change", sourceLabel: "Claude" }],
+          },
+        }, "/sim");
+        expect(onSend).toHaveBeenCalledWith("/simplify");
+        expect(onSteer).not.toHaveBeenCalled();
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
+    it("Follow-up behavior Steer: queues a typed provider command with its arguments", async () => {
+      (window as PwrWindow).pwragent = { platform: "darwin" };
+      setFollowUpBehaviorForTests("steer");
+      try {
+        const { onSend, onSteer } = await pressEnter({}, {
+          busy: true,
+          mentionSources: {
+            commands: [{ chip: true, name: "compact", description: "Free up context", sourceLabel: "Claude" }],
+          },
+        }, "/compact keep the plan");
+        expect(onSend).toHaveBeenCalledWith("/compact keep the plan");
+        expect(onSteer).not.toHaveBeenCalled();
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
+    it("updates the primary action and tooltip when another window enables steering", async () => {
+      (window as PwrWindow).pwragent = { platform: "darwin" };
+      const onSteer = vi.fn();
+      const { onSend } = renderComposer({ busy: true, onSteer });
+      typeDraft();
+      // Main pushes the file's new contents to every window.
+      setFollowUpBehaviorForTests("steer");
+      try {
+        const button = screen.getByRole("button", { name: "Steer" });
+        fireEvent.mouseEnter(button);
+        expect((await screen.findByRole("tooltip")).textContent).toBe(
+          "Steer this turn · ⌘↵ to queue after it",
+        );
+        await act(async () => { fireEvent.click(button); });
+        expect(onSteer).toHaveBeenCalledWith("after this, deploy");
+        expect(onSend).not.toHaveBeenCalled();
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
 
     it("steers on Cmd+Enter on macOS, as the main composer does", async () => {
       (window as PwrWindow).pwragent = { platform: "darwin" };

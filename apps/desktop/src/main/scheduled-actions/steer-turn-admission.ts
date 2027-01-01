@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { SteerTurnRequest, SteerTurnResponse } from "@pwragent/shared/contracts/agent";
+import { NATIVE_REVIEW_STEER_REFUSAL, type SteerTurnRequest, type SteerTurnResponse } from "@pwragent/shared/contracts/agent";
 import type { ScheduledThreadAction, SteerFallbackInputSource } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry.js";
 import type { ScheduledThreadActionService } from "./scheduled-thread-action-service.js";
@@ -44,7 +44,7 @@ export async function admitSteerTurn(
     // review cannot take the steer, but its parent can queue a normal turn.
     const nativeReview = request.backend === "codex"
       && error instanceof Error
-      && error.message === "Native review steering is unsupported; queue a follow-up instead.";
+      && error.message === NATIVE_REVIEW_STEER_REFUSAL;
     if (!request.fallback || (!nativeReview && !isStaleSteerError(error))) throw error;
     const fallback = await scheduler.create(
       {

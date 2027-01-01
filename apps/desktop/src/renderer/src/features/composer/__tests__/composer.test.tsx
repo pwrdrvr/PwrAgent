@@ -24,6 +24,8 @@ import { LaunchpadFirstTurnError } from "../../../lib/launchpad-creation-client"
 import { handoffLaunchpadComposer, startLaunchpadComposer } from "../launchpad-composer-handoff";
 import { hydrateComposerDraft } from "../composer-draft-hydration";
 import * as rateLimitSchedule from "../rate-limit-schedule";
+import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
+import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { buildDirectoryReferenceMarkdown } from "../../../lib/directory-references";
 import "@testing-library/jest-dom/vitest";
 import axe from "axe-core";
@@ -139,6 +141,9 @@ import type {
   ComposerPendingSteerSnapshot,
   ComposerQueuedTurnSnapshot,
 } from "../useComposerDraftStore";
+
+// The operator chose Queue, so the accelerator steers.
+beforeEach(() => setFollowUpBehaviorForTests("queue"));
 
 vi.mock("../../../lib/image-normalization", () => ({
   normalizeImageFile: vi.fn(async (file: File) => ({
@@ -16447,8 +16452,13 @@ describe("Composer", () => {
       delete (window as PwrWindow).pwragent;
     });
 
-    function renderSteerable(platform: string) {
+    function renderSteerable(platform: string, options: {
+      inspectPdfReferencePaths?: (request: { paths: string[] }) => Promise<{ filePaths: string[]; pdfPaths: string[] }>;
+      providerCommands?: ComponentProps<typeof Composer>["providerCommands"];
+      supportsSteering?: boolean;
+    } = {}) {
       (window as PwrWindow).pwragent = { platform };
+      const createReview = vi.fn(async () => new Promise<never>(() => undefined));
       const steerTurn = vi.fn(async () => ({
         backend: "codex" as const,
         threadId: "thread-1",
@@ -16473,7 +16483,7 @@ describe("Composer", () => {
                     label: "GPT-5.5",
                     current: true,
                     supportsReasoning: true,
-                    supportsSteering: true,
+                    supportsSteering: options.supportsSteering ?? true,
                   },
                 ],
               }),
@@ -16487,8 +16497,13 @@ describe("Composer", () => {
             onAgentEvent: () => () => undefined,
             startTurn,
             steerTurn,
+            createScheduledThreadAction: createReview,
+            ...(options.inspectPdfReferencePaths
+              ? { inspectPdfReferencePaths: options.inspectPdfReferencePaths }
+              : {}),
           }}
           disabled={false}
+          providerCommands={options.providerCommands}
           skills={[]}
           thread={{
             id: "thread-1",
@@ -16506,11 +16521,230 @@ describe("Composer", () => {
       fireEvent.change(textarea, { target: { value: "Change direction" } });
       return {
         endTurn: () => view.rerender(element(undefined)),
+        nameTurn: (turnId: string) => view.rerender(element(turnId)),
+        createReview,
         startTurn,
         steerTurn,
         textarea,
       };
     }
+
+    it.each(["Enter", "button", "accelerator"])("Follow-up behavior Steer routes %s to the displayed action", async (input) => {
+      setFollowUpBehaviorForTests("steer");
+      try {
+        const { startTurn, steerTurn, textarea } = renderSteerable("darwin");
+        const button = screen.getByRole("button", { name: "Steer" });
+        if (input === "button") fireEvent.click(button);
+        else fireEvent.keyDown(textarea, { key: "Enter", metaKey: input === "accelerator" });
+        const queue = input === "accelerator";
+        await waitFor(() => expect(queue ? startTurn : steerTurn).toHaveBeenCalledTimes(1));
+        expect(queue ? steerTurn : startTurn).not.toHaveBeenCalled();
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
+    // The accelerator means "queue" on Steer. It must not fall
+    // back to a steer where this turn cannot take one.
+    it.each(["a model that cannot steer", "a steer still going in", "a /review draft"])(
+      "Follow-up behavior Steer: keeps Command+Enter a queue with %s",
+      async (state) => {
+        setFollowUpBehaviorForTests("steer");
+        try {
+          const { createReview, startTurn, steerTurn, textarea } = renderSteerable("darwin", {
+            supportsSteering: state !== "a model that cannot steer",
+          });
+          if (state === "a steer still going in") {
+            steerTurn.mockReturnValueOnce(new Promise(() => undefined));
+            await act(async () => { fireEvent.keyDown(textarea, { key: "Enter" }); });
+            expect(steerTurn).toHaveBeenCalledTimes(1);
+            steerTurn.mockClear();
+          }
+          const review = state === "a /review draft";
+          fireEvent.change(textarea, {
+            target: { value: review ? "/review check the locks" : "and then deploy" },
+          });
+          expect(screen.getByRole("button", { name: "Queue" })).toBeInTheDocument();
+          await act(async () => {
+            fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+          });
+
+          await waitFor(() => {
+            expect(review ? createReview : startTurn).toHaveBeenCalledTimes(1);
+          });
+          expect(steerTurn).not.toHaveBeenCalled();
+          expect(screen.queryByText(/Steering is not available/)).toBeNull();
+        } finally {
+          setFollowUpBehaviorForTests("queue");
+        }
+      },
+    );
+
+    it.each(["Enter", "button", "accelerator"])("queues %s until Follow-up behavior loads", async (input) => {
+      setFollowUpBehaviorForTests(undefined);
+      try {
+        const { startTurn, steerTurn, textarea } = renderSteerable("darwin");
+        if (input === "button") fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+        else fireEvent.keyDown(textarea, { key: "Enter", metaKey: input === "accelerator" });
+        await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+        expect(steerTurn).not.toHaveBeenCalled();
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
+    // The owner holds a steer that names the placeholder, as if the turn had
+    // ended.
+    it.each(["Enter", "button", "accelerator"])(
+      "Follow-up behavior Steer: queues %s until the provider names the turn",
+      async (input) => {
+        setFollowUpBehaviorForTests("steer");
+        try {
+          const { nameTurn, startTurn, steerTurn, textarea } = renderSteerable("darwin");
+          nameTurn(buildPendingTurnId("thread-1"));
+          const button = screen.getByRole("button", { name: "Queue" });
+          if (input === "button") fireEvent.click(button);
+          else fireEvent.keyDown(textarea, { key: "Enter", metaKey: input === "accelerator" });
+          await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+          expect(steerTurn).not.toHaveBeenCalled();
+
+          nameTurn("turn-2");
+          fireEvent.change(textarea, { target: { value: "and then deploy" } });
+          expect(button).toHaveTextContent("Steer");
+        } finally {
+          setFollowUpBehaviorForTests("queue");
+        }
+      },
+    );
+
+    // On Queue the accelerator asks for a steer, which has no id to name yet.
+    it.each(["the accelerator", "a queued message's Steer button"])(
+      "Follow-up behavior Queue: sends no placeholder turn id from %s",
+      async (input) => {
+        const { nameTurn, startTurn, steerTurn, textarea } = renderSteerable("darwin");
+        nameTurn(buildPendingTurnId("thread-1"));
+        const button = input === "a queued message's Steer button";
+        fireEvent.keyDown(textarea, { key: "Enter", metaKey: !button });
+        await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+        if (button) {
+          const steer = await screen.findByRole("button", { name: "Steer" });
+          await waitFor(() => expect(steer).toBeEnabled());
+          await act(async () => { fireEvent.click(steer); });
+          expect(screen.getByText(/Still identifying the running turn/)).toBeInTheDocument();
+          expect(screen.getByLabelText("Queued message")).toHaveTextContent("Change direction");
+        }
+        expect(steerTurn).not.toHaveBeenCalled();
+      },
+    );
+
+    it("Follow-up behavior Steer: a provider command queues for its own turn", async () => {
+      setFollowUpBehaviorForTests("steer");
+      try {
+        const { startTurn, steerTurn, textarea } = renderSteerable("darwin", {
+          providerCommands: [{ backend: "claude", name: "compact", description: "Free up context" }],
+        });
+        fireEvent.change(textarea, { target: { value: "/compact keep the plan" } });
+        const button = screen.getByRole("button", { name: "Queue" });
+        fireEvent.mouseEnter(button);
+        expect(await screen.findByRole("tooltip")).toHaveTextContent(/Commands start their own turn/);
+        await act(async () => { fireEvent.keyDown(textarea, { key: "Enter" }); });
+        await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+        expect(steerTurn).not.toHaveBeenCalled();
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
+    // Plan needs a turn of its own, so joining the running one would drop it.
+    it("Follow-up behavior Steer: a draft in Plan mode queues and keeps Plan", async () => {
+      setFollowUpBehaviorForTests("steer");
+      try {
+        const { startTurn, steerTurn, textarea } = renderSteerable("darwin");
+        fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+        const button = screen.getByRole("button", { name: "Queue" });
+        fireEvent.mouseEnter(button);
+        expect(await screen.findByRole("tooltip")).toHaveTextContent(/Plan mode starts its own turn/);
+        await act(async () => { fireEvent.keyDown(textarea, { key: "Enter" }); });
+
+        await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+        expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
+          collaborationMode: expect.objectContaining({ mode: "plan" }),
+        }));
+        expect(steerTurn).not.toHaveBeenCalled();
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
+    it("Follow-up behavior Steer: names why Enter queues", async () => {
+      setFollowUpBehaviorForTests("steer");
+      try {
+        renderSteerable("darwin", { supportsSteering: false });
+        fireEvent.mouseEnter(screen.getByRole("button", { name: "Queue" }));
+        expect((await screen.findByRole("tooltip")).textContent).toBe(
+          "Queue after this turn · GPT-5.5 can't take messages mid-turn",
+        );
+      } finally {
+        setFollowUpBehaviorForTests("queue");
+      }
+    });
+
+    // Found by interleaving: a steer reads file references before it takes the
+    // draft, and an Enter in that gap sent the same message again.
+    it("sends a message once when Enter follows a steer that is still reading its files", async () => {
+      let finishReading!: () => void;
+      const { startTurn, steerTurn, textarea } = renderSteerable("darwin", {
+        inspectPdfReferencePaths: async (request: { paths: string[] }) => {
+          await new Promise<void>((resolve) => { finishReading = resolve; });
+          return { filePaths: request.paths, pdfPaths: [] };
+        },
+      });
+      fireEvent.change(textarea, { target: { value: "read [@notes](/repo/steer-once.txt)" } });
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter", metaKey: true }); });
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter" }); });
+      expect(steerTurn).not.toHaveBeenCalled();
+      await act(async () => { finishReading(); });
+
+      await waitFor(() => expect(steerTurn).toHaveBeenCalledTimes(1));
+      expect(startTurn).not.toHaveBeenCalled();
+    });
+
+    it("queues on Enter after a second steer that could not go in", async () => {
+      let finishReading!: () => void;
+      const { startTurn, steerTurn, textarea } = renderSteerable("darwin", {
+        inspectPdfReferencePaths: async (request: { paths: string[] }) => {
+          await new Promise<void>((resolve) => { finishReading = resolve; });
+          return { filePaths: request.paths, pdfPaths: [] };
+        },
+      });
+      steerTurn.mockReturnValueOnce(new Promise(() => undefined));
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter", metaKey: true }); });
+      fireEvent.change(textarea, { target: { value: "read [@notes](/repo/second-steer.txt)" } });
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter", metaKey: true }); });
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter" }); });
+      await act(async () => { finishReading(); });
+
+      await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+      expect(steerTurn).toHaveBeenCalledTimes(1);
+    });
+
+    it("sends the draft when its turn ends while a steer reads its files", async () => {
+      let finishReading!: () => void;
+      const { endTurn, startTurn, steerTurn, textarea } = renderSteerable("darwin", {
+        inspectPdfReferencePaths: async (request: { paths: string[] }) => {
+          await new Promise<void>((resolve) => { finishReading = resolve; });
+          return { filePaths: request.paths, pdfPaths: [] };
+        },
+      });
+      fireEvent.change(textarea, { target: { value: "read [@notes](/repo/turn-ended.txt)" } });
+      await act(async () => { fireEvent.keyDown(textarea, { key: "Enter", metaKey: true }); });
+      endTurn();
+      await act(async () => { finishReading(); });
+
+      await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+      expect(steerTurn).not.toHaveBeenCalled();
+      expect((textarea as HTMLTextAreaElement).value).toBe("");
+    });
 
     it("steers on Ctrl+Enter on Windows", async () => {
       const { startTurn, steerTurn, textarea } = renderSteerable("win32");

@@ -15,6 +15,7 @@ import {
   GITHUB_PR_POLLING_HEALTH_EVENT_CHANNEL,
   KEYBINDINGS_CHANGED_CHANNEL,
   NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL,
+  SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL,
   WINDOW_COPY_LOCAL_DIAGNOSTICS_INFO_CHANNEL,
 } from "../../shared/ipc";
 import {
@@ -155,6 +156,8 @@ export function showStarMapWindow(source: WindowPlacementSource = {}): void {
     // The map's Find chip and its jump chord follow keybindings.toml.
     KEYBINDINGS_CHANGED_CHANNEL,
     NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL,
+    // Cards follow settings such as Follow-up behavior while the map is open.
+    SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL,
     WINDOW_COPY_LOCAL_DIAGNOSTICS_INFO_CHANNEL,
   ]);
 

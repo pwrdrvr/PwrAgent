@@ -77,6 +77,7 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "general.attentionPromoteOnTurnEnd=false", patch: { general: { attentionPromoteOnTurnEnd: false } }, read: (c) => c.general?.attentionPromoteOnTurnEnd, expected: false },
   { name: "general.pinnedThreadsOnTop=false", patch: { general: { pinnedThreadsOnTop: false } }, read: (c) => c.general?.pinnedThreadsOnTop, expected: false },
   { name: "general.autoFixReviews=false", patch: { general: { autoFixReviews: false } }, read: (c) => c.general?.autoFixReviews, expected: false },
+  { name: "general.followUpBehavior=queue", patch: { general: { followUpBehavior: "queue" } }, read: (c) => c.general?.followUpBehavior, expected: "queue" },
   { name: "general.passSetupVariablesToAgents=true", patch: { general: { passSetupVariablesToAgents: true } }, read: (c) => c.general?.passSetupVariablesToAgents, expected: true },
   { name: "general.interactiveSvgSkipNotice=true", patch: { general: { interactiveSvgSkipNotice: true } }, read: (c) => c.general?.interactiveSvgSkipNotice, expected: true },
   { name: "general.interactiveSvgAutoOpen=false", patch: { general: { interactiveSvgAutoOpen: false } }, read: (c) => c.general?.interactiveSvgAutoOpen, expected: false },

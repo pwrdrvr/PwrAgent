@@ -1243,8 +1243,9 @@ test("desktop-queued-turns — composer with /review queued behind an in-flight 
 
     // Stack a second queued follow-up so the screenshot shows the
     // FIFO-deep-queue capability, not just a single chip.
+    // The button steers an ordinary message by default; this key queues it.
     await textbox.fill("now squash and push --force-with-lease");
-    await app.window.getByRole("button", { name: "Queue" }).click();
+    await textbox.press("ControlOrMeta+Enter");
     await expect(
       app.window.getByLabel("Queued message 2", { exact: true }),
     ).toContainText("now squash and push --force-with-lease");

@@ -700,6 +700,11 @@ export type DesktopContextMoonStyle =
 export const DESKTOP_CONTEXT_MOON_STYLE_DEFAULT: DesktopContextMoonStyle =
   "wax";
 
+/** What a message sent while a turn runs does. ⌘/Ctrl+Enter does the other. */
+export const DESKTOP_FOLLOW_UP_BEHAVIORS = ["queue", "steer"] as const;
+export type DesktopFollowUpBehavior = (typeof DESKTOP_FOLLOW_UP_BEHAVIORS)[number];
+export const DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT: DesktopFollowUpBehavior = "steer";
+
 /**
  * Where the thread terminal docks in the thread column. "bottom" stacks it
  * under the composer; "right" puts it beside the chat column, left of the
@@ -1350,6 +1355,9 @@ export type DesktopGeneralSettingsSnapshot = {
    * switch on. The switch still applies to one review.
    */
   autoFixReviews: DesktopSettingsValue<boolean>;
+  /** `general.follow_up_behavior`. The settings service always fills it; a
+   *  snapshot without it reads as `DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT`. */
+  followUpBehavior?: DesktopSettingsValue<DesktopFollowUpBehavior>;
   /**
    * Give agents the shell variables an environment's setup script captured
    * (PATH, NVM_DIR, ...; secrets are filtered out) when a thread or turn
@@ -2479,6 +2487,7 @@ export type DesktopSettingsConfigPatch = {
     operatorRequestNotices?: boolean;
     pinnedThreadsOnTop?: boolean;
     autoFixReviews?: boolean;
+    followUpBehavior?: DesktopFollowUpBehavior;
     passSetupVariablesToAgents?: boolean;
     interactiveSvgSkipNotice?: boolean;
     interactiveSvgAutoOpen?: boolean;
@@ -3849,6 +3858,12 @@ export function isDesktopContextMoonStyle(
   value: string,
 ): value is DesktopContextMoonStyle {
   return DESKTOP_CONTEXT_MOON_STYLES.includes(value as DesktopContextMoonStyle);
+}
+
+export function isDesktopFollowUpBehavior(
+  value: string,
+): value is DesktopFollowUpBehavior {
+  return DESKTOP_FOLLOW_UP_BEHAVIORS.includes(value as DesktopFollowUpBehavior);
 }
 
 export function isDesktopTerminalDock(

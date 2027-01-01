@@ -4,6 +4,7 @@ import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/setting
 import { isToolManagedWorktreePath, setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../../lib/useBackendSummaries";
+import { followUpBehavior, publishFollowUpBehavior } from "../../../lib/follow-up-behavior";
 import { useDesktopSettings } from "../useDesktopSettings";
 
 describe("useDesktopSettings", () => {
@@ -38,6 +39,35 @@ describe("useDesktopSettings", () => {
       expect(isToolManagedWorktreePath(worktree)).toBe(false);
     } finally {
       setConfiguredWorktreeFolder(undefined);
+    }
+  });
+
+  it("gives this window's composers the follow-up behavior from each snapshot", async () => {
+    const snapshotWith = (value?: string) => ({
+      general: value ? { followUpBehavior: { value, source: "config" } } : {},
+    }) as unknown as DesktopSettingsSnapshot;
+    let runtimeChanged: Parameters<NonNullable<DesktopApi["onSettingsRuntimeChanged"]>>[0] | undefined;
+    const desktopApi: DesktopApi = {
+      onSettingsRuntimeChanged: (callback) => {
+        runtimeChanged = callback;
+        return () => undefined;
+      },
+      readSettings: vi
+        .fn<NonNullable<DesktopApi["readSettings"]>>()
+        .mockResolvedValueOnce({ snapshot: snapshotWith("queue") })
+        .mockResolvedValueOnce({ snapshot: snapshotWith() }),
+    };
+    try {
+      act(() => publishFollowUpBehavior("steer"));
+      const { result } = renderHook(() => useDesktopSettings(desktopApi));
+      await waitFor(() => expect(result.current.snapshot).toBeDefined());
+      expect(followUpBehavior()).toBe("queue");
+
+      // Saved from another window, and absent means the default.
+      act(() => runtimeChanged?.({ version: 2, configRevision: "b", changedDomains: ["general"] }));
+      await waitFor(() => expect(followUpBehavior()).toBe("steer"));
+    } finally {
+      publishFollowUpBehavior("queue");
     }
   });
 

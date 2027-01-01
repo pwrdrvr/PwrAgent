@@ -143,6 +143,7 @@ import type {
   DesktopTelegramConnection,
   DesktopCodexProfileModel,
   DesktopContextMoonStyle,
+  DesktopFollowUpBehavior,
   DesktopTerminalDock,
   DesktopOpenAIDecisionsSettings,
   DesktopFederationMode,
@@ -193,6 +194,7 @@ import {
   DESKTOP_APPEARANCE_THEME_DEFAULT,
   DESKTOP_TEXT_SIZE_DEFAULT,
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+  DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT,
   DESKTOP_TERMINAL_DOCK_DEFAULT,
   DESKTOP_CODEX_PROFILE_MODEL_DEFAULT,
   DESKTOP_FEDERATION_MODE_DEFAULT,
@@ -204,6 +206,7 @@ import {
   isDesktopAppearanceTheme,
   isDesktopTextSize,
   isDesktopContextMoonStyle,
+  isDesktopFollowUpBehavior,
   isDesktopTerminalDock,
   isDesktopFontWeight,
   normalizeDesktopFontFamily,
@@ -293,6 +296,7 @@ export type DesktopSettingsConfig = {
     operatorRequestNotices?: boolean;
     pinnedThreadsOnTop?: boolean;
     autoFixReviews?: boolean;
+    followUpBehavior?: DesktopFollowUpBehavior;
     passSetupVariablesToAgents?: boolean;
     interactiveSvgSkipNotice?: boolean;
     interactiveSvgAutoOpen?: boolean;
@@ -1298,6 +1302,14 @@ export function desktopSettingsPatchToEdits(
   }
   if (patch.general?.autoFixReviews !== undefined) {
     set(["general", "auto_fix_reviews"], patch.general.autoFixReviews);
+  }
+  if (patch.general?.followUpBehavior !== undefined) {
+    // The default is not written, so a later default change reaches it.
+    if (patch.general.followUpBehavior === DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT) {
+      edits.push({ op: "delete", path: ["general", "follow_up_behavior"] });
+    } else {
+      set(["general", "follow_up_behavior"], patch.general.followUpBehavior);
+    }
   }
   if (patch.general?.passSetupVariablesToAgents !== undefined) {
     set(
@@ -3199,6 +3211,7 @@ function normalizeDesktopConfig(
       operatorRequestNotices: readBoolean(general?.operator_request_notices),
       pinnedThreadsOnTop: readBoolean(general?.pinned_threads_on_top),
       autoFixReviews: readBoolean(general?.auto_fix_reviews),
+      followUpBehavior: readFollowUpBehavior(general?.follow_up_behavior),
       passSetupVariablesToAgents: readBoolean(
         general?.pass_setup_variables_to_agents,
       ),
@@ -4025,6 +4038,7 @@ const GENERAL_CONFIG_PRUNERS: FieldPruner<
   operatorRequestNotices: keepDefined,
   pinnedThreadsOnTop: keepDefined,
   autoFixReviews: keepDefined,
+  followUpBehavior: keepDefined,
   passSetupVariablesToAgents: keepDefined,
   interactiveSvgSkipNotice: keepDefined,
   interactiveSvgAutoOpen: keepDefined,
@@ -4291,6 +4305,14 @@ function readContextMoonStyle(
   value: TomlScalar | undefined,
 ): DesktopContextMoonStyle | undefined {
   return typeof value === "string" && isDesktopContextMoonStyle(value)
+    ? value
+    : undefined;
+}
+
+function readFollowUpBehavior(
+  value: TomlScalar | undefined,
+): DesktopFollowUpBehavior | undefined {
+  return typeof value === "string" && isDesktopFollowUpBehavior(value)
     ? value
     : undefined;
 }

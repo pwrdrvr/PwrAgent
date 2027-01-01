@@ -28,6 +28,10 @@ import { CompactComposer } from "../../composer/CompactComposer";
 import { TranscriptList } from "../../thread-detail/TranscriptList";
 import { StarMapChatCard } from "../StarMapChatCard";
 import { resetComposerMentionSourcesCache } from "../../composer/useComposerMentionSources";
+import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
+
+// The operator chose Queue, so the accelerator steers.
+beforeEach(() => setFollowUpBehaviorForTests("queue"));
 
 const RECT = { left: 40, top: 40, width: 420, height: 520 };
 

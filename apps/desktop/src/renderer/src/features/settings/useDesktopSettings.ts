@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import type {
   ClearDesktopSettingsSecretRequest,
@@ -9,8 +9,12 @@ import type {
   ReplaceDesktopSettingsSecretRequest,
   WriteDesktopSettingsConfigRequest,
 } from "@pwragent/shared/contracts/settings";
-import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/settings";
+import {
+  DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT,
+  DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT,
+} from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { publishFollowUpBehavior } from "../../lib/follow-up-behavior";
 import {
   applySecretUpdateToSettingsSnapshot,
 } from "../../lib/settings-snapshot-updates";
@@ -49,6 +53,12 @@ export function useDesktopSettings(desktopApi?: DesktopApi): DesktopSettingsStat
   // folder. Set while rendering, so children in this same pass see it.
   setConfiguredWorktreeFolder(snapshot?.worktrees?.baseDirectory);
 
+  // Before paint, so no composer draws one frame with the previous label.
+  const followUpBehavior = snapshot
+    && (snapshot.general?.followUpBehavior?.value ?? DESKTOP_FOLLOW_UP_BEHAVIOR_DEFAULT);
+  useLayoutEffect(() => {
+    if (followUpBehavior) publishFollowUpBehavior(followUpBehavior);
+  }, [followUpBehavior]);
   const read = useCallback(async (): Promise<void> => {
     if (!desktopApi?.readSettings) {
       return;

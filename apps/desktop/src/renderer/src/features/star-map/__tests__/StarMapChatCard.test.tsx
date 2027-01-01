@@ -13,7 +13,9 @@ import {
 } from "@testing-library/react";
 import fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { setFollowUpBehaviorForTests } from "../../../test/follow-up-behavior";
+import { NATIVE_REVIEW_STEER_REFUSAL, type AgentEvent } from "@pwragent/shared/contracts/agent";
+import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import type { AppServerReadThreadResponse, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendCapabilities } from "@pwragent/shared/contracts/backend";
 import type { CelestialIconId } from "@pwragent/shared/contracts/celestial";
@@ -62,6 +64,9 @@ import {
   DEFAULT_INITIAL_THREAD_HISTORY_TURN_LIMIT,
   DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT,
 } from "../../../lib/thread-history-limits";
+
+// The operator chose Queue, so the accelerator steers.
+beforeEach(() => setFollowUpBehaviorForTests("queue"));
 
 vi.mock("../../../lib/image-normalization", () => ({
   normalizeImageFile: vi.fn(async (file: File) => ({
@@ -2683,7 +2688,7 @@ describe("StarMapChatCard sending into a live turn", () => {
    */
   const BUSY = { threadStatus: "active" } as Partial<NavigationThreadSummary>;
 
-  function busyApi(overrides: Partial<DesktopApi> = {}): DesktopApi {
+  function busyApi(overrides: Partial<DesktopApi> = {}, turnId = "turn-live"): DesktopApi {
     return buildApi({
       readThread: vi.fn(async () => ({
         backend: "codex",
@@ -2701,7 +2706,7 @@ describe("StarMapChatCard sending into a live turn", () => {
               text: "working on it",
               parts: [{ type: "text", text: "working on it" }],
               createdAt: 1,
-              turn: { id: "turn-live", status: "in_progress" },
+              turn: { id: turnId, status: "in_progress" },
             },
           ],
           messages: [],
@@ -2869,6 +2874,77 @@ describe("StarMapChatCard sending into a live turn", () => {
     await waitFor(() => {
       expect(screen.queryByText("Steered into the running turn.")).toBeNull();
     });
+  });
+
+  // The card steers optimistically and lets the provider refuse. Plain Enter
+  // must not land in that refusal on every message.
+  it.each([
+    ["steers when the provider can", true, "turn-live"],
+    ["queues when the provider cannot", false, "turn-live"],
+    ["queues until the provider names the turn", true, buildPendingTurnId("t-local")],
+  ])("Follow-up behavior Steer: Enter %s", async (_name, supported, turnId) => {
+    const steerTurn = supported && turnId === "turn-live";
+    setFollowUpBehaviorForTests("steer");
+    try {
+      const queue = admittingQueue("t-local", "queue-steer-default");
+      const desktopApi = busyApi({
+        startTurn: queue.startTurn,
+        getNavigationQueueProjection: queue.getNavigationQueueProjection,
+        listBackends: vi.fn(async () => ({
+          fetchedAt: 1,
+          backends: [{
+            available: true,
+            capabilities: { ...reviewCapabilities(true), steerTurn: supported },
+            executionModes: [],
+            kind: "codex",
+            label: "Codex",
+            methods: [],
+          }],
+        })),
+      } as unknown as Partial<DesktopApi>, turnId);
+      renderCard({ desktopApi, thread: localThread(BUSY) });
+      const button = await screen.findByRole("button", { name: steerTurn ? "Steer" : "Queue" });
+      const input = screen.getByRole("textbox", { name: "Message Local work" });
+      fireEvent.change(input, { target: { value: "also check the logs" } });
+      await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+
+      await waitFor(() => {
+        expect(steerTurn ? desktopApi.steerTurn : queue.startTurn).toHaveBeenCalledTimes(1);
+      });
+      expect(steerTurn ? queue.startTurn : desktopApi.steerTurn).not.toHaveBeenCalled();
+    } finally {
+      setFollowUpBehaviorForTests("queue");
+    }
+  });
+
+  it("queues a steer that a native review refuses, and says so", async () => {
+    setFollowUpBehaviorForTests("steer");
+    try {
+      const queue = admittingQueue("t-local", "queue-native-review");
+      const desktopApi = busyApi({
+        startTurn: queue.startTurn,
+        getNavigationQueueProjection: queue.getNavigationQueueProjection,
+        // Electron wraps a rejection from main.
+        steerTurn: vi.fn(async () => {
+          throw new Error(`Error invoking remote method 'agent:steer-turn': Error: ${NATIVE_REVIEW_STEER_REFUSAL}`);
+        }),
+      } as unknown as Partial<DesktopApi>);
+      renderCard({ desktopApi, thread: localThread(BUSY) });
+      const button = await screen.findByRole("button", { name: "Steer" });
+      const input = screen.getByRole("textbox", { name: "Message Local work" }) as HTMLTextAreaElement;
+      fireEvent.change(input, { target: { value: "also check the logs" } });
+      await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+
+      await waitFor(() => expect(queue.startTurn).toHaveBeenCalledTimes(1));
+      expect(desktopApi.steerTurn).toHaveBeenCalledTimes(1);
+      expect(await screen.findByText(/This type of Codex review can't take messages mid-turn/)).toBeTruthy();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(input.value).toBe("");
+    } finally {
+      setFollowUpBehaviorForTests("queue");
+    }
   });
 
   it("ignores the steer chord, but not Queue, when the bridge cannot steer", async () => {

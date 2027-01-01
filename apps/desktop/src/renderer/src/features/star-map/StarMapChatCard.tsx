@@ -35,13 +35,14 @@ import {
 } from "../thread-detail/thread-artifacts-collector";
 import { supportsThreadOutputFiles } from "../thread-detail/thread-output-files";
 import type { ChangesReveal, ChangesRevealSection } from "../thread-detail/context-panels/context-tab";
-import { type ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
+import { NATIVE_REVIEW_STEER_REFUSAL, type ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { CelestialIcon, PauseIcon, PencilIcon, TrashIcon } from "../../icons";
 import {
   resolveProviderAccessControl,
   type ProviderAccessAcpOption,
 } from "@pwragent/shared/provider-access-mode";
 import { findModelOption } from "@pwragent/shared/model-context-variant";
+import { isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import { buildDirectoryReferenceMarkdown } from "../../lib/directory-references";
@@ -83,6 +84,7 @@ import {
   setQueuedTurnPausedIn,
   withOwnerPause,
 } from "../composer/queued-turn-pause";
+import { TURN_NOT_IDENTIFIED } from "../composer/steer-shortcut";
 import { useQueuedRowReorder } from "../composer/useQueuedRowReorder";
 import { backendDrawsCommandChips } from "../composer/composer-command-chip";
 import { restoreQueuedMessage } from "../composer/queued-message-content";
@@ -1289,12 +1291,13 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
 
       // A steer whose turn ended before the click has nothing to steer
       // into, so it starts the next turn like any other send.
+      let reviewRefusedSteer = false;
       if (delivery === "steer" && sessionRef.current.threadBusy) {
         if (!desktopApi?.steerTurn) {
           setSendError("This thread is busy and steering is unavailable.");
           return false;
         }
-        if (!activeTurnId) {
+        if (!activeTurnId || isPendingTurnId(thread.id, activeTurnId)) {
           // Do NOT fall through to `startTurn` here. A thread can report
           // busy before its turn id is hydrated — a peer's or a messaging
           // adapter's turn does exactly that — and the operator asked for
@@ -1330,12 +1333,18 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           return true;
         } catch (error) {
           sessionRef.current.removeOptimisticMessage(optimisticId);
-          setSendError(
-            error instanceof Error
-              ? error.message
-              : "Could not steer that turn.",
-          );
-          return false;
+          // The owner refuses before the provider sees the message, so it is
+          // safe to queue it, as the main composer does.
+          reviewRefusedSteer = error instanceof Error
+            && error.message.includes(NATIVE_REVIEW_STEER_REFUSAL);
+          if (!reviewRefusedSteer) {
+            setSendError(
+              error instanceof Error
+                ? error.message
+                : "Could not steer that turn.",
+            );
+            return false;
+          }
         }
       }
 
@@ -1422,6 +1431,11 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           );
         }
         reportAcceptedReply();
+        if (reviewRefusedSteer && response.queueStatus === "queued") {
+          setSendNotice(
+            "Queued for the next turn. This type of Codex review can't take messages mid-turn.",
+          );
+        }
         return true;
       } catch (error) {
         if (ownedComposerDraftStore) {
@@ -1718,6 +1732,15 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     ?? modelOptions.find((option) => option.current)
     ?? modelOptions.find((option) => option.supportsReasoning)
     ?? modelOptions[0];
+  // `canSteer` is optimistic so the chord always answers. With Follow-up
+  // behavior on Steer, Enter itself steers, and it must not fail on every send.
+  const steerBlockedReason = backendSummary?.capabilities?.steerTurn === false
+    ? `${formatBackendLabel(thread.source, backendSummaries.backends)} can't take messages mid-turn`
+    : selectedModelOption?.supportsSteering === false
+      ? `${selectedModelOption.label ?? selectedModelOption.id} can't take messages mid-turn`
+      : activeTurnId && !isPendingTurnId(thread.id, activeTurnId)
+        ? undefined
+        : TURN_NOT_IDENTIFIED;
   // Match the full composer: only explicit negative capability signals gate
   // images. An absent summary or undefined field remains backward-compatible
   // and assumes support, including for remote owners on older versions.
@@ -2519,6 +2542,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             !federationTarget || !isRemoteFederationTarget(federationTarget)
           }
           canSteer={canSteer}
+          steerBlockedReason={steerBlockedReason}
           disabled={composerDisabled || accessHold.blocked}
           draftRestore={draftRestore}
           draftScopeKey={composerScopeKey}
