@@ -7,6 +7,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { collectFactoryLocalItems, type FactoryLocalItemsPorts } from "../factory/factory-local-threads";
 import { factoryLaunchChecks } from "../factory/factory-launch-checks";
+import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
 import { factoryLaunchFailure } from "../factory/factory-launch-failure";
 import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
@@ -176,8 +177,38 @@ async function refreshFixture(file: string, reverted: boolean) {
   return { cwd, refresh, writes, git, target };
 }
 
+it.each(["trust", "tool"])("offers an explicit recheck after repairing owner %s at the same head", async cause => {
+  const { trusted, target, cwd, git } = await signedFixture();
+  const keys = await readFile(trusted);
+  if (cause === "trust") await writeFile(trusted, "");
+  else await git("config", "gpg.ssh.program", path.join(cwd, "missing-verifier"));
+  const board = automaticFixture("ask");
+  Object.assign(board.checkout, { worktreePath: cwd, branch: target.branch, headOid: target.headOid });
+  board.git.baseTipCommit = target.baseOid;
+  const complete = board.ports.owner.advance;
+  const run = vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" }));
+  const verify = createFactoryLaunchVerify({ evidenceDir: path.dirname(cwd), checks: { ...factoryLaunchChecks, run } });
+  board.ports.owner.advance = input => input.step.kind === "verify" ? verify.advance(input) : complete(input);
+  const scheduler = createFactoryAutomaticScheduler(board.ports);
+  scheduler.request();
+  await scheduler.drain();
+  expect(run).not.toHaveBeenCalled();
+  const failure = factoryLaunchFailure(board.item())!;
+  expect(failure.reason).toContain("trusted, valid signature");
+  expect(failure.operatorAction).toContain("Retry Verify");
+  const retry = factoryVerifyRecovery(board.item())!.retry!;
+  await writeFile(trusted, keys);
+  await git("config", "gpg.ssh.program", "ssh-keygen");
+  await scheduler.approve({ ...board.identity, projectKey: board.projectKey, ...retry, approval: retry.verifyRetry });
+  await scheduler.drain();
+  expect(run).toHaveBeenCalled();
+  expect(board.item().run?.failed).toBeUndefined();
+  expect(board.item().headOid).toBe(target.headOid);
+  scheduler.dispose();
+});
+
 it.each(["upstream configuration", "ignored configuration", "unsigned commit"])(
-  "offers a same-head Verify retry only for a repairable checkout (%s)", async cause => {
+  "reports the repair and requires valid inputs before Verify runs (%s)", async cause => {
     const { cwd, target, git } = cause === "upstream configuration"
       ? await refreshFixture(".npmrc", false) : await signedFixture();
     if (cause === "ignored configuration") {
@@ -213,16 +244,16 @@ it.each(["upstream configuration", "ignored configuration", "unsigned commit"])(
     if (cause === "ignored configuration") {
       expect(failure.operatorAction).toContain("Restore the trusted manifest and move ignored verification configuration outside the checkout.");
       expect(failure.operatorAction).toContain(`Retry Verify at ${target.headOid.slice(0, 10)}`);
-    } else {
+    } else if (cause === "upstream configuration") {
       expect(detail).not.toContain("Retry Verify");
       expect(failure.operatorAction).toContain("reassess the new range");
-      if (cause === "upstream configuration") {
-        expect(detail).toContain("lacks the trusted base's verification configuration");
-        expect(failure.operatorAction).toContain("signed rebase");
-      } else {
-        expect(failure.operatorAction).toContain("Sign");
-        expect(detail).toContain("trusted, valid signature");
-      }
+      expect(detail).toContain("lacks the trusted base's verification configuration");
+      expect(failure.operatorAction).toContain("signed rebase");
+    } else {
+      expect(failure.operatorAction).toContain("Sign any unsigned commits");
+      expect(detail).toContain("trusted, valid signature");
+      expect(factoryVerifyRecovery(board.item())?.retry).toBeDefined();
+      await expect(factoryLaunchChecks.inspect(target)).rejects.toThrow("signature");
     }
   },
 );

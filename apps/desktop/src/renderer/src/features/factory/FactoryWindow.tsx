@@ -1254,13 +1254,13 @@ function FactoryWorkspace(props: {
   const trackedProjectKeysSignature = props.projects.map((p) => p.key).join("\0");
   // An operator can view a failure on a peer that tracks this repository without enrolling this Mac.
   const recoveryRepositories = useMemo(() => {
-    if (homeView !== "backlog" || activeSelectedKeys) return [];
+    if (homeView !== "backlog" || activeScope !== "all" || activeSelectedKeys) return [];
     const tracked = new Set(props.projects.map(projectRepositoryKey));
     return props.pickerProjects.flatMap(project => {
       const key = projectRepositoryKey(project);
       return key && !tracked.has(key) && project.peers?.some(peer => peer.tracked) ? [key] : [];
     });
-  }, [homeView, activeSelectedKeys, props.projects, props.pickerProjects]);
+  }, [homeView, activeScope, activeSelectedKeys, props.projects, props.pickerProjects]);
   const stableTrackedProjectKeys = useMemo(
     () => (trackedProjectKeysSignature ? trackedProjectKeysSignature.split("\0") : []),
     [trackedProjectKeysSignature],
@@ -2590,6 +2590,7 @@ function FactoryWorkspace(props: {
       if (existingReceipt || (localItem.peer && !params.verifyRetry) || params.draft || prePrReadState.loading || prePrReadState.error
         || (request && "verifyRetry" in request ? request.verifyRetry.failedAt : undefined) !== params.verifyRetry?.failedAt
         || !request || request.stepId !== params.stepId || request.override !== params.override
+        || ("stoppedTurnId" in request.approval ? request.approval.stoppedTurnId : undefined) !== params.approval.stoppedTurnId
         || request.approval.headOid !== params.approval.headOid || request.approval.baseOid !== params.approval.baseOid
         || request.approval.policyKey !== params.approval.policyKey) {
         showToast("Refresh Factory and review the current evidence before approving.");
@@ -2604,7 +2605,8 @@ function FactoryWorkspace(props: {
     setLocalStepBusy(true);
     setLocalStepError(undefined);
     const stepEntry = localItem.plan.find((p) => p.step.id === params.stepId);
-    const verb = params.override === "continue_gate" ? "Continue workflow"
+    const verb = params.approval?.stoppedTurnId ? "Accept stopped turn"
+      : params.override === "continue_gate" ? "Continue workflow"
       : stepEntry?.step.kind === "open_pr" || params.override === "open_pr_now"
         ? "Open PR"
         : stepEntry?.step.kind === "commit"
@@ -2753,7 +2755,9 @@ function FactoryWorkspace(props: {
           }));
         }
         if (result.action) {
-          showToast(`Updated workflow (${resultLabel})`);
+          showToast(result.action === "turn_accepted"
+            ? "Stopped turn accepted. Verify has not been retried."
+            : `Updated workflow (${resultLabel})`);
         }
       }
       setLocalRefreshNonce((n) => n + 1);
@@ -5279,7 +5283,9 @@ function FactoryWorkspace(props: {
           ) : homeView === "backlog" ? (
             <FactoryBacklogView
               verifyRecovery={<FactoryVerifyBacklog
-                items={localItems.filter(item => !activeSelectedKeys || activeSelectedKeys.has(item.projectKey))}
+                items={localItems.filter(item => activeScope === "all"
+                  ? !activeSelectedKeys || activeSelectedKeys.has(item.projectKey)
+                  : item.projectKey === activeScope)}
                 api={api} refresh={retryPrePrRead} loading={prePrReadState.loading}
                 error={prePrReadState.error} openThread={props.openThread}
               />}

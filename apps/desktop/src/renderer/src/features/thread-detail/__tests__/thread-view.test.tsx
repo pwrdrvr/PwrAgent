@@ -97,6 +97,61 @@ function ThreadView(props: Omit<ThreadViewProps, "terminals">): ReactElement {
   );
 }
 
+it.each([true, false])("refreshes Verify on the selected owner's to-do channel, remote=%s", async remote => {
+  const { item, thread } = failedVerifyFixture(remote);
+  let notify!: Parameters<NonNullable<DesktopApi["onThreadTodosChanged"]>>[0];
+  const unsubscribe = vi.fn();
+  const read = vi.fn(async () => [item]).mockResolvedValueOnce([]);
+  const api: Pick<DesktopApi, "onThreadTodosChanged" | "readFactoryLocalItems" | "advanceFactoryLocalStep"> = {
+    readFactoryLocalItems: read, advanceFactoryLocalStep: vi.fn(),
+    onThreadTodosChanged: fn => { notify = fn; return unsubscribe; },
+  };
+  const view = render(<ThreadVerifyRecovery thread={thread} api={api} active={false} />);
+  await act(async () => { await read.mock.results[0]!.value; });
+  const event = { backend: thread.source, threadId: thread.id, at: 1,
+    federationTarget: remote ? { scope: "remote" as const, instanceId: "peer" } : undefined };
+  act(() => {
+    notify({ ...event, threadId: "other" });
+    notify({ ...event, federationTarget: { scope: "remote", instanceId: "other" } });
+    notify({ ...event, backend: "claude" });
+  });
+  expect(read).toHaveBeenCalledTimes(1);
+  act(() => notify(event));
+  expect(await screen.findByRole("button", { name: /Retry Verify/ })).toBeEnabled();
+  expect(read).toHaveBeenCalledTimes(2);
+  view.unmount();
+  expect(unsubscribe).toHaveBeenCalled();
+});
+
+it("rechecks Verify when a lock or dirty files change at the same head", async () => {
+  const { item, thread } = failedVerifyFixture();
+  let locked = true;
+  let dirtyFiles = 1;
+  let untrackedFiles = 1;
+  const read = vi.fn(async () => locked ? [] : [{ ...item, git: { ...item.git, dirtyFiles, untrackedFiles } }]);
+  const api = { readFactoryLocalItems: read, advanceFactoryLocalStep: vi.fn() };
+  const show = () => <ThreadVerifyRecovery thread={{ ...thread,
+    lock: locked ? { source: "operator", lockedAt: 1 } : undefined,
+    gitWorkingState: { ...item.git, dirtyFiles, untrackedFiles, headCommit: item.headOid },
+  }} api={api} active={false} />;
+  const view = render(show());
+  await act(async () => { await read.mock.results[0]!.value; });
+  locked = false;
+  view.rerender(show());
+  expect(await screen.findByText(/Clean the working tree/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled();
+  dirtyFiles = 2;
+  view.rerender(show());
+  expect(read).toHaveBeenCalledTimes(2);
+  dirtyFiles = 0;
+  view.rerender(show());
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+  expect(screen.queryByRole("button", { name: /Retry Verify/ })).toBeNull();
+  untrackedFiles = 0;
+  view.rerender(show());
+  expect(await screen.findByRole("button", { name: /Retry Verify/ })).toBeEnabled();
+});
+
 it("does not infer a failed Verify from a peer window refusing the read", async () => {
   const { thread } = failedVerifyFixture();
   const read = vi.fn(async () => { throw new Error("Factory actions require the local operator window."); });

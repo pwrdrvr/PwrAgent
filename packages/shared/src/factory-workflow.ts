@@ -698,7 +698,7 @@ export interface FactoryAdvanceLocalStepRequestPayload {
   threadId: string;
   stepId: string;
   /** One local operator decision, bound to the displayed publication evidence. */
-  approval?: { headOid: string; baseOid: string; policyKey: string };
+  approval?: { headOid: string; baseOid: string; policyKey: string; stoppedTurnId?: string };
   /** Retry only this failed Verify. Never authorizes publication or continuing a gate. */
   verifyRetry?: { headOid: string; baseOid: string; policyKey: string; failedAt: number };
   override?: FactoryAdvanceLocalStepOverrideKind;
@@ -1895,6 +1895,10 @@ export function disposeLocalThread(params: {
 
   // 2. Blocked step always needs the operator at rank 1.
   if (nextStep.status === "blocked") {
+    // A failed Verify and a later stopped implementing turn require independent decisions.
+    if (stoppedTurn && isSemiAuto && !isHeld && nextStep.step.kind === "verify" && run?.failed?.stepId === nextStep.step.id) {
+      return waitForTurn(stoppedTurn, nextStep);
+    }
     const pill = nextStep.step.kind === "rebase"
       ? "Conflicts"
       : nextStep.step.kind === "review"

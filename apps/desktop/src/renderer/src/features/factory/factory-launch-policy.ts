@@ -175,6 +175,12 @@ export function launchApproval(item: FactoryLocalItem) {
 
   const stepId = next.step.id;
   // The step keeps its own grants. This only accepts the turn that Factory is waiting on.
+  if (item.disposition.stoppedTurn && next.status === "blocked" && next.step.kind === "verify") {
+    return {
+      label: "Accept stopped turn at " + short,
+      request: { stepId, approval: { ...approval, stoppedTurnId: item.disposition.stoppedTurn.turnId } },
+    };
+  }
   if (waiting) return { label: `${run?.running ? "Continue" : "Start"} ${next.step.label} at ${short}`, request: { stepId, approval } };
   const retry = next.status === "blocked" && run?.failed?.stepId === stepId && matches(run.failed);
   if (retry && next.step.kind !== "open_pr" && next.step.kind !== "verify") {

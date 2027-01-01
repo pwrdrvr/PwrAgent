@@ -39,7 +39,7 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(201);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(693);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(695);
   // The usage timeline appends one decision. A plain usage window keeps its admission and reply.
   expect(fingerprint("domain.read/usage.activity", baseline["domain.read/usage.activity"].slice(1, -1)))
     .toBe("A8VXdkT9Aolpy1e5ugqQbB5/J+Gk5w8oTKNanbOmjbs=");
@@ -210,7 +210,8 @@ it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional w
   // A marked materialization, a voice start action, an identified card and a thread-page cursor.
   // CONNECT 26 adds a read-only Factory board request. CONNECT 27 adds the launch offer and decision selectors.
   // Review steps add 15 more cases.
-  expect(nonMinimal).toBe(4405);
+  // Factory 2 adds the selected Verify read and the attempt-bound retry.
+  expect(nonMinimal).toBe(4407);
   expect(result).toEqual(baseline);
 });
 

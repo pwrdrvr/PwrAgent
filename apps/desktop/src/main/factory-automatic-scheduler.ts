@@ -95,7 +95,7 @@ export interface FactoryAutomaticSchedulerPorts {
   ownsClaim?(): boolean;
   /** Confirm the checkout and activity. A matching failed turn is settlement-only. Work follows a turn that
    * didn't complete only if the `operator` asks for this step now or accepted that turn. Asking for a new step
-   * accepts the turn, so the step can finish. Continuing past a gate doesn't. */
+   * accepts the turn. Continuing past a gate and retrying Verify both require independent turn consent. */
   confirm(item: FactoryLocalItem, selected: FactoryLaunchSelection,
     reservation?: FactoryLaunchReservation): Promise<void | Extract<FactoryLaunchResult, { status: "blocked" }>>;
   store: {
@@ -194,8 +194,9 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
   if (!reconcileOnly && step.kind === "open_pr"
     && (step.draft || factoryOpenPrAuthority(step) !== (approved ? "ask" : "auto_ready"))) return;
   return {
-    // An approval covers the turn that the operator saw. Only Open PR, which starts no turn, keeps it while it runs.
-    reconcileOnly, resume: Boolean(claim), gate, operator: Boolean(approval) || (approved && step.kind === "open_pr"),
+    // A Verify retry never consents to a stopped turn, even one first discovered by confirm().
+    reconcileOnly, resume: Boolean(claim), gate,
+    operator: (Boolean(approval) && step.kind !== "verify") || (approved && step.kind === "open_pr"),
     step, approved, headOid: item.headOid, baseOid: git.baseTipCommit,
     policyKey: item.policyKey, branch: item.branch, worktreePath: item.worktreePath,
   };
@@ -598,6 +599,21 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         && entry.backend === payload.backend && entry.threadId === payload.threadId);
       let item = await find();
       if (!item) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
+      const stopped = item.disposition.stoppedTurn;
+      const { stoppedTurnId } = payload.approval;
+      if (stoppedTurnId !== undefined || (stopped && item.disposition.nextStep?.step.kind === "verify"
+        && item.disposition.nextStep.status === "blocked")) {
+        const next = item.disposition.nextStep;
+        if (!stopped || stoppedTurnId !== stopped.turnId || payload.verifyRetry || payload.override
+          || next?.step.kind !== "verify" || next.status !== "blocked" || next.step.id !== payload.stepId
+          || payload.approval.headOid !== item.headOid || payload.approval.baseOid !== item.git.baseTipCommit
+          || payload.approval.policyKey !== item.policyKey || !ports.acceptStoppedTurn
+          || !ports.ready(item) || !isDeepStrictEqual(read(item), item.run)) {
+          throw new Error("Review the latest stopped turn in Factory on the owner before retrying Verify.");
+        }
+        ports.acceptStoppedTurn(item, stopped.turnId);
+        return { ok: true, action: "turn_accepted" };
+      }
       if (payload.verifyRetry) {
         const selected = item;
         const recovery = factoryVerifyRecovery(selected, now());
@@ -621,7 +637,6 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
           retries.add(task);
         });
       }
-      const stopped = item.disposition.stoppedTurn;
       if (stopped && !payload.override) {
         const { approval, stepId } = payload;
         if (item.disposition.nextStep?.step.id !== stepId || approval.headOid !== item.headOid

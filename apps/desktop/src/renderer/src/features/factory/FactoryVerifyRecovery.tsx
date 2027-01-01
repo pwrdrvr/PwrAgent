@@ -4,7 +4,7 @@ import { factoryVerifyRecovery, isFactoryVerifyRunning } from "@pwragent/shared/
 import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import type { DesktopApi } from "../../lib/desktop-api";
 
-type VerifyApi = Pick<DesktopApi, "readFactoryLocalItems" | "advanceFactoryLocalStep" | "onAgentEvent">;
+type VerifyApi = Pick<DesktopApi, "readFactoryLocalItems" | "advanceFactoryLocalStep" | "onAgentEvent" | "onThreadTodosChanged">;
 type RecoveryProps = {
   api?: VerifyApi;
   loading?: boolean;
@@ -69,7 +69,7 @@ function VerifyRow({ item, api, refresh, loading, error, openThread }: RecoveryP
           Retry Verify at {short}
         </button>
       )}
-      {(error || message || verifying) && (
+      {(error || message || verifying || !retry) && (
         <button className="button button--secondary" type="button" disabled={loading || sending} onClick={checkAgain}>Refresh</button>
       )}
       {openThread && <button className="button button--ghost" type="button" onClick={() => openThread(item.threadRef)}>Open thread</button>}
@@ -99,6 +99,9 @@ export function ThreadVerifyRecovery({ thread, api, active }: {
   const repositoryKey = thread.linkedDirectories[0]?.repositoryKey ?? thread.primaryGitRepository ?? git?.baseRepository;
   const read = api?.readFactoryLocalItems;
   const subscribe = api?.onAgentEvent;
+  const subscribeTodos = api?.onThreadTodosChanged;
+  const dirty = Boolean(git?.dirtyFiles);
+  const untracked = Boolean(git?.untrackedFiles);
   const [generation, setGeneration] = useState(0);
   const refresh = useCallback(() => setGeneration(value => value + 1), []);
   const [item, setItem] = useState<FactoryLocalItem>();
@@ -128,25 +131,28 @@ export function ThreadVerifyRecovery({ thread, api, active }: {
     };
     void load();
     // Managed reviews and failure notices can settle after the implementing turn.
+    const unsubscribeTodos = subscribeTodos?.(event => {
+      if (event.federationTarget?.instanceId !== instanceId) return;
+      if (event.backend === undefined || (event.backend === backend && event.threadId === threadId)) refresh();
+    });
     const unsubscribe = subscribe?.(event => {
       const remote = event.federationTarget;
-      if ((remote?.scope === "remote" ? remote.instanceId : undefined) !== instanceId) return;
+      if (event.backend !== backend || (remote?.scope === "remote" ? remote.instanceId : undefined) !== instanceId) return;
       const { method, params } = event.notification;
-      if (method !== "thread/todos/changed" && method !== "navigation/invalidated"
-        && method !== "thread/pullRequests/updated") return;
-      const change = params as { sourceMethod?: string; threadId?: string; threadIds?: string[] };
-      if (method === "navigation/invalidated" && change.sourceMethod !== "thread/todos/changed") return;
-      if (change.threadId === threadId || change.threadIds?.includes(threadId)) refresh();
+      if ((method === "thread/lock/updated" || method === "thread/pullRequests/updated")
+        && params.threadId === threadId) refresh();
     });
     window.addEventListener("focus", refresh);
     return () => {
       disposed = true;
       unsubscribe?.();
+      unsubscribeTodos?.();
       window.clearTimeout(timer);
       window.removeEventListener("focus", refresh);
     };
   }, [read, backend, threadId, instanceId, repositoryKey, active, git?.headCommit, git?.baseTipCommit,
-    thread.federation?.peerStatus, generation, refresh, subscribe]);
+    dirty, untracked, thread.lock?.lockedAt, thread.federation?.peerStatus,
+    generation, refresh, subscribe, subscribeTodos]);
 
   // Navigation can lag the owner's checkout. Changes trigger a fresh read above.
   if (!item) return null;

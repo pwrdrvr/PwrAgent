@@ -2,6 +2,9 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
+import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
 import { runGitCommand } from "../app-server/git-executable";
 import * as branchEvidence from "../factory/factory-branch-evidence";
 import { factoryProjectKeysHere } from "../factory/factory-held-work";
@@ -556,6 +559,34 @@ describe("DesktopAppServerService factory_federation_v2 integration", () => {
   });
 
   describe("Remote-only projects & cross-machine Semi-auto policy integration", () => {
+    it("preserves a Verify failure after a full earlier peer batch", async () => {
+      const repos = Array.from({ length: 101 }, (_, i) => "github.com/acme/app-" + i);
+      const { item, checkout, ports } = automaticFixture();
+      const scheduler = createFactoryAutomaticScheduler(ports);
+      const complete = ports.owner.advance;
+      ports.owner.advance = async input => input.step.kind === "verify"
+        ? { status: "blocked", reason: "Check failed" } : complete(input);
+      scheduler.request();
+      await scheduler.drain();
+      scheduler.dispose();
+      const current = item();
+      expect(current.run?.failed?.headOid).toBe(checkout.headOid);
+      const read = vi.fn(async ({ repositoryKeys }: { repositoryKeys: string[] }) => ({
+        items: repositoryKeys.map((repositoryKey, i) => repositoryKey === repos[100]
+          ? { ...current, repositoryKey }
+          : { ...current, threadId: "ordinary-" + i, repositoryKey, run: undefined }),
+      }));
+      state.peers = [makePeer("studio", "Studio", {
+        capabilities: [...V2_FULL_CAPS, "pending_request_control", "factory_verify_retry"],
+        backend: { readFactoryPeerLocalItems: read },
+      })];
+      const rows = await appServerService.readFactoryLocalItems({ projectKeys: [], recoveryRepositories: repos });
+      expect(read.mock.calls.map(([request]) => request.repositoryKeys.length)).toEqual([100, 1]);
+      expect(rows.map(row => row.repositoryKey)).toEqual([repos[100]]);
+      expect(rows[0]!.disposition.pillKind).toBe("blocked");
+      expect(factoryVerifyRecovery(rows[0]!)?.retry).toBeDefined();
+    });
+
     it("discovers, tracks, resolves, and reads local items for remote-only repo: projects without local checkouts", async () => {
       const internals = appServerService as unknown as ServiceInternals;
       vi.spyOn(internals, "listLocalFactoryProjects").mockResolvedValue([]);

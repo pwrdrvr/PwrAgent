@@ -40,9 +40,10 @@ export function verifyRecovery(reason: string, retry: string) {
   }
   if (reason.startsWith(signature)) {
     return {
-      requiresChange: true,
       explanation: signature,
-      operatorAction: "Sign the local commits with a trusted key, then let Factory reassess the new range.",
+      operatorAction: "Sign any unsigned commits and let Factory reassess the new range. "
+        + "For signed commits, repair signer trust or verification tools on the owner. "
+        + (retry || "Then retry at the same head."),
     };
   }
   if (reason.startsWith(workingConfiguration)) {
@@ -101,7 +102,13 @@ export function factoryVerifyRecovery(item: FactoryLocalItem, now = Date.now()) 
     if (item.agentRunning) return "Available when this turn finishes.";
     if (item.review.status === "running") return "Wait for the review to finish.";
     if (run?.running) return "Wait for the current Factory step to finish.";
-    if (disposition.stoppedTurn || disposition.pausedAfter || item.continuation) return disposition.reasonLine;
+    // Peer rows retain the decision and its reason but omit the owner-only turn identity.
+    if (disposition.stoppedTurn || (peer && disposition.pillKind === "decision" && nextStep?.status === "blocked")) {
+      return disposition.reasonLine + (peer
+        ? ". Review the turn in Factory on " + peer.instanceLabel + " before retrying Verify."
+        : ". Review the turn in the Factory queue before retrying Verify.");
+    }
+    if (disposition.pausedAfter || item.continuation) return disposition.reasonLine;
     if ((item.snoozedUntil ?? 0) > now || (run?.heldUntil ?? 0) > now) return "Resume the thread in Factory first.";
     if (item.detached || !item.worktreePath || !item.branch || item.branch === item.baseBranch
       || !(Number(git.baseAheadCommitCount) > 0)) return "Check out the work branch on the owner and refresh Factory.";

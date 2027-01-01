@@ -5801,17 +5801,20 @@ class DesktopAppServerService {
               for (let offset = 0; offset < requestedRepoKeys.length; offset += MAX_REPO_KEYS_PER_REQUEST) {
                 const repositoryKeys = requestedRepoKeys.slice(offset, offset + MAX_REPO_KEYS_PER_REQUEST);
                 const response = await backend.readFactoryPeerLocalItems({ repositoryKeys }, { deadlineAt });
-                items.push(...response.items);
+                // The wire row limit applies to one response, not the union of all repository batches.
+                const batch = remapPeerLocalItemsForViewer({
+                  items: response.items,
+                  verifyRetryUnavailable: verifyRetryUnavailable(peer.capabilities, peer.shortLabel ?? peer.label, peer.factoryRoute),
+                  instanceId: peer.target.instanceId,
+                  instanceLabel: peer.shortLabel ?? peer.label,
+                  peerStatus: "connected",
+                  viewerProjectsByRepoKey,
+                  viewerContinuationPolicyByRepoKey,
+                });
+                items.push(...batch.filter(item => !recoveryOnly.has(item.projectKey)
+                  || factoryVerifyRecovery(item) || isFactoryVerifyRunning(item)));
               }
-              return remapPeerLocalItemsForViewer({
-                items,
-                verifyRetryUnavailable: verifyRetryUnavailable(peer.capabilities, peer.shortLabel ?? peer.label, peer.factoryRoute),
-                instanceId: peer.target.instanceId,
-                instanceLabel: peer.shortLabel ?? peer.label,
-                peerStatus: "connected",
-                viewerProjectsByRepoKey,
-                viewerContinuationPolicyByRepoKey,
-              });
+              return items;
             } catch {
               return [];
             }
@@ -5831,7 +5834,7 @@ class DesktopAppServerService {
       this.scheduleAutoEligibleContinuationDispatches(merged.filter(item => !recoveryOnly.has(item.projectKey)));
       this.scheduleAutomaticFactorySteps(localItems);
     }
-    return merged.filter(item => !recoveryOnly.has(item.projectKey) || factoryVerifyRecovery(item) || isFactoryVerifyRunning(item));
+    return merged;
   }
 
   private async resolveOwnedFactoryProjectContext(

@@ -1,4 +1,6 @@
 import fc from "fast-check";
+import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
+import { createFactoryStoppedTurns } from "../factory/factory-stopped-turns";
 import { expect, it } from "vitest";
 import type { FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import { createFactoryAutomaticScheduler, type FactoryLaunchInput } from "../factory-automatic-scheduler";
@@ -128,6 +130,65 @@ it("only an exact operator decision opens a ready PR under ask authority", async
   await expect(owner.approve(request)).rejects.toThrow("stale");
   expect(ids(events)).toEqual(sequence);
   expect(events.at(-1)?.approved).toBe(true);
+});
+
+it.each(["failed", "interrupted", "cancelled"] as const)("never accepts a stopped turn as part of Retry Verify (%s)", async status => {
+  for (const known of [false, true]) {
+    const { ports, item, identity, projectKey, activity } = automaticFixture();
+    const complete = ports.owner.advance;
+    let starts = 0;
+    ports.owner.advance = async input => {
+      if (input.step.kind !== "verify") return complete(input);
+      starts++;
+      return { status: "blocked", reason: "Verify failed" };
+    };
+    const scheduler = createFactoryAutomaticScheduler(ports);
+    scheduler.request();
+    await scheduler.drain();
+    const failed = item().run!.failed!;
+    const approval = { headOid: failed.headOid!, baseOid: failed.baseOid!, policyKey: failed.policyKey! };
+    const request = { ...identity, projectKey, stepId: "verify", approval, verifyRetry: { ...approval, failedAt: failed.at } };
+    const turns = createFactoryStoppedTurns();
+    const turnId = "later";
+    let latestTurnId = turnId;
+    if (known) {
+      turns.observe(identity.threadId, turnId, status);
+      activity.stoppedTurn = turns.waiting(identity.threadId);
+      expect(factoryVerifyRecovery(item())?.retry).toBeUndefined();
+      expect(item().disposition.stoppedTurn?.turnId).toBe(turnId);
+    }
+    ports.confirm = async (row, selection) => {
+      const decision = turns.decide(identity.threadId, row.run, selection, {
+        working: false, latestTurnId, latestStatus: status,
+      });
+      if (!decision.ready) throw new Error("Review the stopped turn.");
+    };
+    ports.acceptStoppedTurn = (_, id) => {
+      turns.accept(identity.threadId, id);
+      activity.stoppedTurn = turns.waiting(identity.threadId);
+    };
+    await expect(scheduler.approve(request)).rejects.toThrow();
+    activity.stoppedTurn = turns.waiting(identity.threadId);
+    expect(activity.stoppedTurn?.turnId).toBe(turnId);
+    const consent = { ...identity, projectKey, stepId: "verify", approval: { ...approval, stoppedTurnId: turnId } };
+    await expect(scheduler.approve({ ...consent, approval: { ...approval, stoppedTurnId: "older" } })).rejects.toThrow();
+    expect(turns.waiting(identity.threadId)?.turnId).toBe(turnId);
+    await expect(scheduler.approve(consent)).resolves.toMatchObject({ action: "turn_accepted" });
+    await scheduler.drain();
+    expect(starts).toBe(1);
+    expect(factoryVerifyRecovery(item())?.retry?.verifyRetry).toEqual(request.verifyRetry);
+    latestTurnId = "newer";
+    await expect(scheduler.approve(request)).rejects.toThrow("stopped turn");
+    activity.stoppedTurn = turns.waiting(identity.threadId);
+    expect(activity.stoppedTurn?.turnId).toBe("newer");
+    await expect(scheduler.approve(consent)).rejects.toThrow();
+    await scheduler.approve({ ...consent, approval: { ...approval, stoppedTurnId: latestTurnId } });
+    expect(starts).toBe(1);
+    await expect(scheduler.approve(request)).resolves.toMatchObject({ action: "verifying" });
+    await scheduler.drain();
+    expect(starts).toBe(2);
+    scheduler.dispose();
+  }
 });
 
 it("binds a Verify retry to one failed attempt, even when a later attempt fails at the same range", async () => {

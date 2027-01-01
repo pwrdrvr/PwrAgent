@@ -238,7 +238,24 @@ function reviewDiscovery(): Witness[] {
   ];
 }
 
+function verifyRetryCases(marked: boolean): Witness[] {
+  const gate = { change: "verifyRetry", profile: 8, floor: 2, plain: !marked };
+  const query = tuple([]);
+  if (marked) query.set(3, tuple("codex", ""));
+  const target = tuple("project", "x");
+  const action = tuple("x", "codex", "x").set(5, "x");
+  if (marked) action.set(10, tuple("x", "x", "x", 0));
+  return [
+    { ...gate, method: "domain.read", grant: 1025n,
+      request: tuple("factory.items", tuple("x").set(4, query)), reply: tuple([]).set(3, tuple([])) },
+    { ...gate, method: "command.dispatch", grant: 1028n,
+      request: tuple("factory.step", "x", "x", 0, new Uint8Array(32), target, tuple(action)),
+      reply: receipt("factory.step", target).set(1, "x").set(2, "x") },
+  ];
+}
+
 const witnesses: Witness[] = [
+  ...verifyRetryCases(false), ...verifyRetryCases(true),
   { ...catalog, request: tuple("scan"), reply: tuple(scan, [], next) },
   { ...catalog, request: tuple("scan", scan, next), reply: tuple(scan, [tuple("owner", "Office", 7, 16, "ABCDEF12", false)]) },
   { ...catalog, request: tuple("threads", new Uint8Array(16), "x"), reply: tuple(selected, [], next) },
