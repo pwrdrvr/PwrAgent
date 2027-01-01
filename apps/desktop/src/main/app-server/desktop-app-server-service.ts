@@ -12937,6 +12937,10 @@ class DesktopAppServerService {
         await this.fetchForgePullRequests(refs, { gitlabPoll }),
       fetchPullRequestsAfterReconnect: async (refs, gitlabPoll) =>
         await this.fetchForgePullRequests(refs, { reconnect: true, gitlabPoll }),
+      getCooldownUntil: (target) => {
+        const ref = parsePrRefFromUrl(target.pr.url);
+        return ref?.kind === "github" ? this.getPrGraphqlClient().getCooldownUntil(ref.host) : undefined;
+      },
       getObservationTimestamp: () => this.nextPrObservationTimestamp(),
       onTargetsHandled: (keys) => this.transcriptPrSubscriptions.markHandled(keys),
       applyResults: async (prs, fetchedAt, fetchedAtByKey, watchKeys) => {

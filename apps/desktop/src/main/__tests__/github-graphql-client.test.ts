@@ -927,10 +927,10 @@ describe("GithubGraphqlPrClient", () => {
     expect(prs).toHaveLength(1);
   });
 
-  it("backs every GitHub poll off after repeated transport failures", async () => {
+  it("backs every GitHub poll off after repeated server errors", async () => {
     let now = 1_000_000;
     const request = vi.fn(async () => {
-      throw new Error("connect timeout");
+      throw Object.assign(new Error("unavailable"), { status: 503, response: { headers: {} } });
     });
     const graphqlClient = client(request, { now: () => now });
 
@@ -956,6 +956,61 @@ describe("GithubGraphqlPrClient", () => {
     now += 60_000;
     await graphqlClient.fetchPullRequests([refs[0]!]);
     expect(request).toHaveBeenCalledTimes(12);
+  });
+
+  it("keeps the wait short while requests get no answer", async () => {
+    let now = 1_000_000;
+    const request = vi.fn(async () => {
+      // Octokit reports a connect timeout as a 500 with no response.
+      throw Object.assign(new Error("connect timeout"), { status: 500 });
+    });
+    const graphqlClient = client(request, { now: () => now });
+
+    for (const waitMs of [15_000, 30_000, 60_000, 60_000, 60_000]) {
+      const sent = request.mock.calls.length;
+      await graphqlClient.fetchPullRequests([refs[0]!]);
+      expect(request).toHaveBeenCalledTimes(sent + 4);
+      expect(graphqlClient.getCooldownUntil()).toBe(now + waitMs);
+      now += waitMs;
+      expect(graphqlClient.getCooldownUntil()).toBeUndefined();
+    }
+  });
+
+  it("still waits longer each time GitHub itself keeps failing, up to 15 minutes", async () => {
+    let now = 1_000_000;
+    const graphqlClient = client(async () => {
+      throw Object.assign(new Error("unavailable"), { status: 503, response: { headers: {} } });
+    }, { now: () => now });
+
+    for (const minutes of [1, 2, 4, 8, 15, 15]) {
+      await graphqlClient.fetchPullRequests([refs[0]!]);
+      expect(graphqlClient.getCooldownUntil()).toBe(now + minutes * 60_000);
+      now += minutes * 60_000;
+    }
+  });
+
+  it("does not restart slow mode for a request that began before GitHub answered", async () => {
+    let failLate!: () => void;
+    const late = new Promise<never>((_, reject) => {
+      failLate = () => reject(new Error("connect timeout"));
+    });
+    let call = 0;
+    let now = 1_000_000;
+    const graphqlClient = client(async () => {
+      call += 1;
+      if (call <= 4) throw new Error("connect timeout");
+      if (call === 6) return { r0: { pullRequest: node() } };
+      return await late;
+    }, { now: () => now });
+
+    await graphqlClient.fetchPullRequests([refs[0]!]);
+    now += 15_000;
+    const slow = graphqlClient.fetchPullRequests([refs[0]!]);
+    await vi.waitFor(() => expect(call).toBe(5));
+    await graphqlClient.fetchPullRequests([refs[0]!]);
+    failLate();
+    await slow;
+    expect(graphqlClient.getCooldownUntil()).toBeUndefined();
   });
 
   it("allows one reconnect probe through an active failure backoff", async () => {
@@ -1056,7 +1111,7 @@ describe("GithubGraphqlPrClient", () => {
     await graphqlClient.fetchPullRequests([refs[0]!]);
     expect(request).toHaveBeenCalledTimes(9);
 
-    now += 59_999;
+    now += 14_999;
     await graphqlClient.fetchPullRequests([refs[0]!]);
     expect(request).toHaveBeenCalledTimes(9);
 

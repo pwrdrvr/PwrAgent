@@ -104,6 +104,11 @@ export type PrPollingSchedulerDeps = {
   onPollUnavailable?: (targets: PrPollTarget[], failed: boolean) => void;
   /** One token-bounded probe allowed through the client's outage cooldown. */
   fetchPullRequestsAfterReconnect?: PrPollingSchedulerDeps["fetchPullRequests"];
+  /**
+   * When the forge client will next send a request for this PR's host, or
+   * undefined when it would send one now. A held-back PR stays due.
+   */
+  getCooldownUntil?: (target: PrPollTarget) => number | undefined;
   /** Persist + publish. Returns the prKeys whose status actually changed. */
   applyResults: (prs: PrSummary[], fetchedAt: number, fetchedAtByKey?: ReadonlyMap<string, number>,
     watchKeys?: ReadonlySet<string>) => Promise<string[]>;
@@ -350,7 +355,10 @@ export class PrPollingScheduler {
       .filter((target) => !dueKeys.has(target.prKey))
       .map((target) => target.prKey));
 
-    const ready = this.excludeCooldowns(due, now);
+    // The client would skip these without sending anything. Polling them
+    // anyway would restart their cadence and delay the first read after an
+    // outage by minutes.
+    const ready = this.excludeCooldowns(due, now).filter((target) => !this.isHostCoolingDown(target, now));
     const githubReads: Promise<void>[] = [];
     const run = (batch: PrPollTarget[]) => this.pollBatch(batch).catch((error: unknown) => {
       schedulerLog.warn("PR poll batch failed", { error: error instanceof Error ? error.message : String(error) });
@@ -393,6 +401,10 @@ export class PrPollingScheduler {
 
   private excludeCooldowns(targets: PrPollTarget[], now: number): PrPollTarget[] {
     return targets.filter((target) => (this.pollState.get(target.prKey)?.retryAt ?? 0) <= now);
+  }
+
+  private isHostCoolingDown(target: PrPollTarget, now: number): boolean {
+    return (this.deps.getCooldownUntil?.(target) ?? 0) > now;
   }
 
   private selectDueTargets(
@@ -494,6 +506,10 @@ export class PrPollingScheduler {
     const observedAt = this.deps.getObservationTimestamp?.() ?? attemptedAt;
     const deferred = new Map<number, number | undefined>();
     const fetchedAtByKey = new Map<string, number>();
+    const beforeAttempt = new Map(batch.map((target) => [target.prKey, {
+      lastPolledAt: this.pollState.get(target.prKey)?.lastPolledAt ?? 0,
+      refreshNow: this.refreshNowKeys.has(target.prKey),
+    }]));
     const gitlabPoll: GitLabPollRequest | undefined = refs[0]?.kind === "gitlab" ? {
       takeFirstRequestToken: () => {
         const taken = this.deps.tryTakeToken(batch);
@@ -534,6 +550,15 @@ export class PrPollingScheduler {
     const returnedKeys = new Set(prs.map((pr) => buildPullRequestStatusKey(pr)));
     const missing = batch.filter((target) => !deferred.has(target.pr.number) && !returnedKeys.has(target.prKey));
     if (missing.length > 0) this.deps.onPollUnavailable?.(missing, false);
+    // An attempt that ran into an outage read nothing, so these PRs are due
+    // again as soon as the host's cooldown ends, not a full cadence later.
+    for (const target of missing) {
+      const state = this.pollState.get(target.prKey);
+      const before = beforeAttempt.get(target.prKey);
+      if (!state || !before || !this.isHostCoolingDown(target, this.now())) continue;
+      state.lastPolledAt = before.lastPolledAt;
+      if (before.refreshNow) this.refreshNowKeys.add(target.prKey);
+    }
     if (prs.length === 0) {
       return;
     }

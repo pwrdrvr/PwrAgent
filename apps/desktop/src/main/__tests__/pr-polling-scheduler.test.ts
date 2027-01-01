@@ -742,3 +742,50 @@ it("refreshes changed chips without enumerating all polling targets or dropping 
   await h.scheduler.tick();
   expect(polledNumbers(h.fetched)).toEqual([1, 2]);
 });
+
+it("keeps a PR due, and spends no token, while its host is cooling down", async () => {
+  let cooldownUntil: number | undefined = 1_060_000;
+  const tryTakeToken = vi.fn(() => true);
+  const h = harness({
+    listTargets: () => [target(1)],
+    tryTakeToken,
+    getCooldownUntil: () => cooldownUntil,
+  });
+  await h.scheduler.tick();
+  expect(h.fetched).toEqual([]);
+  expect(tryTakeToken).not.toHaveBeenCalled();
+
+  cooldownUntil = undefined;
+  h.advance(15_000);
+  await h.scheduler.tick();
+  expect(polledNumbers(h.fetched)).toEqual([1]);
+});
+
+it("reads a PR again when the cooldown its own failed poll started is over", async () => {
+  let cooldownUntil: number | undefined;
+  const fetch = vi.fn(async (): Promise<PrSummary[]> => {
+    cooldownUntil = 1_015_000;
+    return [];
+  });
+  const h = harness({
+    listTargets: () => [target(1)],
+    fetchPullRequests: fetch,
+    getCooldownUntil: () => cooldownUntil,
+  });
+  await h.scheduler.tick();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  h.advance(15_000);
+  await h.scheduler.tick();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("lets the reconnect probe through a cooling-down host", async () => {
+  const probe = vi.fn(async (): Promise<PrSummary[]> => []);
+  const h = harness({
+    listTargets: () => [target(1)],
+    fetchPullRequestsAfterReconnect: probe,
+    getCooldownUntil: () => 2_000_000,
+  });
+  await h.scheduler.probeAfterNetworkReconnect();
+  expect(probe).toHaveBeenCalledTimes(1);
+});
