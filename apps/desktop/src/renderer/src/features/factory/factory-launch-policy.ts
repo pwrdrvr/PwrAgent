@@ -212,7 +212,10 @@ export function launchApproval(item: FactoryLocalItem) {
 
 /** The UX action this window can offer. A peer's UX action belongs to the owning machine. */
 export function launchUxActionState(item: FactoryLocalItem) {
-  return !item.peer && isPublicationWorkflow(item) && item.prMode === "late" ? item.uxAction : undefined;
+  if (item.peer || !isPublicationWorkflow(item) || item.prMode !== "late") return undefined;
+  const ux = item.uxAction;
+  if (!ux || (ux.policy === "auto" && item.backend === "claude")) return undefined;
+  return ux;
 }
 
 /** What the operator must settle before a UX action can run, or undefined when nothing blocks it. */
@@ -223,7 +226,7 @@ export function launchUxActionBlocker(item: FactoryLocalItem): string | undefine
   if (item.git.rebaseInProgress || item.git.conflictedFiles?.length) return "Finish or abort the rebase first.";
   const dirty = item.git.dirtyFiles + item.git.untrackedFiles;
   if (dirty > 0) return `Commit or remove ${dirty === 1 ? "the uncommitted file" : `the ${dirty} uncommitted files`} first.`;
-  if (ux.kind === "restart_design" && item.run?.running && !item.run.running.uxHold) {
+  if (item.run?.running && !item.run.running.uxHold) {
     return "Wait for the running Factory step to finish.";
   }
   return undefined;

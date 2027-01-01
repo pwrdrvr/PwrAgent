@@ -118,6 +118,15 @@ export function resolveUxPolicy(item: Pick<FactoryLocalItem, "plan">): "auto" | 
   return item.plan.find((row) => row.step.id === "investigate")?.step.uxReview ?? "auto";
 }
 
+async function safeMergeBase(cwd: string, left: string, right: string, git: ThreadGitRunner): Promise<string> {
+  if (!isGitObjectId(left) || !isGitObjectId(right)) return "";
+  try {
+    return (await git(cwd, ["merge-base", left, right])).trim();
+  } catch {
+    return "";
+  }
+}
+
 export async function evaluateUxBaseline(params: {
   cwd: string;
   policy: "auto" | "required";
@@ -143,7 +152,7 @@ export async function evaluateUxBaseline(params: {
 
   if (!ahead) {
     if (record?.design && record.priorTips) {
-      const designFork = (await git(cwd, ["merge-base", record.design.designHeadOid, fork])).trim();
+      const designFork = await safeMergeBase(cwd, record.design.designHeadOid, fork, git);
       const before = isGitObjectId(designFork)
         ? await launchDelta(cwd, designFork, record.design.designHeadOid, git)
         : undefined;
@@ -163,9 +172,6 @@ export async function evaluateUxBaseline(params: {
   }
 
   if (policy === "auto" && !record?.design && !hasUxChanges) {
-    if (record?.refusal) {
-      return { status: "start_design", fork, hasUxChanges: false, ahead: true };
-    }
     return { status: "not_needed", fork };
   }
 
@@ -190,7 +196,7 @@ export async function evaluateUxBaseline(params: {
   }
 
   const { design, review, refusal } = record;
-  const designFork = (await git(cwd, ["merge-base", design.designHeadOid, fork])).trim();
+  const designFork = await safeMergeBase(cwd, design.designHeadOid, fork, git);
   const before = isGitObjectId(designFork)
     ? await launchDelta(cwd, designFork, design.designHeadOid, git)
     : undefined;
@@ -215,7 +221,7 @@ export async function evaluateUxBaseline(params: {
     const workSet = new Set(work);
     let lateByRollback = priorTips.some((tip) => workSet.has(tip));
     if (!lateByRollback && review) {
-      const reviewedFork = (await git(cwd, ["merge-base", review.reviewHeadOid, baseOid])).trim();
+      const reviewedFork = await safeMergeBase(cwd, review.reviewHeadOid, baseOid, git);
       if (isGitObjectId(reviewedFork)) {
         const reviewedWork = (
           await git(cwd, ["rev-list", `${reviewedFork}..${review.reviewHeadOid}`, `^${design.designHeadOid}`])
@@ -241,7 +247,7 @@ export async function evaluateUxBaseline(params: {
     if (review.reviewHeadOid === headOid) {
       return { status: "clear", fork, review };
     }
-    const reviewedFork = (await git(cwd, ["merge-base", review.reviewHeadOid, baseOid])).trim();
+    const reviewedFork = await safeMergeBase(cwd, review.reviewHeadOid, baseOid, git);
     if (isGitObjectId(reviewedFork)) {
       const reviewed = await launchDelta(cwd, reviewedFork, review.reviewHeadOid, git);
       let requiresNewReview = false;
@@ -253,7 +259,8 @@ export async function evaluateUxBaseline(params: {
       }
       if (
         !requiresNewReview
-        || await equivalentLaunchChange({ worktreePath: cwd, headOid, baseOid }, { headOid: review.reviewHeadOid, baseOid })
+        || (git === localDeliveryGit
+          && await equivalentLaunchChange({ worktreePath: cwd, headOid, baseOid }, { headOid: review.reviewHeadOid, baseOid }))
       ) {
         return { status: "clear", fork, review };
       }
@@ -525,9 +532,15 @@ export async function executeFactoryLaunchUxAction(params: {
   if (item.agentRunning) {
     throw new Error("Wait for the implementing thread to finish before running a Factory UX action.");
   }
+  if (item.run?.running && !item.run.running.uxHold) {
+    throw new Error("Wait for the active Factory step to finish before running a Factory UX action.");
+  }
   const policy = resolveUxPolicy(item);
   if (policy === "off") {
     throw new Error("UX review is set to off on the project Investigate step. Factory will not change project policy.");
+  }
+  if (policy === "auto" && item.backend === "claude") {
+    throw new Error("Claude threads design their own UI work under uxReview: auto. Only uxReview: required asks for a separate Factory UX child.");
   }
 
   const cwd = item.worktreePath;
@@ -553,9 +566,6 @@ export async function executeFactoryLaunchUxAction(params: {
     if (!consent || !isGitObjectId(consent.headOid) || !isGitObjectId(consent.baseOid)
       || !isGitObjectId(consent.baselineOid) || !consent.policyKey) {
       throw new Error("Separate explicit operator consent is required before restarting this branch.");
-    }
-    if (item.run?.running && !item.run.running.uxHold) {
-      throw new Error("Wait for the active Factory step to finish before restarting this branch.");
     }
     if (consent.headOid !== currentHeadOid) {
       throw new Error("The branch HEAD changed since restart consent was prepared. Refresh Factory and review the latest commit.");

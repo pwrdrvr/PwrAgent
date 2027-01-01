@@ -23,6 +23,7 @@ import {
   resolveUxPolicy,
   UX_UNCONFIRMED_REFUSAL,
   type FactoryLaunchUxHandoffPorts,
+  type UxBaselineEvaluation,
   type UxChild,
   type UxRecord,
   type UxWorkspace,
@@ -56,7 +57,13 @@ export function factoryLaunchUx(
   const receipt = (threadId: string) => launchState<Child>(directory, ["ux-child", threadId]);
   const early = new Map<string, LaunchTerminal>();
   const checking = new Map<string, Promise<void>>();
+  const pendingTerminal = new Set<string>();
   const inFlight = new Set<string>();
+  const inspectCache = new Map<string, UxBaselineEvaluation>();
+  const inspectInFlight = new Map<string, Promise<UxBaselineEvaluation>>();
+  const earlyKey = (threadId: string, turnId: string) => JSON.stringify([threadId, turnId]);
+  const MAX_EARLY_ENTRIES = 128;
+  const MAX_INSPECT_CACHE_ENTRIES = 256;
 
   async function observe(parent: Workspace) {
     const cwd = parent.worktreePath!;
@@ -88,7 +95,10 @@ export function factoryLaunchUx(
     if (!current || !matches(current.pending, child)) return;
     const { design } = current;
     const { threadId, turnId } = child;
-    if (clean && designReply && tips && tips.split("\n").every(isGitObjectId)) {
+    const sameChildDifferentHead = Boolean(
+      design && design.childThreadId === threadId && design.designHeadOid !== head,
+    );
+    if (clean && designReply && !sameChildDifferentHead && tips && tips.split("\n").every(isGitObjectId)) {
       file.write({
         design: { childThreadId: threadId, designTurnId: turnId, designHeadOid: head },
         priorTips: [...new Set([...tips.split("\n").filter(oid => oid !== head), ...(current.preservedTips ?? [])])],
@@ -108,11 +118,18 @@ export function factoryLaunchUx(
     }
   }
 
-  function check(child: Child, terminal = false) {
+  function check(child: Child, terminal = false): Promise<void> {
     const key = JSON.stringify([child.threadId, child.turnId]);
+    if (terminal) pendingTerminal.add(key);
     const previous = checking.get(key);
     if (previous) return previous;
-    const work = reconcile(child, terminal).finally(() => checking.delete(key));
+    const work = (async () => {
+      while (true) {
+        const isTerminal = pendingTerminal.delete(key);
+        await reconcile(child, isTerminal);
+        if (!pendingTerminal.has(key)) break;
+      }
+    })().finally(() => checking.delete(key));
     checking.set(key, work);
     return work;
   }
@@ -129,11 +146,12 @@ export function factoryLaunchUx(
       file.write({ ...current, refusal: "Use the Claude provider with opus[1m] and high reasoning." });
       return;
     }
-    file.write({ ...current, pending: child, completed: undefined, review: undefined });
+    file.write({ ...current, pending: child, completed: undefined, review: undefined, refusal: undefined });
     receipt(threadId).write(child);
-    const event = early.get(threadId);
-    if (event?.turnId === turnId) {
-      early.delete(threadId);
+    const key = earlyKey(threadId, turnId);
+    const event = early.get(key);
+    if (event) {
+      early.delete(key);
       return ended(event);
     }
   }
@@ -142,8 +160,13 @@ export function factoryLaunchUx(
     if (event.backend !== "claude") return;
     const child = receipt(event.threadId).read();
     if (!child || !matches(child, event)) {
-      if (early.size >= 128) early.clear();
-      early.set(event.threadId, event);
+      const key = earlyKey(event.threadId, event.turnId);
+      if (early.has(key)) early.delete(key);
+      else if (early.size >= MAX_EARLY_ENTRIES) {
+        const oldest = early.keys().next().value;
+        if (oldest !== undefined) early.delete(oldest);
+      }
+      early.set(key, event);
       return;
     }
     if (event.status === "completed") await check(child, true);
@@ -174,16 +197,36 @@ export function factoryLaunchUx(
       || item.detached || !item.branch || item.branch === item.baseBranch || !item.worktreePath
       || !item.headOid || !item.git.baseTipCommit || !item.policyKey || item.continuation) return undefined;
     const policy = resolveUxPolicy(item);
-    if (policy === "off") return undefined;
+    // Claude designs its own UI work under "auto". Only an explicit "required" asks it for a design child.
+    if (policy === "off" || (policy === "auto" && item.backend === "claude")) return undefined;
     const record = state(item).read();
+    const cacheKey = JSON.stringify([item.worktreePath, policy, item.headOid, item.git.baseTipCommit, record ?? null]);
     try {
-      const evaluation = await evaluateUxBaseline({
-        cwd: item.worktreePath,
-        policy,
-        headOid: item.headOid,
-        baseOid: item.git.baseTipCommit,
-        record,
-      });
+      let evaluation = inspectCache.get(cacheKey);
+      if (!evaluation) {
+        let pendingEval = inspectInFlight.get(cacheKey);
+        if (!pendingEval) {
+          pendingEval = evaluateUxBaseline({
+            cwd: item.worktreePath,
+            policy,
+            headOid: item.headOid,
+            baseOid: item.git.baseTipCommit,
+            record,
+          }).then((result) => {
+            if (inspectCache.has(cacheKey)) inspectCache.delete(cacheKey);
+            else if (inspectCache.size >= MAX_INSPECT_CACHE_ENTRIES) {
+              const oldest = inspectCache.keys().next().value;
+              if (oldest !== undefined) inspectCache.delete(oldest);
+            }
+            inspectCache.set(cacheKey, result);
+            return result;
+          }).finally(() => {
+            inspectInFlight.delete(cacheKey);
+          });
+          inspectInFlight.set(cacheKey, pendingEval);
+        }
+        evaluation = await pendingEval;
+      }
       return projectUxActionState({
         policy,
         headOid: item.headOid,
@@ -238,7 +281,8 @@ export function factoryLaunchUx(
     const pending = file.read()?.pending;
     if (pending) await check(pending);
     const { design, review, priorTips, preservedTips, refusal } = file.read() ?? {};
-    if (policy === "auto" && !design && !Array.from(changes.keys()).some(uxPath)) return;
+    const hasUxChanges = Array.from(changes.keys()).some(uxPath);
+    if (policy === "auto" && !design && !hasUxChanges) return;
     if (!design || !priorTips) throw new Error((refusal ?? "Missing upfront UX design.") + " " + FACTORY_UX_PLANNING
       + " For an explicit operator exemption, set uxReview to off on the project Investigate step.");
     const restart = "Design followed implementation. Restart Factory UX design on a clean planning baseline before new work.";
@@ -251,6 +295,8 @@ export function factoryLaunchUx(
       const currentCommits = new Set(currentWork.split("\n"));
       if (allPriorTips.some(tip => currentCommits.has(tip))) throw new Error(restart);
     }
+    // Under "auto", a recorded design at HEAD with zero UX changes needs no impossible self-HEAD clearance.
+    if (policy === "auto" && input.headOid === design.designHeadOid && !hasUxChanges) return;
     const resume = "Resume Claude child " + design.childThreadId + " with opus[1m] high to check the implementation and fixes. End with FACTORY_UX_CLEAR " + input.headOid + ".";
     if (!review || refusal) throw new Error([refusal, resume].filter(Boolean).join(" "));
     const reviewedFork = await localDeliveryGit(cwd, ["merge-base", review.reviewHeadOid, input.baseOid]);

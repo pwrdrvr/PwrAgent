@@ -911,16 +911,17 @@ export async function collectFactoryLocalItems(
           unpushedCommits: 0,
         }
       : thread.gitWorkingState;
-    const checkDeliveryBase = !isRemote && library.assignments[projectKey]?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+    const isPrLateAssignment = !isRemote && library.assignments[projectKey]?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID;
+    const checkDeliveryBase = isPrLateAssignment
       && ports.readDeliveryBaseBranch?.(projectKey) !== thread.gitWorkingState?.baseBranch;
     // A clean navigation cache can predate the failed commit. Only a fresh checkout read can retire it.
-    const pendingVerify = !isRemote && library.assignments[projectKey]?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+    const pendingVerify = isPrLateAssignment
       && !agentRunning && !checkDeliveryBase && !prelimContinuation && !thread.lock
       && thread.archivedAt === undefined && thread.settledAt === undefined
       && !thread.gitWorkingState?.baseAheadCommitCount && !thread.gitWorkingState?.unpushedCommits
       && !thread.gitWorkingState?.dirtyFiles && !thread.gitWorkingState?.untrackedFiles
       ? ports.readWorkflowRun(thread.source, thread.id) : undefined;
-    const hasUxState = !isRemote && Boolean(ports.hasUxState?.({
+    const hasUxState = isPrLateAssignment && Boolean(ports.hasUxState?.({
       backend: thread.source,
       threadId: thread.id,
       branch: prelimBranch,
@@ -984,7 +985,22 @@ export async function collectFactoryLocalItems(
     );
   }
 
-  const items: Array<{ item: FactoryLocalItem; thread: NavigationThreadSummary; repository?: string }> = [];
+  const candidates: Array<{
+    prelimItem: FactoryLocalItem;
+    thread: NavigationThreadSummary;
+    repository?: string;
+    late: boolean;
+    isRemote: boolean;
+    agentRunning: boolean;
+    run: FactoryWorkflowRun | undefined;
+    continuation: FactoryLocalItem["continuation"];
+    gitSummary: FactoryLocalGitSummary;
+    plan: FactoryLocalItem["plan"];
+    autopilotMode: FactoryAutopilotMode;
+    headOid: string | undefined;
+    review: FactoryLocalReviewState;
+    identity: { backend: AppServerBackendKind; threadId: string };
+  }> = [];
   const localGitSummaries = new Map<string, Partial<FactoryLocalGitSummary>>();
 
   for (const { thread, projectKey, primaryDir, isRemote, remoteInstanceId, attached, repository } of eligibleThreads) {
@@ -1213,28 +1229,74 @@ export async function collectFactoryLocalItems(
       ...(continuation ? { continuation } : {}),
       ...(continuationRecord?.loopEnabled ? { continuationLoopEnabled: true } : {}),
     };
-    const uxAction = late && !isRemote && ports.inspectUx ? await ports.inspectUx(prelimItem) : undefined;
-    if (late && !isRemote && !agentRunning && !run?.running && !continuation && !uxAction
-      && gitSummary.dirtyFiles + gitSummary.untrackedFiles === 0 && gitSummary.baseAheadCommitCount === 0) continue;
+    candidates.push({
+      prelimItem,
+      thread,
+      repository,
+      late,
+      isRemote,
+      agentRunning,
+      run,
+      continuation,
+      gitSummary,
+      plan,
+      autopilotMode,
+      headOid,
+      review,
+      identity,
+    });
+  }
+
+  const uxActions = new Array<FactoryLaunchUxActionState | undefined>(candidates.length);
+  if (ports.inspectUx) {
+    const inspectIndices: number[] = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const candidate = candidates[i]!;
+      if (candidate.late && !candidate.isRemote) inspectIndices.push(i);
+    }
+    if (inspectIndices.length > 0) {
+      let inspectCursor = 0;
+      const inspectWorkers = Math.min(HEAD_READ_CONCURRENCY, inspectIndices.length);
+      await Promise.all(
+        Array.from({ length: inspectWorkers }, async () => {
+          while (inspectCursor < inspectIndices.length) {
+            const idx = inspectIndices[inspectCursor++]!;
+            uxActions[idx] = await ports.inspectUx!(candidates[idx]!.prelimItem);
+          }
+        }),
+      );
+    }
+  }
+
+  const items: Array<{ item: FactoryLocalItem; thread: NavigationThreadSummary; repository?: string }> = [];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i]!;
+    const uxAction = uxActions[i];
+    if (candidate.late && !candidate.isRemote && !candidate.agentRunning && !candidate.run?.running
+      && !candidate.continuation && !uxAction
+      && candidate.gitSummary.dirtyFiles + candidate.gitSummary.untrackedFiles === 0
+      && candidate.gitSummary.baseAheadCommitCount === 0) continue;
     const item: FactoryLocalItem = uxAction
       ? {
-          ...prelimItem,
+          ...candidate.prelimItem,
           uxAction,
           disposition: disposeLocalThread({
-            plan,
-            autopilotMode,
-            headOid,
-            agentRunning,
-            idleSinceAt: thread.updatedAt,
+            plan: candidate.plan,
+            autopilotMode: candidate.autopilotMode,
+            headOid: candidate.headOid,
+            agentRunning: candidate.agentRunning,
+            idleSinceAt: candidate.thread.updatedAt,
             now,
-            run,
-            continuation,
+            run: candidate.run,
+            continuation: candidate.continuation,
             uxAction,
-            ...(late && !isRemote && review.status !== "running" ? { stoppedTurn: ports.stoppedTurn?.(identity) } : {}),
+            ...(candidate.late && !candidate.isRemote && candidate.review.status !== "running"
+              ? { stoppedTurn: ports.stoppedTurn?.(candidate.identity) }
+              : {}),
           }),
         }
-      : prelimItem;
-    items.push({ item, thread, repository });
+      : candidate.prelimItem;
+    items.push({ item, thread: candidate.thread, repository: candidate.repository });
   }
 
   // Check the entire batch after the last await. A merge or attachment can
