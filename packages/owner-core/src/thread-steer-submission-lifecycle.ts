@@ -154,6 +154,12 @@ export class ThreadSteerSubmissionLifecycle {
         disposition: "held" } };
     }
     if (this.host.isQueueDispatch?.(request)) throw new ThreadTurnQueueDispatchBusy("Dispatch suspended");
+    if (origin?.systemReason === "monitor-job-suggestion") {
+      // Advice about this turn's polling. Queued, it would start or join a
+      // later turn and bring no contact to it, so it is dropped instead.
+      return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,
+        disposition: "held" } };
+    }
     if (!this.host.queue) throw new Error("This host cannot defer steering");
     const entry = await this.host.queue(request, origin, origin?.kind === "messaging" ? "messaging" : "manual", compact);
     return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,

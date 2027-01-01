@@ -12,11 +12,11 @@ import { buildTurnUserMessageOriginId } from "../app-server/thread-transcript-he
 import {
   AUTO_COMPACTION_CONTINUATION_TEXT,
   AUTO_COMPACTION_IDLE_RETRY_MS,
-  AUTO_COMPACTION_ORIGIN,
   createRegistryAutoCompactionMonitor,
   readCodexContextFill,
   type AutoCompactionRegistry,
 } from "../app-server/thread-auto-compaction-monitor";
+import { AUTO_COMPACTION_ORIGIN } from "../app-server/host-notice-steer-origins";
 import {
   createAcpAvailableCommandsStoreMock,
   createKimiAcpRegistry,
