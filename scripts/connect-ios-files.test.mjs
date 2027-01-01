@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
@@ -114,4 +115,68 @@ it("drops what Swift holds when it cannot show the file", async () => {
   reads[0].done(Uint8Array.of(1));
   await vi.waitFor(() => expect(native).toEqual(["begin", "write", "show", "drop"]));
   expect(said).toEqual(["Couldn’t open a.ts."]);
+});
+
+it("offers only links that the computer finds in the same reply", async () => {
+  const { repliesLink } = await import("../apps/desktop/src/main/federation/connect-reply-files");
+  const { say } = thread();
+  const folders = ["/w/", "./", "src/", "../", "~/", "C:\\out\\", "C:/out/", "file:///w/", "file:///C:/out/", "https://a.test/"];
+  const names = ["a.ts", "play test.pdf", "a%20b.md", "100%.md", "_r.csv", "r&d.txt", "a (1).csv", "x[1].tsx", "é.md", "a*b*.md", "Makefile"];
+  const ends = ["", ":12", "#L3", ":4:2"];
+  const wraps = [target => `[it](<${target}>)`, target => `[it](${target})`, target => `**[\`it\`](<${target}>)**`, target => `[it](${target} "why")`,
+    target => `:codex-file-citation{path="${target}" purpose="output"}`, target => `\`[it](<${target}>)\``, target => `[i*t](<${target}>)`];
+  const places = [text => text, text => `- ${text}\n- done`, text => `> ${text}`, text => `# ${text}`, text => `| a |\n| - |\n| ${text} |`, text => `1. one\n\n   ${text}`];
+  let offered = 0;
+  fc.assert(fc.property(fc.array(fc.record({
+    folder: fc.constantFrom(...folders), name: fc.constantFrom(...names), end: fc.constantFrom(...ends),
+    wrap: fc.constantFrom(...wraps), place: fc.constantFrom(...places),
+  }), { minLength: 1, maxLength: 3 }), links => {
+    const text = links.map(({ folder, name, end, wrap, place }) => place("See " + wrap(folder + name + end) + ".")).join("\n\n");
+    for (const { dataset } of say("assistant", text)) {
+      offered++;
+      expect(repliesLink([{ role: "assistant", text }], dataset.file), text + "\n" + dataset.file).toBe(true);
+    }
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 100) });
+  expect(offered).toBeGreaterThan(20);
+});
+
+it("shows the last file tapped, whole, in every order of reads and Swift's answers", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.constantFrom(0, 1, 2), { minLength: 1, maxLength: 5 }), async (schedule, taps) => {
+    surface.replaceChildren();
+    // Two writes to Swift each, without their real weight. The scheduler prints what it is given.
+    const shown = [], said = [], bytes = [1, 2, 3].map(n => ({ length: 900_000, subarray: from => Uint8Array.of(n, from ? 1 : 0) }));
+    // Files.swift: one file at a time, and only its own ID may write or show it.
+    let held, tapped;
+    const files = new ReplyFiles({
+      blocked: () => undefined, reason: () => undefined, announce: text => said.push(text),
+      base64: piece => Buffer.from(piece).toString("base64"),
+      read: (path, signal) => schedule.schedule(Promise.resolve(), "read " + path).then(() => { signal.throwIfAborted(); return bytes[+path[3]]; }),
+      swift: (action, id, { name, data } = {}) => {
+        // The bridge delivers messages in order. Only its answers wait.
+        let failed = false;
+        if (action === "begin") held = { id, name, data: [] };
+        else if (held?.id !== id) failed = action !== "drop";
+        else if (action === "write") held.data.push(Buffer.from(data, "base64"));
+        else if (action === "drop") held = undefined;
+        else shown.push({ name: held.name, data: [...Buffer.concat(held.data)] });
+        return schedule.schedule(Promise.resolve(), action).then(() => { if (failed) throw new Error("invalid"); return ""; });
+      },
+    }, surface, life.signal);
+    const article = messageArticle("assistant", "local", "[a](/w/0.a) [b](/w/1.a) [c](/w/2.a)", false, () => {}, body => files.dress(body));
+    surface.replaceChildren(article);
+    const links = [...surface.querySelectorAll("button[data-file]")];
+    // The last tap's file, or nothing when that tap stopped the one loading.
+    const clicks = schedule.scheduleSequence(taps.map(n => async () => {
+      // Once the viewer covers the thread, no link can be tapped.
+      if (shown.length) return;
+      tapped = links[n].hasAttribute("data-opening") ? undefined : n + ".a";
+      links[n].click();
+    }));
+    await schedule.waitIdle();
+    await clicks.task;
+    expect(links.some(link => link.hasAttribute("data-opening"))).toBe(false);
+    expect(said).toEqual([]);
+    expect(shown.map(({ name }) => name)).toEqual(tapped ? [tapped] : []);
+    for (const { name, data } of shown) expect(data).toEqual([+name[0] + 1, 0, +name[0] + 1, 1]);
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 15) });
 });

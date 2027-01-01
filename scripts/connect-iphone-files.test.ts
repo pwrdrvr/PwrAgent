@@ -65,7 +65,7 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
 
   const id = randomUUID(), identity = Pwf3IdentityKeyStore.fromPem(id, generateFederationIdentityKeyPair().privateKeyPem);
   const messages = [
-    { id: "ask", role: "user", text: "Play through checkout and write up what you find." },
+    { id: "ask", role: "user", text: "Play through checkout and write up what you find. Start from `[plan](/plan.md)` and [plan.md](/plan.md)." },
     { id: "answer", role: "assistant", text: "I played through checkout and wrote the report. One retry waited too long, so I changed "
       + `[retry.rs](<${source}:2>).\n\n:codex-file-citation{path="${report}" purpose="output"}\n\nThe earlier notes were in [old notes.md](<${gone}>).` },
   ];
@@ -215,6 +215,8 @@ test("a linked file opens in the iPhone's viewer and is gone when it closes", { 
         (await until("the thread", () => [...document.querySelectorAll("#main .thread")].find(node => node.textContent.includes("Playtest checkout")))).click();
         await until("the links", () => link("checkout playtest.pdf"));
         await sleep(700);
+        // The computer opens only what its replies link, not what the person wrote.
+        if (link("plan.md")) throw Error("Offers a file from the person’s message");
         for (const node of document.querySelectorAll("button[data-file]")) {
           // A finger has more room than the name takes up.
           const { x, top, bottom, width } = node.getBoundingClientRect();

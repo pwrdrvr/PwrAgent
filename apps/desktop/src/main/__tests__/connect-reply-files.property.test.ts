@@ -3,12 +3,13 @@ import { mkdir, mkdtemp, realpath, rm, symlink, truncate, writeFile } from "node
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { connectImagePiece, maxReplyFileBytes } from "@pwragent/shared/contracts/pwf3-registry";
 import { ConnectPictures, type PictureThread, type Replies } from "../federation/connect-pictures";
 import { readReplyFile } from "../federation/connect-reply-files";
+import { readConnectPicture, type ConnectCaller, type ConnectThreadOwner } from "../federation/connect-threads";
 
 const one: PictureThread = { backend: "codex", threadId: "one" };
 type Message = { role: "user" | "assistant"; text: string };
@@ -70,6 +71,50 @@ it("looks for the link and reads the file once for all its pieces", async () => 
   expect(file).toHaveBeenCalledTimes(1);
   await expect(pictures.callFile(ask("/w/x.bin", 3 * connectImagePiece), allowed, replies)).rejects.toMatchObject({ code: E.ERR_INVALID_REQUEST });
   pictures.dispose();
+});
+
+it("finds a link in one thread only for that thread", async () => {
+  const { pictures, file } = store(async () => Buffer.from("x"));
+  const other = tuple("file", tuple("two", one.backend), "/w/x", 0);
+  await pictures.callFile(ask("/w/x"), allowed, pages([{ role: "assistant", text: "[x](/w/x)" }]));
+  await expect(pictures.callFile(other, allowed, pages([{ role: "assistant", text: "nothing" }])))
+    .rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+  expect(file).toHaveBeenCalledTimes(1);
+  pictures.dispose();
+});
+
+describe("where the owner looks for a link", () => {
+  const open = (history: string[][], live: { kind: string; text: string }[] = []) => {
+    const { pictures } = store(async () => Buffer.from("x"));
+    onTestFinished(() => pictures.dispose());
+    const read = vi.fn(async ({ before }: { before?: string }) => {
+      const at = Number(before ?? 0);
+      return { replay: { entries: [], messages: history[at]!.map((text, i) => ({ id: at + "-" + i, role: "assistant", text })),
+        pagination: { hasPreviousPage: at + 1 < history.length, previousCursor: String(at + 1) } } };
+    });
+    const owner = {
+      read, live: { read: () => ({ texts: live }) },
+      index: async () => ({ directories: [], threads: [{ id: one.threadId, source: one.backend, linkedDirectories: [] }] }),
+    } as unknown as ConnectThreadOwner;
+    const caller = { allows: () => true } as unknown as ConnectCaller;
+    return { read, call: readConnectPicture(owner, pictures, ask("/w/x"), caller, new AbortController().signal) };
+  };
+
+  it("reads older pages only until it finds the link, and stops after a bounded number", async () => {
+    const found = open([["new"], ["older"], ["[x](/w/x)"], ["oldest"]]);
+    expect((await found.call).get(2)).toBe(1);
+    expect(found.read.mock.calls.map(([{ before }]) => before)).toEqual([undefined, "1", "2"]);
+    const far = open([...Array.from({ length: 30 }, () => ["none"]), ["[x](/w/x)"]]);
+    await expect(far.call).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+    expect(far.read).toHaveBeenCalledTimes(21);
+  });
+
+  it("finds a link in the reply that is still being written, but not in its reasoning", async () => {
+    const live = open([["none"]], [{ kind: "message", text: "Wrote [x](/w/x)" }]);
+    expect((await live.call).get(2)).toBe(1);
+    expect(live.read).not.toHaveBeenCalled();
+    await expect(open([["none"]], [{ kind: "thinking", text: "[x](/w/x)" }]).call).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+  });
 });
 
 it("delivers nothing when access ends while the file is read", async () => {
