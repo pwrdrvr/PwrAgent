@@ -5389,19 +5389,17 @@ export class AcpBackendAdapter {
         && acpDiscoveryActionRequiredMessage(agent.registryId, probed.lastDiscoveryError) !== undefined;
       const freshStartupSuccess =
         probed.lastDiscoveredAt !== undefined && probed.lastDiscoveryError === undefined;
-      if (current.lastDiscoveryError !== before.lastDiscoveryError) {
+      const currentHasActionRequired =
+        acpDiscoveryActionRequiredMessage(current.registryId, current.lastDiscoveryError) !== undefined;
+      if (current.lastDiscoveryError !== before.lastDiscoveryError || !readEligibleRuntime()) {
         // Allow a definitive Grok incompatibility rejection or a fresh
         // successful startup probe to supersede a concurrent transient failure
-        // (e.g. a Settings timeout) for the same runtime, while never
-        // overwriting an already-recorded actionable restriction.
-        if (
-          (!definitiveGrokRejection && !freshStartupSuccess)
-          || acpDiscoveryActionRequiredMessage(current.registryId, current.lastDiscoveryError) !== undefined
-        ) {
+        // (e.g. a Settings timeout) or a mid-probe live session `initialize`
+        // capability write for the same runtime, while never overwriting an
+        // already-recorded actionable restriction.
+        if ((!definitiveGrokRejection && !freshStartupSuccess) || currentHasActionRequired) {
           return;
         }
-      } else if (!readEligibleRuntime()) {
-        return;
       }
       const useCurrentCapabilities = probed.runtimeCapabilities === before.runtimeCapabilities
         && !acpDiscoveryActionRequiredMessage(agent.registryId, probed.lastDiscoveryError);

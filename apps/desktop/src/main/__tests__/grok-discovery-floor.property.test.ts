@@ -1948,4 +1948,96 @@ describe("Grok CLI version floor and permission_mode discovery", () => {
       expect(versionProbeCalls).toBe(candidateCount);
     }
   });
+
+  it("persists a startup Grok rejection or completion even if a live session writes initialize capabilities mid-probe", async () => {
+    const staleRecord: AcpInstalledAgentRecord = {
+      ...buildGrokAgent("1.0.122"),
+      installStatus: "unavailable",
+      launchDescriptor: undefined,
+    };
+    const restrictionError = formatGrokMissingPermissionModeError("1.0.122");
+    const discoveredCatalog = {
+      schemaVersion: 1 as const,
+      status: "discovered" as const,
+      discoveredAt: 3_000,
+      agentInfo: { name: "grok", version: "1.0.122" },
+      models: {
+        currentModelId: "grok-4.20",
+        availableModels: [{ id: "grok-4.20", label: "Grok 4.20" }],
+      },
+    };
+
+    for (const outcome of ["rejection", "success"] as const) {
+      const store = createAcpAgentStoreMock([staleRecord]);
+      const probeEntered = Promise.withResolvers<void>();
+      const releaseProbe = Promise.withResolvers<void>();
+      const published = Promise.withResolvers<void>();
+      const adapter = new AcpBackendAdapter({
+        acpAgentStore: store,
+        acpRolloutStore: null,
+        acpSessionStore: null,
+        captureStores: [],
+        checkGrokCliUpdate: null,
+        discoverLocalAcpAgents: async () => [buildGrokAgent("1.0.122")],
+        probeAcpRuntimeCapabilities: async (agent) => {
+          probeEntered.resolve();
+          await releaseProbe.promise;
+          return outcome === "rejection"
+            ? {
+                ...agent,
+                runtimeCapabilities: undefined,
+                lastDiscoveredAt: undefined,
+                lastDiscoveryError: restrictionError,
+                updatedAt: 3_000,
+              }
+            : {
+                ...agent,
+                runtimeCapabilities: discoveredCatalog,
+                lastDiscoveredAt: 3_000,
+                lastDiscoveryError: undefined,
+                updatedAt: 3_000,
+              };
+        },
+        emit: async ({ notification }) => {
+          if (notification.method === "backend/acpRuntimeCapabilities/updated") {
+            published.resolve();
+          }
+        },
+        handleServerRequest: async () => ({ decision: "accept" }),
+      });
+      try {
+        await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("startup"));
+        await probeEntered.promise;
+        // Simulate a live Grok session's `initialize` event writing
+        // runtimeCapabilities without setting lastDiscoveredAt or lastDiscoveryError.
+        const current = store.getInstalledAgent("acp:grok")!;
+        store.upsertInstalledAgent({
+          ...current,
+          runtimeCapabilities: {
+            schemaVersion: 1,
+            status: "discovered",
+            source: "initialize",
+            discoveredAt: 2_500,
+            agentInfo: { name: "grok", version: "1.0.122" },
+          },
+          updatedAt: 2_500,
+        });
+        releaseProbe.resolve();
+        await published.promise;
+
+        const persisted = store.getInstalledAgent("acp:grok");
+        if (outcome === "rejection") {
+          expect(persisted?.runtimeCapabilities).toBeUndefined();
+          expect(persisted?.lastDiscoveryError).toBe(restrictionError);
+          expect(describeInstalledAcpBackend(persisted!).available).toBe(false);
+        } else {
+          expect(persisted?.runtimeCapabilities).toEqual(discoveredCatalog);
+          expect(persisted?.lastDiscoveredAt).toBe(3_000);
+          expect(persisted?.lastDiscoveryError).toBeUndefined();
+        }
+      } finally {
+        await adapter.close();
+      }
+    }
+  });
 });

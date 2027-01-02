@@ -970,4 +970,65 @@ process.stdout.write("Run the agent over stdio\\n");
       expect(record, testCase.name).not.toHaveProperty("launchDescriptor");
     }
   });
+
+  it("does not spawn probes for an already-aborted signal and does not classify mid-probe abort as probe-timed-out", async () => {
+    const candidate = "/usr/local/bin/grok";
+    const abortedController = new AbortController();
+    abortedController.abort(new Error("user cancelled"));
+
+    const readVersionOutput = vi.fn(async () => "grok 1.0.122\n");
+    const abortedRecords = await discoverLocalAcpAgentRecords({
+      enabledRegistryIds: ["grok"],
+      signal: abortedController.signal,
+      discover: async () => [group("grok", [instance(candidate, "path", "1.0.122")])],
+      readVersionOutput,
+    });
+    expect(readVersionOutput).not.toHaveBeenCalled();
+    expect(abortedRecords).toHaveLength(0);
+
+    // Real default probe with an already-aborted signal must not spawn the binary.
+    if (process.platform !== "win32") {
+      const root = mkdtempSync(path.join(tmpdir(), "pwragent-grok-aborted-"));
+      try {
+        const binDir = path.join(root, "bin");
+        mkdirSync(binDir, { recursive: true });
+        const markerPath = path.join(root, "spawned.log");
+        const bin = path.join(binDir, "grok");
+        writeFileSync(
+          bin,
+          `#!/usr/bin/env node
+require("node:fs").appendFileSync(${JSON.stringify(markerPath)}, "spawned\\n");
+process.stdout.write("grok 1.0.122\\n");
+`,
+        );
+        chmodSync(bin, 0o755);
+
+        const records = await discoverLocalAcpAgentRecords({
+          enabledRegistryIds: ["grok"],
+          fallbackRootDir: path.join(root, "empty-fallback"),
+          listExecutables: (command) => (command === "grok" ? [bin] : []),
+          signal: abortedController.signal,
+        });
+        expect(records).toHaveLength(0);
+        expect(() => readFileSync(markerPath, "utf8")).toThrow();
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // Mid-probe external cancellation must not classify Grok as probe-timed-out.
+    const midController = new AbortController();
+    const midRecords = await discoverLocalAcpAgentRecords({
+      enabledRegistryIds: ["grok"],
+      signal: midController.signal,
+      discover: async () => [group("grok", [instance(candidate, "path", "1.0.122")])],
+      readVersionOutput: async () => {
+        midController.abort(new Error("cancelled mid-probe"));
+        const abortError = new Error("acp probe aborted");
+        abortError.name = "AbortError";
+        throw abortError;
+      },
+    });
+    expect(midRecords).toHaveLength(0);
+  });
 });

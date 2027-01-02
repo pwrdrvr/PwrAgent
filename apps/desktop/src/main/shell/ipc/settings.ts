@@ -1060,16 +1060,16 @@ async function listInstalledAndLocalAcpAgents(
         }
         const current = store.getInstalledAgent(record.backendId);
         const runtimeVersionChanged =
-          current?.version !== undefined
-          && record.version !== undefined
-          && current.version !== record.version;
+          record.version !== undefined
+          && current?.version !== record.version;
         const runtimeChanged = runtimeVersionChanged
           || (current !== undefined
-            && (record.registryId === "gemini"
-              || record.registryId === "antigravity"
-              || record.registryId === "grok"
-              || record.registryId === "opencode")
-            && acpAgentLaunchIdentity(current) !== acpAgentLaunchIdentity(record));
+            && (current.installStatus !== "installed"
+              || ((record.registryId === "gemini"
+                || record.registryId === "antigravity"
+                || record.registryId === "grok"
+                || record.registryId === "opencode")
+                && acpAgentLaunchIdentity(current) !== acpAgentLaunchIdentity(record))));
         const pwrAgentOwnedGrok = isPwrAgentOwnedGrokRuntime(record);
         const sameRuntime = current !== undefined && !runtimeChanged;
         const clearedObsoleteGrokError =

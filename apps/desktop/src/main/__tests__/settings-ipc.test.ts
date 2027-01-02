@@ -3829,6 +3829,107 @@ describe("settings ipc", () => {
     }
   }, 20_000);
 
+  it("clears a stale below-floor restriction when Settings refresh upgrades an unversioned Grok record to 1.0.70+", async () => {
+    const { initializeAppState, disposeAppState, getAppStateDb } = await import(
+      "../state/app-state"
+    );
+    const { AcpAgentStore } = await import("../storage/acp-agent-store");
+    const { registerSettingsIpcHandlers, disposeSettingsIpcHandlers } = await import(
+      "../shell/ipc/settings"
+    );
+    const { ACP_AGENTS_LIST_CHANNEL } = await import("../../shared/ipc");
+    const { formatGrokUnsupportedVersionError } = await import(
+      "../acp/acp-discovery-error"
+    );
+
+    const staleFloorError = formatGrokUnsupportedVersionError("1.0.69");
+    const sharedLaunch = {
+      backendId: "acp:grok" as const,
+      registryId: "grok",
+      distributionKind: "local" as const,
+      command: "/usr/local/bin/grok",
+      args: ["agent", "stdio"],
+      env: {},
+    };
+    const unversionedStaleGrok = {
+      backendId: "acp:grok" as const,
+      registryId: "grok",
+      name: "Grok",
+      version: undefined,
+      distributionKind: "local" as const,
+      distributionSource: "grok agent stdio",
+      installStatus: "installed" as const,
+      authStatus: "not-required" as const,
+      verificationStatus: "not-applicable" as const,
+      allowlistRuleId: "local-grok-cli",
+      installedAt: 1_000,
+      updatedAt: 1_000,
+      lastDiscoveryError: staleFloorError,
+      runtimeCapabilities: {
+        schemaVersion: 1 as const,
+        status: "discovered" as const,
+        discoveredAt: 1_000,
+        agentInfo: { name: "grok", version: "1.0.69" },
+      },
+      launchDescriptor: sharedLaunch,
+    };
+    const upgradedGrok = {
+      ...unversionedStaleGrok,
+      version: "1.0.70",
+      lastDiscoveryError: undefined,
+      runtimeCapabilities: undefined,
+      updatedAt: 2_000,
+    };
+
+    for (const mode of ["no-probe", "probe-timeout"] as const) {
+      const tempRoot = fs.mkdtempSync(
+        path.join(os.tmpdir(), `pwragent-settings-grok-unversioned-${mode}-`),
+      );
+      tempRoots.push(tempRoot);
+      vi.stubEnv("PWRAGENT_HOME", tempRoot);
+      const service = new DesktopSettingsService({
+        configPath: path.join(tempRoot, "config.toml"),
+        env: {},
+        secretStore: new MemoryDesktopSecretStore(),
+        now: () => 20,
+      });
+      localAcpDiscoveryMock.discoverLocalAcpAgentRecords.mockResolvedValue([upgradedGrok]);
+      if (mode === "probe-timeout") {
+        acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mockRejectedValueOnce(
+          new Error("ACP request timed out"),
+        );
+      }
+
+      initializeAppState();
+      try {
+        registerSettingsIpcHandlers(service);
+        const store = new AcpAgentStore(getAppStateDb());
+        store.upsertInstalledAgent(unversionedStaleGrok);
+
+        await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
+          {},
+          {
+            refresh: true,
+            probeCapabilities: mode === "probe-timeout",
+            discoveryIntent: "settings-user-action",
+          },
+        );
+
+        const persisted = store.getInstalledAgent("acp:grok");
+        expect(persisted?.version, mode).toBe("1.0.70");
+        expect(persisted?.lastDiscoveryError, mode).not.toBe(staleFloorError);
+        if (mode === "no-probe") {
+          expect(persisted?.lastDiscoveryError).toBeUndefined();
+        } else {
+          expect(persisted?.lastDiscoveryError).toBe("ACP request timed out");
+        }
+      } finally {
+        disposeSettingsIpcHandlers();
+        disposeAppState();
+      }
+    }
+  }, 20_000);
+
   it("persists a version-keyed Grok update acknowledgement", async () => {
     const tempRoot = fs.mkdtempSync(
       path.join(os.tmpdir(), "pwragent-settings-ipc-"),

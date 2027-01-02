@@ -652,9 +652,13 @@ async function classifyGroupInstances(
     type GrokClassification =
       | { kind: "supported"; instance: AcpAgentInstance }
       | { kind: "incompatible"; instance: AcpAgentInstance }
-      | { kind: "rejected"; instance: AcpRejectedAgentInstance };
+      | { kind: "rejected"; instance: AcpRejectedAgentInstance }
+      | { kind: "aborted" };
     const classifications: GrokClassification[] = await Promise.all(
       mapped.map(async (instance): Promise<GrokClassification> => {
+        if (options?.signal?.aborted) {
+          return { kind: "aborted" };
+        }
         const isManagedGrok =
           resolvedManagedGrok !== undefined
           && (instance.command === managedGrokCommand
@@ -684,6 +688,9 @@ async function classifyGroupInstances(
           try {
             rawOutput = await readVersionOutput(instance.command, env);
           } catch (error) {
+            if (options?.signal?.aborted || isProbeAbortError(error)) {
+              return { kind: "aborted" };
+            }
             return {
               kind: "rejected",
               instance: {
@@ -695,6 +702,9 @@ async function classifyGroupInstances(
               },
             };
           }
+        }
+        if (options?.signal?.aborted) {
+          return { kind: "aborted" };
         }
         const rawToken = extractRawGrokCliVersionToken(rawOutput);
         if (!rawToken) {
@@ -740,12 +750,14 @@ async function classifyGroupInstances(
   const classifications = await Promise.all(
     mapped.map(async (instance) => {
       let output: string | undefined;
-      try {
-        output = await readVersionOutput(instance.command, env);
-      } catch {
-        // The discovery kit already proved the command runnable. If this
-        // identity-only second probe races an install change, retain the parsed
-        // version fallback below instead of dropping a possibly valid agent.
+      if (!options?.signal?.aborted) {
+        try {
+          output = await readVersionOutput(instance.command, env);
+        } catch {
+          // The discovery kit already proved the command runnable. If this
+          // identity-only second probe races an install change, retain the parsed
+          // version fallback below instead of dropping a possibly valid agent.
+        }
       }
       return {
         instance,
@@ -788,6 +800,17 @@ export function isLegacyPythonKimiCli(params: {
   return major === 1;
 }
 
+function isProbeAbortError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const candidate = error as {
+    name?: unknown;
+    code?: unknown;
+  };
+  return candidate.name === "AbortError" || candidate.code === "ABORT_ERR";
+}
+
 function isProbeTimeoutError(error: unknown): boolean {
   if (!error || typeof error !== "object") {
     return false;
@@ -801,7 +824,6 @@ function isProbeTimeoutError(error: unknown): boolean {
   return (
     candidate.killed === true
     || candidate.name === "TimeoutError"
-    || candidate.name === "AbortError"
     || candidate.code === "ETIMEDOUT"
     || (typeof candidate.message === "string" && /timed?\s*out/i.test(candidate.message))
   );
@@ -815,6 +837,11 @@ function makeDefaultDiscoveryProbe(
     NO_COLOR: "1",
   };
   return async (command, args, probeOptions = {}) => {
+    if (probeOptions.signal?.aborted) {
+      const abortError = new Error(`acp probe aborted: ${command}`);
+      abortError.name = "AbortError";
+      throw abortError;
+    }
     const rawTimeoutMs = probeOptions.timeoutMs;
     const timeoutMs =
       rawTimeoutMs !== undefined && Number.isFinite(rawTimeoutMs)
@@ -871,6 +898,11 @@ function makeDefaultDiscoveryProbe(
           );
           timeoutError.name = "TimeoutError";
           throw timeoutError;
+        }
+        if (probeOptions.signal?.aborted) {
+          const abortError = new Error(`acp probe aborted: ${command}`);
+          abortError.name = "AbortError";
+          throw abortError;
         }
         throw settled.error;
       }
