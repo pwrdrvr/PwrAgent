@@ -659,7 +659,7 @@ it("keeps Tailscale section iPhone pairing separate and warns before disconnecti
 
   // Remove Serve confirmation warns that Serve-paired iPhones will disconnect.
   fireEvent.click(screen.getByRole("button", { name: "Remove…" }));
-  expect(screen.getByText(/iPhones paired over Tailscale Serve will disconnect\./)).toBeVisible();
+  expect(screen.getByText(/iPhones paired with Tailscale Serve will disconnect\./)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
   // Funnel Make public confirmation warns that Serve-paired iPhones cannot connect while Funnel is on.

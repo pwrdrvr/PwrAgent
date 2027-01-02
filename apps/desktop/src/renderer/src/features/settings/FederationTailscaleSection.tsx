@@ -1343,7 +1343,7 @@ export function FederationTailscaleSection(
                         PwrAgent turns off only <code>/pwragent-federation</code>
                         ; other Serve paths stay.
                         {phoneRoute === "tailscale-serve"
-                          ? " iPhones paired over Tailscale Serve will disconnect."
+                          ? " iPhones paired with Tailscale Serve will disconnect."
                           : ""}
                       </p>
                       <div className="settings-button-row">

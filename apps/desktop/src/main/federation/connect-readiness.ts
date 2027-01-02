@@ -102,7 +102,7 @@ export function connectCompatibilityDetailFor(route?: PhoneRoute): string {
       + " That usually means its PwrAgent build does not match this one. Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";
   }
   if (route === "tailscale-direct") {
-    return "A paired iPhone reached this computer over Direct over tailnet but closed before the Connect session role exchange this computer requires."
+    return "A paired iPhone reached this computer directly over tailnet but closed before the Connect session role exchange this computer requires."
       + " That usually means its PwrAgent build does not match this one. Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";
   }
   return connectCompatibilityDetail;

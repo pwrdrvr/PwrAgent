@@ -47,19 +47,24 @@ vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQue
 vi.mock("../runtime-lease-manager", () => ({ getRuntimeLeaseManager: () => ({
   acquire: () => ({ acquired: world.leaseHeld }), release: () => {}, snapshot: () => ({ leaseHeld: world.leaseHeld }),
 }) }));
-vi.mock("../federation/cloudflare-setup-storage", () => ({
-  requireSecureStorage: () => {},
-  getCloudflareSetupStorageVersion: () => world.version,
-  loadConnectRegistration: async () => { await world.schedule("registration"); return world.saved; },
-  saveConnectRegistration: async (value: unknown) => { world.saved = value; },
-  loadCloudflareSetup: async () => {
-    const expired = world.condition === "expired";
-    await world.schedule("setup");
-    return { hostname: "gateway.example.com", gate: "oauth", listenPort: 1, dnsId: "dns", applicationId: "app", applicationAud: "aud",
-      teamDomain: "team.cloudflareaccess.com", verifier: { clientId: "fixture", clientSecret: "private",
-        expiresAt: new Date(Date.now() + (expired ? -hour : 2000 * hour)).toISOString() } };
-  },
-}));
+vi.mock("../federation/cloudflare-setup-storage", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../federation/cloudflare-setup-storage")>();
+  return {
+    ...actual,
+    requireSecureStorage: () => {},
+    getCloudflareSetupStorageVersion: () => world.version,
+    hasConnectRegistration: async () => Boolean(world.saved),
+    loadConnectRegistration: async () => { await world.schedule("registration"); return world.saved; },
+    saveConnectRegistration: async (value: unknown) => { world.saved = value; },
+    loadCloudflareSetup: async () => {
+      const expired = world.condition === "expired";
+      await world.schedule("setup");
+      return { hostname: "gateway.example.com", gate: "oauth", listenPort: 1, dnsId: "dns", applicationId: "app", applicationAud: "aud",
+        teamDomain: "team.cloudflareaccess.com", verifier: { clientId: "fixture", clientSecret: "private",
+          expiresAt: new Date(Date.now() + (expired ? -hour : 2000 * hour)).toISOString() } };
+    },
+  };
+});
 vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: async () => {
   world.checks++;
   const { condition } = world;

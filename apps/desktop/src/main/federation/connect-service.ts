@@ -331,7 +331,16 @@ class ManagedConnect {
     const state: Status = observedAt === undefined ? this.state
       : { ...this.state, compatibility: { observedAt, detail: connectCompatibilityDetailFor(route) } };
     if (!record) return state;
-    const runtime = record.devices.length && this.active?.() ? getConnectOwner() : undefined;
+    const devices = record.devices
+      .filter(device => !this.removed.has(device.key))
+      .map(device => {
+        if (!device.permissions?.length) return device;
+        const remaining = device.permissions.filter(permission => !this.withdrawn.has(device.key + ":" + permission));
+        const normalized = remaining.includes("git") ? remaining : remaining.filter(permission => permission !== "merge");
+        if (normalized.length === device.permissions.length) return device;
+        return normalized.length ? { ...device, permissions: normalized } : { key: device.key, send: device.send };
+      });
+    const runtime = devices.length && this.active?.() ? getConnectOwner() : undefined;
     const omitted = runtime?.phoneOmissions() ?? [];
     const relayGateway = runtime?.localFederationInstanceId?.();
     const status: Status = {
@@ -339,7 +348,7 @@ class ManagedConnect {
       ...(route && { route }),
       ...(record.port !== undefined && { port: record.port }),
       hostname: record.hostname,
-      devices: record.devices,
+      devices,
       ...(relayGateway && { relayGateway }),
       ...(omitted.length && { omitted }),
     };

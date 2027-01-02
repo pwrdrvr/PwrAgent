@@ -407,4 +407,61 @@ describe("FederationGatewayWebSocketServer.closeCloudflareConnections isolation"
       controller.abort();
     }
   });
+
+  // Scaling audit: invalid LAN/loopback/wrong-Host floods must short-circuit BEFORE invoking async Tailscale CLI readiness.
+  it("short-circuits rejected Direct upgrades before calling ready() across repeated attempts", async () => {
+    const keys = generateFederationIdentityKeyPair();
+    server = new FederationGatewayWebSocketServer({
+      gatewayInstanceId: "gateway_direct_scaling",
+      host: "127.0.0.1",
+      port: 0,
+      gatewayPrivateKeyPem: keys.privateKeyPem,
+      gatewayPublicKeyPem: keys.publicKeyPem,
+      store: {
+        upsertPeer: vi.fn(),
+        getPeer: vi.fn(),
+        createEnrollment: vi.fn(),
+        findMatchingPendingEnrollment: vi.fn(),
+        markEnrollmentUsed: vi.fn(),
+        appendAudit: vi.fn(),
+      },
+    });
+    const started = await server.start();
+    const controller = new AbortController();
+    const ready = vi.fn(async () => ({ ok: true, localTailnetIps: ["100.64.10.1"] }));
+    server.attachPhone("studio.example.ts.net", {
+      signal: controller.signal,
+      origin: "null",
+      identity: { id: "host_scale", key: Buffer.alloc(32, 1), sign: () => Buffer.alloc(64, 3) },
+      local: { pairing: () => false, observe: () => {}, pins: () => [], subscribe: () => () => {} },
+      services: new Map(),
+      handle: async () => new Uint8Array(),
+      closed: () => {},
+    } as never, {
+      kind: "tailscale-direct",
+      port: started.port,
+      ready,
+    });
+
+    const dialRejected = (headers: Record<string, string>) => new Promise<number>((resolve) => {
+      const ws = new WebSocket(`${started.url}/v3/fed/ws`, subprotocol, { headers });
+      ws.once("unexpected-response", (_req, res) => { res.resume(); resolve(res.statusCode ?? 0); });
+      ws.once("error", () => {});
+    });
+
+    try {
+      const attempts = Array.from({ length: 24 }, (_, idx) =>
+        dialRejected({
+          host: idx % 2 === 0 ? "studio.example.ts.net" : "evil.example.com",
+          "x-pwragent-device": "1",
+          ...(idx % 3 === 0 ? { "x-forwarded-for": "100.64.10.2" } : {}),
+        }),
+      );
+      const statuses = await Promise.all(attempts);
+      expect(statuses.every(code => code === 403)).toBe(true);
+      expect(ready).toHaveBeenCalledTimes(0);
+    } finally {
+      controller.abort();
+    }
+  });
 });
