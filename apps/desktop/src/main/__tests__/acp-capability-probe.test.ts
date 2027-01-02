@@ -278,6 +278,7 @@ it("clears cached Grok capabilities and marks Grok unavailable on below-floor or
     expect(failure.error).toBe(rejection);
     expect(failure.record.lastDiscoveryError).toBe(rejection);
     expect(failure.record.runtimeCapabilities).toBeUndefined();
+    expect(failure.record.lastDiscoveredAt).toBeUndefined();
     expect(describeInstalledAcpBackend(failure.record)).toMatchObject({
       available: false,
       unavailableReason: rejection,

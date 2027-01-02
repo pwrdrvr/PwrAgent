@@ -96,6 +96,24 @@ export function installedAcpRecordActionRequiredMessage(
 }
 
 /**
+ * Whether a persisted Grok record carries the obsolete `permission_mode`
+ * rejection written by an earlier build that rejected official Grok 1.0.70+
+ * CLIs omitting ACP `modes` / `permission_mode`.
+ */
+export function hasObsoleteGrokMissingPermissionModeError(
+  record:
+    | Pick<AcpInstalledAgentRecord, "registryId" | "lastDiscoveryError">
+    | undefined,
+): boolean {
+  return (
+    record !== undefined
+    && record.registryId === "grok"
+    && record.lastDiscoveryError !== undefined
+    && OBSOLETE_GROK_MISSING_PERMISSION_MODE_ERROR_RE.test(record.lastDiscoveryError)
+  );
+}
+
+/**
  * Decide whether a persisted `lastDiscoveryError` should survive a
  * same-runtime discovery merge across startup and Settings refreshes. When an
  * incompatible cached Grok catalog is evicted, clear prior transient errors so
@@ -126,11 +144,7 @@ export function retainedAcpDiscoveryErrorAfterMerge(params: {
   }
   // Clear an obsolete permission_mode rejection persisted by an earlier build
   // so startup discovery re-probes a supported official Grok CLI automatically.
-  if (
-    cached.registryId === "grok"
-    && cached.lastDiscoveryError !== undefined
-    && OBSOLETE_GROK_MISSING_PERMISSION_MODE_ERROR_RE.test(cached.lastDiscoveryError)
-  ) {
+  if (hasObsoleteGrokMissingPermissionModeError(cached)) {
     return installedAcpRecordActionRequiredMessage(cached);
   }
   return cached.lastDiscoveryError;

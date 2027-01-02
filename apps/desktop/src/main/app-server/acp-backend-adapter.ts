@@ -30,6 +30,7 @@ import { stripParentPwrAgentDevAndElectronEnv } from "../child-process-env";
 import { resolveHostSpawnEnv } from "../host-spawn-env";
 import {
   acpRuntimeModeSelector,
+  findAcpPermissionModeConfigOption,
 } from "@pwragent/shared/acp-permission-mode";
 import {
   type AcpBackendId,
@@ -211,6 +212,7 @@ import {
   type AcpEphemeralPromptResult,
 } from "../acp/acp-ephemeral-prompt";
 import {
+  hasObsoleteGrokMissingPermissionModeError,
   hasSupportedCachedGrokCapabilities,
   installedAcpRecordActionRequiredMessage,
   recordWithSessionRuntimeCapabilities,
@@ -5366,7 +5368,9 @@ export class AcpBackendAdapter {
       const canPersist = () => {
         if (signal.aborted) return false;
         const current = readSameRuntime();
-        return current !== undefined && current.lastDiscoveredAt === before.lastDiscoveredAt;
+        return current !== undefined
+          && current.lastDiscoveredAt === before.lastDiscoveredAt
+          && acpDiscoveryActionRequiredMessage(current.registryId, current.lastDiscoveryError) === undefined;
       };
       const probed = await probe(before, canPersist, signal);
       if (antigravity && catalogDrift && (signal.aborted || probed.lastDiscoveryError)) this.lastAntigravityCatalogGap = undefined;
@@ -5383,13 +5387,15 @@ export class AcpBackendAdapter {
       const definitiveGrokRejection =
         agent.registryId === "grok"
         && acpDiscoveryActionRequiredMessage(agent.registryId, probed.lastDiscoveryError) !== undefined;
+      const freshStartupSuccess =
+        probed.lastDiscoveredAt !== undefined && probed.lastDiscoveryError === undefined;
       if (current.lastDiscoveryError !== before.lastDiscoveryError) {
-        // Allow a definitive Grok incompatibility rejection to supersede a
-        // concurrent transient failure (e.g. a Settings timeout) for the same
-        // runtime, while never overwriting an already-recorded restriction or
-        // unrelated concurrent state.
+        // Allow a definitive Grok incompatibility rejection or a fresh
+        // successful startup probe to supersede a concurrent transient failure
+        // (e.g. a Settings timeout) for the same runtime, while never
+        // overwriting an already-recorded actionable restriction.
         if (
-          !definitiveGrokRejection
+          (!definitiveGrokRejection && !freshStartupSuccess)
           || acpDiscoveryActionRequiredMessage(current.registryId, current.lastDiscoveryError) !== undefined
         ) {
           return;
@@ -5544,8 +5550,14 @@ export class AcpBackendAdapter {
         && cached?.installStatus === "installed"
         && cached.version === agent.version
         && acpAgentLaunchIdentity(cached) === acpAgentLaunchIdentity(agent);
+      const clearedObsoleteGrokError = hasObsoleteGrokMissingPermissionModeError(cached);
       const carryCachedCapabilities =
-        sameRuntime && hasSupportedCachedGrokCapabilities(cached);
+        sameRuntime
+        && !clearedObsoleteGrokError
+        && hasSupportedCachedGrokCapabilities(cached);
+      const carryProbeMetadata =
+        carryCachedCapabilities
+        && (cached?.runtimeCapabilities !== undefined || cached?.lastDiscoveryError === undefined);
       const retainedDiscoveryError = retainedAcpDiscoveryErrorAfterMerge({
         cached,
         sameRuntime,
@@ -5562,13 +5574,13 @@ export class AcpBackendAdapter {
             ? Math.max(agent.updatedAt, cached.updatedAt)
             : agent.updatedAt,
         ...(runtimeCapabilities ? { runtimeCapabilities } : {}),
-        ...(carryCachedCapabilities && cached?.lastDiscoveredAt !== undefined
+        ...(carryProbeMetadata && cached?.lastDiscoveredAt !== undefined
           ? { lastDiscoveredAt: cached.lastDiscoveredAt }
           : {}),
         ...(retainedDiscoveryError !== undefined
           ? { lastDiscoveryError: retainedDiscoveryError }
           : {}),
-        ...(carryCachedCapabilities && cached?.providerEnvRevision !== undefined
+        ...(carryProbeMetadata && cached?.providerEnvRevision !== undefined
           ? { providerEnvRevision: cached.providerEnvRevision }
           : {}),
         // A PwrAgent-supplied Grok build follows the verified GitHub release
@@ -6740,16 +6752,22 @@ export class AcpBackendAdapter {
             || (runtimeCapabilities.agentInfo?.version !== undefined
               && !isSupportedGrokCliVersion(runtimeCapabilities.agentInfo.version))
           );
-        const grokPreservesPermissionMode =
+        const cachedGrokPermissionModeOption =
           agent.registryId === "grok"
           && !hasGrokPermissionModeConfigOption(runtimeCapabilities)
+          && !hasUnsupportedGrokModeCatalog(runtimeCapabilities)
           && (runtimeCapabilities.source === "initialize"
             || runtimeCapabilities.source === "models-update")
-          && hasGrokPermissionModeConfigOption(current.runtimeCapabilities);
-        const effectiveRuntimeCapabilities = grokPreservesPermissionMode
+          && hasGrokPermissionModeConfigOption(current.runtimeCapabilities)
+            ? findAcpPermissionModeConfigOption(current.runtimeCapabilities)
+            : undefined;
+        const effectiveRuntimeCapabilities = cachedGrokPermissionModeOption
           ? {
               ...runtimeCapabilities,
-              configOptions: current.runtimeCapabilities!.configOptions,
+              configOptions: [
+                ...(runtimeCapabilities.configOptions ?? []),
+                cachedGrokPermissionModeOption,
+              ],
             }
           : runtimeCapabilities;
         const grokUnsupportedModeCatalog =

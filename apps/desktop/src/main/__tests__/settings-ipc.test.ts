@@ -3669,8 +3669,12 @@ describe("settings ipc", () => {
     const {
       ACP_AGENTS_LIST_CHANNEL,
       PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL,
+      PROVIDER_CATALOG_REFRESH_READ_CHANNEL,
       PROVIDER_CATALOG_REFRESH_START_CHANNEL,
     } = await import("../../shared/ipc");
+    const { formatGrokMissingPermissionModeError } = await import(
+      "../acp/acp-discovery-error"
+    );
     const baseGrok = {
       backendId: "acp:grok" as const,
       registryId: "grok",
@@ -3713,93 +3717,114 @@ describe("settings ipc", () => {
       ],
     };
 
-    for (const outcomeKind of ["timeout", "cancel"] as const) {
-      const tempRoot = fs.mkdtempSync(
-        path.join(os.tmpdir(), `pwragent-settings-grok-fresh-${outcomeKind}-`),
-      );
-      tempRoots.push(tempRoot);
-      vi.stubEnv("PWRAGENT_HOME", tempRoot);
-      const service = new DesktopSettingsService({
-        configPath: path.join(tempRoot, "config.toml"),
-        env: {},
-        secretStore: new MemoryDesktopSecretStore(),
-        now: () => 20,
-      });
-      const probeStarted = Promise.withResolvers<void>();
-      const releaseTimeout = Promise.withResolvers<void>();
-      localAcpDiscoveryMock.discoverLocalAcpAgentRecords.mockResolvedValue([baseGrok]);
-      acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mockImplementationOnce(
-        (async (_agent: unknown, options?: { signal?: AbortSignal }) => {
-          probeStarted.resolve();
+    const priorRestriction = formatGrokMissingPermissionModeError("1.0.70");
+
+    for (const seedKind of ["clean", "prior-restriction"] as const) {
+      for (const outcomeKind of ["timeout", "cancel"] as const) {
+        const tempRoot = fs.mkdtempSync(
+          path.join(os.tmpdir(), `pwragent-settings-grok-fresh-${seedKind}-${outcomeKind}-`),
+        );
+        tempRoots.push(tempRoot);
+        vi.stubEnv("PWRAGENT_HOME", tempRoot);
+        const service = new DesktopSettingsService({
+          configPath: path.join(tempRoot, "config.toml"),
+          env: {},
+          secretStore: new MemoryDesktopSecretStore(),
+          now: () => 20,
+        });
+        const probeStarted = Promise.withResolvers<void>();
+        const releaseTimeout = Promise.withResolvers<void>();
+        localAcpDiscoveryMock.discoverLocalAcpAgentRecords.mockResolvedValue([baseGrok]);
+        acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mockImplementationOnce(
+          (async (_agent: unknown, options?: { signal?: AbortSignal }) => {
+            probeStarted.resolve();
+            if (outcomeKind === "timeout") {
+              await releaseTimeout.promise;
+              throw new Error("ACP request timed out");
+            }
+            await new Promise<void>((_, reject) => {
+              options?.signal?.addEventListener(
+                "abort",
+                () => reject(options.signal?.reason ?? new Error("Aborted")),
+                { once: true },
+              );
+            });
+            return {};
+          }) as never,
+        );
+
+        initializeAppState();
+        const upsertSpy = vi.spyOn(AcpAgentStore.prototype, "upsertInstalledAgent");
+        try {
+          registerSettingsIpcHandlers(service);
+          const store = new AcpAgentStore(getAppStateDb());
+          store.upsertInstalledAgent({
+            ...baseGrok,
+            ...(seedKind === "prior-restriction"
+              ? { lastDiscoveryError: priorRestriction }
+              : {}),
+          });
+
+          let settingsDone: Promise<unknown>;
+          let runId: number | undefined;
           if (outcomeKind === "timeout") {
-            await releaseTimeout.promise;
-            throw new Error("ACP request timed out");
-          }
-          await new Promise<void>((_, reject) => {
-            options?.signal?.addEventListener(
-              "abort",
-              () => reject(options.signal?.reason ?? new Error("Aborted")),
-              { once: true },
+            settingsDone = Promise.resolve(
+              handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
+                {},
+                { refresh: true, discoveryIntent: "settings-user-action" },
+              ),
             );
+          } else {
+            const started = (await handlers
+              .get(PROVIDER_CATALOG_REFRESH_START_CHANNEL)
+              ?.({})) as ProviderCatalogRefreshState;
+            runId = started.runId;
+            settingsDone = Promise.resolve();
+          }
+          await probeStarted.promise;
+
+          // Concurrent startup discovery succeeds and persists a fresh catalog.
+          store.upsertInstalledAgent({
+            ...baseGrok,
+            runtimeCapabilities: freshCatalog,
+            lastDiscoveredAt: 2_500,
+            providerEnvRevision: "rev-concurrent",
+            lastDiscoveryError: undefined,
+            updatedAt: 2_500,
           });
-          return {};
-        }) as never,
-      );
+          const writesAfterConcurrentSuccess = upsertSpy.mock.calls.filter(
+            ([record]) => record.registryId === "grok",
+          ).length;
 
-      initializeAppState();
-      try {
-        registerSettingsIpcHandlers(service);
-        const store = new AcpAgentStore(getAppStateDb());
-        store.upsertInstalledAgent(baseGrok);
+          if (outcomeKind === "timeout") {
+            releaseTimeout.resolve();
+            await settingsDone;
+          } else {
+            await handlers.get(PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL)?.({}, { runId });
+            await vi.waitFor(async () => {
+              const read = (await handlers.get(PROVIDER_CATALOG_REFRESH_READ_CHANNEL)?.({})) as {
+                state?: ProviderCatalogRefreshState;
+              };
+              expect(read.state?.status).toBe("cancelled");
+              const grokWrites = upsertSpy.mock.calls.filter(
+                ([record]) => record.registryId === "grok",
+              ).length;
+              expect(grokWrites).toBeGreaterThan(writesAfterConcurrentSuccess);
+            });
+          }
 
-        let settingsDone: Promise<unknown>;
-        let runId: number | undefined;
-        if (outcomeKind === "timeout") {
-          settingsDone = Promise.resolve(
-            handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
-              {},
-              { refresh: true, discoveryIntent: "settings-user-action" },
-            ),
-          );
-        } else {
-          const started = (await handlers
-            .get(PROVIDER_CATALOG_REFRESH_START_CHANNEL)
-            ?.({})) as ProviderCatalogRefreshState;
-          runId = started.runId;
-          settingsDone = Promise.resolve();
-        }
-        await probeStarted.promise;
-
-        // Concurrent startup discovery succeeds and persists a fresh catalog.
-        store.upsertInstalledAgent({
-          ...baseGrok,
-          runtimeCapabilities: freshCatalog,
-          lastDiscoveredAt: 2_500,
-          providerEnvRevision: "rev-concurrent",
-          lastDiscoveryError: undefined,
-          updatedAt: 2_500,
-        });
-
-        if (outcomeKind === "timeout") {
-          releaseTimeout.resolve();
-          await settingsDone;
-        } else {
-          await handlers.get(PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL)?.({}, { runId });
-          await vi.waitFor(() => {
-            expect(store.getInstalledAgent("acp:grok")?.lastDiscoveredAt).toBe(2_500);
+          const persisted = store.getInstalledAgent("acp:grok");
+          expect(persisted, `${seedKind}/${outcomeKind}`).toMatchObject({
+            runtimeCapabilities: freshCatalog,
+            lastDiscoveredAt: 2_500,
+            providerEnvRevision: "rev-concurrent",
           });
+          expect(persisted?.lastDiscoveryError, `${seedKind}/${outcomeKind}`).toBeUndefined();
+        } finally {
+          upsertSpy.mockRestore();
+          disposeSettingsIpcHandlers();
+          disposeAppState();
         }
-
-        const persisted = store.getInstalledAgent("acp:grok");
-        expect(persisted).toMatchObject({
-          runtimeCapabilities: freshCatalog,
-          lastDiscoveredAt: 2_500,
-          providerEnvRevision: "rev-concurrent",
-        });
-        expect(persisted?.lastDiscoveryError).toBeUndefined();
-      } finally {
-        disposeSettingsIpcHandlers();
-        disposeAppState();
       }
     }
   }, 20_000);

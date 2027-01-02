@@ -8,6 +8,7 @@ import type { AcpAgentInstance } from "@pwragent/shared/contracts/backend";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   compareGrokCliVersionToMinimum,
+  extractRawGrokCliVersionToken,
   hasGrokPermissionModeConfigOption,
   hasUnsupportedGrokModeCatalog,
   isSupportedGrokCliVersion,
@@ -35,7 +36,10 @@ import {
   describeInstalledAcpBackend,
 } from "../app-server/acp-backend-adapter";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
-import { installedAcpAgentSettingsEntry } from "../shell/ipc/settings";
+import {
+  installedAcpAgentSettingsEntry,
+  keepConcurrentAcpDiscovery,
+} from "../shell/ipc/settings";
 import {
   createAcpAgentStoreMock,
   createAcpSessionStoreMock,
@@ -232,7 +236,7 @@ describe("Grok CLI version floor and permission_mode discovery", () => {
     fc.assert(
       fc.property(
         versionTupleArb,
-        fc.constantFrom("", "v"),
+        fc.constantFrom("", "v", "V"),
         fc.option(fc.constantFrom("alpha.1", "rc.1", "pwragent.2"), { nil: undefined }),
         fc.option(fc.constantFrom("build.1", "abc123"), { nil: undefined }),
         fc.option(fc.constantFrom("(b06756fd)"), { nil: undefined }),
@@ -1247,15 +1251,185 @@ describe("Grok CLI version floor and permission_mode discovery", () => {
   it("clears obsolete permission_mode rejections on startup discovery so official Grok 1.0.122 auto-recovers", async () => {
     const obsoleteError =
       "Grok CLI v1.0.122 did not advertise the ACP permission_mode config option. Update Grok CLI to 1.0.70 or later with ACP permission_mode support, then click Check again in Setup.";
-    const staleRecord: AcpInstalledAgentRecord = {
-      ...buildGrokAgent("1.0.122"),
-      lastDiscoveryError: obsoleteError,
+    // Real pre-fix failed probes wiped runtimeCapabilities without clearing
+    // lastDiscoveredAt or providerEnvRevision. Both shapes (with and without
+    // stale timestamps/revisions) must auto-recover on startup.
+    for (const staleStamp of [
+      { lastDiscoveredAt: undefined, providerEnvRevision: undefined },
+      { lastDiscoveredAt: 1_000, providerEnvRevision: "rev-stale" },
+    ]) {
+      const staleRecord: AcpInstalledAgentRecord = {
+        ...buildGrokAgent("1.0.122"),
+        lastDiscoveryError: obsoleteError,
+        runtimeCapabilities: undefined,
+        ...staleStamp,
+      };
+      // Cold Settings read (refresh: false) must not flash the obsolete error.
+      const coldEntry = installedAcpAgentSettingsEntry(staleRecord);
+      expect(coldEntry.lastDiscoveryError).toBeUndefined();
+      expect(coldEntry.unavailableReason).toBeUndefined();
+
+      const store = createAcpAgentStoreMock([staleRecord]);
+      const probed: AcpInstalledAgentRecord[] = [];
+      const probeDone = Promise.withResolvers<void>();
+      const adapter = new AcpBackendAdapter({
+        acpAgentStore: store,
+        acpRolloutStore: null,
+        acpSessionStore: null,
+        captureStores: [],
+        checkGrokCliUpdate: null,
+        discoverLocalAcpAgents: async () => [buildGrokAgent("1.0.122")],
+        probeAcpRuntimeCapabilities: async (agent) => {
+          probed.push(agent);
+          probeDone.resolve();
+          return {
+            ...agent,
+            lastDiscoveredAt: 2_000,
+            lastDiscoveryError: undefined,
+            runtimeCapabilities: {
+              schemaVersion: 1,
+              status: "discovered",
+              discoveredAt: 2_000,
+              models: {
+                currentModelId: "grok-4.20",
+                availableModels: [{ id: "grok-4.20", label: "Grok 4.20" }],
+              },
+            },
+          };
+        },
+        emit: async () => undefined,
+        handleServerRequest: async () => ({ decision: "accept" }),
+      });
+      try {
+        const [discovered] = await adapter.discoverAvailableAgents(
+          issueProviderDiscoveryPermit("startup"),
+        );
+        expect(discovered?.lastDiscoveryError).toBeUndefined();
+        expect(discovered?.lastDiscoveredAt).toBeUndefined();
+        expect(discovered?.providerEnvRevision).toBeUndefined();
+        await probeDone.promise;
+        expect(probed).toHaveLength(1);
+      } finally {
+        await adapter.close();
+      }
+    }
+  });
+
+  it("extracts raw Grok version tokens across ANSI escapes, multi-word prefixes, uppercase V, and leading warning lines", () => {
+    expect(compareGrokCliVersionToMinimum("V1.0.70")).toBe(0);
+    expect(compareGrokCliVersionToMinimum("V1.0.69")).toBe(-1);
+    expect(compareGrokCliVersionToMinimum("V1.0.122")).toBe(1);
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom("", "v", "V"),
+        fc.constantFrom(
+          "",
+          "grok ",
+          "grok-cli ",
+          "grok-build version ",
+          "Grok Build CLI ",
+          "xAI Grok ",
+          "xAI Grok Build CLI ",
+        ),
+        fc.constantFrom("", "\u001b[32m"),
+        fc.constantFrom("", "Warning: config migration pending\n", "(node:123) ExperimentalWarning: test\n"),
+        fc.integer({ min: 65, max: 130 }),
+        (vPrefix, productPrefix, ansiOpen, warningPrefix, patch) => {
+          const ansiClose = ansiOpen ? "\u001b[0m" : "";
+          const rawOutput = `${warningPrefix}${ansiOpen}${productPrefix}${vPrefix}1.0.${patch} (abc1234)${ansiClose}\n`;
+          const token = extractRawGrokCliVersionToken(rawOutput);
+          expect(token).toBe(`${vPrefix}1.0.${patch}`);
+          expect(isSupportedGrokCliVersion(token)).toBe(patch >= 70);
+        },
+      ),
+    );
+
+    // Malformed version after a warning line must still extract the malformed token and fail validation.
+    const malformedAfterWarning = extractRawGrokCliVersionToken(
+      "Warning: check config\ngrok 1.0.70foo\n",
+    );
+    expect(malformedAfterWarning).toBe("1.0.70foo");
+    expect(isSupportedGrokCliVersion(malformedAfterWarning)).toBe(false);
+  });
+
+  it("never clobbers a concurrent successful discovery when a probe carrying a prior restriction times out or is cancelled", () => {
+    const priorRestriction = formatGrokMissingPermissionModeError("1.0.70");
+    const freshCatalog = {
+      schemaVersion: 1 as const,
+      status: "discovered" as const,
+      discoveredAt: 2_500,
+      agentInfo: { name: "grok", version: "1.0.70" },
+    };
+    const started: AcpInstalledAgentRecord = {
+      ...buildGrokAgent("1.0.70"),
       runtimeCapabilities: undefined,
       lastDiscoveredAt: undefined,
+      lastDiscoveryError: priorRestriction,
+    };
+    const concurrentSuccess: AcpInstalledAgentRecord = {
+      ...buildGrokAgent("1.0.70"),
+      runtimeCapabilities: freshCatalog,
+      lastDiscoveredAt: 2_500,
+      lastDiscoveryError: undefined,
+      updatedAt: 2_500,
+    };
+    const store = createAcpAgentStoreMock([concurrentSuccess]);
+
+    // Cancelled probe still carrying the stale prior restriction in record.lastDiscoveryError.
+    const afterCancel = keepConcurrentAcpDiscovery(
+      store,
+      { record: started, update: { status: "cancelled" } },
+      started,
+    );
+    expect(afterCancel).toEqual(concurrentSuccess);
+
+    // Timed-out probe still carrying the stale prior restriction in record.lastDiscoveryError.
+    const afterTimeout = keepConcurrentAcpDiscovery(
+      store,
+      {
+        record: { ...started, updatedAt: 2_600 },
+        update: { status: "failed", error: "ACP request timed out" },
+      },
+      started,
+    );
+    expect(afterTimeout).toEqual(concurrentSuccess);
+
+    // Fresh action-required failure from this probe itself still wins.
+    const freshFailureRecord: AcpInstalledAgentRecord = {
+      ...started,
+      updatedAt: 2_700,
+    };
+    const afterFreshRestriction = keepConcurrentAcpDiscovery(
+      store,
+      {
+        record: freshFailureRecord,
+        update: { status: "failed", error: priorRestriction },
+      },
+      started,
+    );
+    expect(afterFreshRestriction).toEqual(freshFailureRecord);
+  });
+
+  it("lets a fresh successful startup probe supersede a concurrent transient Settings timeout while skipping probes after an actionable restriction", async () => {
+    const staleRecord: AcpInstalledAgentRecord = {
+      ...buildGrokAgent("1.0.122"),
+      installStatus: "unavailable",
+      launchDescriptor: undefined,
     };
     const store = createAcpAgentStoreMock([staleRecord]);
-    const probed: AcpInstalledAgentRecord[] = [];
-    const probeDone = Promise.withResolvers<void>();
+    const probeEntered = Promise.withResolvers<void>();
+    const releaseProbe = Promise.withResolvers<void>();
+    const freshCapabilities = {
+      schemaVersion: 1 as const,
+      status: "discovered" as const,
+      discoveredAt: 3_000,
+      models: {
+        currentModelId: "grok-4.20",
+        availableModels: [{ id: "grok-4.20", label: "Grok 4.20" }],
+      },
+    };
+    const published = Promise.withResolvers<void>();
     const adapter = new AcpBackendAdapter({
       acpAgentStore: store,
       acpRolloutStore: null,
@@ -1264,33 +1438,198 @@ describe("Grok CLI version floor and permission_mode discovery", () => {
       checkGrokCliUpdate: null,
       discoverLocalAcpAgents: async () => [buildGrokAgent("1.0.122")],
       probeAcpRuntimeCapabilities: async (agent) => {
-        probed.push(agent);
-        probeDone.resolve();
+        probeEntered.resolve();
+        await releaseProbe.promise;
         return {
           ...agent,
-          lastDiscoveredAt: 2_000,
+          runtimeCapabilities: freshCapabilities,
+          lastDiscoveredAt: 3_000,
           lastDiscoveryError: undefined,
-          runtimeCapabilities: {
-            schemaVersion: 1,
-            status: "discovered",
-            discoveredAt: 2_000,
-            models: {
-              currentModelId: "grok-4.20",
-              availableModels: [{ id: "grok-4.20", label: "Grok 4.20" }],
-            },
-          },
+          updatedAt: 3_000,
         };
+      },
+      emit: async ({ notification }) => {
+        if (notification.method === "backend/acpRuntimeCapabilities/updated") {
+          published.resolve();
+        }
+      },
+      handleServerRequest: async () => ({ decision: "accept" }),
+    });
+    try {
+      await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("startup"));
+      await probeEntered.promise;
+      // Concurrent Settings probe times out transiently while startup probe is in flight.
+      const current = store.getInstalledAgent("acp:grok")!;
+      store.upsertInstalledAgent({
+        ...current,
+        lastDiscoveryError: "ACP request timed out",
+        updatedAt: 2_500,
+      });
+      releaseProbe.resolve();
+      await published.promise;
+      expect(store.getInstalledAgent("acp:grok")).toMatchObject({
+        runtimeCapabilities: freshCapabilities,
+        lastDiscoveredAt: 3_000,
+        lastDiscoveryError: undefined,
+      });
+    } finally {
+      await adapter.close();
+    }
+
+    // canPersist must return false if an actionable restriction is already stored,
+    // avoiding a wasted child-process spawn.
+    const restrictionStore = createAcpAgentStoreMock([staleRecord]);
+    let canPersistResult: boolean | undefined;
+    const canPersistChecked = Promise.withResolvers<void>();
+    const adapter2 = new AcpBackendAdapter({
+      acpAgentStore: restrictionStore,
+      acpRolloutStore: null,
+      acpSessionStore: null,
+      captureStores: [],
+      checkGrokCliUpdate: null,
+      discoverLocalAcpAgents: async () => [buildGrokAgent("1.0.122")],
+      probeAcpRuntimeCapabilities: async (agent, canPersist) => {
+        const current = restrictionStore.getInstalledAgent("acp:grok")!;
+        restrictionStore.upsertInstalledAgent({
+          ...current,
+          lastDiscoveryError: formatGrokMissingPermissionModeError("1.0.122"),
+          runtimeCapabilities: undefined,
+          updatedAt: 2_500,
+        });
+        canPersistResult = canPersist();
+        canPersistChecked.resolve();
+        return agent;
       },
       emit: async () => undefined,
       handleServerRequest: async () => ({ decision: "accept" }),
     });
     try {
-      const [discovered] = await adapter.discoverAvailableAgents(
-        issueProviderDiscoveryPermit("startup"),
+      await adapter2.discoverAvailableAgents(issueProviderDiscoveryPermit("startup"));
+      await canPersistChecked.promise;
+      expect(canPersistResult).toBe(false);
+    } finally {
+      await adapter2.close();
+    }
+  });
+
+  it("merges only the cached permission_mode option into Grok models-update instead of overwriting updated non-mode configOptions", async () => {
+    const cachedPermissionModeOption = {
+      id: ACP_PERMISSION_MODE_OPTION_ID,
+      label: "Permissions",
+      category: "mode",
+      type: "select" as const,
+      currentValue: "default",
+      values: [
+        { value: "default", label: "Default" },
+        { value: "auto", label: "Auto" },
+      ],
+    };
+    const initialModelOption = {
+      id: "model",
+      label: "Model",
+      category: "model",
+      type: "select" as const,
+      currentValue: "grok-4.1",
+      values: [{ value: "grok-4.1", label: "Grok 4.1" }],
+    };
+    const store = createAcpAgentStoreMock([
+      {
+        ...buildGrokAgent("1.0.122"),
+        lastDiscoveredAt: 1_000,
+        runtimeCapabilities: {
+          schemaVersion: 1,
+          status: "discovered",
+          discoveredAt: 1_000,
+          configOptions: [initialModelOption, cachedPermissionModeOption],
+        },
+      },
+    ]);
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentInfo: { name: "grok", version: "1.0.122" },
+        agentCapabilities: { loadSession: true },
+      },
+      "session/new": {
+        sessionId: "grok-merge-options",
+        configOptions: [
+          {
+            type: "select",
+            id: "model",
+            category: "model",
+            name: "Model",
+            currentValue: "grok-4.20",
+            options: [
+              { value: "grok-4.1", name: "Grok 4.1" },
+              { value: "grok-4.20", name: "Grok 4.20" },
+            ],
+          },
+          {
+            type: "select",
+            id: "thought_level",
+            category: "thought_level",
+            name: "Reasoning",
+            currentValue: "high",
+            options: [
+              { value: "low", name: "Low" },
+              { value: "high", name: "High" },
+            ],
+          },
+        ],
+      },
+    });
+    const sessions = createAcpSessionStoreMock([]);
+    const adapter = new AcpBackendAdapter({
+      acpAgentStore: store,
+      acpRolloutStore: null,
+      acpSessionStore: sessions,
+      captureStores: [],
+      checkGrokCliUpdate: null,
+      discoverLocalAcpAgents: async () => [],
+      probeAcpRuntimeCapabilities: null,
+      createAcpTransport: () => transport,
+      emit: async () => undefined,
+      handleServerRequest: async () => ({ decision: "accept" }),
+    });
+    try {
+      const client = await adapter.getClient("acp:grok");
+      await client.startSession({
+        cwd: "/tmp/grok-merge-options",
+        executionMode: "default",
+      });
+      // Simulate the store holding an earlier discovery's configOptions (with
+      // permission_mode and an older model list) when the live client emits
+      // `_x.ai/models/update` carrying updated non-mode configOptions.
+      store.upsertInstalledAgent({
+        ...buildGrokAgent("1.0.122"),
+        lastDiscoveredAt: 1_000,
+        runtimeCapabilities: {
+          schemaVersion: 1,
+          status: "discovered",
+          discoveredAt: 1_000,
+          configOptions: [initialModelOption, cachedPermissionModeOption],
+        },
+      });
+      transport.emitNotification("_x.ai/models/update", {
+        currentModelId: "grok-4.20",
+        availableModels: [
+          { modelId: "grok-4.1", name: "Grok 4.1" },
+          { modelId: "grok-4.20", name: "Grok 4.20" },
+        ],
+      });
+      // Wait for async onRuntimeCapabilities callback to persist.
+      await vi.waitFor(() => {
+        const persisted = store.getInstalledAgent("acp:grok");
+        const optionIds = persisted?.runtimeCapabilities?.configOptions?.map((o) => o.id) ?? [];
+        expect(optionIds).toContain("thought_level");
+        expect(optionIds).toContain(ACP_PERMISSION_MODE_OPTION_ID);
+      });
+      const persistedOptions = store.getInstalledAgent("acp:grok")?.runtimeCapabilities?.configOptions ?? [];
+      expect(persistedOptions.find((o) => o.id === "model")?.currentValue).toBe("grok-4.20");
+      expect(persistedOptions.find((o) => o.id === "thought_level")?.currentValue).toBe("high");
+      expect(persistedOptions.find((o) => o.id === ACP_PERMISSION_MODE_OPTION_ID)).toEqual(
+        cachedPermissionModeOption,
       );
-      expect(discovered?.lastDiscoveryError).toBeUndefined();
-      await probeDone.promise;
-      expect(probed).toHaveLength(1);
     } finally {
       await adapter.close();
     }

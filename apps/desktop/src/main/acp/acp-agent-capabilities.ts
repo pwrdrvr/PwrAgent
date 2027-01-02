@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import { findAcpPermissionModeConfigOption } from "@pwragent/shared/acp-permission-mode";
 import type { BackendAcpRuntimeCapabilities } from "@pwragent/shared/contracts/backend";
 
@@ -131,7 +132,7 @@ export function compareGrokCliVersionToMinimum(
   if (!trimmed) return undefined;
   const token = trimmed.split(/\s/, 1)[0] ?? "";
   const match =
-    /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([^+]+))?(?:\+(.+))?$/.exec(
+    /^[vV]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([^+]+))?(?:\+(.+))?$/.exec(
       token,
     );
   if (!match) return undefined;
@@ -151,27 +152,43 @@ export function compareGrokCliVersionToMinimum(
   return prerelease !== undefined ? -1 : 0;
 }
 
+const GROK_VERSION_LINE_PREFIX_RE =
+  /^(?:(?:xai|spacexai)\s+)?(?:grok(?:-cli|-build)?(?:\.exe)?)(?:\s+(?:build|cli)){0,2}(?:(?:\s*,\s*|\s+)version)?(?:\s*:)?\s+/i;
+
+const VERSION_LIKE_LEADING_TOKEN_RE = /^[vV]?\d+\.\d+/;
+
 /**
  * Extract the complete version token from raw `grok --version` output without
- * lossy substring extraction. Strips an optional leading Grok product/version
- * prefix and returns the first whitespace-delimited token so strict SemVer
- * validation rejects malformed tokens like `1.0.70foo` or `1.0.70.1` while
- * preserving whitespace-separated probe metadata support.
+ * lossy substring extraction. Strips ANSI/VT escape sequences and optional
+ * leading Grok product/version prefixes, skips leading warning lines that do
+ * not carry a version token, and returns the first whitespace-delimited token
+ * so strict SemVer validation rejects malformed tokens like `1.0.70foo` or
+ * `1.0.70.1` while preserving whitespace-separated probe metadata support.
  */
 export function extractRawGrokCliVersionToken(
   output: string | undefined,
 ): string | undefined {
-  const firstLine = output
-    ?.split(/\r?\n/u)
+  if (output === undefined) return undefined;
+  const lines = stripVTControlCharacters(output)
+    .split(/\r?\n/u)
     .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!firstLine) return undefined;
-  const stripped = firstLine.replace(
-    /^(?:grok(?:-cli|-build)?(?:\.exe)?)(?:\s+(?:build|cli))?(?:(?:\s*,\s*|\s+)version)?(?:\s*:)?\s+/i,
-    "",
-  );
-  const token = stripped.split(/\s/, 1)[0]?.trim() ?? "";
-  return token.length > 0 ? token : undefined;
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return undefined;
+
+  let firstLineToken: string | undefined;
+  for (const line of lines) {
+    const stripped = line.replace(GROK_VERSION_LINE_PREFIX_RE, "");
+    const token = stripped.split(/\s/, 1)[0]?.trim() ?? "";
+    if (!token) continue;
+    firstLineToken ??= token;
+    if (
+      compareGrokCliVersionToMinimum(token) !== undefined
+      || VERSION_LIKE_LEADING_TOKEN_RE.test(token)
+    ) {
+      return token;
+    }
+  }
+  return firstLineToken;
 }
 
 /**

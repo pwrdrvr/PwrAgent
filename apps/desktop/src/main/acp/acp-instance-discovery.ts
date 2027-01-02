@@ -116,6 +116,8 @@ export type DiscoverAcpAgentInstancesOptions = {
   enabledRegistryIds?: readonly string[];
   /** Env used for PATH enumeration + (default probe) spawns. */
   env?: NodeJS.ProcessEnv;
+  /** Abandon in-flight discovery probes. */
+  signal?: AbortSignal;
   /** Injectable clock (tests). */
   now?: () => number;
   /** Injectable discovery fn (tests). Defaults to the kit's. */
@@ -186,7 +188,10 @@ export async function discoverAcpAgentInstances(
       capturedVersionOutputs,
       managedGrok?.command,
     );
-    const rejectedInstances = mapRejectedInstances(group);
+    const rejectedInstances = [
+      ...mapRejectedInstances(group),
+      ...classified.rejectedInstances,
+    ];
     if (
       classified.instances.length === 0
       && classified.incompatibleInstances.length === 0
@@ -239,7 +244,10 @@ export async function discoverLocalAcpAgentRecords(
       capturedVersionOutputs,
       managedGrok?.command,
     );
-    const rejectedInstances = mapRejectedInstances(group);
+    const rejectedInstances = [
+      ...mapRejectedInstances(group),
+      ...classified.rejectedInstances,
+    ];
     if (
       classified.instances.length === 0
       && classified.incompatibleInstances.length === 0
@@ -398,7 +406,11 @@ async function discoverAcpGroups(options: DiscoverAcpAgentInstancesOptions | und
   const discover = options?.discover ?? discoverLocalAcpAgentInstances;
   const capturedVersionOutputs = new Map<string, string>();
   const grokVersionArgs = strategyById("grok")?.discoveryProbe.versionArgs ?? ["--version"];
-  const baseProbe = options?.probe;
+  const baseProbe =
+    options?.probe
+    ?? (options?.discover === undefined
+      ? makeDefaultDiscoveryProbe(options?.env ?? process.env)
+      : undefined);
   const wrappedProbe: LocalAcpDiscoveryOptions["probe"] = baseProbe
     ? async (command, args, probeOptions) => {
         const result = await baseProbe(command, args, probeOptions);
@@ -616,6 +628,7 @@ async function classifyGroupInstances(
 ): Promise<{
   instances: AcpAgentInstance[];
   incompatibleInstances: AcpAgentInstance[];
+  rejectedInstances: AcpRejectedAgentInstance[];
 }> {
   const mapped = group.instances.map((instance) => ({
     command: instance.command,
@@ -628,11 +641,20 @@ async function classifyGroupInstances(
       options?.readVersionOutput
       ?? (options?.discover === undefined && options?.probe === undefined
         ? (command: string, probeEnv: NodeJS.ProcessEnv) =>
-            defaultReadVersionOutput(command, probeEnv, DEFAULT_ACP_PROBE_TIMEOUT_MS)
+            defaultReadVersionOutput(
+              command,
+              probeEnv,
+              DEFAULT_ACP_PROBE_TIMEOUT_MS,
+              options?.signal,
+            )
         : undefined);
     const resolvedManagedGrok = managedGrokCommand ? path.resolve(managedGrokCommand) : undefined;
-    const classifications = await Promise.all(
-      mapped.map(async (instance) => {
+    type GrokClassification =
+      | { kind: "supported"; instance: AcpAgentInstance }
+      | { kind: "incompatible"; instance: AcpAgentInstance }
+      | { kind: "rejected"; instance: AcpRejectedAgentInstance };
+    const classifications: GrokClassification[] = await Promise.all(
+      mapped.map(async (instance): Promise<GrokClassification> => {
         const isManagedGrok =
           resolvedManagedGrok !== undefined
           && (instance.command === managedGrokCommand
@@ -644,8 +666,8 @@ async function classifyGroupInstances(
             && (!isManagedGrok || options?.readVersionOutput !== undefined));
         if (!requiresRawVerification) {
           return {
+            kind: isSupportedGrokCliVersion(instance.version) ? "supported" : "incompatible",
             instance,
-            supported: isSupportedGrokCliVersion(instance.version),
           };
         }
         if (
@@ -653,7 +675,7 @@ async function classifyGroupInstances(
           && options?.readVersionOutput === undefined
           && !isSupportedGrokCliVersion(instance.version)
         ) {
-          return { instance, supported: false };
+          return { kind: "incompatible", instance };
         }
         let rawOutput = hasCapturedOutput
           ? capturedVersionOutputs?.get(instance.command)
@@ -661,45 +683,60 @@ async function classifyGroupInstances(
         if (!hasCapturedOutput && readVersionOutput !== undefined) {
           try {
             rawOutput = await readVersionOutput(instance.command, env);
-          } catch {
-            rawOutput = undefined;
+          } catch (error) {
+            return {
+              kind: "rejected",
+              instance: {
+                command: instance.command,
+                source: instance.source,
+                reason: isProbeTimeoutError(error)
+                  ? "probe-timed-out"
+                  : "version-probe-failed",
+              },
+            };
           }
         }
         const rawToken = extractRawGrokCliVersionToken(rawOutput);
         if (!rawToken) {
           // Do not fall back to the kit's lossy substring extraction when
-          // raw version verification fails, times out, or returns no token.
+          // raw version output returns no token.
           const { version: _unverifiedVersion, ...withoutVersion } = instance;
           return {
+            kind: "incompatible",
             instance: withoutVersion,
-            supported: false,
           };
         }
         const supported = isSupportedGrokCliVersion(rawToken);
         return {
+          kind: supported ? "supported" : "incompatible",
           instance: {
             ...instance,
             version: supported ? rawToken.replace(/^v/i, "") : rawToken,
           },
-          supported,
         };
       }),
     );
     return {
       instances: classifications
-        .filter((entry) => entry.supported)
+        .filter((entry): entry is Extract<GrokClassification, { kind: "supported" }> => entry.kind === "supported")
         .map((entry) => entry.instance),
       incompatibleInstances: classifications
-        .filter((entry) => !entry.supported)
+        .filter((entry): entry is Extract<GrokClassification, { kind: "incompatible" }> => entry.kind === "incompatible")
+        .map((entry) => entry.instance),
+      rejectedInstances: classifications
+        .filter((entry): entry is Extract<GrokClassification, { kind: "rejected" }> => entry.kind === "rejected")
         .map((entry) => entry.instance),
     };
   }
   if (group.strategyId !== "kimi") {
-    return { instances: mapped, incompatibleInstances: [] };
+    return { instances: mapped, incompatibleInstances: [], rejectedInstances: [] };
   }
 
   const env = buildPwrAgentChildProcessEnv(options?.env ?? process.env);
-  const readVersionOutput = options?.readVersionOutput ?? defaultReadVersionOutput;
+  const readVersionOutput =
+    options?.readVersionOutput
+    ?? ((command: string, probeEnv: NodeJS.ProcessEnv) =>
+      defaultReadVersionOutput(command, probeEnv, ACP_IDENTITY_PROBE_TIMEOUT_MS, options?.signal));
   const classifications = await Promise.all(
     mapped.map(async (instance) => {
       let output: string | undefined;
@@ -723,6 +760,7 @@ async function classifyGroupInstances(
     incompatibleInstances: classifications
       .filter((entry) => entry.legacy)
       .map((entry) => entry.instance),
+    rejectedInstances: [],
   };
 }
 
@@ -750,24 +788,108 @@ export function isLegacyPythonKimiCli(params: {
   return major === 1;
 }
 
+function isProbeTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const candidate = error as {
+    name?: unknown;
+    code?: unknown;
+    killed?: unknown;
+    message?: unknown;
+  };
+  return (
+    candidate.killed === true
+    || candidate.name === "TimeoutError"
+    || candidate.name === "AbortError"
+    || candidate.code === "ETIMEDOUT"
+    || (typeof candidate.message === "string" && /timed?\s*out/i.test(candidate.message))
+  );
+}
+
+function makeDefaultDiscoveryProbe(
+  env: NodeJS.ProcessEnv,
+): NonNullable<LocalAcpDiscoveryOptions["probe"]> {
+  const probeBaseEnv: NodeJS.ProcessEnv = {
+    ...buildPwrAgentChildProcessEnv(env),
+    NO_COLOR: "1",
+  };
+  return async (command, args, probeOptions = {}) => {
+    const rawTimeoutMs = probeOptions.timeoutMs;
+    const timeoutMs =
+      rawTimeoutMs !== undefined && Number.isFinite(rawTimeoutMs)
+        ? Math.max(1, Math.floor(rawTimeoutMs))
+        : DEFAULT_ACP_PROBE_TIMEOUT_MS;
+    const launchEnv = prependCommandDirToPath(command, probeBaseEnv);
+    const invocation = createCommandInvocation({
+      command,
+      args,
+      env: launchEnv,
+    });
+    const controller = new AbortController();
+    let timedOut = false;
+    const onAbort = () => controller.abort();
+    probeOptions.signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    const expired = new Promise<"expired">((resolve) => {
+      controller.signal.addEventListener("abort", () => resolve("expired"), {
+        once: true,
+      });
+    });
+    try {
+      const execution = execFile(invocation.command, invocation.args, {
+        env: launchEnv,
+        timeout: timeoutMs,
+        signal: controller.signal,
+        maxBuffer: 1024 * 1024,
+        windowsHide: true,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+      }).then(
+        (result) => ({ ok: true as const, result }),
+        (error) => ({ ok: false as const, error }),
+      );
+      const settled = await Promise.race([execution, expired]);
+      if (settled === "expired") {
+        if (timedOut) {
+          const timeoutError = new Error(
+            `acp probe did not answer within ${timeoutMs}ms: ${command}`,
+          );
+          timeoutError.name = "TimeoutError";
+          throw timeoutError;
+        }
+        const abortError = new Error(`acp probe aborted: ${command}`);
+        abortError.name = "AbortError";
+        throw abortError;
+      }
+      if (!settled.ok) {
+        if (timedOut) {
+          const timeoutError = new Error(
+            `acp probe did not answer within ${timeoutMs}ms: ${command}`,
+          );
+          timeoutError.name = "TimeoutError";
+          throw timeoutError;
+        }
+        throw settled.error;
+      }
+      return settled.result;
+    } finally {
+      clearTimeout(timer);
+      probeOptions.signal?.removeEventListener("abort", onAbort);
+    }
+  };
+}
+
 async function defaultReadVersionOutput(
   command: string,
   env: NodeJS.ProcessEnv,
   timeoutMs = ACP_IDENTITY_PROBE_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
-  const launchEnv = prependCommandDirToPath(command, env);
-  const invocation = createCommandInvocation({
-    command,
-    args: ["--version"],
-    env: launchEnv,
-  });
-  const result = await execFile(invocation.command, invocation.args, {
-    env: launchEnv,
-    timeout: timeoutMs,
-    maxBuffer: 1024 * 1024,
-    windowsHide: true,
-    windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-  });
+  const probe = makeDefaultDiscoveryProbe(env);
+  const result = await probe(command, ["--version"], { timeoutMs, signal });
   const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`.trim();
   return output || undefined;
 }
@@ -862,8 +984,8 @@ function unsupportedGrokUnavailableRecord(params: {
     installedAt: params.now,
     updatedAt: params.now,
     lastError: belowFloor && versionLabel
-      ? `Grok CLI${versionLabel} was found${commandLabel}, which is older than the minimum supported version ${MINIMUM_GROK_CLI_VERSION}. PwrAgent requires Grok CLI ${MINIMUM_GROK_CLI_VERSION} or later with ACP permission_mode support. Update Grok CLI, then refresh discovery.`
-      : `Grok CLI${normalizedVersion ? ` (${normalizedVersion})` : ""} was found${commandLabel}, but its version could not be verified. PwrAgent requires Grok CLI ${MINIMUM_GROK_CLI_VERSION} or later with ACP permission_mode support. Update Grok CLI, then refresh discovery.`,
+      ? `Grok CLI${versionLabel} was found${commandLabel}, which is older than the minimum supported version ${MINIMUM_GROK_CLI_VERSION}. PwrAgent requires Grok CLI ${MINIMUM_GROK_CLI_VERSION} or later. Update Grok CLI, then refresh discovery.`
+      : `Grok CLI${normalizedVersion ? ` (${normalizedVersion})` : ""} was found${commandLabel}, but its version could not be verified. PwrAgent requires Grok CLI ${MINIMUM_GROK_CLI_VERSION} or later. Update Grok CLI, then refresh discovery.`,
     capabilities: acpAgentCapabilitiesForRegistryId(params.group.strategyId),
     registryAgent,
     instances: [],
@@ -979,6 +1101,7 @@ function kitDiscoveryOptions(
     ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
     ...(probe ? { probe } : {}),
     ...(options?.env ? { env: options.env } : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
     ...(options?.now ? { now: options.now } : {}),
     ...(options?.listExecutables
       ? { listExecutables: options.listExecutables }

@@ -127,7 +127,11 @@ export async function probeAcpRuntimeCapabilities(
   cwd: string,
   requestTimeoutMs?: number,
   options?: AcpRuntimeCapabilityProbeOptions,
-): Promise<{ record: AcpInstalledAgentRecord; error?: string }> {
+): Promise<{
+  record: AcpInstalledAgentRecord;
+  error?: string;
+  actionRequired?: boolean;
+}> {
   const now = Date.now();
   try {
     const discoveryOptions = {
@@ -202,16 +206,21 @@ export async function probeAcpRuntimeCapabilities(
       acpDiscoveryActionRequiredMessage(record.registryId, record.lastDiscoveryError) !== undefined
         ? record.lastDiscoveryError
         : previousRestriction;
+    const clearCapabilities =
+      actionRequired !== undefined
+      || previousRestriction !== undefined
+      || !hasSupportedCachedGrokCapabilities(record);
     return {
       record: {
         ...record,
-        ...(actionRequired || previousRestriction || !hasSupportedCachedGrokCapabilities(record)
-          ? { runtimeCapabilities: undefined }
+        ...(clearCapabilities
+          ? { runtimeCapabilities: undefined, lastDiscoveredAt: undefined }
           : {}),
         lastDiscoveryError: preservedPreviousError && !actionRequired ? preservedPreviousError : message,
         updatedAt: Math.max(record.updatedAt, now),
       },
       error: actionRequired ?? message,
+      ...(actionRequired !== undefined ? { actionRequired: true } : {}),
     };
   }
 }
