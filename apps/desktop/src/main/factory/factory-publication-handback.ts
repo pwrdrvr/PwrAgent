@@ -333,6 +333,11 @@ export interface FactoryPublicationHandbackPorts {
   readItem(projectKey: string, backend: FactoryWorkflowRun["backend"], threadId: string): Promise<FactoryLocalItem | undefined>;
   readSetup(projectKey: string): Promise<FactoryProjectSetupSnapshot>;
   resolveOrigin(projectKey: string): Promise<(GitHubRepoRef & { remoteName?: string }) | undefined>;
+  /** Validates live checkout identity, scope, and repository matching against the real worktree. */
+  validateCheckout?(
+    item: FactoryLocalItem,
+    origin: GitHubRepoRef & { remoteName?: string },
+  ): Promise<string | undefined>;
   resolveForgeAccess(
     backend: FactoryWorkflowRun["backend"],
     threadId: string,
@@ -435,6 +440,12 @@ async function evaluateHandback(
   const origin = await ports.resolveOrigin(projectKey);
   if (!origin || origin.host !== "github.com") {
     return { ok: false, refusal: "This project has no confirmed GitHub origin." };
+  }
+  if (ports.validateCheckout) {
+    const checkoutRefusal = await ports.validateCheckout(item, origin);
+    if (checkoutRefusal) {
+      return { ok: false, refusal: checkoutRefusal };
+    }
   }
   if (await hasPendingCreateReceiptForBranch(ports.evidenceDir, origin, item.branch)) {
     return { ok: false, refusal: "A PR request may already have reached GitHub. Check GitHub first." };

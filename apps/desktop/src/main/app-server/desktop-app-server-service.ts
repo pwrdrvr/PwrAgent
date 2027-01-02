@@ -180,7 +180,13 @@ import {
 } from "@pwragent/shared/factory-continuation";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { defaultThreadGitRunner } from "./thread-git-actions";
-import { normalizeWorktreePathForComparison, resolveExpectedThreadBranch, resolveThreadWorkspaceCwd } from "./linked-directory-identity";
+import {
+  hasHandoffWorkspace,
+  normalizeWorktreePathForComparison,
+  readCurrentGitBranch,
+  resolveExpectedThreadBranch,
+  resolveThreadWorkspaceCwd,
+} from "./linked-directory-identity";
 import {
   createFactoryAutomaticScheduler, type FactoryLaunchOwner, type FactoryLaunchReservation,
 } from "../factory-automatic-scheduler";
@@ -191,6 +197,7 @@ import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/threa
 import {
   advanceFactoryLocalStep,
   assertFactoryLaunchUnpublished,
+  canonicalCheckoutPathKey,
   collectFactoryLocalItems,
   collectFactoryProjectSkills,
   FactoryWorkflowAuthorityChanged,
@@ -201,6 +208,7 @@ import {
   projectFactoryRepoThreads,
   recordFactoryAutomaticWorkflowFailure,
   resolveFactoryLaunchPlan,
+  resolveFactoryOwnershipCheckoutBranches,
   settleFactoryWorkflowRun,
   threadHasOpenPr,
   type FactoryOwnershipThreadSummary,
@@ -5340,15 +5348,31 @@ class DesktopAppServerService {
       const prs = Array.isArray(rawPrs) && rawPrs.length > 0
         ? this.canonicalizePrs(rawPrs)
         : undefined;
-      const worktreePath = thread.linkedDirectories[0]?.worktreePath ?? this.resolveThreadWorkingStatePath(thread);
-      const factoryTurnCwd = includeFactoryTurnCwd ? resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories) : undefined;
-      const expected = includeFactoryTurnCwd ? resolveExpectedThreadBranch({ thread, overlay }) : undefined;
-      const cached = worktreePath
-        ? registry?.getThreadGitWorkingStateCache().get(factoryTurnCwd ?? worktreePath)
+      const linkedDirectories = overlay?.extraLinkedDirectories?.length
+        ? mergeThreadLinkedDirectories([
+            ...(thread.linkedDirectories ?? []),
+            ...overlay.extraLinkedDirectories,
+          ])
+        : thread.linkedDirectories;
+      const mergedThread = linkedDirectories === thread.linkedDirectories
+        ? thread
+        : { ...thread, linkedDirectories };
+      const worktreePath = mergedThread.linkedDirectories[0]?.worktreePath
+        ?? this.resolveThreadWorkingStatePath(mergedThread);
+      const factoryTurnCwd = resolveThreadWorkspaceCwd(mergedThread, overlay?.extraLinkedDirectories);
+      const workingStatePath = includeFactoryTurnCwd ? (factoryTurnCwd ?? worktreePath) : worktreePath;
+      const rawExpected = includeFactoryTurnCwd ? resolveExpectedThreadBranch({ thread: mergedThread, overlay }) : undefined;
+      const expected = rawExpected === "HEAD"
+        && (thread.source !== "codex" || hasHandoffWorkspace(overlay?.extraLinkedDirectories))
+        ? undefined
+        : rawExpected;
+      const cached = workingStatePath
+        ? registry?.getThreadGitWorkingStateCache().get(workingStatePath)
         : undefined;
       return {
-        ...thread,
-        ...(includeFactoryTurnCwd ? { factoryTurnCwd, gitBranch: expected } : {}),
+        ...mergedThread,
+        ...(factoryTurnCwd ? { factoryTurnCwd } : {}),
+        ...(includeFactoryTurnCwd ? { gitBranch: expected } : {}),
         ...(overlay?.handoffOrigin ? { handoffOrigin: overlay.handoffOrigin } : {}),
         ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
         ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
@@ -5453,9 +5477,12 @@ class DesktopAppServerService {
       }
       return [thread];
     });
+    const localThreads = localIndex(projectKey, repositoryKey);
+    const observedBranchByPath = await resolveFactoryOwnershipCheckoutBranches(localThreads);
     const visible = projectFactoryRepoThreads({
       projectKey, repositoryKey, localHostLabel,
-      threads: [...localIndex(projectKey, repositoryKey), ...cachedRemote],
+      threads: [...localThreads, ...cachedRemote],
+      observedBranchByPath,
       hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
     });
     const rows = [...visible, ...peerRows.flat()];
@@ -5626,6 +5653,7 @@ class DesktopAppServerService {
         localBaseRef: (projectKey) => localBases.get(projectKey),
         readDeliveryBaseBranch: deliveryBase,
         readDeliveryRemoteName: (_cwd, projectKey) => deliveryRemotes.get(projectKey),
+        readCheckoutHead: options?.launch ? (cwd) => observation?.readCheckoutHead(cwd) : undefined,
         readLaunchBase: options?.launch ? async (...args) => observation?.readLaunchBase(...args) : undefined,
         readLandingWarning: (projectKey, baseRef) => {
           const existing = landingWarnings.get(projectKey);
@@ -5709,8 +5737,15 @@ class DesktopAppServerService {
     if (request.deliveryOwnership) {
       const localIndex = await this.readFactoryOwnershipObservation();
       const registry = getDesktopBackendRegistry();
+      const matchedLocalThreads = [
+        ...new Set([
+          ...request.repositoryKeys.flatMap((repo) => localIndex(`repo:${repo}`, repo)),
+          ...[...matched.entries()].flatMap(([projectKey, repo]) => localIndex(projectKey, repo)),
+        ]),
+      ];
+      const observedBranchByPath = await resolveFactoryOwnershipCheckoutBranches(matchedLocalThreads);
       return projectFactoryPeerOwnership({
-        repositoryKeys: request.repositoryKeys, matched, localIndex,
+        repositoryKeys: request.repositoryKeys, matched, localIndex, observedBranchByPath,
         hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
       });
     }
@@ -6736,6 +6771,35 @@ class DesktopAppServerService {
         readItem: (projectKey, backend, threadId) => this.resolveOwnedLocalItemForAction(projectKey, backend, threadId),
         readSetup: (projectKey) => owner.readSetup(projectKey),
         resolveOrigin: async (projectKey) => (await this.resolveFactoryProject(projectKey))?.origin,
+        validateCheckout: async (item, origin) => {
+          const project = await this.resolveFactoryProject(item.ownerProjectKey ?? item.projectKey);
+          const cwd = await registry.resolveThreadWorkspaceCwd(item.backend, item.threadId).catch(() => undefined);
+          if (!project?.path || !item.worktreePath || !cwd
+            || canonicalCheckoutPathKey(cwd) !== canonicalCheckoutPathKey(item.worktreePath)) {
+            return "The thread no longer owns this local worktree. Refresh Factory.";
+          }
+          const checkoutRemote = await readFactoryDeliveryRemote(item.worktreePath).catch(() => undefined);
+          if (!checkoutRemote
+            || checkoutRemote.host !== origin.host
+            || checkoutRemote.owner.toLowerCase() !== origin.owner.toLowerCase()
+            || checkoutRemote.repo.toLowerCase() !== origin.repo.toLowerCase()
+            || (checkoutRemote.remoteName ?? "origin") !== (origin.remoteName ?? "origin")) {
+            return "This worktree does not match the project's GitHub repository. Refresh Factory.";
+          }
+          try {
+            await confirmFactoryLaunchCheckout(
+              item,
+              project.path,
+              `${origin.host}/${origin.owner}/${origin.repo}`,
+              origin.remoteName ?? "origin",
+            );
+          } catch (error) {
+            return error instanceof Error
+              ? error.message
+              : "Check out a clean work branch with commits ahead of the base and refresh Factory.";
+          }
+          return undefined;
+        },
         resolveForgeAccess: (backend, threadId, origin) =>
           registry.resolveOperatorPullRequestAccess(threadId, { ...origin, provider: "github" }, backend),
         isForgeEnabled: (provider) => getDesktopSettingsService().isForgeEnabled(provider),
@@ -9590,7 +9654,23 @@ class DesktopAppServerService {
   private async resolveForgeThreadScope(backend: string, threadId: string) {
     const { backend: kind, thread, overlay, directories } = await this.resolveForgeThreadCheckoutScope(backend, threadId);
     const remotes = (await Promise.all(directories.map((cwd) => readForgeRepositoryRemotes(cwd)))).flat();
-    return { backend: kind, thread, overlay, directories, remotes, attached: overlay?.prs ?? [], branch: thread.observedGitBranch ?? thread.gitBranch };
+    const primaryCwd = resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories) ?? directories[0];
+    let liveBranch: string | undefined;
+    if (primaryCwd) {
+      const info = await fs.promises.stat(primaryCwd).catch(() => undefined);
+      if (info?.isDirectory()) {
+        liveBranch = await readCurrentGitBranch(primaryCwd).catch(() => undefined);
+      }
+    }
+    return {
+      backend: kind,
+      thread,
+      overlay,
+      directories,
+      remotes,
+      attached: overlay?.prs ?? [],
+      branch: liveBranch ?? thread.observedGitBranch ?? thread.gitBranch,
+    };
   }
 
   /** Share only outstanding inventory and remote reads. Every link must

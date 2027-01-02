@@ -184,6 +184,7 @@ export async function guardFactoryLaunchCreatePullRequest(
       knownChildRef
       && candidate.threadRef === knownChildRef
       && candidate.worktreePath === self.worktreePath
+      && branch
       && candidate.branch === branch
       && !candidate.peer
       && candidate.projectKey === self.projectKey,
@@ -198,7 +199,7 @@ export async function guardFactoryLaunchCreatePullRequest(
       if (item.agentRunning || item.run?.running) activeUxChild = true;
       continue;
     }
-    if (item.branch === branch) {
+    if (branch && item.branch === branch) {
       const project = item.ownerProjectKey ?? item.projectKey;
       const automation = enrolled(config, project);
       if (automation && !isExcluded(project, automation, item.threadRef)) {
@@ -288,7 +289,7 @@ export async function guardFactoryLaunchCreatePullRequest(
       if (otherThreadOnBranch) {
         checkLocalPr(config, otherThreadOnBranch, exclusions, true);
       }
-      if (branch === self.branch
+      if (branch && self.branch && branch === self.branch
         && source.toLowerCase() === repository.owner.toLowerCase()
         && await canonicalKey(selfProject) === key
         && self.prMode === "late" && self.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
@@ -357,7 +358,7 @@ export async function guardFactoryLaunchCreatePullRequest(
       checkLocalPr(config, otherThreadOnBranch, exclusions, true);
     }
     if (offer
-      && branch === self.branch
+      && branch && self.branch && branch === self.branch
       && source.toLowerCase() === repository.owner.toLowerCase()
       && await canonicalKey(selfProject) === key
       && self.prMode === "late" && self.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
@@ -383,7 +384,7 @@ export async function guardFactoryLaunchCreatePullRequest(
   }
   for (const item of inventory) {
     if (item === self) continue;
-    if (item.branch === branch || (item.backend === target.backend && item.threadId === target.threadId)) {
+    if ((branch && item.branch === branch) || (item.backend === target.backend && item.threadId === target.threadId)) {
       checkLocalPr(config, item, exclusions);
     }
   }
