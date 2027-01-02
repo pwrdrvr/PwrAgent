@@ -57,6 +57,7 @@ export type AcpReplayWakeDisposition =
   | "warm-memory"
   | "metadata-only"
   | "archive-snapshot"
+  | "brain-transcript"
   | "passive-no-wake-rollout"
   | "passive-loading-rollout"
   | "passive-rollout-refused"
@@ -73,6 +74,7 @@ export type AcpReplayProjectionMode =
   | "full-infer"
   | "overlay-merge"
   | "archive-merge"
+  | "brain-transcript"
   | "rollout";
 
 export type AcpReplayPassiveOutcome =

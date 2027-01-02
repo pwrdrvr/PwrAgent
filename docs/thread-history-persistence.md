@@ -18,8 +18,26 @@ sqlite payload columns.
 - Antigravity 1.5.19 and 1.5.20 replay their own history in a fresh ACP process,
   including completed edit diffs, without per-message timestamps. Releases
   from 1.5.19 onward retain local prompt inputs and times, turn lifecycle, and
-  client-owned terminal output. Cold opens combine those records with native
-  replay and attempt `session/load` even if the runtime reports it disabled.
+  client-owned terminal output in `acp-rollouts/acp_antigravity/<id>/rollout.jsonl`
+  without duplicating provider-owned assistant or tool frames on disk.
+  Viewing a cold (idle-closed or post-restart) Antigravity thread hydrates
+  directly from Antigravity's documented read-only
+  `~/.gemini/antigravity-cli/brain/<protocolSessionId>/.system_generated/logs/transcript_full.jsonl`
+  merged with PwrAgent's local `rollout.jsonl` overlays (prompt identities,
+  attachments, local timestamps, turn outcomes, failed turns, client terminal
+  snapshots, workspace handoff snapshots, and synthetic overlays such as Job
+  Monitor completions and archive synthetic positions) without spawning
+  `agy acp` or blocking on `session/load`. `agy acp` wakes lazily only when a
+  live session is actually needed (sending a prompt, live RPCs, or creating an
+  offline archive snapshot). Initial window and passive tail opens reverse-scan
+  bounded async chunks from EOF so multi-tens-of-MB transcripts do not read
+  whole files synchronously, while recording turn byte offsets for O(page)
+  scroll-back pagination (`limit`/`before`). Older pre-#4894 threads with a
+  complete local rollout hydrate directly from `rollout.jsonl` without waking
+  `agy acp`; non-default `--app_data_dir` / `--gemini-dir` / custom storage
+  environments, missing or unreadable files, or unrecognized formats fall back
+  cleanly to `session/load` when `allowProviderWake` is true (attempting
+  `session/load` even if the runtime reports it disabled).
   A later release that stops replaying requires a compatibility fix.
   Frozen archive snapshots include Job Monitor completions already displayed.
   Later completions extend the snapshot. On restore, the local rollout records
