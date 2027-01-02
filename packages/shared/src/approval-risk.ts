@@ -1984,8 +1984,22 @@ function classifyTokens(
     }
   }
   if (bin === "gh" || bin === "glab") {
-    const sub = args[0]?.toLowerCase();
-    const action = args[1]?.toLowerCase();
+    const positionals: string[] = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i]!;
+      if (arg === "--") {
+        positionals.push(...args.slice(i + 1));
+        break;
+      }
+      if (arg === "-R" || arg === "--repo" || arg === "--hostname") {
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      positionals.push(arg);
+    }
+    const sub = positionals[0]?.toLowerCase();
+    const action = positionals[1]?.toLowerCase();
     if (
       (sub === "pr" || sub === "mr") && (action === "merge" || action === "close")
     ) {
@@ -2001,6 +2015,8 @@ function classifyTokens(
       sub === "api"
       && args.some((a, i) =>
         ((a === "-X" || a === "--method") && !["GET", "HEAD"].includes((args[i + 1] ?? "").toUpperCase()))
+        || /^--method=(?!GET$|HEAD$).+/i.test(a)
+        || /^-X(?!GET$|HEAD$).+/i.test(a)
         || a === "-f" || a === "-F" || a === "--field" || a === "--raw-field" || a === "--input",
       )
     ) {
@@ -2008,31 +2024,95 @@ function classifyTokens(
     }
   }
   if (
-    (bin === "npm" || bin === "pnpm" || bin === "yarn" || bin === "cargo" || bin === "poetry")
-    && (args[0] === "publish" || args[0] === "unpublish" || args[0] === "deprecate")
+    (bin === "npm" || bin === "pnpm" || bin === "yarn")
+    && (pmSub === "publish" || pmSub === "unpublish" || pmSub === "deprecate")
   ) {
     return hold("remote_or_publish", "publishes or unpublishes a package");
+  }
+  if (bin === "cargo" || bin === "poetry") {
+    let subIdx = 0;
+    while (subIdx < args.length && args[subIdx]!.startsWith("-")) {
+      const arg = args[subIdx]!;
+      if (arg === "--manifest-path" || arg === "-C" || arg === "--directory" || arg === "--project") {
+        subIdx += 2;
+        continue;
+      }
+      subIdx += 1;
+    }
+    const sub = args[subIdx];
+    if (sub === "publish" || sub === "unpublish" || sub === "yank") {
+      return hold("remote_or_publish", "publishes or unpublishes a package");
+    }
   }
   if ((bin === "twine" && args[0] === "upload") || (bin === "gem" && args[0] === "push")) {
     return hold("remote_or_publish", "publishes a package");
   }
-  if (
-    bin === "terraform"
-    && (args[0] === "apply" || args[0] === "destroy" || args[0] === "state")
-  ) {
-    return hold("remote_or_publish", "mutates Terraform infrastructure");
+  if (bin === "terraform" || bin === "tofu") {
+    let subIdx = 0;
+    while (subIdx < args.length && args[subIdx]!.startsWith("-")) {
+      const arg = args[subIdx]!;
+      if (arg === "-chdir") {
+        subIdx += 2;
+        continue;
+      }
+      subIdx += 1;
+    }
+    const sub = args[subIdx];
+    if (sub === "apply" || sub === "destroy" || sub === "state") {
+      return hold("remote_or_publish", "mutates Terraform infrastructure");
+    }
   }
-  if (bin === "pulumi" && (args[0] === "up" || args[0] === "destroy")) {
-    return hold("remote_or_publish", "mutates Pulumi infrastructure");
+  if (bin === "pulumi") {
+    let subIdx = 0;
+    while (subIdx < args.length && args[subIdx]!.startsWith("-")) {
+      const arg = args[subIdx]!;
+      if (arg === "-C" || arg === "--cwd" || arg === "-s" || arg === "--stack") {
+        subIdx += 2;
+        continue;
+      }
+      subIdx += 1;
+    }
+    const sub = args[subIdx];
+    if (sub === "up" || sub === "destroy") {
+      return hold("remote_or_publish", "mutates Pulumi infrastructure");
+    }
   }
-  if (
-    bin === "kubectl"
-    && ["delete", "apply", "patch", "replace", "drain", "cordon", "taint"].includes(args[0] ?? "")
-  ) {
-    return hold("remote_or_publish", "mutates Kubernetes cluster state");
+  if (bin === "kubectl" || bin === "oc") {
+    let subIdx = 0;
+    while (subIdx < args.length && args[subIdx]!.startsWith("-")) {
+      const arg = args[subIdx]!;
+      if (
+        arg === "-n" || arg === "--namespace" || arg === "--context" || arg === "--kubeconfig"
+        || arg === "--cluster" || arg === "--user" || arg === "--server" || arg === "-s"
+        || arg === "--as" || arg === "--as-group" || arg === "--token"
+      ) {
+        subIdx += 2;
+        continue;
+      }
+      subIdx += 1;
+    }
+    if (["delete", "apply", "patch", "replace", "drain", "cordon", "taint"].includes(args[subIdx] ?? "")) {
+      return hold("remote_or_publish", "mutates Kubernetes cluster state");
+    }
   }
-  if (bin === "helm" && (args[0] === "uninstall" || args[0] === "delete" || args[0] === "upgrade" || args[0] === "install")) {
-    return hold("remote_or_publish", "mutates Helm releases");
+  if (bin === "helm") {
+    let subIdx = 0;
+    while (subIdx < args.length && args[subIdx]!.startsWith("-")) {
+      const arg = args[subIdx]!;
+      if (
+        arg === "-n" || arg === "--namespace" || arg === "--kube-context" || arg === "--kubeconfig"
+        || arg === "--kube-apiserver" || arg === "--kube-token" || arg === "--registry-config"
+        || arg === "--repository-config" || arg === "--repository-cache"
+      ) {
+        subIdx += 2;
+        continue;
+      }
+      subIdx += 1;
+    }
+    const sub = args[subIdx];
+    if (sub === "uninstall" || sub === "delete" || sub === "upgrade" || sub === "install") {
+      return hold("remote_or_publish", "mutates Helm releases");
+    }
   }
   if (bin === "docker" || bin === "podman" || bin === "docker-compose") {
     const isCompose = bin === "docker-compose" || args[0] === "compose";

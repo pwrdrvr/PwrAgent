@@ -135,6 +135,19 @@ it("cancels a queued native yolo option immediately when re-selecting the applie
     expect(events).toContain("thread/executionMode/queueCleared");
     expect(transitions.at(-1)?.status).toBe("cancelled");
     expect(onFullAccessOptionCancelled).toHaveBeenCalledWith(backend, threadId);
+
+    // Replacing a queued full-access option with another non-full-access queued
+    // option also invokes onFullAccessOptionCancelled and preserves autoApprovedCount.
+    onFullAccessOptionCancelled.mockClear();
+    await owner.setAcpSessionRuntimeOption(request);
+    owner.recordQueuedAutoApproved(backend, threadId);
+    owner.recordQueuedAutoApproved(backend, threadId);
+    await owner.setAcpSessionRuntimeOption({ ...request, value: "plan" });
+    expect(onFullAccessOptionCancelled).toHaveBeenCalledWith(backend, threadId);
+    expect(owner.getQueuedFullAccessRuntimeOption(backend, threadId)).toBeUndefined();
+    // Flushing the replacement option preserves the 2 auto-approved prompts in its audit note.
+    await owner.flushQueuedAcpRuntimeOptionIfPresent(backend, threadId);
+    expect(transitions.at(-1)?.note).toContain("Auto-approved 2 routine prompts");
   } finally {
     db.close();
   }

@@ -188,6 +188,7 @@ export class AcpSessionRuntimeOptions {
     const queuedAt = Date.now();
     const queueId = randomUUID();
     const queueKey = this.buildAcpRuntimeQueueKey(params.backend, params.threadId);
+    const existingQueue = this.queuedAcpRuntimeOptions.get(queueKey);
     const fromLabel = this.formatAcpRuntimeOptionLabel(params.backend, params, fromValue);
     const toLabel = this.formatAcpRuntimeOptionLabel(params.backend, params, params.value);
     const antigravityAccess = params.backend === "acp:antigravity"
@@ -202,6 +203,7 @@ export class AcpSessionRuntimeOptions {
       fromValue,
       fromLabel,
       toLabel,
+      ...(existingQueue?.autoApprovedCount ? { autoApprovedCount: existingQueue.autoApprovedCount } : {}),
     });
 
     await this.host().appendPermissionTransition({
@@ -229,11 +231,21 @@ export class AcpSessionRuntimeOptions {
       queueId,
     });
 
+    const replacedFullAccess =
+      existingQueue !== undefined
+      && this.isAcpRuntimeExecutionModeOption({
+        backend: params.backend,
+        source: existingQueue.source,
+        optionId: existingQueue.optionId,
+      })
+      && acpRuntimeModeIsFullAccess(existingQueue.value);
     if (
       this.isAcpRuntimeExecutionModeOption(params)
       && acpRuntimeModeIsFullAccess(params.value)
     ) {
       await this.host().onFullAccessOptionQueued?.(params.backend, params.threadId);
+    } else if (replacedFullAccess) {
+      await this.host().onFullAccessOptionCancelled?.(params.backend, params.threadId);
     }
   }
 

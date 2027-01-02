@@ -54,7 +54,7 @@ describe("Default Full Access config evolution, Keep Auto notice, and Star Map A
     }
   });
 
-  it("Keep Auto writes explicit auto for Codex/Claude without raising a project saved at Default or erasing saved models (Blocker 5 & Should-fix 1)", async () => {
+  it("Keep Auto writes auto for Codex/Claude/Grok and default for Antigravity without widening explicit Default or erasing saved models, and Use Full Access everywhere syncs all four providers even when already in config", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-keep-auto-"));
     const configPath = path.join(tempDir, "config.toml");
     const stateDb = openInMemoryStateDb();
@@ -74,6 +74,10 @@ describe("Default Full Access config evolution, Keep Auto notice, and Star Map A
               codex: {
                 model: "gpt-5.6-sol",
                 reasoningEffortsByModel: { "gpt-5.6-sol": "high" },
+              },
+              claude: {
+                reasoningEffortsByModel: {},
+                executionMode: "default",
               },
             },
           },
@@ -120,15 +124,77 @@ describe("Default Full Access config evolution, Keep Auto notice, and Star Map A
         reasoningEffortsByModel: { "gpt-5.6-sol": "high" },
         executionMode: "auto",
       });
+      // Explicit Default stays Default (never widened to Auto).
       expect(modelsConfig.providerDefaults?.claude).toEqual({
         reasoningEffortsByModel: {},
+        executionMode: "default",
+      });
+      // Grok gets Auto; Antigravity (no Auto) gets Default.
+      expect(modelsConfig.providerDefaults?.["acp:grok"]).toEqual({
+        reasoningEffortsByModel: {},
         executionMode: "auto",
+      });
+      expect(modelsConfig.providerDefaults?.["acp:antigravity"]).toEqual({
+        reasoningEffortsByModel: {},
+        executionMode: "default",
       });
 
       const project = await overlayStore.getDirectoryLaunchpad({
         directoryKey: "directory:/locked-default",
       });
       expect(project?.executionMode).toBe("default");
+      expect(overlayStore.isLaunchpadAutoAccessNoticePending()).toBe(false);
+
+      // Now test "use-full-access-everywhere" when Codex ALREADY has `full-access`
+      // in config.toml while `/locked-default` is still saved at `default`.
+      await configStore.write(
+        {
+          models: {
+            providerDefaults: {
+              ...modelsConfig.providerDefaults,
+              codex: {
+                model: "gpt-5.6-sol",
+                reasoningEffortsByModel: { "gpt-5.6-sol": "high" },
+                executionMode: "full-access",
+              },
+            },
+          },
+        },
+        ["models"],
+        undefined,
+        undefined,
+        { skipProviderDefaultLaunchpadSync: true },
+      );
+      stateDb.setMeta("launchpad_full_access_notice", "pending");
+      const configSpy2 = vi
+        .spyOn(desktopSettingsSingleton, "getDesktopConfigStore")
+        .mockReturnValue(configStore);
+      const settingsSpy2 = vi
+        .spyOn(desktopSettingsSingleton, "getDesktopSettingsService")
+        .mockReturnValue({
+          readModelsConfig: () => configStore.read("models"),
+        } as unknown as ReturnType<typeof desktopSettingsSingleton.getDesktopSettingsService>);
+      const overlaySpy2 = vi
+        .spyOn(desktopOverlayStoreSingleton, "getDesktopOverlayStore")
+        .mockReturnValue(overlayStore);
+      try {
+        await handleDismissLaunchpadAccessNotice({ choice: "use-full-access-everywhere" });
+      } finally {
+        configSpy2.mockRestore();
+        settingsSpy2.mockRestore();
+        overlaySpy2.mockRestore();
+      }
+
+      const afterEverywhere = configStore.read("models");
+      expect(afterEverywhere.providerDefaults?.codex?.executionMode).toBe("full-access");
+      expect(afterEverywhere.providerDefaults?.codex?.model).toBe("gpt-5.6-sol");
+      expect(afterEverywhere.providerDefaults?.claude?.executionMode).toBe("full-access");
+      expect(afterEverywhere.providerDefaults?.["acp:grok"]?.executionMode).toBe("full-access");
+      expect(afterEverywhere.providerDefaults?.["acp:antigravity"]?.executionMode).toBe("full-access");
+      const syncedProject = await overlayStore.getDirectoryLaunchpad({
+        directoryKey: "directory:/locked-default",
+      });
+      expect(syncedProject?.executionMode).toBe("full-access");
       expect(overlayStore.isLaunchpadAutoAccessNoticePending()).toBe(false);
     } finally {
       configStore.dispose();

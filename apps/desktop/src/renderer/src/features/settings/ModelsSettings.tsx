@@ -43,6 +43,7 @@ import type {
 } from "@pwragent/shared/helper-models";
 import type { DesktopDecisionModelSettings } from "@pwragent/shared/decision-models";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import { highestExecutionModeAtOrBelow } from "@pwragent/shared/thread-execution-mode";
 import { Select, type SelectOption } from "../../components/Select";
 import { ModelSettingsPicker } from "../composer/ModelSettingsPicker";
 import { splitEffortChoices } from "../composer/model-settings-picker-model";
@@ -1840,7 +1841,18 @@ export function describeProviderDefaultsStrip(params: {
       || backend.executionModes.some((mode) => mode.mode === "full-access")
     )
   ) {
-    const access = resolveDefaultLaunchpadExecutionMode(backend.kind, defaults);
+    const preferred = resolveDefaultLaunchpadExecutionMode(backend.kind, defaults);
+    const offered = backend.executionModes
+      .filter((mode) => mode.available)
+      .map((mode) => mode.mode);
+    const access: ThreadExecutionMode = (backend.executionModes.length === 0
+      ? preferred
+      : offered.length > 0
+        ? highestExecutionModeAtOrBelow(offered, preferred)
+        : highestExecutionModeAtOrBelow(
+            backend.executionModes.map((mode) => mode.mode),
+            preferred,
+          )) ?? preferred;
     // "Default Access" and "Full Access" already name themselves.
     items.push(access === "auto" ? "Auto access" : formatExecutionModeLabel(access));
   }
@@ -2607,7 +2619,11 @@ function ProviderModelDefaultField(props: {
             </div>
           ) : null}
           {supportsProviderExecutionModeDefault(props.backend.kind)
-            && props.backend.executionModes.some((mode) => mode.mode === "full-access") ? (
+            && (
+              props.backend.kind === "codex"
+              || props.backend.kind === "claude"
+              || props.backend.executionModes.some((mode) => mode.mode === "full-access")
+            ) ? (
             <ProviderAccessDefault
               backend={props.backend}
               defaults={props.defaults}
@@ -2719,14 +2735,24 @@ function ProviderAccessDefault(props: {
     props.backend.executionModes.some((candidate) => candidate.mode === mode),
   );
   const visibleModes = advertisedModes.length > 0 ? advertisedModes : ACCESS_DEFAULT_MODES;
-  // A Codex too old for Auto starts threads on Default Access. Show that
-  // instead of an Auto that new threads will not get.
+  const availableVisibleModes = visibleModes.filter((mode) => {
+    const advertised = props.backend.executionModes.find((candidate) => candidate.mode === mode);
+    return advertised ? advertised.available : true;
+  });
   const unavailableAuto = preferred === "auto"
     ? props.backend.executionModes.find(
       (mode) => mode.mode === "auto" && !mode.available,
     )
     : undefined;
-  const selected: ThreadExecutionMode = unavailableAuto ? "default" : preferred;
+  // Clamp to the highest available advertised mode at or below preferred so
+  // policies omitting Full Access, Antigravity (no Auto), or older Codex CLI
+  // builds never render an unadvertised or unavailable Select value.
+  const selected: ThreadExecutionMode =
+    (availableVisibleModes.length > 0
+      ? highestExecutionModeAtOrBelow(availableVisibleModes, preferred)
+      : highestExecutionModeAtOrBelow(visibleModes, preferred))
+    ?? visibleModes[0]
+    ?? "default";
   const options: SelectOption<ThreadExecutionMode>[] = visibleModes.map(
     (mode) => {
       const advertised = props.backend.executionModes.find(

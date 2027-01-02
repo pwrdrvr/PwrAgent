@@ -4117,6 +4117,62 @@ describe("SettingsScreen", () => {
     expect(screen.getByRole("button", { name: "Updating…" })).toBeDisabled();
   });
 
+  it("keeps Codex access picker visible and clamps selected mode when Full Access is omitted by policy", async () => {
+    const snapshot = createSnapshot();
+    snapshot.models.providerDefaults = {
+      codex: {
+        model: "gpt-5.6-sol",
+        reasoningEffortsByModel: {},
+      },
+    };
+    const settings = createSettingsState(snapshot);
+    const capabilities = {
+      listThreads: true,
+      createThread: true,
+      resumeThread: true,
+      renameThread: true,
+      readThread: true,
+      startTurn: true,
+      interruptTurn: true,
+      steerTurn: true,
+      transcriptPagination: true,
+      toolUse: true,
+      approvalRequests: true,
+      multiDirectoryThreads: true,
+    };
+    const desktopApi = {
+      listAcpAgents: vi.fn(async () => ({ fetchedAt: 1000, entries: [] })),
+      listBackends: vi.fn(async () => ({
+        fetchedAt: 1000,
+        backends: [{
+          kind: "codex" as const,
+          label: "Codex",
+          available: true,
+          methods: [],
+          capabilities,
+          executionModes: [
+            { mode: "default" as const, label: "Default", available: true },
+            { mode: "auto" as const, label: "Auto", available: true },
+          ],
+          launchpadOptions: { models: [{ id: "gpt-5.6-sol", label: "GPT-5.6-Sol" }] },
+        }],
+      })),
+    } as unknown as Parameters<typeof SettingsScreen>[0]["desktopApi"];
+
+    render(
+      <SettingsScreen
+        desktopApi={desktopApi}
+        initialSection="models"
+        settings={settings}
+      />,
+    );
+
+    const codexAccess = await screen.findByRole("combobox", {
+      name: "Codex access for new threads",
+    });
+    expect(codexAccess).toHaveAttribute("data-value", "auto");
+  });
+
   it("saves defaults without a separate launchpad action and confirms thread and Fast actions", async () => {
     const snapshot = createSnapshot();
     snapshot.models.providerDefaults = {

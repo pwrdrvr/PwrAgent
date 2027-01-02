@@ -20433,6 +20433,8 @@ export class DesktopBackendRegistry {
           claudeOneShot: true,
           claudeWasPlanTurn: wasPlanTurn,
         });
+      } else {
+        await this.clearMidTurnHoldReasonsForThread("claude", params.threadId);
       }
       return params;
     }
@@ -20622,6 +20624,7 @@ export class DesktopBackendRegistry {
             fromQueue: true,
             authorize,
             queueId: existingQueue.queueId,
+            note: formatMidTurnAutoApprovalAuditNote(existingQueue.autoApprovedCount ?? 0),
           });
         } catch (error) {
           if (!this.queuedExecutionModes.has(queueKey)) {
@@ -20633,6 +20636,7 @@ export class DesktopBackendRegistry {
       const result = await this.applyThreadExecutionMode(params, { authorize });
       if (existingQueue) {
         this.deleteQueuedExecutionMode(queueKey);
+        const auditNote = formatMidTurnAutoApprovalAuditNote(existingQueue.autoApprovedCount ?? 0);
         await this.appendPermissionTransition({
           backend: params.backend,
           threadId: params.threadId,
@@ -20643,6 +20647,7 @@ export class DesktopBackendRegistry {
             status: "cancelled",
             occurredAt: Date.now(),
             queueId: existingQueue.queueId,
+            ...(auditNote ? { note: auditNote } : {}),
           },
         });
         await this.emit({
@@ -20753,6 +20758,7 @@ export class DesktopBackendRegistry {
         queuedAt,
         queueId,
         flushAttempts: 0,
+        ...(existingQueue?.autoApprovedCount ? { autoApprovedCount: existingQueue.autoApprovedCount } : {}),
       });
       await this.appendPermissionTransition({
         backend: params.backend,
@@ -20784,6 +20790,8 @@ export class DesktopBackendRegistry {
       });
       if (queuedExecutionModeTargetsFullAccess(action.target.executionMode)) {
         await this.sweepPendingRequestsForMidTurnFullAccess(params.backend, params.threadId);
+      } else if (existingQueue && queuedExecutionModeTargetsFullAccess(existingQueue.mode)) {
+        await this.clearMidTurnHoldReasonsForThread(params.backend, params.threadId);
       }
       return {
         backend: params.backend,
@@ -21191,6 +21199,8 @@ export class DesktopBackendRegistry {
 
     if (queuedExecutionModeTargetsFullAccess(params.executionMode)) {
       await this.sweepPendingRequestsForMidTurnFullAccess(params.backend, params.threadId);
+    } else if (previousQueue && queuedExecutionModeTargetsFullAccess(previousQueue.mode)) {
+      await this.clearMidTurnHoldReasonsForThread(params.backend, params.threadId);
     }
 
     return {
@@ -22416,6 +22426,7 @@ export class DesktopBackendRegistry {
             ? overlay?.executionMode ?? "default"
             : await this.readAppliedExecutionMode(queue.backend, threadId);
         this.deleteQueuedExecutionMode(queueKey);
+        const auditNote = formatMidTurnAutoApprovalAuditNote(queue.autoApprovedCount ?? 0);
         await this.appendPermissionTransition({
           backend: queue.backend,
           threadId,
@@ -22428,7 +22439,9 @@ export class DesktopBackendRegistry {
             status: "cancelled",
             occurredAt: Date.now(),
             queueId: queue.queueId,
-            note: `auto-cancelled after ${MAX_QUEUE_FLUSH_ATTEMPTS} failed flush attempts`,
+            note: auditNote
+              ? `auto-cancelled after ${MAX_QUEUE_FLUSH_ATTEMPTS} failed flush attempts; ${auditNote}`
+              : `auto-cancelled after ${MAX_QUEUE_FLUSH_ATTEMPTS} failed flush attempts`,
           },
         });
         await this.emit({

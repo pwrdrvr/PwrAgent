@@ -753,6 +753,119 @@ describe("DesktopBackendRegistry mid-turn Full Access auto-approval", () => {
     }
   });
 
+  it("clears midTurnHoldReason when replacing queued Full Access with Auto and records autoApprovedCount on idle cancel (Review #1 & #6)", async () => {
+    const codexClient = new MockBackendClient({ threads: [] });
+    const overlayStore = createOverlayStoreMock();
+    const events: AgentEvent[] = [];
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore,
+    });
+    const unsubscribe = registry.onEvent((event) => {
+      events.push(event);
+    });
+
+    try {
+      const started = await registry.startThread({
+        backend: "codex",
+        executionMode: "default",
+      });
+      const threadId = started.threadId;
+      const turn = await registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "Queue Full Access then switch to Auto" }],
+      });
+      const turnId = turn.turnId ?? "turn-1";
+      await codexClient.emit({
+        method: "turn/started",
+        params: { threadId, turn: { id: turnId, status: "inProgress" } },
+      });
+
+      const riskyCard = codexClient.emitRequest({
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId,
+          turnId,
+          itemId: "cmd-risky-replace",
+          requestId: "req-risky-replace",
+          command: "rm -rf dist",
+        },
+      });
+      await waitForCondition(() =>
+        events.some((e) => commandApprovalParams(e)?.requestId === "req-risky-replace"),
+      );
+
+      // Queue Full Access -> risky card gets midTurnHoldReason; routine prompt auto-approves.
+      await registry.setThreadExecutionMode({
+        backend: "codex",
+        threadId,
+        executionMode: "full-access",
+      });
+      await waitForCondition(() =>
+        events.some(
+          (e) =>
+            commandApprovalParams(e)?.requestId === "req-risky-replace"
+            && typeof commandApprovalParams(e)?.midTurnHoldReason === "string",
+        ),
+      );
+      const routineRes = await codexClient.emitRequest({
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId,
+          turnId,
+          itemId: "cmd-routine-replace",
+          requestId: "req-routine-replace",
+          command: "git status",
+        },
+      });
+      expect(routineRes).toEqual({ decision: "accept" });
+
+      // Replace queued Full Access with queued Auto (without cancelling back to Default).
+      events.length = 0;
+      await registry.setThreadExecutionMode({
+        backend: "codex",
+        threadId,
+        executionMode: "auto",
+      });
+      // Stale midTurnHoldReason MUST be cleared and republished!
+      await waitForCondition(() =>
+        events.some(
+          (e) =>
+            commandApprovalParams(e)?.requestId === "req-risky-replace"
+            && commandApprovalParams(e)?.midTurnHoldReason === undefined,
+        ),
+      );
+
+      // Complete turn and apply an idle mode change while queue flush fails once or is cancelled via idle apply.
+      await registry.submitServerRequest({
+        backend: "codex",
+        threadId,
+        requestId: "req-risky-replace",
+        response: { decision: "decline" },
+      });
+      await expect(riskyCard).resolves.toEqual({ decision: "decline" });
+      await codexClient.emit({
+        method: "turn/completed",
+        params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+      });
+      await waitForCondition(() =>
+        events.some((e) => e.notification.method === "thread/executionMode/queueCleared"),
+      );
+      const transitions =
+        (await overlayStore.getThreadOverlayState({ backend: "codex", threadId }))
+          ?.permissionTransitionLog ?? [];
+      expect(
+        transitions.some(
+          (t) => t.status === "cancelled" && t.note?.includes("Auto-approved 1 routine prompt"),
+        ),
+      ).toBe(true);
+    } finally {
+      unsubscribe();
+      await registry.close();
+    }
+  });
+
   it("real-registry DST: arbitrary interleavings of queue, cancel, arrivals, in-flight steers, plan turns, sub-agents, missing turnIds, and turns preserve every invariant", async () => {
     type Step =
       | { type: "queue" }

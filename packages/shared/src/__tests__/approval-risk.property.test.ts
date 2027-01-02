@@ -316,6 +316,13 @@ describe("classifyApprovalRisk", () => {
       "docker compose exec c rm -rf x",
       "yarn rimraf dist",
       "env '-Srm -rf x'",
+      "pnpm --filter @scope/pkg publish",
+      "npm --prefix pkg publish",
+      "kubectl -n prod delete pod api",
+      "kubectl --context prod apply -f deploy.yaml",
+      "terraform -chdir=infra destroy",
+      "helm -n prod upgrade rel ./chart",
+      "gh -R owner/repo pr merge 1",
     ];
     for (const cmd of mustHold) {
       expect(
@@ -343,6 +350,9 @@ describe("classifyApprovalRisk", () => {
       "uv run pytest",
       "pnpm exec vitest run",
       "git -c core.pager=cat log -n 5",
+      "kubectl -n prod get pods",
+      "terraform -chdir=infra plan",
+      "gh -R owner/repo pr view 1",
     ];
     for (const cmd of mustPass) {
       expect(

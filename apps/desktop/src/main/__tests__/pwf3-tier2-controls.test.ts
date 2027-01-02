@@ -765,7 +765,7 @@ it.each([false, true])("keeps admission evidence, bounded search variants and ow
   const thread = { backend: "codex", threadId: "t" } as const;
   const summary = { id: "t", source: "codex", title: "title", titleSource: "derived", inbox: { inInbox: true }, linkedDirectories: [] };
   const state = { activeTurn: { ...thread, turnId: "busy" }, threadStatus: "active", thread: summary,
-    pendingRequest: { method: "approval", params: { threadId: "t", requestId: "r", prompt: "Continue?", turnId: null } } };
+    pendingRequest: { method: "approval", params: { threadId: "t", requestId: "r", prompt: "Continue?", turnId: null, midTurnHoldReason: "deletes files" } } };
   const search = vi.fn(async (_request: unknown) => ({ threads: [], totalCount: 9, truncated: true }));
   const jump = vi.fn(async (_request: unknown) => ({ results: [summary], incomplete: true, notes: ["warming"] }));
   // A viewer retains rows by content revision, never by the owner's snapshot ID.

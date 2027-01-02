@@ -752,6 +752,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             threadId: params.threadId, requestId: params.requestId, prompt: params.prompt, options: params.options,
             ...(params.turnId === null ? { nullTurn: true as const } : { turnId: params.turnId }),
             bypassSandbox: params.bypassSandbox, blockedPath: params.blockedPath, securityWarning: params.securityWarning,
+            midTurnHoldReason: params.midTurnHoldReason,
             justification: params.justification, acpMcpToolName: params.acpMcpToolName, acpMcpToolDetail: params.acpMcpToolDetail,
             subAgent: params.subAgent,
           } },
