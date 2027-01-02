@@ -2,8 +2,8 @@ import { ownerCapabilities, subscribeLocalTranscript } from "./app-server/owner-
 import { KnowledgeService } from "./knowledge/knowledge-service";
 import { embeddingAgentTool } from "./agent-tools/pwragent-embeddings-tool";
 import { createOwnerEmbeddingRuntime } from "./embeddings/embedding-runtime";
-import { installManagedEmbeddingArtifacts, readManagedEmbeddingArtifacts } from "./embeddings/managed-embedding-artifacts";
-import { managedEmbeddingAvailable, MANAGED_EMBEDDING_REVISION } from "./embeddings/managed-embedding-manifest";
+import { installManagedEmbeddingArtifacts, managedEmbeddingDirectory, readManagedEmbeddingArtifacts } from "./embeddings/managed-embedding-artifacts";
+import { managedEmbeddingAvailable } from "./embeddings/managed-embedding-manifest";
 import { createManagedEmbeddingOwner } from "./embeddings/managed-embedding-owner";
 import { startManagedEmbeddingProcess } from "./embeddings/managed-embedding-process";
 import { resolveActiveProfileDir, resolvePwragentRoot } from "./profile";
@@ -511,7 +511,7 @@ function prewarmInitialThreadList(permit: ProviderDiscoveryPermit): void {
 }
 
 function createManagedEmbeddingRuntime(settings: ReturnType<typeof initializeDesktopSettingsService>) {
-  const directory = path.join(resolveActiveProfileDir(), "models", "managed-embeddings", MANAGED_EMBEDDING_REVISION);
+  const directory = managedEmbeddingDirectory(resolveActiveProfileDir());
   return createManagedEmbeddingOwner({
     readSelection: () => settings.readModelsConfig().embeddings,
     enableSelection: (expected) => settings.activateManagedEmbeddings(expected),
@@ -667,7 +667,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     useMachineAcpDiscovery: !host.runtimePolicy || host.runtimePolicy.enabledBackends.some(isAcpBackendId),
     useMachineClaudeDiscovery: !host.runtimePolicy || host.runtimePolicy.enabledBackends.includes("claude"),
   }));
-  managedEmbeddings = bootMode === "active-profile" && options.recordsRendererReady && managedEmbeddingAvailable()
+  // Desktop and headless owners may restore an explicitly selected installation.
+  // Reconciliation never downloads, even if the files are missing or corrupt.
+  managedEmbeddings = bootMode === "active-profile" && managedEmbeddingAvailable()
     ? createManagedEmbeddingRuntime(settings) : undefined;
   if (managedEmbeddings) {
     ownerSubscriptions.add(config.subscribe(["models"], managedEmbeddings.reconcile));

@@ -27,6 +27,15 @@ test("--version and version print the package manifest's version without a daemo
   assert.match(badFlags.stderr, /Unknown option/);
 });
 
+test("only an explicit one-shot embeddings install can authorize a download", () => {
+  assert.match(run(["--help"]).stdout, /embeddings-install --confirm-download/);
+  for (const args of [["embeddings-install"], ["serve", "--confirm-download"], ["status", "--confirm-download"]]) {
+    const result = run(args);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--confirm-download/);
+  }
+});
+
 test("release metadata adds the tag and commit; malformed metadata is ignored", () => {
   const commit = "a".repeat(40);
   const released = versionInfo({ name: "pwragent", version: "1.3.8", pwragentRelease: { tag: "v1.3.8", commit } });

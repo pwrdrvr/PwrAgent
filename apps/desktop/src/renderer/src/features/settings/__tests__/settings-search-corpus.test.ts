@@ -40,7 +40,7 @@ describe("Settings search for the Embedding model picker", () => {
     for (const saved of [undefined, MANAGED, MANUAL]) {
       const item = result(corpus(saved), "Embedding model", "embeddings-provider");
       expect(item.unavailableReason).toBeUndefined();
-      expect(item.keywords).toEqual(expect.arrayContaining(["BGE Small", "on this Mac", "own server"]));
+      expect(item.keywords).toEqual(expect.arrayContaining(["BGE Small", "on this device", "on this Mac", "own server"]));
       expect(item.target).toMatchObject({
         section: "models",
         sub: "embeddings",

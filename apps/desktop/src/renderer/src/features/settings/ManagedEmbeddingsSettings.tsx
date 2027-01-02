@@ -8,7 +8,7 @@ export function formatDownloadSize(bytes: number): string {
 }
 
 /** The one managed model the picker offers. */
-export const MANAGED_EMBEDDING_LABEL = "BGE Small · On this Mac";
+export const MANAGED_EMBEDDING_LABEL = "BGE Small · On this device";
 
 export function managedEmbeddingBusy(status: ManagedEmbeddingStatus | undefined): boolean {
   return status?.phase === "starting" || status?.phase === "downloading"
@@ -20,9 +20,9 @@ export function managedEmbeddingTotal(status: ManagedEmbeddingStatus): number {
 }
 
 const LINES = {
-  checking: "Looking for verified files already on this Mac.",
+  checking: "Looking for verified files already on this device.",
   verifying: "Checking the files against their pinned hashes.",
-  starting: "Starting the server on this Mac and sending it a test input.",
+  starting: "Starting the server on this device and sending it a test input.",
   activating: "Saving the local model as your embeddings provider.",
   cancelling: "Stopping the download. Nothing changes.",
 } as const;
@@ -260,7 +260,7 @@ export function ManagedEmbeddingPanel({
       tone="notice"
       eyebrow={`Download ${totalText} and enable?`}
       line={`${formatDownloadSize(status.model.bytes)} model + ${formatDownloadSize(status.runtime.bytes)} runtime,`
-        + " checked against pinned hashes, then run by a private server on this Mac. No API key or API charges."}
+        + " checked against pinned hashes, then run by a private server on this device. No API key or API charges."}
       lineId={consentId}
       reservedLines={[]}
       testId="managed-embeddings-consent"
@@ -281,7 +281,7 @@ export function ManagedEmbeddingPanel({
     <ProgressStrip
       tone="ok"
       eyebrow="Ready"
-      line={`${status.model.name} answered a test input. Text goes only to its private server on this Mac.`}
+      line={`${status.model.name} answered a test input. Text goes only to its private server on this device.`}
       reservedLines={[]}
       testId="managed-embeddings-ready"
     />
