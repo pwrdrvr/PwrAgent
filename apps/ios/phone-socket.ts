@@ -10,6 +10,8 @@ export const to64 = (bytes: Uint8Array) => {
   return btoa(text);
 };
 
+export const isTailnetTeam = (team: string) => team === "tailscale" || team === "tailscale-direct";
+
 export const ways = new Ways();
 /** The shortest time that a try gets before a change of network starts it again. */
 const restartMs = 1000;
@@ -43,7 +45,11 @@ export class PhoneSocket extends EventTarget implements ViewerSocket {
   }
 
   /** What carries the session now. An event of this name says that it changed. */
-  get way(): Way { return this.host.team === "tailscale" ? "tailscale" : this.carrier === "cloudflare" ? "cloudflare" : this.path ?? "relay"; }
+  get way(): Way {
+    if (this.host.team === "tailscale-direct") return "tailscale-direct";
+    if (this.host.team === "tailscale") return "tailscale";
+    return this.carrier === "cloudflare" ? "cloudflare" : this.path ?? "relay";
+  }
 
   private call(action: string, extra: Record<string, string> = {}, carrier = this.carrier, id = this.id) {
     return window.webkit.messageHandlers.phone.postMessage({
@@ -94,7 +100,7 @@ export class PhoneSocket extends EventTarget implements ViewerSocket {
         .finally(() => { if (id === this.id) this.opening.delete(carrier); });
       if (carrier === "connect") direct = state === "ready:direct";
       return state === "ready:direct" ? "ready" : state;
-    }, carrier => { void this.call("close", {}, carrier, id).catch(() => {}); }, { interactive: interactive || team === "tailscale", computer, ways, pairing, stopped });
+    }, carrier => { void this.call("close", {}, carrier, id).catch(() => {}); }, { interactive: interactive || isTailnetTeam(team), computer, ways, pairing, stopped });
     // Swift looks for the link. Its setup messages go through the session.
     if (opened === "connect" && direct && !stopped()) this.direct = {
       ready: send => {

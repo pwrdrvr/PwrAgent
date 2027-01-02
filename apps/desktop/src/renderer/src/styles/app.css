@@ -20223,6 +20223,15 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 /* Linked iPhones read as one list; the stack's gap goes around it, not between rows. */
 .connect-devices { display: grid; }
 .connect-devices > .cloudflare-setup__client { padding-block: 8px; }
+.connect-route-choices { display: grid; }
+.connect-route-choice {
+  display: grid;
+  gap: 6px;
+  padding-block: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.connect-route-choice:last-child { border-bottom: 0; padding-bottom: 0; }
+.connect-route-choice strong { color: var(--text-primary); }
 .connect-devices .connect-relay-grant { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .connect-devices label {
   display: grid;

@@ -35,7 +35,9 @@ const serve = vi.hoisted(() => vi.fn<() => Promise<{
   diagnostic?: { code: string; command: string; checkedAt: string };
   serve: { state: string; proxyPort?: number; funnel: boolean; handlers?: Array<{ host: string; port: number; https: boolean; funnel: boolean; proxyPort?: number; loopbackTarget: boolean }> };
 }>>(async () => ({
-  connected: true, dnsName: "studio.example.ts.net", serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [
+  connected: true, dnsName: "studio.example.ts.net", deviceState: "running",
+  tailnetIPv4: "100.64.10.1", tailnetIPv6: "fd7a:115c:a1e0::1", magicDnsEnabled: true,
+  serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [
     { host: "studio.example.ts.net", port: 443, https: true, funnel: false, proxyPort: 12345, loopbackTarget: true },
   ] },
 })));
@@ -60,6 +62,7 @@ const state = vi.hoisted(() => ({
   remote: vi.fn<(listener: (event: object) => void) => () => void>(() => () => {}),
   ingress: undefined as PhoneIngress | undefined, lease: true,
   version: 1, offline: false, subscribe: vi.fn<(listener: (change: object) => void) => () => void>(() => () => {}),
+  listener: { mode: "gateway" as "disabled" | "client" | "gateway" | "dual", listenHost: "0.0.0.0", listenPort: 12345, listenerRunning: true },
 }));
 let gateway: FederationGatewayWebSocketServer;
 let endpoint = "";
@@ -67,6 +70,9 @@ const connectBridge = new ConnectBridge();
 vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({
   connectBridge,
   connectGateway: () => (state.offline ? undefined : gateway),
+  directConnectGateway: () => (state.offline || !state.listener.listenerRunning ? undefined : gateway),
+  directListenerInfo: () => state.listener,
+  loopbackListenPort: () => (state.offline ? undefined : 12345),
   localFederationDisplayName: () => state.name,
   localFederationInstanceId: () => state.localId,
   connectedPeerTargets: () => state.peers,
@@ -133,6 +139,8 @@ afterEach(async () => {
   state.offline = false;
   state.lease = true;
   state.name = "Studio";
+  state.ingress = undefined;
+  state.listener = { mode: "gateway", listenHost: "0.0.0.0", listenPort: 12345, listenerRunning: true };
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -1349,5 +1357,148 @@ it.each([4, 8, 16])("never reopens attachments across queued grant changes on %i
     expect(state.saved!.devices).toEqual(devices);
   } finally {
     stop();
+  }
+});
+
+it("pairs over Direct over tailnet with Tailscale Serve off, isolates PwrDrvr Connect and Cloudflare, and supports offline revocation", async () => {
+  await prepare();
+  state.load.mockResolvedValue(undefined);
+  // Serve is completely off; Direct over tailnet must still work.
+  serve.mockImplementation(async () => ({
+    connected: true,
+    deviceState: "running",
+    dnsName: "studio.example.ts.net",
+    magicDnsEnabled: true,
+    tailnetIPv4: "100.64.10.1",
+    tailnetIPv6: "fd7a:115c:a1e0::1",
+    serve: { state: "off", funnel: false, handlers: [] },
+  }));
+  const attach = vi.spyOn(gateway, "attachPhone");
+  try {
+    const service = getManagedConnect();
+    await service.run({ action: "connect-tailscale-direct" });
+    expect(service.status).toMatchObject({
+      linked: true,
+      state: "online",
+      route: "tailscale-direct",
+      hostname: "studio.example.ts.net",
+      port: 12345,
+    });
+    // Direct never persists `tailscale: true` (protects older builds on downgrade)
+    // and never registers PwrDrvr Connect relay ingress or touches Cloudflare checks.
+    expect(state.saved?.direct).toBe(true);
+    expect(state.saved?.tailscale).toBeUndefined();
+    expect(state.saved?.port).toBe(12345);
+    expect(state.ingress).toBeUndefined();
+    expect(state.boundary).not.toHaveBeenCalled();
+    expect(attach.mock.calls.at(-1)?.[2]).toMatchObject({ kind: "tailscale-direct", port: 12345 });
+
+    // Issue a Direct pairing QR and inspect its parameters.
+    await service.run({ action: "connect-pair" });
+    const inviteUrl = new URL(service.status.invite!.url);
+    expect(inviteUrl.searchParams.get("access")).toBe("tailscale-direct");
+    expect(inviteUrl.searchParams.get("host")).toBe("studio.example.ts.net");
+    expect(inviteUrl.searchParams.get("port")).toBe("12345");
+    expect(inviteUrl.searchParams.get("team")).toBeNull();
+
+    // Wrong-route requests fail BEFORE stopping the live Direct route.
+    await expect(service.run({ action: "connect-tailscale" })).rejects.toThrow(/Unlink the existing gateway first/);
+    await expect(service.run({ action: "connect-gateway" })).rejects.toThrow(/Unlink the existing gateway first/);
+    expect(service.status.state).toBe("online");
+    expect(service.status.route).toBe("tailscale-direct");
+
+    // Cloudflare setup storage changes do not drop the Direct phone route.
+    const local = attach.mock.calls.at(-1)![1].local!;
+    state.version++;
+    expect(local.pins()).toEqual([]);
+
+    // Save two approved phones and restart offline (loopback-only blocks Direct).
+    state.saved = {
+      ...state.saved!,
+      devices: [
+        { key: phoneA, send: true, permissions: ["attachments"] },
+        { key: phoneB, send: false },
+      ],
+    };
+    await disposeManagedConnect();
+    attach.mockClear();
+    state.listener = { mode: "gateway", listenHost: "127.0.0.1", listenPort: 12345, listenerRunning: true };
+    const offlineService = getManagedConnect();
+    await offlineService.run({ action: "restore" });
+    expect(offlineService.status).toMatchObject({
+      linked: true,
+      state: "failed",
+      route: "tailscale-direct",
+      hostname: "studio.example.ts.net",
+      port: 12345,
+      devices: [
+        { key: phoneA, send: true, permissions: ["attachments"] },
+        { key: phoneB, send: false },
+      ],
+    });
+    expect(offlineService.status.detail).toContain("127.0.0.1");
+    expect(attach).not.toHaveBeenCalled();
+
+    // Durable revocation & permission withdrawal while offline.
+    await offlineService.run({ action: "connect-revoke", key: phoneB });
+    await offlineService.run({ action: "connect-permission", key: phoneA, permission: "attachments", allow: false });
+    expect(state.saved?.devices).toEqual([{ key: phoneA, send: true }]);
+    expect(state.saved?.removed).toEqual([phoneB]);
+
+    // Bring listener back on 0.0.0.0 and confirm recovery keeps the revocation.
+    state.listener = { mode: "gateway", listenHost: "0.0.0.0", listenPort: 12345, listenerRunning: true };
+    await offlineService.run({ action: "connect-retry" });
+    expect(offlineService.status.state).toBe("online");
+    expect(offlineService.status.devices).toEqual([{ key: phoneA, send: true }]);
+    expect(attach).toHaveBeenCalledOnce();
+    expect(state.ingress).toBeUndefined();
+
+    // Unlink reports that the Federation listener is unchanged.
+    await offlineService.run({ action: "connect-unlink" });
+    expect(offlineService.status).toMatchObject({
+      linked: false,
+      state: "off",
+      detail: "Phone access removed. The Federation listener is unchanged.",
+    });
+    expect(state.saved).toBeUndefined();
+  } finally {
+    serve.mockImplementation(async () => ({
+      connected: true, dnsName: "studio.example.ts.net", deviceState: "running",
+      tailnetIPv4: "100.64.10.1", tailnetIPv6: "fd7a:115c:a1e0::1", magicDnsEnabled: true,
+      serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] },
+    }));
+  }
+});
+
+it("falls back to tailnet IPv4 for Direct over tailnet when Tailscale CLI is blocked or MagicDNS is off", async () => {
+  await prepare();
+  serve.mockImplementation(async () => ({
+    connected: false,
+    deviceState: "cli-blocked",
+    tailnetIPv4: "100.64.22.5",
+    magicDnsEnabled: false,
+    serve: { state: "off", funnel: false, handlers: [] },
+  }));
+  try {
+    const service = getManagedConnect();
+    await service.run({ action: "connect-tailscale-direct" });
+    expect(service.status).toMatchObject({
+      linked: true,
+      state: "online",
+      route: "tailscale-direct",
+      hostname: "100.64.22.5",
+      port: 12345,
+    });
+    await service.run({ action: "connect-pair" });
+    const inviteUrl = new URL(service.status.invite!.url);
+    expect(inviteUrl.searchParams.get("access")).toBe("tailscale-direct");
+    expect(inviteUrl.searchParams.get("host")).toBe("100.64.22.5");
+    expect(inviteUrl.searchParams.get("port")).toBe("12345");
+  } finally {
+    serve.mockImplementation(async () => ({
+      connected: true, dnsName: "studio.example.ts.net", deviceState: "running",
+      tailnetIPv4: "100.64.10.1", tailnetIPv6: "fd7a:115c:a1e0::1", magicDnsEnabled: true,
+      serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] },
+    }));
   }
 });

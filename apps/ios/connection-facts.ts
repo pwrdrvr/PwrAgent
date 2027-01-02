@@ -148,6 +148,7 @@ export function when(at: number, now = Date.now()) {
 /** What carries a session now, by the name that Settings and the copied facts use. */
 export function route(way: Way, name = "the computer"): Fact {
   switch (way) {
+    case "tailscale-direct": return { value: "Direct over tailnet", note: "Straight to " + name + " through Tailscale.", tone: "" };
     case "tailscale": return { value: "Tailscale Serve", note: "Through Tailscale’s HTTPS address.", tone: "" };
     case "cloudflare": return { value: "Cloudflare", tone: "" };
     case "relay": return { value: "Connect relay", note: "PwrDrvr Connect passes on data that it cannot read.", tone: "" };
@@ -163,7 +164,10 @@ export function route(way: Way, name = "the computer"): Fact {
 export function status(connection: Connection, name: string): Fact {
   const { state, session, until } = connection;
   if (session && (state === "Live" || state === "Catching up")) {
-    return { value: "Connected", note: "Over " + (session.way === "relay" ? "the " : "") + route(session.way).value + " since " + when(session.since)
+    const prefix = session.way === "tailscale-direct"
+      ? "Direct over tailnet since "
+      : "Over " + (session.way === "relay" ? "the " : "") + route(session.way).value + " since ";
+    return { value: "Connected", note: prefix + when(session.since)
       + (state === "Catching up" ? ". Threads are still loading." : "."), tone: "ok" };
   }
   const last = until ? "Last connected " + when(until) + "." : "";

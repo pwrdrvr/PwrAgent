@@ -6,6 +6,7 @@ import { hostname } from "node:os";
 import type { InvokeRemoteProject } from "@pwragent/shared/contracts/remote-projects";
 import { parseRemoteProjectRequest } from "../../federation/remote-project-input";
 import { disposeCloudflareSetupIpc, registerCloudflareSetupIpc } from "./federation-cloudflare";
+import { getManagedConnect } from "../../federation/connect-service";
 import { disposeDirectConnectionsIpc, registerDirectConnectionsIpc } from "./federation-direct-connections";
 import {
   disposeComposerFilePushIpc,
@@ -349,6 +350,7 @@ export function registerFederationIpcHandlers(): void {
     ): Promise<ConfigureFederationTailscaleResponse> => {
       const result = await getFederationTailscaleService().configure(request);
       invalidateFederationRouteChecks();
+      getManagedConnect().recheck();
       const advertisedEndpointsPreview = await readAdvertisedEndpointsPreview(
         result.status,
       );

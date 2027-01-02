@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { QRCodeSVG } from "qrcode.react";
+import type { FederationTailscaleStatus } from "@pwragent/shared/contracts/federation";
 import type { CloudflareSetupRequest, CloudflareSetupStatus, ConnectOmission } from "@pwragent/shared/contracts/federation-cloudflare";
+import { directPhoneAddress, servePhoneAddress } from "@pwragent/shared/contracts/phone-route";
 import { phonePermissions, phoneRelayEntry, type PhonePermission } from "@pwragent/shared/contracts/pwf3-phone";
+import type { DesktopFederationMode } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { SettingsCopyButton } from "./SettingsCopyValue";
-import { SettingsPendingIndicator } from "./SettingsLayout";
+import { SettingsPendingIndicator, useFocusSettingsSection } from "./SettingsLayout";
 
 type Request = Extract<CloudflareSetupRequest, { action: `connect-${string}` }>;
 type Action = Request["action"];
@@ -147,7 +150,26 @@ function routeDisplayName(route: Status["route"]): string {
   return "Cloudflare Access";
 }
 
-export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = false, repair: gatewayRepair = false, renewBy: gatewayRenewBy, canRepair = false, showToken, onRepaired, pairRef }: {
+const LOOPBACK_LISTEN_HOSTS = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);
+
+export function ConnectSetup({
+  api,
+  enabled: gatewayEnabled = true,
+  checking = false,
+  repair: gatewayRepair = false,
+  renewBy: gatewayRenewBy,
+  canRepair = false,
+  showToken,
+  onRepaired,
+  pairRef,
+  tailscaleStatus,
+  federationMode,
+  listenHost,
+  listenPort,
+  listenerRunning,
+  onOpenTailscale,
+  onStatusChange,
+}: {
   api?: DesktopApi;
   enabled?: boolean;
   checking?: boolean;
@@ -159,9 +181,21 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
   showToken?: () => void;
   onRepaired?: () => void;
   pairRef?: Ref<() => void>;
+  tailscaleStatus?: FederationTailscaleStatus;
+  federationMode?: DesktopFederationMode;
+  listenHost?: string;
+  listenPort?: number;
+  listenerRunning?: boolean;
+  onOpenTailscale?: () => void;
+  onStatusChange?: (status: Status | undefined) => void;
 }) {
   const configure = api?.configureFederationCloudflare;
+  const focusSection = useFocusSettingsSection();
+  const openTailscale = onOpenTailscale ?? (focusSection ? () => focusSection("tailscale") : undefined);
   const [status, setStatus] = useState<Status>();
+  useEffect(() => {
+    onStatusChange?.(status);
+  }, [status, onStatusChange]);
   const routeKind = status?.route;
   const tailscale = routeKind === "tailscale-serve" || routeKind === "tailscale-direct";
   const enabled = tailscale || gatewayEnabled;
@@ -170,6 +204,11 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<Action>();
   const [confirmUnlink, setConfirmUnlink] = useState(false);
+  const [switchRouteOpen, setSwitchRouteOpen] = useState(false);
+  const switchRouteRef = useRef<HTMLDetailsElement>(null);
+  const directReasonId = useId();
+  const serveReasonId = useId();
+  const cloudflareReasonId = useId();
   const [step, setStep] = useState<Step>();
   const [stopped, setStopped] = useState<Stop>();
   const [reached, setReached] = useState<ReadonlySet<Step>>(new Set());
@@ -258,8 +297,10 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
         setStatus(pairing.connect);
       } else setStatus(result.connect);
       setConfirmUnlink(false);
-    } catch {
-      if (version === generation.current) setError("Connect could not complete that change. Check the connection and try again.");
+    } catch (err) {
+      if (version === generation.current) {
+        setError(stripIpcError(err, "Connect could not complete that change. Check the connection and try again."));
+      }
     } finally {
       setBusy(undefined);
       setStep(undefined);
@@ -276,6 +317,7 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
     try {
       setStatus((await configure(request)).connect);
       setConfirmUnlink(false);
+      if (request.action === "connect-unlink") setSwitchRouteOpen(false);
     } catch (err) {
       setError(stripIpcError(err, "Connect could not complete that change. Check the connection and try again."));
     } finally {
@@ -296,8 +338,13 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
 
   const expired = status?.readiness?.kind === "validator-expired";
   useImperativeHandle(pairRef, () => () => {
-    if (enabled) void run({ action: repair || expired ? "connect-repair" : "connect-gateway" }, true);
-  }, [enabled, repair, expired, run]);
+    if (status?.linked && tailscale) {
+      setSwitchRouteOpen(true);
+      requestAnimationFrame(() => switchRouteRef.current?.scrollIntoView?.({ block: "nearest" }));
+      return;
+    }
+    if (gatewayEnabled) void run({ action: repair || expired ? "connect-repair" : "connect-gateway" }, true);
+  }, [status?.linked, tailscale, gatewayEnabled, repair, expired, run]);
 
   const button = (label: string, request: Request, primary = false) => (
     <button type="button" className={primary ? "button button--primary" : "button button--secondary"}
@@ -330,21 +377,25 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
       <SettingsPendingIndicator pending label="Checking Connect…" />
     </div>;
   }
+
+  const directReady = federationMode !== undefined && listenHost !== undefined && listenPort !== undefined
+    ? (federationMode !== "gateway" && federationMode !== "dual")
+      || LOOPBACK_LISTEN_HOSTS.has(listenHost.trim().toLowerCase())
+      || tailscaleStatus !== undefined
+      ? directPhoneAddress({
+          mode: federationMode,
+          listenHost,
+          listenPort,
+          listenerRunning: listenerRunning ?? false,
+          status: tailscaleStatus,
+        })
+      : undefined
+    : undefined;
+  const serveReady = tailscaleStatus !== undefined
+    ? servePhoneAddress({ status: tailscaleStatus, expectedListenPort: listenPort })
+    : undefined;
+
   const showRepair = available && ((repair && !repaired) || readiness === "verification-metadata" || expired || !!stopped || repairing);
-  const tailnetPair = <div className="settings-button-row">
-    <button type="button" className="button button--secondary" disabled={!configure || !status || !!busy}
-      onClick={() => void run({ action: "connect-tailscale" }, true)}>Pair iPhone over Tailscale</button>
-  </div>;
-  if (!enabled && !showRepair && !status?.linked) {
-    if (repair) return <p role="status">Repair and pair iPhone appears here once the gateway checks pass.</p>;
-    // Unlinking a legacy tunnel leaves the DNS record and tunnel to remove.
-    return <div className="cloudflare-setup">
-      {tailnetPair}
-      <p>Use Tailscale Serve with Funnel off. Connect your iPhone to the same tailnet.</p>
-      {status?.detail && <p role="status">{status.detail}</p>}
-      {error && <p role="alert">{error}</p>}
-    </div>;
-  }
   // Renewing only extends a token. The saved Access values are complete.
   const renewing = !repair && (expired || !!renewBy);
   const stop = stopped && stops[stopped];
@@ -405,27 +456,129 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
         && repairButton("Repair again", stopped === "unavailable" || stopped === "missing")}
     </div>}
   </div>;
+
+  const directDescription = directReady?.ok
+    ? `Straight to this gateway at ${directReady.hostname}:${directReady.port}. Needs Tailscale on both devices. Serve, Funnel, Cloudflare and PwrDrvr Connect aren’t used.`
+    : "Straight to this gateway over your tailnet. Needs Tailscale on both devices. Serve, Funnel, Cloudflare and PwrDrvr Connect aren’t used.";
+  const serveDescription = "Through Tailscale’s private HTTPS address. Needs Tailscale on both devices. The gateway can stay on 127.0.0.1.";
+  const cloudflareDescription = "Sign in through Cloudflare. The iPhone doesn’t need Tailscale.";
+  const cloudflareBlockedReason = !gatewayEnabled
+    ? gatewayRepair
+      ? "Repair and pair iPhone appears here once the gateway checks pass."
+      : checking
+        ? "Checking Cloudflare Access gateway…"
+        : "Set up and verify a Cloudflare Access sign-in gateway above first."
+    : undefined;
+
+  const openTailscaleLink = openTailscale ? <>{" "}<button type="button" className="cloudflare-setup__link" onClick={openTailscale}>Open Tailscale settings</button></> : null;
+  const routeChoices = !status?.linked && !stopped && !repairing && <>
+    <p>Choose how iPhones reach this computer. You approve each iPhone here.</p>
+    <div className="connect-route-choices">
+      <div className="connect-route-choice">
+        <strong>Direct over tailnet</strong>
+        <p>{directDescription}</p>
+        {directReady && !directReady.ok && <p id={directReasonId} className="cloudflare-setup__hint">{directReady.detail}{openTailscaleLink}</p>}
+        <div className="settings-button-row">
+          <button
+            type="button"
+            className="button button--secondary"
+            disabled={!configure || !status || !!busy || (directReady !== undefined && !directReady.ok)}
+            aria-busy={busy === "connect-tailscale-direct" || undefined}
+            aria-describedby={directReady && !directReady.ok ? directReasonId : undefined}
+            onClick={() => void run({ action: "connect-tailscale-direct" }, true)}
+          >Pair iPhone directly over tailnet</button>
+        </div>
+      </div>
+      <div className="connect-route-choice">
+        <strong>Tailscale Serve</strong>
+        <p>{serveDescription}</p>
+        {serveReady && !serveReady.ok && <p id={serveReasonId} className="cloudflare-setup__hint">{serveReady.detail}{openTailscaleLink}</p>}
+        <div className="settings-button-row">
+          <button
+            type="button"
+            className="button button--secondary"
+            disabled={!configure || !status || !!busy || (serveReady !== undefined && !serveReady.ok)}
+            aria-busy={busy === "connect-tailscale" || undefined}
+            aria-describedby={serveReady && !serveReady.ok ? serveReasonId : undefined}
+            onClick={() => void run({ action: "connect-tailscale" }, true)}
+          >Pair iPhone with Tailscale Serve</button>
+        </div>
+      </div>
+      {!showRepair && <div className="connect-route-choice">
+        <strong>Cloudflare Access</strong>
+        <p>{cloudflareDescription}</p>
+        {cloudflareBlockedReason && <p id={cloudflareReasonId} role={gatewayRepair ? "status" : undefined} className="cloudflare-setup__hint">{cloudflareBlockedReason}</p>}
+        <div className="settings-button-row">
+          <button
+            type="button"
+            className={gatewayEnabled ? "button button--primary" : "button button--secondary"}
+            disabled={!configure || !status || !!busy || !gatewayEnabled}
+            aria-busy={busy === "connect-gateway" || undefined}
+            aria-describedby={cloudflareBlockedReason ? cloudflareReasonId : undefined}
+            onClick={() => void run({ action: "connect-gateway" }, true)}
+          >Pair iPhone with Cloudflare Access</button>
+        </div>
+      </div>}
+    </div>
+  </>;
+
+  const deviceCount = status?.devices?.length ?? 0;
+  const activeRouteName = routeKind ? routeDisplayName(routeKind) : "this computer";
+  const otherRoutes = status?.linked ? ([
+    routeKind !== "tailscale-direct" && {
+      key: "tailscale-direct",
+      title: "Direct over tailnet",
+      description: directDescription,
+      statusText: directReady === undefined
+        ? undefined
+        : directReady.ok
+          ? `Ready at ${directReady.hostname}:${directReady.port}.`
+          : directReady.detail,
+      showTailscaleLink: Boolean(directReady && !directReady.ok),
+    },
+    routeKind !== "tailscale-serve" && {
+      key: "tailscale-serve",
+      title: "Tailscale Serve",
+      description: serveDescription,
+      statusText: serveReady === undefined
+        ? undefined
+        : serveReady.ok
+          ? `Ready at ${serveReady.port === 443 ? serveReady.hostname : `${serveReady.hostname}:${serveReady.port}`}.`
+          : serveReady.detail,
+      showTailscaleLink: Boolean(serveReady && !serveReady.ok),
+    },
+    routeKind !== "cloudflare" && {
+      key: "cloudflare",
+      title: "Cloudflare Access",
+      description: cloudflareDescription,
+      statusText: gatewayEnabled ? "Ready." : cloudflareBlockedReason,
+      showTailscaleLink: false,
+    },
+  ] as const).filter((item): item is Exclude<typeof item, false> => Boolean(item)) : [];
+
+  const pendingLabel = busy === "connect-gateway"
+    ? "Checking Cloudflare Access…"
+    : busy === "connect-tailscale"
+      ? "Checking Tailscale Serve…"
+      : busy === "connect-tailscale-direct"
+        ? "Checking Direct over tailnet…"
+        : "Updating Connect…";
+
   return <div className="cloudflare-setup">
       <strong>iPhones{status && " · " + (repairing ? "Repairing" : stopped ? "Stopped" : states[status.state])}</strong>
-      {!status?.linked && !stopped && !repairing && tailnetPair}
       {repairView}
-      {!status?.linked ? !showRepair && <>
-        <p>Cloudflare checks sign-in before traffic reaches this computer. You approve each phone here.</p>
-        <div className="settings-button-row">
-          <button type="button" className="button button--primary" disabled={!configure || !status || !!busy}
-            onClick={() => void run({ action: "connect-gateway" }, true)}>Pair iPhone</button>
-        </div>
-      </> : <>
-        <p>{tailscale ? `${routeDisplayName(routeKind)} · ` : ""}End-to-end encrypted{formatRouteAddress(status) ? ` · ${formatRouteAddress(status)}` : ""}</p>
-        {status.state !== "online" && status.devices?.length ? <p role="note">You can revoke an iPhone or remove a permission now. It applies before any iPhone reconnects.</p> : null}
+      {routeChoices}
+      {status?.linked && <>
+        <p>{routeKind ? `${routeDisplayName(routeKind)} · ` : ""}End-to-end encrypted{formatRouteAddress(status) ? ` · ${formatRouteAddress(status)}` : ""}</p>
+        {status.state !== "online" && deviceCount > 0 ? <p role="note">You can revoke an iPhone or remove a permission now. It applies before any iPhone reconnects.</p> : null}
         {status.state === "online" && !showRepair && available && renewBy && Date.parse(renewBy) > Date.now() && <>
           <p role="note">This gateway’s Cloudflare token expires {new Date(renewBy).toLocaleDateString()}. After that, iPhones cannot reconnect until it is renewed.</p>
           <div className="settings-button-row">
             {button("Renew token", { action: "connect-repair" })}
           </div>
         </>}
-        {status.devices?.length ? <div className="connect-devices">
-          {status.devices.map(({ key, send, permissions }) => <div key={key} className="cloudflare-setup__client">
+        {deviceCount > 0 ? <div className="connect-devices">
+          {status.devices!.map(({ key, send, permissions }) => <div key={key} className="cloudflare-setup__client">
             <div>
               <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
               {send && phonePermissions.map(permission => {
@@ -444,7 +597,7 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
             {removal("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
           </div>)}
         </div> : null}
-        {status.devices?.length ? <p>A paired iPhone also opens threads on your directly connected computers, with the same access it has here. Reconnect the iPhone to use new permissions. Removing a permission takes effect immediately.</p> : null}
+        {deviceCount > 0 ? <p>A paired iPhone also opens threads on your directly connected computers, with the same access it has here. Reconnect the iPhone to use new permissions. Removing a permission takes effect immediately.</p> : null}
         {status.devices?.some(device => phoneRelayEntry(status.relayGateway, device.key)) && <p>
           For voice access through another gateway, copy the grant. On the computer with the threads, paste it inside
           {" "}<code>phone_relay_grants = [ … ]</code> under <code>[federation]</code> in <code>config.toml</code>.
@@ -455,7 +608,7 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
         {status.omitted?.length ? <Omitted computers={status.omitted} /> : null}
         {!enabled && status.invite && !checkingQr && <p role="status">Pairing is paused until gateway checks pass.</p>}
         {(checkingQr || (invite && !candidate)) && <>
-          <p>{tailscale ? "Connect your iPhone to Tailscale, then scan with Camera." : "Scan with the iPhone Camera, then sign in through Cloudflare Access."} This code expires in five minutes.</p>
+          <p>{tailscale ? "Turn on Tailscale on your iPhone, then scan with Camera." : "Scan with the iPhone Camera, then sign in through Cloudflare Access."} This code pairs an iPhone, not a computer. It expires in five minutes.</p>
           {invite ? <div className="connect-qr" tabIndex={-1} ref={qr}><QRCodeSVG title="Pair this computer with PwrAgent on iPhone" value={invite.url} size={216} marginSize={4} /></div>
             : <div className="connect-qr-paused" role="status">Pairing is paused while the gateway is checked.</div>}
           <div className="settings-button-row">
@@ -477,15 +630,34 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
           {!confirmUnlink && <button type="button" className="button button--secondary"
             onClick={() => setConfirmUnlink(true)}>Unlink this computer</button>}
         </div>
-        {confirmUnlink && <>
-          <p>Disconnect and forget all phones? The Federation gateway will keep running.</p>
+        {confirmUnlink && <div className="cloudflare-setup__notice" role="note">
+          {deviceCount > 0 ? <>
+            <strong>Unlink {deviceCount === 1 ? "1 iPhone" : `${deviceCount} iPhones`} from {activeRouteName}?</strong>
+            <p>They disconnect now and need to be paired again, on this route or another. Each iPhone keeps its old entry until you choose Forget this computer there. Federation, Tailscale Serve and Cloudflare settings don’t change.</p>
+          </> : <p>Unlink {activeRouteName}? You can then choose another route.</p>}
           <div className="settings-button-row">
-            {removal("Stop and unlink", { action: "connect-unlink" })}
+            {removal("Unlink iPhones", { action: "connect-unlink" })}
             <button type="button" className="button button--secondary" onClick={() => setConfirmUnlink(false)}>Keep linked</button>
           </div>
-        </>}
+        </div>}
+        {!repairing && !stopped && <details
+          ref={switchRouteRef}
+          className="cloudflare-setup__help"
+          open={switchRouteOpen || undefined}
+          onToggle={event => setSwitchRouteOpen(event.currentTarget.open)}
+        >
+          <summary>Use another route</summary>
+          <p>iPhones use one route at a time. To change it, unlink this computer, then pair each iPhone again.</p>
+          <div className="connect-route-choices">
+            {otherRoutes.map(item => <div key={item.key} className="connect-route-choice">
+              <strong>{item.title}</strong>
+              <p>{item.description}</p>
+              {item.statusText && <p className="cloudflare-setup__hint">{item.statusText}{item.showTailscaleLink ? openTailscaleLink : null}</p>}
+            </div>)}
+          </div>
+        </details>}
       </>}
-      <SettingsPendingIndicator pending={!!removing || (!!busy && !repairing)} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
+      <SettingsPendingIndicator pending={!!removing || (!!busy && !repairing)} label={pendingLabel} />
       {status?.detail && !showRepair && <p role="status">{status.detail}</p>}
       {status?.compatibility && <p role="note">{status.compatibility.detail}</p>}
       {error && <p role="alert" className="cloudflare-setup__error">{error}</p>}

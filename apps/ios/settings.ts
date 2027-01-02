@@ -19,8 +19,13 @@ export type SettingsComputer = {
 };
 
 function formatComputerAddress({ hostname, port, team }: Pick<SettingsComputer, "hostname" | "port" | "team">): string {
+  if (team === "tailscale-direct" && port !== undefined) return `${hostname}:${port}`;
   if (team === "tailscale" && port !== undefined && port !== 443) return `${hostname}:${port}`;
   return hostname;
+}
+
+function isTailnetComputer(team: string): boolean {
+  return team === "tailscale" || team === "tailscale-direct";
 }
 
 /** Computers behind a paired one. */
@@ -275,7 +280,9 @@ export function diagnostics(app: AppFacts, computers: readonly SettingsComputer[
       lines.push("  Connected since: " + new Date(session.since).toISOString(), "  Route: " + route(session.way).value + " (" + session.way + ")", "  Access: " + (grant(session.scopes) || "None") + " (" + session.scopes + ")",
         "  Protocol: CONNECT " + session.connect + ", NAVIGATION " + session.navigation);
     } else if (until) lines.push("  Last connected: " + new Date(until).toISOString());
-    if (team === "tailscale") {
+    if (team === "tailscale-direct") {
+      lines.push("  Direct over tailnet", "  Address: " + address);
+    } else if (team === "tailscale") {
       lines.push("  Tailscale Serve", "  Address: " + address);
     } else {
       lines.push("  Cloudflare Access: " + signedIn(connection).value, "  Address: " + address, "  Team: " + team);
@@ -402,6 +409,7 @@ export class SettingsScreen {
 
   /** Read the saved sign-in again whenever the connection has changed. */
   private known(computer: SettingsComputer): SettingsComputer {
+    if (isTailnetComputer(computer.team)) return computer;
     const { id, connection } = computer;
     const asked = JSON.stringify([connection.state, connection.session?.since, connection.problem?.at]);
     let entry = this.signIns.get(id);
@@ -595,7 +603,7 @@ export class SettingsScreen {
   private computer(computer: SettingsComputer): Section[] {
     const { port, hero } = this, { id, name, connection } = computer, others = port.others(id), { state, session, problem } = connection;
     const address = formatComputerAddress(computer);
-    const kind = computer.team === "tailscale" ? "tailscale" : "cloudflare";
+    const kind = computer.team === "tailscale-direct" ? "tailscale-direct" : computer.team === "tailscale" ? "tailscale" : "cloudflare";
     const now = status(connection, name), access = signedIn(connection), needs = missing(session);
     const why = problem && explain(problem.reason, name, kind, computer.port);
     if (hero) {
@@ -606,8 +614,8 @@ export class SettingsScreen {
     }
     const connecting = state === "Connecting";
     const confirming = this.confirming === "forget";
-    const protection: Section = computer.team === "tailscale" ? {
-      key: "access", title: "Tailscale Serve",
+    const protection: Section = isTailnetComputer(computer.team) ? {
+      key: "access", title: computer.team === "tailscale-direct" ? "Direct over tailnet" : "Tailscale Serve",
       foot: "Keep Tailscale connected on this iPhone and " + name + ". Cloudflare and PwrDrvr Connect aren’t used.",
       rows: [["host", { kind: "fact", label: "Address", value: address }]],
     } : {
@@ -673,7 +681,7 @@ export class SettingsScreen {
       key: "forget", title: confirming ? "Forget " + name + "?" : undefined,
       foot: confirming ? name + " keeps this iPhone in its list until you choose Revoke " + computer.phone + " there. To use it here again, pair it again." : undefined,
       rows: confirming ? [
-        ["what", { kind: "text", text: ["This deletes from this iPhone:", ...forgets(name, port.kept(id), computer.team === "tailscale").map(text => "• " + text + ".")].join("\n") }],
+        ["what", { kind: "text", text: ["This deletes from this iPhone:", ...forgets(name, port.kept(id), isTailnetComputer(computer.team)).map(text => "• " + text + ".")].join("\n") }],
         port.preferences.current.voiceComputer?.id === id && ["voice", { kind: "text", text: "Start calls on will return to Automatic." }],
         ["yes", { kind: "action", label: "Forget " + name, danger: true, run: () => void port.forget(id).catch(() => port.storageFailed()) }],
         ["no", { kind: "action", label: "Keep " + name, run: () => this.confirm("forget", false) }],

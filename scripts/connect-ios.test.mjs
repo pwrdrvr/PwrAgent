@@ -449,6 +449,103 @@ it("supports non-default Tailscale Serve HTTPS ports and rejects invalid or Clou
     expect.objectContaining({ action: "open", host: "studio.example.ts.net", team: "tailscale", port: "8443" }));
 });
 
+it("pairs over Direct over tailnet with MagicDNS or 100.64/10 IPv4, requires port, rejects team, and never uses Cloudflare or Connect relay", async () => {
+  const { detail, tick } = await phone();
+  // Missing port is rejected for Direct over tailnet.
+  await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+    id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access: "tailscale-direct",
+    host: "studio.example.ts.net", expires: String(Date.now() + 60000),
+  }));
+  expect(document.getElementById("status").textContent).toContain("Scan a new code");
+
+  // Team parameter on Direct over tailnet is rejected.
+  await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+    id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access: "tailscale-direct",
+    host: "studio.example.ts.net", port: "47830", team: "team.cloudflareaccess.com", expires: String(Date.now() + 60000),
+  }));
+  expect(document.getElementById("status").textContent).toContain("Scan a new code");
+
+  // Non-tailnet IPv4 is rejected for Direct over tailnet.
+  await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+    id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access: "tailscale-direct",
+    host: "192.168.1.5", port: "47830", expires: String(Date.now() + 60000),
+  }));
+  expect(document.getElementById("status").textContent).toContain("Scan a new code");
+
+  // Valid Direct over tailnet with MagicDNS + port.
+  await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+    id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access: "tailscale-direct",
+    host: "studio.example.ts.net", port: "47830", expires: String(Date.now() + 60000),
+  }));
+  expect(detail.querySelector("h1")?.textContent).toBe("studio.example.ts.net:47830");
+  expect(detail.textContent).not.toContain("Cloudflare");
+  const pairDns = [...detail.querySelectorAll("button")].find(button => button.textContent === "Pair directly over tailnet");
+  expect(pairDns).toBeDefined();
+  pairDns.click();
+  await tick();
+  expect(window.webkit.messageHandlers.phone.postMessage).toHaveBeenCalledWith(
+    expect.objectContaining({ action: "open", host: "studio.example.ts.net", team: "tailscale-direct", port: "47830" }));
+
+  // Valid Direct over tailnet with 100.64.0.0/10 IPv4 + port (separate computer).
+  const ipv4Id = "00000000-0000-4000-8000-000000000099";
+  await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+    id: ipv4Id, key: "C".repeat(43), nonce: "M".repeat(32), access: "tailscale-direct",
+    host: "100.64.10.5", port: "47830", expires: String(Date.now() + 60000),
+  }));
+  expect(detail.querySelector("h1")?.textContent).toBe("100.64.10.5:47830");
+  const pairIp = [...detail.querySelectorAll("button")].find(button => button.textContent === "Pair directly over tailnet");
+  expect(pairIp).toBeDefined();
+  pairIp.click();
+  await tick();
+  expect(window.webkit.messageHandlers.phone.postMessage).toHaveBeenCalledWith(
+    expect.objectContaining({ action: "open", host: "100.64.10.5", team: "tailscale-direct", port: "47830" }));
+});
+
+it("explains Direct over tailnet, Tailscale Serve, and Cloudflare routes distinctly in connection facts", async () => {
+  const facts = await import("../apps/ios/connection-facts.ts");
+  expect(facts.route("tailscale-direct", "Studio")).toEqual({
+    value: "Direct over tailnet",
+    note: "Straight to Studio through Tailscale.",
+    tone: "",
+  });
+  expect(facts.route("tailscale", "Studio")).toEqual({
+    value: "Tailscale Serve",
+    note: "Through Tailscale’s HTTPS address.",
+    tone: "",
+  });
+  expect(facts.route("cloudflare", "Studio").value).toBe("Cloudflare");
+
+  const directConnected = facts.status({
+    state: "Live",
+    session: { since: Date.now(), way: "tailscale-direct", scopes: 7, connect: 26, navigation: 5 },
+  }, "Studio");
+  expect(directConnected.note).toMatch(/^Direct over tailnet since /);
+  expect(directConnected.note).not.toContain("Over Direct over tailnet");
+
+  const serveConnected = facts.status({
+    state: "Live",
+    session: { since: Date.now(), way: "tailscale", scopes: 7, connect: 26, navigation: 5 },
+  }, "Studio");
+  expect(serveConnected.note).toMatch(/^Over Tailscale Serve since /);
+
+  expect(facts.explain("refused", "Studio", "tailscale-direct", 47830)).toEqual({
+    what: "Studio isn’t accepting connections on port 47830.",
+    todo: "Open PwrAgent there and check Settings → Federation → PwrAgent Connect.",
+  });
+  expect(facts.explain("no-address", "Studio", "tailscale-direct")).toEqual({
+    what: "This iPhone couldn’t find Studio on your tailnet.",
+    todo: "Open Tailscale, connect to the same tailnet and turn on Use Tailscale DNS.",
+  });
+  expect(facts.explain("http-502", "Studio", "tailscale")).toEqual({
+    what: "Tailscale Serve couldn’t reach PwrAgent on Studio.",
+    todo: "Open PwrAgent there.",
+  });
+  expect(facts.explain("tls", "Studio", "tailscale")).toEqual({
+    what: "The HTTPS certificate for Studio wasn’t accepted.",
+    todo: "Check HTTPS certificates in your tailnet’s DNS settings.",
+  });
+});
+
 it.each([false, true])("checks a queued pairing link after recovery and keeps the result visible (expired %s)", async expired => {
   const gate = Promise.withResolvers();
   const readHosts = vi.fn(JSON.stringify).mockReturnValueOnce(gate.promise);

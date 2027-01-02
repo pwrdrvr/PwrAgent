@@ -3310,6 +3310,26 @@ export class DesktopFederationRuntime {
     return this.server;
   }
 
+  /** Gateway server reachable directly over tailnet (wildcard or tailnet-IP bind). */
+  directConnectGateway(listenPort: number) {
+    if (this.stopping || !this.server || this.boundListenPort() !== listenPort) return undefined;
+    return this.server;
+  }
+
+  /** Current listener mode, host, port, and live status for Direct over tailnet phone routing. */
+  directListenerInfo() {
+    const config = getDesktopSettingsService().readFederationConfig();
+    const boundPort = this.boundListenPort();
+    const listenHostMatch = /^ws:\/\/(\[[^\]]+\]|[^/:]+):(\d+)$/i.exec(this.listenUrl ?? "");
+    const liveHost = listenHostMatch?.[1];
+    return {
+      mode: config.mode,
+      listenHost: liveHost ?? config.listenHost,
+      listenPort: boundPort ?? config.listenPort,
+      listenerRunning: !this.stopping && Boolean(this.server) && boundPort !== undefined,
+    };
+  }
+
   cloudflareSecurityProbes(listenPort: number) {
     if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535
       || this.stopping || !this.server || this.loopbackListenPort() !== listenPort) {

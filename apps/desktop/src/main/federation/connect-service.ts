@@ -8,7 +8,7 @@ import { phoneGatewayTag } from "@pwragent/federation/pwr-connect/phone";
 import type {
   CloudflareSetupRequest, CloudflareSetupStatus, ConnectGatewayReadiness, PhoneRoute,
 } from "@pwragent/shared/contracts/federation-cloudflare";
-import { servePhoneAddress } from "@pwragent/shared/contracts/phone-route";
+import { directPhoneAddress, servePhoneAddress } from "@pwragent/shared/contracts/phone-route";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { deviceScopes, pairedDevice, phonePermissions, phoneScope, phoneScopePermissions } from "@pwragent/shared/contracts/pwf3-phone";
 import { FALLBACK_LOCAL_MACHINE_LABEL, sanitizeMachineDisplayName } from "@pwragent/shared/connect-display-labels";
@@ -176,7 +176,52 @@ async function tailnetGateway(record: ConnectRegistration | undefined, signal: A
     return active() && check.ok && check.hostname === resolved.hostname
       && check.port === resolved.port && check.proxyPort === resolved.proxyPort;
   };
-  return { hostname: resolved.hostname, port: resolved.port, gateway, active, tailnetReady };
+  return { kind: "tailscale-serve" as const, hostname: resolved.hostname, port: resolved.port, gateway, active, tailnetReady };
+}
+
+async function directTailnetGateway(record: ConnectRegistration | undefined, signal: AbortSignal, claim: () => void) {
+  const read = () => getFederationTailscaleService().readStatus();
+  const status = await read();
+  signal.throwIfAborted();
+  const owner = getConnectOwner();
+  const listener = owner.directListenerInfo();
+  const resolved = directPhoneAddress({
+    mode: listener.mode ?? "disabled",
+    listenHost: listener.listenHost ?? "127.0.0.1",
+    listenPort: listener.listenPort ?? 0,
+    listenerRunning: listener.listenerRunning,
+    status,
+    savedHost: record?.hostname,
+    savedPort: record?.port,
+  });
+  if (!resolved.ok) {
+    if (resolved.transient) throw new TailnetPending(resolved.detail);
+    throw new SetupFailure(resolved.detail);
+  }
+  const current = () => getConnectOwner().directConnectGateway(resolved.port);
+  const gateway = current();
+  if (!gateway) throw new TailnetPending("The Federation listener isn’t running.");
+  claim();
+  const active = () => !signal.aborted && current() === gateway;
+  const directReady = async () => {
+    if (!active()) return { ok: false, localTailnetIps: [] as readonly string[] };
+    const next = await read();
+    const live = getConnectOwner().directListenerInfo();
+    const check = directPhoneAddress({
+      mode: live.mode ?? "disabled",
+      listenHost: live.listenHost ?? "127.0.0.1",
+      listenPort: live.listenPort ?? 0,
+      listenerRunning: live.listenerRunning,
+      status: next,
+      savedHost: resolved.hostname,
+      savedPort: resolved.port,
+    });
+    if (!active() || !check.ok || check.hostname !== resolved.hostname || check.port !== resolved.port) {
+      return { ok: false, localTailnetIps: [] as readonly string[] };
+    }
+    return { ok: true, localTailnetIps: check.tailnetIps };
+  };
+  return { kind: "tailscale-direct" as const, hostname: resolved.hostname, port: resolved.port, gateway, active, directReady };
 }
 
 /** How many removed phones a gateway remembers, so that each can still learn of it. */
@@ -254,10 +299,22 @@ class ManagedConnect {
     };
     const pending = this.pairing.current;
     if (!pending || !this.publicKey || !route || !this.active?.()) return status;
-    const params = new URLSearchParams({ id: record.host, host: record.hostname, key: this.publicKey,
-      ...(route === "cloudflare" ? { access: "oauth", team: record.gateway!.team } : { access: "tailscale" }),
-      ...(route === "tailscale-serve" && record.port !== undefined && record.port !== 443 ? { port: String(record.port) } : {}),
-      name: ownerName(), nonce: pending.nonce, expires: String(pending.expires) });
+    const params = new URLSearchParams({
+      id: record.host,
+      host: record.hostname,
+      key: this.publicKey,
+      ...(route === "cloudflare"
+        ? { access: "oauth", team: record.gateway!.team }
+        : route === "tailscale-direct"
+          ? { access: "tailscale-direct", ...(record.port !== undefined && { port: String(record.port) }) }
+          : {
+              access: "tailscale",
+              ...(record.port !== undefined && record.port !== 443 ? { port: String(record.port) } : {}),
+            }),
+      name: ownerName(),
+      nonce: pending.nonce,
+      expires: String(pending.expires),
+    });
     return { ...status, invite: { ...pending, url: "pwragent-mobile://pair?" + params } };
   }
 
@@ -517,6 +574,7 @@ class ManagedConnect {
     const existingRoute = phoneRegistrationRoute(existing);
     if (existing && (
       (action === "connect-tailscale" && existingRoute !== "tailscale-serve")
+      || (action === "connect-tailscale-direct" && existingRoute !== "tailscale-direct")
       || (action === "connect-gateway" && existingRoute !== "cloudflare")
     )) {
       throw new SetupFailure("Unlink the existing gateway first.");
@@ -525,7 +583,13 @@ class ManagedConnect {
 
     let linked = this.state.linked;
     let routeHint: PhoneRoute | undefined = existingRoute
-      ?? (action === "connect-tailscale" ? "tailscale-serve" : action === "connect-gateway" ? "cloudflare" : undefined);
+      ?? (action === "connect-tailscale"
+        ? "tailscale-serve"
+        : action === "connect-tailscale-direct"
+          ? "tailscale-direct"
+          : action === "connect-gateway"
+            ? "cloudflare"
+            : undefined);
     this.stop();
     const { signal } = this.controller = new AbortController();
     const version = getCloudflareSetupStorageVersion();
@@ -579,7 +643,7 @@ class ManagedConnect {
       this.saved = record;
       linked = !!record;
       signal.throwIfAborted();
-      if (!record && action !== "connect-gateway" && action !== "connect-tailscale") {
+      if (!record && action !== "connect-gateway" && action !== "connect-tailscale" && action !== "connect-tailscale-direct") {
         this.withdraw();
         this.state = { linked: false, state: "off" };
         return;
@@ -594,6 +658,29 @@ class ManagedConnect {
       // A background check can take a minute. Leave the reason the route is
       // closed, and Retry Connect, on screen until it has an answer.
       if (!automatic || this.state.state === "online") this.state = { linked, state: "starting" };
+      if (recordRoute === "tailscale-direct" || (!record && action === "connect-tailscale-direct")) {
+        if (record && recordRoute !== "tailscale-direct") throw new SetupFailure("Unlink the existing gateway first.");
+        const target = await directTailnetGateway(record, signal, this.claim);
+        if (!record) {
+          record = {
+            host: randomUUID(),
+            hostname: target.hostname,
+            direct: true,
+            port: target.port,
+            privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+            devices: [],
+          };
+          await saveConnectRegistration(record);
+          this.saved = record;
+          linked = true;
+        }
+        signal.throwIfAborted();
+        this.serve(record, version);
+        this.start(record, target, signal);
+        this.state = { linked: true, state: "online" };
+        this.failures = 0;
+        return;
+      }
       if (recordRoute === "tailscale-serve" || (!record && action === "connect-tailscale")) {
         if (record && recordRoute !== "tailscale-serve") throw new SetupFailure("Unlink the existing gateway first.");
         const target = await tailnetGateway(record, signal, this.claim);
@@ -766,7 +853,11 @@ class ManagedConnect {
     } };
   }
 
-  private start(record: ConnectRegistration, target: Awaited<ReturnType<typeof protectedGateway | typeof tailnetGateway>>, signal: AbortSignal) {
+  private start(
+    record: ConnectRegistration,
+    target: Awaited<ReturnType<typeof protectedGateway | typeof tailnetGateway | typeof directTailnetGateway>>,
+    signal: AbortSignal,
+  ) {
     const { identity, options } = this.service!;
     this.publicKey = Buffer.from(identity.key).toString("base64url");
     // A detached route must never consult the replacement gateway's grants.
@@ -786,9 +877,11 @@ class ManagedConnect {
         },
         subscribe: this.subscribe,
       },
-    }, "tailnetReady" in target
-      ? { kind: "tailscale-serve", port: target.port, ready: target.tailnetReady }
-      : { kind: "cloudflare" });
+    }, "directReady" in target
+      ? { kind: "tailscale-direct", port: target.port, ready: target.directReady }
+      : "tailnetReady" in target
+        ? { kind: "tailscale-serve", port: target.port, ready: target.tailnetReady }
+        : { kind: "cloudflare" });
     const timer = setInterval(() => {
       if (this.active?.()) return;
       this.cancel();

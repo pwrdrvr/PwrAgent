@@ -286,6 +286,7 @@ export function registerCloudflareSetupIpc(): void {
     try {
       switch (request.action) {
         case "connect-tailscale":
+        case "connect-tailscale-direct":
         case "connect-gateway":
         case "connect-retry":
         case "connect-pair":

@@ -36,12 +36,12 @@ it("enables pairing when validation overlaps the initial phone status read", asy
   const initial = Promise.withResolvers<CloudflareSetupStatus>();
   const api = { configureFederationCloudflare: () => initial.promise } as DesktopApi;
   const view = render(<ConnectSetup api={api} />);
-  expect(screen.getByRole("button", { name: "Pair iPhone" })).toBeDisabled();
+  expect(screen.getByText("Checking Connect…")).toBeVisible();
   view.rerender(<ConnectSetup api={api} enabled={false} checking />);
   await act(async () => { initial.resolve(older); });
   view.rerender(<ConnectSetup api={api} />);
   await act(async () => {});
-  expect(screen.getByRole("button", { name: "Pair iPhone" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Pair iPhone with Cloudflare Access" })).toBeEnabled();
   view.unmount();
 });
 

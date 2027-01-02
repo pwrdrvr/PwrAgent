@@ -6,6 +6,7 @@ import type {
   CloudflareSetupLink,
   CloudflareSetupRequest,
   CloudflareSetupStatus,
+  PhoneRoute,
 } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopFederationMode, DesktopSettingsConfigPatch } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -40,6 +41,8 @@ type Props = {
   manual?: ReactNode;
   /** Whether this instance presents Cloudflare credentials as a client, so the chip does not read "Not set up". */
   manualConfigured?: boolean;
+  /** Active iPhone gateway route, used to warn before cutting Direct phones off. */
+  phoneRoute?: PhoneRoute;
 };
 
 type StageProgress = { state: "done" | "current" | "waiting"; label: string };
@@ -634,6 +637,9 @@ export function CloudflareSetup(props: Props) {
         {listenerReachable ? null : listenButton("0.0.0.0", "Listen on 0.0.0.0")}
         {listenButton("127.0.0.1", "Listen on 127.0.0.1 only")}
       </div>
+      {props.phoneRoute === "tailscale-direct"
+        ? <p>iPhones paired over Direct over tailnet will disconnect.</p>
+        : null}
     </div>}
     {listenerMessage ? <p role="status">{listenerMessage}</p> : null}
   </>;
@@ -693,8 +699,8 @@ export function CloudflareSetup(props: Props) {
   </div>;
 
   return <SettingsSection sectionId="connect" eyebrow="Remote access" title="PwrAgent Connect"
-    searchKeywords={["Pair iPhone over Tailscale", "Choose your Cloudflare domain", "Gateway hostname", "Connect address", "Pair a computer", "Connect to a gateway"]}
-    description="Pair an iPhone over Tailscale Serve or set up Cloudflare for phones and computers." chip={chip} chipKind={chipKind}>
+    searchKeywords={["Pair iPhone directly over tailnet", "Pair iPhone with Tailscale Serve", "Pair iPhone with Cloudflare Access", "Direct over tailnet", "Choose your Cloudflare domain", "Gateway hostname", "Connect address", "Pair a computer", "Connect to a gateway"]}
+    description="Pair an iPhone over Direct over tailnet, Tailscale Serve, or Cloudflare Access, or connect computers through Cloudflare." chip={chip} chipKind={chipKind}>
     <div className="cloudflare-setup">
       {guideHost && status && api?.configureFederationCloudflare && <ConnectGatewaySetup host={guideHost}
         status={status} configure={api.configureFederationCloudflare} run={run} busy={busy} error={error}

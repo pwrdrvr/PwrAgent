@@ -9,6 +9,7 @@ import type {
   FederationTailscaleLinkTarget,
   FederationTailscaleStatus,
 } from "@pwragent/shared/contracts/federation";
+import type { PhoneRoute } from "@pwragent/shared/contracts/federation-cloudflare";
 import type {
   DesktopFederationMode,
   DesktopSettingsConfigPatch,
@@ -85,6 +86,10 @@ export type FederationTailscaleSectionProps = {
   ) => void;
   focusModeField: () => void;
   onOpenInvites?: () => void;
+  /** Currently linked iPhone gateway route, when any. */
+  phoneRoute?: PhoneRoute;
+  /** Number of currently paired iPhones on that route. */
+  phoneCount?: number;
 };
 
 function stripIpcErrorPrefix(error: unknown, fallback: string): string {
@@ -134,6 +139,8 @@ export function FederationTailscaleSection(
     onStatusLoaded,
     focusModeField,
     onOpenInvites,
+    phoneRoute,
+    phoneCount = 0,
   } = props;
   const focusSection = useFocusSettingsSection();
   const launchGuidedSetup = useGuidedSetupLauncher();
@@ -1010,6 +1017,36 @@ export function FederationTailscaleSection(
 
             <SettingsField
               layout="stacked"
+              label="iPhones"
+              sub="iPhones use their own code, not a computer pairing code."
+              control={
+                <div className="pairing-task">
+                  <div className="settings-button-row">
+                    <button
+                      className="button button--secondary"
+                      type="button"
+                      onClick={() => focusSection?.("connect")}
+                    >
+                      Pair an iPhone in PwrAgent Connect
+                    </button>
+                  </div>
+                  {phoneRoute === "tailscale-direct" || phoneRoute === "tailscale-serve" ? (
+                    <p className="pairing-task__meta">
+                      Using{" "}
+                      {phoneRoute === "tailscale-direct"
+                        ? "Direct over tailnet"
+                        : "Tailscale Serve"}
+                      {phoneCount > 0
+                        ? ` · ${phoneCount} ${phoneCount === 1 ? "iPhone" : "iPhones"} paired.`
+                        : "."}
+                    </p>
+                  ) : null}
+                </div>
+              }
+            />
+
+            <SettingsField
+              layout="stacked"
               label="Direct over tailnet"
               source={serveConfigured ? "Optional" : "Recommended"}
               sub="Peers on your tailnet connect straight to this gateway’s port. Nothing to set up in Tailscale."
@@ -1305,6 +1342,9 @@ export function FederationTailscaleSection(
                         {status?.serve.funnel ? " Funnel turns off with it." : ""}{" "}
                         PwrAgent turns off only <code>/pwragent-federation</code>
                         ; other Serve paths stay.
+                        {phoneRoute === "tailscale-serve"
+                          ? " iPhones paired over Tailscale Serve will disconnect."
+                          : ""}
                       </p>
                       <div className="settings-button-row">
                         <button
@@ -1474,6 +1514,9 @@ export function FederationTailscaleSection(
                           {serve.active
                             ? "Direct and Serve keep working."
                             : "Direct keeps working."}
+                          {phoneRoute === "tailscale-serve"
+                            ? " iPhones paired over Tailscale Serve will disconnect."
+                            : ""}
                         </p>
                         <div className="settings-button-row">
                           <button

@@ -79,7 +79,7 @@ import { failure, type ConnectAccount, type ConnectionState, type Problem, type 
 import { applyTextSize, callComputer, LaunchPermission, openingPicks, PreferenceStore, textScale, voiceApprovals } from "./preferences";
 import { SettingsScreen, type SettingsPage, type SettingsPort } from "./settings";
 import { decodeLaunchTargets, decodeTodos, refusalText, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
-import { from64, PhoneSocket, to64, ways } from "./phone-socket";
+import { from64, isTailnetTeam, PhoneSocket, to64, ways } from "./phone-socket";
 import { keychainItemBytes, PendingReplies, PendingRepliesFull, type Pending } from "./pending-replies";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
@@ -2542,7 +2542,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     behind: () => tab === "Inbox" && board.active ? "Factory" : tab,
     voiceHostChanged,
     computers: () => owners.map(owner => {
-      const { host, viewer } = owner, { since, until, problem, way = host.team === "tailscale" ? "tailscale" : "cloudflare" } = connectionOf(host);
+      const { host, viewer } = owner, { since, until, problem, way = host.team === "tailscale-direct" ? "tailscale-direct" : host.team === "tailscale" ? "tailscale" : "cloudflare" } = connectionOf(host);
       return {
         id: host.id, name: displayName(host), hostname: host.hostname, team: host.team,
         ...(host.port !== undefined && { port: host.port }),
@@ -4152,13 +4152,14 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       // The system's sign-in sheet hides this page. Keep the list running under it.
       if (interactive) signingIn = signal;
       let ready: boolean;
+      const tailnet = isTailnetTeam(host.team);
       try { ready = await socket.open(interactive); }
       catch (error) {
         const reason = failure(error);
         // The person closed the sign-in. After one that worked, the computer can still be out of reach.
-        return offline(interactive && (reason === "cancelled" || reason === "sign-in") ? "Sign in" : "Offline", reason);
+        return offline(!tailnet && interactive && (reason === "cancelled" || reason === "sign-in") ? "Sign in" : "Offline", reason);
       } finally { if (interactive && signingIn === signal) signingIn = undefined; }
-      if (!ready) return offline("Sign in", "sign-in");
+      if (!ready) return offline(tailnet ? "Offline" : "Sign in", tailnet ? "failed" : "sign-in");
       const viewer = await openViewer(host, {
         socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))),
       }, signal, changed, reason => {
@@ -4428,6 +4429,12 @@ function storageFailure() {
 
 const accessTeam = /^[a-z0-9-]+\.cloudflareaccess\.com$/;
 const tailnetHost = (name: string) => name.length <= 253 && /^[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.ts\.net$/.test(name);
+const tailnetCgnatIpv4 = (name: string) => {
+  const parts = name.split(".");
+  if (parts.length !== 4) return false;
+  const octets = parts.map(part => (/^(?:0|[1-9]\d{0,2})$/.test(part) ? Number(part) : -1));
+  return octets.every(v => v >= 0 && v <= 255) && octets[0] === 100 && octets[1]! >= 64 && octets[1]! <= 127;
+};
 const accessHost = (name: string) => name.length <= 253 && /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(name);
 const canonicalPort = (value: string): number | undefined => {
   if (!/^[1-9]\d{0,4}$/.test(value)) return undefined;
@@ -4452,6 +4459,9 @@ function savedComputers(value: string): Computer[] {
       if (host.team === "tailscale") {
         check(tailnetHost(host.hostname));
         check(host.port === undefined || (typeof host.port === "number" && Number.isInteger(host.port) && host.port >= 1 && host.port <= 65535));
+      } else if (host.team === "tailscale-direct") {
+        check(tailnetHost(host.hostname) || tailnetCgnatIpv4(host.hostname));
+        check(typeof host.port === "number" && Number.isInteger(host.port) && host.port >= 1 && host.port <= 65535);
       } else {
         check(accessHost(host.hostname) && accessTeam.test(host.team) && host.port === undefined);
       }
@@ -4600,10 +4610,17 @@ function reviewLink(link: string, initial = false) {
     const access = get("access");
     const rawPort = get("port");
     check(hostId.test(id) && connectKey.test(key) && /^[\w-]{32}$/.test(nonce));
-    const tailscale = access === "tailscale";
-    const team = tailscale ? "tailscale" : get("team");
+    const direct = access === "tailscale-direct";
+    const serve = access === "tailscale";
+    const tailscale = direct || serve;
+    const team = direct ? "tailscale-direct" : serve ? "tailscale" : get("team");
     let port: number | undefined;
-    if (tailscale) {
+    if (direct) {
+      check(!url.searchParams.has("team") && (tailnetHost(hostname) || tailnetCgnatIpv4(hostname)));
+      const parsed = canonicalPort(rawPort);
+      check(parsed !== undefined);
+      port = parsed;
+    } else if (serve) {
       check(!url.searchParams.has("team") && tailnetHost(hostname));
       if (url.searchParams.has("port")) {
         const parsed = canonicalPort(rawPort);
@@ -4643,7 +4660,8 @@ function reviewLink(link: string, initial = false) {
     detailContent.append(element("h1", shownHost), element("p", "Pairing with " + label),
       element("p", tailscale ? "Turn on Tailscale on this iPhone, then compare the code on both screens."
         : "Sign in through Cloudflare Access, then compare the code on both screens."),
-      button(tailscale ? "Pair over Tailscale Serve" : "Sign in and pair", () => void pair().catch(storageFailure), "primary"));
+      button(direct ? "Pair directly over tailnet" : serve ? "Pair over Tailscale Serve" : "Sign in and pair",
+        () => void pair().catch(storageFailure), "primary"));
   } catch {
     const error = "Invalid, expired or changed link. Scan a new code on your computer.";
     if (initial) {
@@ -7010,6 +7028,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   function signInRequired() {
     if (signal.aborted) return;
+    if (isTailnetTeam(host.team)) {
+      say("Not connected over Tailscale" + (confirmed === undefined ? "" : " · Saved copy from " + savedAt(confirmed)));
+      return;
+    }
     say("Cloudflare sign-in required" + (confirmed === undefined ? "" : " · Saved copy from " + savedAt(confirmed)));
     detailContent.append(signInNote);
     if (stick) toBottom();

@@ -3,7 +3,10 @@ import "@testing-library/jest-dom/vitest";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { ConnectSetup } from "../ConnectSetup";
+import { FederationTailscaleSection } from "../FederationTailscaleSection";
+import { CloudflareSetup } from "../CloudflareSetup";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import type { FederationTailscaleStatus } from "@pwragent/shared/contracts/federation";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 
 const off: CloudflareSetupStatus = {
@@ -20,10 +23,10 @@ it("offers a Tailscale QR without a Cloudflare gateway", async () => {
     return state;
   });
   render(<ConnectSetup enabled={false} api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  const button = await screen.findByRole("button", { name: "Pair iPhone over Tailscale" });
+  const button = await screen.findByRole("button", { name: "Pair iPhone with Tailscale Serve" });
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
-  await screen.findByText(/Connect your iPhone to Tailscale/);
+  await screen.findByText(/Turn on Tailscale on your iPhone, then scan with Camera\. This code pairs an iPhone, not a computer\./);
   expect(configure.mock.calls.map(([call]) => call.action).filter(name => name !== "connect-status"))
     .toEqual(["connect-tailscale", "connect-pair"]);
 });
@@ -40,7 +43,8 @@ it("shows saved phones and allows offline revocation when Tailscale Serve is una
   render(<ConnectSetup enabled={false} repair api={{ configureFederationCloudflare: configure } as DesktopApi} />);
   expect(await screen.findByText(/Tailscale Serve · End-to-end encrypted · studio\.example\.ts\.net/)).toBeVisible();
   expect(screen.getByText(/You can revoke an iPhone or remove a permission now/)).toBeVisible();
-  expect(screen.queryByText(/Cloudflare Access/)).toBeNull();
+  expect(screen.queryByRole("group", { name: "iPhone route" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Repair and pair iPhone" })).toBeNull();
   const attachments = screen.getByRole("checkbox", { name: /Attach files.*AAAAAAAA/ });
   expect(attachments).toBeChecked();
   expect(attachments).toBeEnabled();
@@ -61,13 +65,13 @@ it("uses an existing protected gateway and unlinks only phone access", async () 
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
   expect(screen.queryByLabelText("Cloudflare domain")).not.toBeInTheDocument();
-  const signIn = await screen.findByRole("button", { name: "Pair iPhone" });
+  const signIn = await screen.findByRole("button", { name: "Pair iPhone with Cloudflare Access" });
   await waitFor(() => expect(signIn).toBeEnabled());
   fireEvent.click(signIn);
   await screen.findByRole("button", { name: "Unlink this computer" });
   fireEvent.click(screen.getByRole("button", { name: "Unlink this computer" }));
-  fireEvent.click(screen.getByRole("button", { name: "Stop and unlink" }));
-  await screen.findByRole("button", { name: "Pair iPhone" });
+  fireEvent.click(screen.getByRole("button", { name: "Unlink iPhones" }));
+  await screen.findByRole("button", { name: "Pair iPhone with Cloudflare Access" });
   expect(configure.mock.calls.map(([call]) => call.action).filter(name => name !== "connect-status"))
     .toEqual(["connect-gateway", "connect-pair", "connect-unlink"]);
 });
@@ -78,7 +82,7 @@ it("keeps pairing unavailable when Access could not be verified", async () => {
     return off;
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  const button = await screen.findByRole("button", { name: "Pair iPhone" });
+  const button = await screen.findByRole("button", { name: "Pair iPhone with Cloudflare Access" });
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
   await screen.findByText("Access unavailable");
@@ -139,12 +143,12 @@ it("repairs an older sign-in gateway in one click, showing each step, then shows
     return current;
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  const use = await screen.findByRole("button", { name: "Pair iPhone" });
+  const use = await screen.findByRole("button", { name: "Pair iPhone with Cloudflare Access" });
   await waitFor(() => expect(use).toBeEnabled());
   fireEvent.click(use);
   await screen.findByText(detail);
   expect(screen.getByRole("group", { name: "iPhone route" })).toHaveTextContent(/iPhone.*Cloudflare Access.*This Mac.*Access values missing/);
-  expect(screen.queryByRole("button", { name: "Pair iPhone" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Pair iPhone with Cloudflare Access" })).toBeNull();
   expect(screen.queryByRole("note")).toBeNull();
   const repair = await screen.findByRole("button", { name: "Repair and pair iPhone" });
   await waitFor(() => expect(repair).toBeEnabled());
@@ -345,12 +349,12 @@ it("offers no repair for a link repaired by unlinking, and replaces Retry Connec
   expect(screen.queryByRole("button", { name: "Retry Connect" })).toBeNull();
 });
 
-it("points to the repair while gateway checks keep pairing closed", async () => {
+it("points to the repair while gateway checks keep Cloudflare pairing closed", async () => {
   const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => off);
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} enabled={false} repair />);
   await waitFor(() => expect(configure).toHaveBeenCalled());
   expect(await screen.findByRole("status")).toHaveTextContent("Repair and pair iPhone appears here once the gateway checks pass.");
-  expect(screen.queryByRole("button")).toBeNull();
+  expect(screen.getByRole("button", { name: "Pair iPhone with Cloudflare Access" })).toBeDisabled();
 });
 
 it.each([false, true])("pauses an open phone invitation on failed checks and keeps management available (candidate %s)", async candidate => {
@@ -385,9 +389,9 @@ it("retains the cleanup instructions after unlinking a legacy tunnel without off
   };
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} enabled={false} />);
   fireEvent.click(await screen.findByRole("button", { name: "Unlink this computer" }));
-  fireEvent.click(screen.getByRole("button", { name: "Stop and unlink" }));
+  fireEvent.click(screen.getByRole("button", { name: "Unlink iPhones" }));
   await screen.findByText(detail);
-  expect(screen.queryByRole("button", { name: "Pair iPhone" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Pair iPhone with Cloudflare Access" })).toBeDisabled();
 });
 
 it("pairs an unlinked iPhone on a ready gateway with one click and no account token", async () => {
@@ -397,7 +401,7 @@ it("pairs an unlinked iPhone on a ready gateway with one click and no account to
       ? { nonce: "fixture", url: "pwragent-mobile://pair?example", expires: Date.now() + 300_000 } : undefined } };
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  const pair = await screen.findByRole("button", { name: "Pair iPhone" });
+  const pair = await screen.findByRole("button", { name: "Pair iPhone with Cloudflare Access" });
   await waitFor(() => expect(pair).toBeEnabled());
   fireEvent.click(pair);
   await screen.findByTitle("Pair this computer with PwrAgent on iPhone");
@@ -510,4 +514,188 @@ it("edits attachments only for the chosen sending phone and allows withdrawal du
   await waitFor(() => expect(attachments).toBeEnabled());
   expect(configure.mock.calls.map(([call]) => call).filter(call => call.action === "connect-permission"))
     .toEqual([true, false].map(allow => ({ action: "connect-permission", permission: "attachments", key: phone.key, allow })));
+});
+
+const readyTailscale: FederationTailscaleStatus = {
+  platform: "darwin",
+  appVariant: "standalone",
+  deviceState: "running",
+  installed: true,
+  connected: true,
+  dnsName: "studio.example.ts.net",
+  magicDnsEnabled: true,
+  tailnetIPv4: "100.64.10.1",
+  serveConfigured: false,
+  funnelConfigured: false,
+  serve: { state: "off", funnel: false, handlers: [] },
+};
+
+it("shows three unlinked routes with live prerequisite reasons and pairs Direct over tailnet with Serve off", async () => {
+  const openTailscale = vi.fn();
+  let state = off;
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-tailscale-direct") {
+      state = {
+        ...off,
+        connect: {
+          linked: true,
+          state: "online",
+          route: "tailscale-direct",
+          hostname: "studio.example.ts.net",
+          port: 47830,
+          devices: [{ key: "A".repeat(43), send: true }, { key: "B".repeat(43), send: false }],
+        },
+      };
+    }
+    if (request.action === "connect-pair") {
+      state = {
+        ...state,
+        connect: {
+          ...state.connect!,
+          invite: {
+            url: "pwragent-mobile://pair?access=tailscale-direct&host=studio.example.ts.net&port=47830",
+            nonce: "direct-nonce",
+            expires: Date.now() + 300_000,
+          },
+        },
+      };
+    }
+    return state;
+  });
+
+  // First render with loopback listener: Direct and Serve are both blocked with aria-describedby reasons.
+  const view = render(
+    <ConnectSetup
+      enabled={false}
+      api={{ configureFederationCloudflare: configure } as DesktopApi}
+      tailscaleStatus={readyTailscale}
+      federationMode="gateway"
+      listenHost="127.0.0.1"
+      listenPort={47830}
+      listenerRunning
+      onOpenTailscale={openTailscale}
+    />,
+  );
+  const directBtn = await screen.findByRole("button", { name: "Pair iPhone directly over tailnet" });
+  expect(directBtn).toBeDisabled();
+  expect(directBtn).toHaveAccessibleDescription(/127\.0\.0\.1.*Turn on Direct over tailnet/);
+  const serveBtn = screen.getByRole("button", { name: "Pair iPhone with Tailscale Serve" });
+  expect(serveBtn).toBeDisabled();
+  expect(serveBtn).toHaveAccessibleDescription(/Tailscale Serve isn’t set up/);
+  fireEvent.click(screen.getAllByRole("button", { name: "Open Tailscale settings" })[0]!);
+  expect(openTailscale).toHaveBeenCalledOnce();
+
+  // Switching listener to 0.0.0.0 enables Direct while Serve stays off and blocked.
+  view.rerender(
+    <ConnectSetup
+      enabled={false}
+      api={{ configureFederationCloudflare: configure } as DesktopApi}
+      tailscaleStatus={readyTailscale}
+      federationMode="gateway"
+      listenHost="0.0.0.0"
+      listenPort={47830}
+      listenerRunning
+      onOpenTailscale={openTailscale}
+    />,
+  );
+  expect(directBtn).toBeEnabled();
+  expect(screen.getByText(/Straight to this gateway at studio\.example\.ts\.net:47830/)).toBeVisible();
+  expect(serveBtn).toBeDisabled();
+
+  fireEvent.click(directBtn);
+  await screen.findByText(/Direct over tailnet · End-to-end encrypted · studio\.example\.ts\.net:47830/);
+  expect(screen.getByText(/This code pairs an iPhone, not a computer\./)).toBeVisible();
+  expect(screen.getByText("Use another route").closest("details")).not.toHaveAttribute("open");
+
+  // Unlink confirmation explains impact on paired phones and what stays unchanged.
+  fireEvent.click(screen.getByRole("button", { name: "Unlink this computer" }));
+  expect(screen.getByText("Unlink 2 iPhones from Direct over tailnet?")).toBeVisible();
+  expect(screen.getByText(/Forget this computer there\. Federation, Tailscale Serve and Cloudflare settings don’t change\./)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Unlink iPhones" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Keep linked" })).toBeEnabled();
+});
+
+it("keeps Tailscale section iPhone pairing separate and warns before disconnecting paired iPhones", async () => {
+  const serveOn: FederationTailscaleStatus = {
+    ...readyTailscale,
+    gatewayUrl: "wss://studio.example.ts.net/pwragent-federation",
+    serveConfigured: true,
+    funnelConfigured: false,
+    serve: {
+      state: "on",
+      proxyPort: 47830,
+      funnel: false,
+      handlers: [{ host: "studio.example.ts.net", port: 443, https: true, funnel: false, proxyPort: 47830, loopbackTarget: true }],
+    },
+    funnelAllowed: true,
+  };
+  const tailscaleApi = {
+    readFederationTailscaleStatus: vi.fn(async () => ({ status: serveOn })),
+    configureFederationTailscale: vi.fn(async () => ({ status: serveOn })),
+    checkFederationRoutes: vi.fn(async () => ({ results: [] })),
+  } as unknown as DesktopApi;
+
+  const { unmount } = render(
+    <FederationTailscaleSection
+      desktopApi={tailscaleApi}
+      mode="gateway"
+      listenHost="0.0.0.0"
+      listenPort={47830}
+      gatewayEndpoints={[]}
+      advertisedEndpoints={[]}
+      saving={false}
+      refreshNonce={0}
+      onWriteConfig={async () => true}
+      onSettingsChanged={async () => {}}
+      focusModeField={() => {}}
+      phoneRoute="tailscale-serve"
+      phoneCount={2}
+    />,
+  );
+  expect(await screen.findByText("iPhones use their own code, not a computer pairing code.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Pair an iPhone in PwrAgent Connect" })).toBeVisible();
+  expect(screen.getByText("Using Tailscale Serve · 2 iPhones paired.")).toBeVisible();
+  expect(screen.queryByTitle("Pair this computer with PwrAgent on iPhone")).toBeNull();
+
+  // Remove Serve confirmation warns that Serve-paired iPhones will disconnect.
+  fireEvent.click(screen.getByRole("button", { name: "Remove…" }));
+  expect(screen.getByText(/iPhones paired over Tailscale Serve will disconnect\./)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+  // Funnel Make public confirmation warns that Serve-paired iPhones will disconnect.
+  fireEvent.click(screen.getByRole("button", { name: /Public internet access/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Make public…" }));
+  expect(screen.getByText(/iPhones paired over Tailscale Serve will disconnect\./)).toBeVisible();
+  unmount();
+
+  // CloudflareSetup warns beside "Listen on 127.0.0.1 only" when Direct iPhones are linked.
+  const cfApi = {
+    configureFederationCloudflare: vi.fn(async (): Promise<CloudflareSetupStatus> => ({
+      connected: true,
+      connectorInstalled: true,
+      connectorRunning: true,
+      clients: [],
+      phase: "Published",
+      hostname: "gateway.example.com",
+      gate: "oauth",
+      gatewayEnabled: true,
+      gatewayListening: true,
+      listenPort: 47830,
+      connect: { linked: true, state: "online", route: "tailscale-direct", hostname: "studio.example.ts.net", port: 47830 },
+    })),
+  } as unknown as DesktopApi;
+  render(
+    <CloudflareSetup
+      api={cfApi}
+      listenPort="47830"
+      listenHost="0.0.0.0"
+      mode="gateway"
+      phoneRoute="tailscale-direct"
+      onWriteConfig={async () => true}
+      onSettingsChanged={async () => {}}
+    />,
+  );
+  await screen.findByText("Gateway setup saved");
+  fireEvent.click(screen.getByText(/Advanced · authorization/));
+  expect(await screen.findByText("iPhones paired over Direct over tailnet will disconnect.")).toBeVisible();
 });

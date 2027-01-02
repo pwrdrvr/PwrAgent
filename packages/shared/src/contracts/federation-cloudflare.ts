@@ -73,6 +73,7 @@ export type CloudflareSetupRequest =
   | { action: "connect-status" | "connect-unlink" | "connect-retry" | "connect-pair" | "connect-dismiss" }
   | { action: "connect-gateway" }
   | { action: "connect-tailscale" }
+  | { action: "connect-tailscale-direct" }
   /**
    * One click from Unavailable to Connect online for a sign-in gateway missing
    * its Access values: sign in if needed, read the values back, then check

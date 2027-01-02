@@ -914,3 +914,49 @@ it("hides the voice choice for a single pairing and ignores malformed call prefe
   await page.settings();
   expect(page.row("Start calls on")).toBeUndefined();
 });
+
+it("shows Direct over tailnet route, host:port address, diagnostics without Team, and Tailscale Forget copy", async () => {
+  const directHost = {
+    ...studio,
+    hostname: "studio.example.ts.net",
+    port: 47830,
+    team: "tailscale-direct",
+  };
+  const page = await phone({ hosts: [directHost] });
+  await page.open();
+  expect(page.$(".set-hero").textContent).toContain("Direct over tailnet since ");
+  expect(page.$(".set-hero").textContent).not.toContain("Over Direct over tailnet");
+  expect(page.value("Route")).toBe("Direct over tailnet");
+  expect(page.note("Route")).toBe("Straight to Studio through Tailscale.");
+  expect(page.value("Address")).toBe("studio.example.ts.net:47830");
+  expect(page.value("Team")).toBeUndefined();
+  expect(page.detail.textContent).toContain("Keep Tailscale connected on this iPhone and Studio. Cloudflare and PwrDrvr Connect aren’t used.");
+  expect(page.detail.textContent).not.toContain("Cloudflare Access");
+  // Never calls readSignIn for a tailnet computer.
+  expect(page.truth.calls.some(({ action }) => action === "read-sign-in")).toBe(false);
+  await page.tap("Forget this computer…");
+  expect(page.detail.textContent).toContain("Tailscale isn’t changed");
+  expect(page.detail.textContent).not.toContain("Cloudflare Access sign-in");
+});
+
+it("shows Tailscale Serve with an alternate HTTPS port and keeps Cloudflare computers working alongside it", async () => {
+  const serveHost = {
+    ...studio,
+    id: id(2),
+    label: "Serve Mac",
+    hostname: "serve.example.ts.net",
+    port: 8443,
+    team: "tailscale",
+  };
+  const page = await phone({ hosts: [studio, serveHost] });
+  await page.settings();
+  await page.tap("Serve Mac");
+  expect(page.$(".set-hero").textContent).toContain("Over Tailscale Serve since ");
+  expect(page.value("Route")).toBe("Tailscale Serve");
+  expect(page.value("Address")).toBe("serve.example.ts.net:8443");
+  expect(page.value("Team")).toBeUndefined();
+  await page.back();
+  await page.tap("Studio");
+  expect(page.value("Route")).toBe("Cloudflare");
+  expect(page.value("Team")).toBe("example.cloudflareaccess.com");
+});

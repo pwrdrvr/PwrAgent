@@ -1,5 +1,10 @@
 import { describeIngress, isLoopbackAddress } from "./ingress";
-import { serveHostHeaderMatches } from "@pwragent/shared/contracts/phone-route";
+import {
+  directHostHeaderMatches,
+  isTailnetPeerIp,
+  serveHostHeaderMatches,
+  stripIpv4MappedPrefix,
+} from "@pwragent/shared/contracts/phone-route";
 import { outerSocketAgent } from "./outer-socket-agent";
 import { createConnectRoute, federationSocketPath, type ConnectHostOptions } from "./pwf3-transport/connect-host";
 import type { createRoutes } from "./pwf3-transport/gateway";
@@ -616,9 +621,51 @@ export async function assertNoWildcardListener(host: string, port: number): Prom
   }
 }
 
+function hasForbiddenDirectPhoneHeaders(headers: http.IncomingHttpHeaders): boolean {
+  for (const name of Object.keys(headers)) {
+    const lower = name.toLowerCase();
+    if (
+      lower.startsWith("cf-")
+      || lower.startsWith("tailscale-")
+      || lower === "forwarded"
+      || lower.startsWith("x-forwarded-")
+      || lower === "via"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure ingress validation for Direct over tailnet phone upgrades.
+ * Rejects loopback, LAN, public IPs, mismatched local addresses, self-dials,
+ * reverse-proxy/edge headers, and non-matching Host headers.
+ */
+export function verifyDirectTailnetPhoneUpgrade(params: {
+  remoteAddress: string | undefined;
+  localAddress: string | undefined;
+  headers: http.IncomingHttpHeaders;
+  expectedHost: string;
+  expectedPort: number;
+  allowedLocalTailnetIps: readonly string[];
+}): boolean {
+  if (!isTailnetPeerIp(params.remoteAddress)) return false;
+  if (hasForbiddenDirectPhoneHeaders(params.headers)) return false;
+  if (!directHostHeaderMatches(params.headers.host, params.expectedHost, params.expectedPort)) return false;
+  if (!params.localAddress) return false;
+  const remote = stripIpv4MappedPrefix(params.remoteAddress!);
+  const local = stripIpv4MappedPrefix(params.localAddress);
+  if (remote === local) return false;
+  const allowed = new Set(params.allowedLocalTailnetIps.map(stripIpv4MappedPrefix));
+  if (allowed.size === 0 || !allowed.has(local)) return false;
+  return true;
+}
+
 export type PhoneIngressPolicy =
   | { kind: "cloudflare" }
-  | { kind: "tailscale-serve"; port: number; ready: () => Promise<boolean> };
+  | { kind: "tailscale-serve"; port: number; ready: () => Promise<boolean> }
+  | { kind: "tailscale-direct"; port: number; ready: () => Promise<{ ok: boolean; localTailnetIps: readonly string[] }> };
 
 export class FederationGatewayWebSocketServer {
   readonly securityProbes = new CloudflareOriginProbes();
@@ -651,8 +698,30 @@ export class FederationGatewayWebSocketServer {
       hostname,
       matchHost: resolved.kind === "tailscale-serve"
         ? host => serveHostHeaderMatches(host, hostname, resolved.port)
-        : undefined,
+        : resolved.kind === "tailscale-direct"
+          ? host => directHostHeaderMatches(host, hostname, resolved.port)
+          : undefined,
       verify: async request => {
+        if (resolved.kind === "tailscale-direct") {
+          // Run cheap local checks before any Tailscale CLI status probe.
+          if (
+            !isTailnetPeerIp(request.socket.remoteAddress)
+            || hasForbiddenDirectPhoneHeaders(request.headers)
+            || !directHostHeaderMatches(request.headers.host, hostname, resolved.port)
+          ) {
+            return false;
+          }
+          const state = await resolved.ready();
+          if (!state.ok || this.phone !== route) return false;
+          return verifyDirectTailnetPhoneUpgrade({
+            remoteAddress: request.socket.remoteAddress,
+            localAddress: request.socket.localAddress,
+            headers: request.headers,
+            expectedHost: hostname,
+            expectedPort: resolved.port,
+            allowedLocalTailnetIps: state.localTailnetIps,
+          });
+        }
         if (!isLoopbackAddress(request.socket.remoteAddress)) return false;
         if (resolved.kind === "tailscale-serve") {
           // Serve adds identity only for tailnet users. Never accept Funnel,

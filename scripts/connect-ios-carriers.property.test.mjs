@@ -307,3 +307,39 @@ it.each([[20000, 9000], [9000, 20000], [20000, 20000]])("gives up in time when b
   await vi.advanceTimersByTimeAsync(120000);
   expect(took).toBeLessThanOrEqual(42500);
 });
+
+it.each([
+  ["tailscale-direct", 47830, "tailscale-direct"],
+  ["tailscale", 8443, "tailscale"],
+])("never races PwrDrvr Connect relay for %s and forwards host and port to Swift", async (team, port, expectedWay) => {
+  const opens = [];
+  vi.stubGlobal("window", { webkit: { messageHandlers: { phone: { async postMessage(call) {
+    if (call.action === "open") {
+      opens.push(call);
+      return "ready";
+    }
+    if (call.action === "next") return new Promise(() => {});
+    return "";
+  } } } } });
+  try {
+    const life = new AbortController();
+    const socket = new PhoneSocket(
+      { id: computer, key: "key", hostname: "studio.example.ts.net", team, port },
+      life.signal,
+    );
+    expect(await socket.open(false)).toBe(true);
+    expect(socket.way).toBe(expectedWay);
+    expect(opens).toEqual([
+      expect.objectContaining({
+        action: "open",
+        host: "studio.example.ts.net",
+        team,
+        port: String(port),
+      }),
+    ]);
+    expect(opens.some(call => call.connect !== undefined)).toBe(false);
+    life.abort();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

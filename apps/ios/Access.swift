@@ -3,7 +3,10 @@ import CryptoKit
 import Network
 import WebKit
 
-enum AccessError: Error { case invalid, signIn, cancelled, removed, answered(Int) }
+enum AccessError: Error {
+  case invalid, signIn, cancelled, removed, answered(Int)
+  case refused, noAddress, unreachable, timeout, failed
+}
 
 /// Why a connection failed, as one word for the page to explain. It names no
 /// address, token or account.
@@ -14,6 +17,11 @@ func accessFailure(_ error: Error) -> String {
   // The computer closed the door itself. The page checks that it may say so.
   case AccessError.removed: return "access-removed"
   case AccessError.answered(let status): return "access:http-\(status)"
+  case AccessError.refused: return "access:refused"
+  case AccessError.noAddress: return "access:no-address"
+  case AccessError.unreachable: return "access:unreachable"
+  case AccessError.timeout: return "access:timeout"
+  case AccessError.failed: return "access:failed"
   case let error as ConnectFailure: return error.word
   // The Keychain is closed while the iPhone is locked.
   case is Vault.Failure: return "access:storage"
@@ -216,6 +224,205 @@ private final class Transport: NSObject, URLSessionWebSocketDelegate {
 }
 
 @MainActor
+private protocol PhoneTransportSocket: AnyObject {
+  func send(_ data: Data) async throws
+  func receive() async throws -> Data
+  func cancel()
+}
+
+@MainActor
+private final class UrlSocket: PhoneTransportSocket {
+  let task: URLSessionWebSocketTask
+  init(_ task: URLSessionWebSocketTask) { self.task = task }
+
+  func send(_ data: Data) async throws {
+    try await task.send(.data(data))
+  }
+
+  func receive() async throws -> Data {
+    do {
+      guard case .data(let data) = try await task.receive(), data.count <= 65559 else { throw AccessError.invalid }
+      return data
+    } catch {
+      // ERR_PEER_REVOKED. The page decides whether the computer had proved
+      // who it is when this arrived.
+      if task.closeCode == .policyViolation, task.closeReason == Data("515".utf8) { throw AccessError.removed }
+      throw error
+    }
+  }
+
+  func cancel() { task.cancel() }
+}
+
+private func isTailnetCgnatIPv4(_ host: String) -> Bool {
+  let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+  guard parts.count == 4 else { return false }
+  var octets: [Int] = []
+  for part in parts {
+    let text = String(part)
+    guard text.range(of: #"^(?:0|[1-9]\d{0,2})$"#, options: .regularExpression) != nil,
+      let value = Int(text), (0...255).contains(value)
+    else { return false }
+    octets.append(value)
+  }
+  return octets[0] == 100 && (64...127).contains(octets[1])
+}
+
+private func mapTailnetNWError(_ error: NWError?) -> AccessError {
+  guard let error else { return .failed }
+  switch error {
+  case .posix(let code):
+    switch code {
+    case .ECONNREFUSED: return .refused
+    case .ETIMEDOUT: return .timeout
+    case .ENETUNREACH, .EHOSTUNREACH, .ECONNRESET, .ENOTCONN, .ENETDOWN: return .unreachable
+    default: return .failed
+    }
+  case .dns:
+    return .noAddress
+  default:
+    return .failed
+  }
+}
+
+/// Direct over tailnet WebSocket using Network.framework so iOS ATS stays strict
+/// for URLSession while dialing `ws://<tailnet-host>:<port>/v3/fed/ws` over WireGuard.
+@MainActor
+private final class TailnetSocket: PhoneTransportSocket {
+  private let connection: NWConnection
+  private var openContinuation: CheckedContinuation<Void, Error>?
+  private var openDeadline: Task<Void, Never>?
+  private var ready = false
+  private var closed = false
+  private var pendingError: Error?
+
+  init(url: URL) {
+    let options = NWProtocolWebSocket.Options()
+    options.autoReplyPing = true
+    options.maximumMessageSize = 65559
+    options.setSubprotocols(["pwragent-fed.v3"])
+    options.setAdditionalHeaders([(name: "X-PwrAgent-Device", value: "1")])
+    let parameters = NWParameters.tcp
+    parameters.defaultProtocolStack.applicationProtocols.insert(options, at: 0)
+    connection = NWConnection(to: .url(url), using: parameters)
+  }
+
+  func open() async throws {
+    try await withCheckedThrowingContinuation { continuation in
+      openContinuation = continuation
+      openDeadline = Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .seconds(20))
+        guard let self, self.openContinuation != nil else { return }
+        self.finishOpen(.failure(AccessError.timeout))
+        self.connection.cancel()
+      }
+      connection.stateUpdateHandler = { [weak self] state in
+        Task { @MainActor in
+          self?.handleState(state)
+        }
+      }
+      connection.start(queue: .main)
+    }
+  }
+
+  private func finishOpen(_ result: Result<Void, Error>) {
+    openDeadline?.cancel()
+    openDeadline = nil
+    guard let done = openContinuation else { return }
+    openContinuation = nil
+    done.resume(with: result)
+  }
+
+  private func handleState(_ state: NWConnection.State) {
+    switch state {
+    case .ready:
+      guard !closed else { return }
+      let meta = connection.metadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
+      guard meta?.selectedSubprotocol == "pwragent-fed.v3" else {
+        closed = true
+        connection.cancel()
+        finishOpen(.failure(AccessError.invalid))
+        return
+      }
+      ready = true
+      finishOpen(.success(()))
+    case .waiting(let error):
+      // Upgrade 403 and TCP ECONNREFUSED both surface as `.waiting` in Network.framework.
+      if !ready {
+        closed = true
+        connection.cancel()
+        finishOpen(.failure(mapTailnetNWError(error)))
+      }
+    case .failed(let error):
+      let mapped = mapTailnetNWError(error)
+      if !ready {
+        closed = true
+        connection.cancel()
+        finishOpen(.failure(mapped))
+      } else {
+        // Keep the error for after queued close frames are drained by `receive()`.
+        pendingError = pendingError ?? mapped
+      }
+    case .cancelled:
+      closed = true
+      finishOpen(.failure(AccessError.cancelled))
+    default:
+      break
+    }
+  }
+
+  func send(_ data: Data) async throws {
+    guard ready && !closed else { throw pendingError ?? AccessError.failed }
+    let metadata = NWProtocolWebSocket.Metadata(opcode: .binary)
+    let context = NWConnection.ContentContext(identifier: "pwf3", metadata: [metadata])
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { error in
+        Task { @MainActor in
+          if let error { continuation.resume(throwing: mapTailnetNWError(error)) }
+          else { continuation.resume(returning: ()) }
+        }
+      })
+    }
+  }
+
+  func receive() async throws -> Data {
+    guard ready && !closed else { throw pendingError ?? AccessError.failed }
+    return try await withCheckedThrowingContinuation { continuation in
+      connection.receiveMessage { [weak self] data, context, _, error in
+        Task { @MainActor in
+          let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
+          if let meta, meta.opcode == .close {
+            if meta.closeCode == .protocolCode(.policyViolation), data == Data("515".utf8) {
+              continuation.resume(throwing: AccessError.removed)
+            } else {
+              continuation.resume(throwing: self?.pendingError ?? AccessError.failed)
+            }
+            return
+          }
+          if let data, meta?.opcode == .binary, data.count <= 65559 {
+            continuation.resume(returning: data)
+            return
+          }
+          if let error {
+            continuation.resume(throwing: self?.pendingError ?? mapTailnetNWError(error))
+            return
+          }
+          continuation.resume(throwing: self?.pendingError ?? AccessError.invalid)
+        }
+      }
+    }
+  }
+
+  func cancel() {
+    closed = true
+    openDeadline?.cancel()
+    openDeadline = nil
+    finishOpen(.failure(AccessError.cancelled))
+    connection.cancel()
+  }
+}
+
+@MainActor
 final class Access {
   private let delegate = Transport()
   private lazy var transport: URLSession = {
@@ -227,7 +434,7 @@ final class Access {
     return URLSession(configuration: config, delegate: delegate, delegateQueue: .main)
   }()
   private var login: SignIn?
-  private var sockets: [String: URLSessionWebSocketTask] = [:]
+  private var sockets: [String: any PhoneTransportSocket] = [:]
   private var opening: Set<String> = []
   private var authTask: Task<Grant?, Error>?
   private var authorizing = false
@@ -423,30 +630,48 @@ final class Access {
       if action == "send" {
         guard let text = input["data"], text.count <= 87412, let data = Data(base64Encoded: text), data.count <= 65559
         else { throw AccessError.invalid }
-        try await socket.send(.data(data))
+        try await socket.send(data)
         return ""
       }
-      do {
-        guard case .data(let data) = try await socket.receive(), data.count <= 65559 else { throw AccessError.invalid }
-        return data.base64EncodedString()
-      } catch {
-        // ERR_PEER_REVOKED. The page decides whether the computer had proved
-        // who it is when this arrived.
-        if socket.closeCode == .policyViolation, socket.closeReason == Data("515".utf8) { throw AccessError.removed }
-        throw error
-      }
+      return try await socket.receive().base64EncodedString()
     }
     guard action == "open", sockets[id] == nil, !opening.contains(id), sockets.count + opening.count < 4,
       let host = input["host"], let team = input["team"],
-      host.utf8.count <= 253, host.range(of: #"^(?:[a-z0-9-]+\.)+[a-z]{2,63}$"#, options: .regularExpression) != nil,
-      (team == "tailscale"
-        ? host.range(of: #"^[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.ts\.net$"#, options: .regularExpression) != nil
-        : team.range(of: #"^[a-z0-9-]+\.cloudflareaccess\.com$"#, options: .regularExpression) != nil)
+      host.utf8.count <= 253
     else { throw AccessError.invalid }
-    let tailscale = team == "tailscale"
+    let isMagicDns = host.range(of: #"^[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.ts\.net$"#, options: .regularExpression) != nil
+    let isDirectTailnet = team == "tailscale-direct"
+    let isServeTailnet = team == "tailscale"
+    if isDirectTailnet {
+      guard isMagicDns || isTailnetCgnatIPv4(host),
+        let rawPort = input["port"],
+        rawPort.range(of: #"^[1-9]\d{0,4}$"#, options: .regularExpression) != nil,
+        let port = Int(rawPort), (1...65535).contains(port),
+        let url = URL(string: "ws://\(host):\(port)/v3/fed/ws")
+      else { throw AccessError.invalid }
+      opening.insert(id)
+      defer { opening.remove(id) }
+      let version = generation
+      let socket = TailnetSocket(url: url)
+      sockets[id] = socket
+      do {
+        try await socket.open()
+      } catch {
+        sockets.removeValue(forKey: id)?.cancel()
+        throw error
+      }
+      guard generation == version, sockets[id] === socket else {
+        socket.cancel()
+        throw AccessError.cancelled
+      }
+      return "ready"
+    }
+    guard host.range(of: #"^(?:[a-z0-9-]+\.)+[a-z]{2,63}$"#, options: .regularExpression) != nil,
+      (isServeTailnet ? isMagicDns : team.range(of: #"^[a-z0-9-]+\.cloudflareaccess\.com$"#, options: .regularExpression) != nil)
+    else { throw AccessError.invalid }
     var port: Int?
     if let rawPort = input["port"] {
-      guard tailscale,
+      guard isServeTailnet,
         rawPort.range(of: #"^[1-9]\d{0,4}$"#, options: .regularExpression) != nil,
         let parsedPort = Int(rawPort), (1...65535).contains(parsedPort)
       else { throw AccessError.invalid }
@@ -455,12 +680,12 @@ final class Access {
     opening.insert(id)
     defer { opening.remove(id) }
     let version = generation
-    let grant = tailscale ? nil : try await authorize(slot: slot, host: host, team: team, interactive: input["interactive"] == "yes", window: window, version: version)
+    let grant = isServeTailnet ? nil : try await authorize(slot: slot, host: host, team: team, interactive: input["interactive"] == "yes", window: window, version: version)
     guard generation == version, opening.remove(id) != nil else { throw AccessError.cancelled }
-    let path = tailscale ? "/pwragent-federation/v3/fed/ws" : "/v3/fed/ws"
+    let path = isServeTailnet ? "/pwragent-federation/v3/fed/ws" : "/v3/fed/ws"
     let authority = if let port, port != 443 { "\(host):\(port)" } else { host }
     var request = URLRequest(url: URL(string: "wss://" + authority + path)!)
-    if !tailscale {
+    if !isServeTailnet {
       guard let grant else { return "sign-in" }
       request.setValue("Bearer " + grant.access, forHTTPHeaderField: "Authorization")
     }
@@ -468,7 +693,8 @@ final class Access {
     request.setValue("pwragent-fed.v3", forHTTPHeaderField: "Sec-WebSocket-Protocol")
     let task = transport.webSocketTask(with: request)
     task.maximumMessageSize = 65559
-    sockets[id] = task
+    let socket = UrlSocket(task)
+    sockets[id] = socket
     do {
       try await delegate.open(task)
     } catch AccessError.signIn {
@@ -483,8 +709,8 @@ final class Access {
       sockets.removeValue(forKey: id)?.cancel()
       throw error
     }
-    guard generation == version, sockets[id] === task else {
-      task.cancel()
+    guard generation == version, sockets[id] === socket else {
+      socket.cancel()
       throw AccessError.cancelled
     }
     return "ready"

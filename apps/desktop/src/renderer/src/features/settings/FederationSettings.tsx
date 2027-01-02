@@ -19,6 +19,7 @@ import { formatCoarsePairingRemaining } from "./guided-setup/federation-pair-flo
 import { useGuidedSetupLauncher } from "./guided-setup/GuidedSetupLauncher";
 import { CloudflareSetup } from "./CloudflareSetup";
 import { ConnectSetup } from "./ConnectSetup";
+import type { CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import { FederationConnections } from "../federation-activity/FederationConnections";
 import type { CelestialIconId } from "@pwragent/shared/contracts/celestial";
 import type {
@@ -101,7 +102,7 @@ function FederationReach() {
     <strong>How others reach this computer</strong>
     {[
       ["pairing", "Pairing", "Use a short code or a full invite"],
-      ["connect", "PwrAgent Connect", "Connect an iPhone or computer through Cloudflare"],
+      ["connect", "PwrAgent Connect", "Pair an iPhone, or connect a computer through Cloudflare"],
       ["tailscale", "Tailscale", "Connect directly over your tailnet"],
     ].map(([id, name, description]) =>
       <button className="federation-reach__row" type="button" key={id} onClick={() => focus?.(id)}>
@@ -143,6 +144,7 @@ export function FederationSettings(props: FederationSettingsProps) {
   const [actionError, setActionError] = useState<string>();
   const transferTooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const [tailscaleStatus, setTailscaleStatus] = useState<FederationTailscaleStatus>();
+  const [connectStatus, setConnectStatus] = useState<CloudflareSetupStatus["connect"]>();
   const [advertisedEndpointsPreview, setAdvertisedEndpointsPreview] =
     useState<string[]>();
   const [refreshNonce, setRefreshNonce] = useState(0);
@@ -1069,7 +1071,25 @@ export function FederationSettings(props: FederationSettingsProps) {
       <CloudflareSetup
         pairingSession={pairingSession}
         edgePolicyRevision={edgePolicyRevision}
-        phones={options => <ConnectSetup {...options} api={props.desktopApi} pairRef={pairPhone} />}
+        phoneRoute={connectStatus?.linked ? connectStatus.route : undefined}
+        phones={options => (
+          <ConnectSetup
+            {...options}
+            api={props.desktopApi}
+            pairRef={pairPhone}
+            tailscaleStatus={tailscaleStatus}
+            federationMode={federation.mode.value}
+            listenHost={federation.listenHost.value}
+            listenPort={federation.listenPort.value}
+            listenerRunning={Boolean(
+              effectiveHealth.listenUrl
+              && (federation.mode.value === "gateway" || federation.mode.value === "dual")
+              && effectiveHealth.status !== "disabled"
+              && !effectiveHealth.unavailableReason,
+            )}
+            onStatusChange={setConnectStatus}
+          />
+        )}
         onPair={() => pairPhone.current?.()}
         api={props.desktopApi}
         // The saved listener, not the form's unsaved edits: Create writes
@@ -1325,6 +1345,8 @@ export function FederationSettings(props: FederationSettingsProps) {
           }
         }}
         focusModeField={focusModeField}
+        phoneRoute={connectStatus?.linked ? connectStatus.route : undefined}
+        phoneCount={connectStatus?.linked ? (connectStatus.devices?.length ?? 0) : 0}
       />
 
       <SettingsSection

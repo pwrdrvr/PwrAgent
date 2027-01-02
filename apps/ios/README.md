@@ -59,21 +59,47 @@ The app then has the notices of about 90 libraries in `DirectLinkLicenses.txt`. 
 Zlib, which is not on this repository's [licence list](../../docs/third-party-license-notices.md#changing-the-allowlist).
 PwrDrvr LLC has to approve it before such a build goes to anyone else.
 
+## Pair a phone directly over tailnet
+
+1. Connect the computer and iPhone to the same tailnet. In desktop
+   **Settings → Federation**, set Mode to **gateway** or **dual**, and turn on
+   **Direct over tailnet** (or listen on `0.0.0.0` or the computer’s tailnet
+   IPv4 address). Tailscale Serve, Funnel, Cloudflare, and PwrDrvr Connect are
+   not required.
+2. In **Settings → Federation → PwrAgent Connect**, choose **Pair iPhone
+   directly over tailnet**. Scan the QR code with Camera, check the computer’s
+   tailnet address and port, and tap **Pair directly over tailnet**. Computer
+   pairing codes in the Tailscale section are for computers, not iPhones.
+3. Compare the eight characters on both devices before granting access.
+   Choose **Allow reading** or **Allow reading and sending**. Because Direct
+   over tailnet connects straight to the gateway port without Tailscale Serve’s
+   identity headers, the pinned key, code comparison, and explicit approval
+   govern device access.
+
+Direct over tailnet does not use Cloudflare or the PwrDrvr Connect relay.
+An iOS build from before Direct over tailnet rejects the saved computer list if
+it contains a Direct over tailnet pairing; keep the iOS app updated after
+pairing over Direct over tailnet.
+
 ## Pair a phone over Tailscale Serve
 
 1. Connect the computer and iPhone to the same tailnet. Use a signed-in
    iPhone with a user identity. In desktop Settings → Federation, enable
-   the listener and Tailscale Serve for its port. Leave Funnel off.
-2. In PwrAgent Connect choose **Pair iPhone over Tailscale**. Scan with
-   Camera, check the computer’s MagicDNS address and tap **Pair over Tailscale**.
-   The desktop federation QR is for other computers.
+   the listener and Tailscale Serve for its port (default HTTPS port 443 or an
+   alternate HTTPS Serve port such as 8443). Leave Funnel off.
+2. In PwrAgent Connect choose **Pair iPhone with Tailscale Serve**. Scan with
+   Camera, check the computer’s MagicDNS address (and port when non-default),
+   and tap **Pair over Tailscale Serve**. The desktop federation QR is for other
+   computers.
 3. Compare the eight characters on both devices before granting access.
    Choose **Allow reading** or **Allow reading and sending**. Revoke a
-   phone from the same panel. Keep Tailscale connected when using the app.
+   phone from the same panel, even while Tailscale Serve is offline. Keep
+   Tailscale connected when using the app.
 
 This route uses the existing HTTPS Serve mount at `/pwragent-federation`.
 It does not use Cloudflare or the Connect relay. Each desktop profile has
-one phone gateway. Unlinking it removes existing phone approvals.
+one phone gateway. Unlinking it removes existing phone approvals and leaves
+Federation, Tailscale Serve, and Cloudflare settings unchanged.
 
 ## Pair a phone through Cloudflare
 
