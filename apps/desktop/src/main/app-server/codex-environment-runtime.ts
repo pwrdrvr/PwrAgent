@@ -547,7 +547,7 @@ export async function applyLocalCodexEnvironmentSelection(params: {
         phase: "started",
         at: Date.now(),
       });
-      const commandEnv = buildPwrAgentChildProcessEnv(params.env ?? process.env);
+      const commandEnv = buildEnvironmentCommandEnv(params.env ?? process.env);
       const result = await (params.commandRunner ?? runShellCommand)({
         signal: params.signal,
         cwd,
@@ -630,11 +630,6 @@ export async function applyLocalCodexEnvironmentSelection(params: {
     runtime.shellEnvironment = cachedShellEnvironment;
   }
 
-  const actionEnv = buildPwrAgentChildProcessEnv(
-    params.env ?? process.env,
-    runtime.shellEnvironment,
-  );
-
   if (selection.action) {
     params.signal?.throwIfAborted();
     const runId = params.actionRunId ?? randomUUID();
@@ -655,7 +650,7 @@ export async function applyLocalCodexEnvironmentSelection(params: {
         cwd,
         command: selection.action.command,
         shell: selection.action.shell,
-        env: actionEnv,
+        env: buildEnvironmentCommandEnv(params.env ?? process.env, runtime.shellEnvironment),
         mode: "detach",
         detachedTerminationKey: runId,
         // Auto-started actions are the ones most likely to be a long-running
@@ -751,15 +746,11 @@ export async function startLocalCodexEnvironmentAction(params: {
   }));
 
   try {
-    const actionEnv = buildPwrAgentChildProcessEnv(
-      params.env ?? process.env,
-      params.runtime.shellEnvironment,
-    );
     const result = await (params.commandRunner ?? runShellCommand)({
       cwd: params.runtime.cwd,
       command: action.command,
       shell: action.shell,
-      env: actionEnv,
+      env: buildEnvironmentCommandEnv(params.env ?? process.env, params.runtime.shellEnvironment),
       mode: "detach",
       detachedTerminationKey: params.runId,
       detachedDescriptor: params.owner
@@ -1419,10 +1410,19 @@ function runShellCommand(
   });
 }
 
+function buildEnvironmentCommandEnv(
+  host: NodeJS.ProcessEnv,
+  captured?: Record<string, string>,
+): NodeJS.ProcessEnv {
+  // Keep the current host PATH available when setup supplied an older one.
+  const env = buildPwrAgentChildProcessEnv(host, captured);
+  return gitShellEnvironment(env, captured?.PATH ? host : env);
+}
+
 export function sanitizeLocalEnvironmentCommandEnv(
   env: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
-  const sanitized = gitShellEnvironment(stripParentPwrAgentDevAndElectronEnv(env));
+  const sanitized = stripParentPwrAgentDevAndElectronEnv(env);
   for (const key of Object.keys(sanitized)) {
     if (CAPTURED_COMMAND_TERMINAL_ENV_KEYS.has(key.toUpperCase())) {
       delete sanitized[key];
