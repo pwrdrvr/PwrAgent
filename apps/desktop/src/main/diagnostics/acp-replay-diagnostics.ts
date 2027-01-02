@@ -165,12 +165,20 @@ export function withAcpReplayReadScope<T>(
   const caller = options?.overrideCaller
     ? (scope.caller ?? outer?.caller ?? "internal-direct")
     : (outer?.caller ?? scope.caller ?? "internal-direct");
+  const definedScope: Partial<AcpReplayReadScope> = {};
+  for (const [key, value] of Object.entries(scope) as Array<
+    [keyof AcpReplayReadScope, AcpReplayReadScope[keyof AcpReplayReadScope]]
+  >) {
+    if (value !== undefined) {
+      (definedScope as Record<string, unknown>)[key] = value;
+    }
+  }
   const merged: AcpReplayReadScope = {
     ...outer,
-    ...scope,
+    ...definedScope,
     caller,
     // Keep a display resource already established by an outer read (e.g.
-    // activity/reasoning detail lookups that delegate to full readAcpThread).
+    // Connect/PWF3 history or activity/reasoning detail lookups).
     resource: scope.resource ?? outer?.resource,
   };
   return readScopeStorage.run(merged, fn);

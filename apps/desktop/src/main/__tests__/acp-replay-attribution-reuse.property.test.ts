@@ -425,6 +425,7 @@ describe("ACP replay attribution, passive routing, and revision-keyed reuse", ()
 
     expect(events[3]).toMatchObject({
       caller: "connect-history",
+      resource: "history",
       connectMessages: true,
       viewOnly: true,
       includeAccounting: false,
@@ -435,6 +436,7 @@ describe("ACP replay attribution, passive routing, and revision-keyed reuse", ()
 
     expect(events[4]).toMatchObject({
       caller: "pwf3-history",
+      resource: "history",
       hasBefore: true,
       projectionMode: "cache-hit",
       projectionReused: true,
@@ -1240,5 +1242,182 @@ describe("ACP replay attribution, passive routing, and revision-keyed reuse", ()
       expect(fullEvents.reduce((sum, e) => sum + e.projectionVisits, 0)).toBe(totalEntries);
       expect(h.getLoadCalls()).toBe(0);
     }
+  });
+
+  it("keeps rollout overlay snapshots immutable, archived overlay metrics consistent, and first-read sessionGeneration aligned", async () => {
+    const h = createSyntheticAntigravityHarness({ hasConversationHistory: false });
+    const client = (await h.adapter.getClient(h.backendId)) as AcpAgentClient;
+    const signal = new AbortController().signal;
+
+    // 1. First read before normalizer materialization logs the post-readReplay sessionGeneration
+    // matching the subsequent cache-hit event (PR #6092 review finding #4).
+    client["deleteNormalizer"](h.sessionId);
+    acpReplayDiagnostics.reset();
+    await h.adapter.readReplay(h.backendId, h.sessionId);
+    await h.adapter.readReplay(h.backendId, h.sessionId);
+    const genEvents = acpReplayDiagnostics.snapshot().events;
+    expect(genEvents).toHaveLength(2);
+    expect(genEvents[0]?.sessionGeneration).toBeGreaterThan(0);
+    expect(genEvents[1]?.sessionGeneration).toBe(genEvents[0]?.sessionGeneration);
+    expect(genEvents[1]?.projectionReused).toBe(true);
+
+    // 2. passiveSource() and readOverlayCut() return frozen snapshots not mutated by later appendUpdate
+    // (PR #6092 review finding #1).
+    h.rolloutStore!.appendUpdate({
+      backendId: h.backendId,
+      sessionId: h.sessionId,
+      receivedAt: 1000,
+      update: retainAntigravityHistoryUpdate({
+        kind: "pwragent_user_prompt",
+        turnId: "snap-1",
+        prompt: "Non-overlay rollout prompt",
+      })!,
+    });
+    const cutBefore = h.rolloutStore!.readOverlayCut({ backendId: h.backendId, sessionId: h.sessionId });
+    const passiveBefore = await h.rolloutStore!.passiveSource(
+      { backendId: h.backendId, sessionId: h.sessionId, cwd: h.getSession().cwd },
+      signal,
+    );
+    expect(cutBefore.overlays).toHaveLength(0);
+    expect(passiveBefore?.overlays).toHaveLength(0);
+
+    h.rolloutStore!.appendUpdate({
+      backendId: h.backendId,
+      sessionId: h.sessionId,
+      receivedAt: 1010,
+      update: {
+        kind: "agent_message_chunk",
+        content: { type: "text", text: "Late synthetic overlay" },
+        _meta: { pwragentSynthetic: true },
+      },
+    });
+    // Previously returned snapshots remain detached and unchanged!
+    expect(cutBefore.overlays).toHaveLength(0);
+    expect(passiveBefore?.overlays).toHaveLength(0);
+    const cutAfter = h.rolloutStore!.readOverlayCut({ backendId: h.backendId, sessionId: h.sessionId });
+    expect(cutAfter.overlays).toHaveLength(1);
+    expect(cutAfter.cut).not.toBe(cutBefore.cut);
+
+    // 3. Archived Antigravity full-read and passive-tail agree on overlayCount/projectionMode
+    // when non-overlay rollout records exist (PR #6092 review finding #3).
+    const archivedAt = 5_000;
+    const archivedId = "agy-archived-1";
+    const archivedSession: AcpSessionMetadata = {
+      ...h.getSession(),
+      sessionId: archivedId,
+      archivedAt,
+      hasConversationHistory: true,
+    };
+    h.setSession(archivedSession);
+    h.rolloutStore!.appendUpdate({
+      backendId: h.backendId,
+      sessionId: archivedId,
+      receivedAt: 2000,
+      update: retainAntigravityHistoryUpdate({
+        kind: "pwragent_user_prompt",
+        turnId: "arch-1",
+        prompt: "Archived prompt",
+      })!,
+    });
+    await h.rolloutStore!.writeArchiveReplay({
+      backendId: h.backendId,
+      sessionId: archivedId,
+      archivedAt,
+      replay: {
+        entries: [{
+          type: "message",
+          id: "user:arch-1",
+          role: "user",
+          text: "Archived prompt",
+          createdAt: 2000,
+          turn: { id: "arch-1", status: "completed" },
+        }],
+        messages: [{
+          id: "user:arch-1",
+          role: "user",
+          text: "Archived prompt",
+          createdAt: 2000,
+        }],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+        threadStatus: "idle",
+      },
+    });
+
+    acpReplayDiagnostics.reset();
+    await h.adapter.readReplay(h.backendId, archivedId);
+    const archivedTail = await h.registry.readHistoryTail({
+      backend: h.backendId,
+      threadId: archivedId,
+      items: 4,
+      bytes: 4096,
+      signal,
+    });
+    expect(archivedTail.kind).toBe("page");
+    const archEvents = acpReplayDiagnostics.snapshot().events;
+    expect(archEvents).toHaveLength(2);
+    expect(archEvents[0]).toMatchObject({
+      route: "full-read",
+      wakeDisposition: "archive-snapshot",
+      overlayCount: 0,
+      projectionMode: "none",
+      projectionVisits: 0,
+    });
+    expect(archEvents[1]).toMatchObject({
+      route: "passive-tail",
+      wakeDisposition: "archive-snapshot",
+      overlayCount: 0,
+      projectionMode: "none",
+      projectionVisits: 0,
+    });
+
+    // Appending a synthetic overlay switches both archived full-read and passive-tail to archive-merge.
+    h.rolloutStore!.appendUpdate({
+      backendId: h.backendId,
+      sessionId: archivedId,
+      receivedAt: 6000,
+      update: {
+        kind: "agent_message_chunk",
+        content: { type: "text", text: "Post-archive note" },
+        _meta: { pwragentSynthetic: true },
+      },
+    });
+    acpReplayDiagnostics.reset();
+    await h.adapter.readReplay(h.backendId, archivedId);
+    await h.registry.readHistoryTail({
+      backend: h.backendId,
+      threadId: archivedId,
+      items: 4,
+      bytes: 4096,
+      signal,
+    });
+    const archMergedEvents = acpReplayDiagnostics.snapshot().events;
+    expect(archMergedEvents[0]).toMatchObject({
+      route: "full-read",
+      overlayCount: 1,
+      projectionMode: "archive-merge",
+    });
+    expect(archMergedEvents[1]).toMatchObject({
+      route: "passive-tail",
+      overlayCount: 1,
+      projectionMode: "archive-merge",
+    });
+
+    // 4. Outer readReason is preserved when inner readThread omits readReason (PR #6092 review finding #2).
+    acpReplayDiagnostics.reset();
+    await withAcpReplayReadScope(
+      { caller: "connect-history", resource: "history", readReason: "thread-view" },
+      () => h.registry.readThread({
+        backend: h.backendId,
+        threadId: h.sessionId,
+        includeAccounting: false,
+      }),
+      { overrideCaller: true },
+    );
+    const scopeEvents = acpReplayDiagnostics.snapshot().events;
+    expect(scopeEvents[0]).toMatchObject({
+      caller: "connect-history",
+      resource: "history",
+      readReason: "thread-view",
+    });
   });
 });

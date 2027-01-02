@@ -67,7 +67,7 @@ import type { CodexRuntimeSupervisor } from "./codex-runtime-supervisor";
 import type { RegistryContext } from "./registry-context";
 import type { CodexStartDeliveryReceipt } from "./registry-turn-state";
 import type { ForgeToolBridge } from "./forge-tool-bridge";
-import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
+import { currentAcpReplayReadScope, withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import type { ThreadInspectionTools } from "./thread-inspection-tools";
 import type { ThreadMcpConnections } from "./thread-mcp-connections";
 import type { ManagedReviewService } from "./managed-review-service";
@@ -10860,8 +10860,8 @@ export class DesktopBackendRegistry {
     const read = () => withAcpReplayReadScope(
       {
         caller: request.searchOrigin ? "internal-search" : "internal-direct",
-        resource: request.display?.resource ?? "data",
-        readReason: request.readReason,
+        resource: request.display?.resource ?? currentAcpReplayReadScope()?.resource ?? "data",
+        ...(request.readReason !== undefined ? { readReason: request.readReason } : {}),
         hasLimit: request.limit !== undefined,
         limit: request.limit,
         hasBefore: request.before !== undefined,

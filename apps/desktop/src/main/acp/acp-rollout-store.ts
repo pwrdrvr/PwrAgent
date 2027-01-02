@@ -416,12 +416,13 @@ export class AcpRolloutStore {
       cached = {
         ...stat,
         records,
-        overlays: records.filter(isOverlay),
+        overlays: Object.freeze(records.filter(isOverlay)) as AcpRolloutRecord[],
         hasProviderOnlyHistory: records.some(isAntigravityProviderHistoryRecord),
       };
       this.setCachedRecords(file, cached);
     }
-    const baseOverlays = cached.overlays ?? (cached.overlays = cached.records.filter(isOverlay));
+    const baseOverlays = cached.overlays
+      ?? (cached.overlays = Object.freeze(cached.records.filter(isOverlay)) as AcpRolloutRecord[]);
     const baseProviderOnly = cached.hasProviderOnlyHistory
       ?? (cached.hasProviderOnlyHistory = cached.records.some(isAntigravityProviderHistoryRecord));
     const overlays = pendingOverlays.length > 0 ? baseOverlays.concat(pendingOverlays) : baseOverlays;
@@ -463,7 +464,8 @@ export class AcpRolloutStore {
     }
     const records = cached?.records ?? [];
     const length = records.length;
-    const overlays = cached?.overlays ?? records.filter(isOverlay);
+    const overlays = cached?.overlays
+      ?? (Object.freeze(records.filter(isOverlay)) as AcpRolloutRecord[]);
     if (cached) cached.overlays = overlays;
     const hasProviderOnlyHistory = cached?.hasProviderOnlyHistory
       ?? records.some(isAntigravityProviderHistoryRecord);
@@ -735,7 +737,9 @@ export class AcpRolloutStore {
         && postStat.size === cached.size + lineBytes
       ) {
         cached.records.push(record);
-        if (cached.overlays && isOverlay(record)) cached.overlays.push(record);
+        if (cached.overlays && isOverlay(record)) {
+          cached.overlays = Object.freeze([...cached.overlays, record]) as AcpRolloutRecord[];
+        }
         if (cached.hasProviderOnlyHistory === false && isAntigravityProviderHistoryRecord(record)) {
           cached.hasProviderOnlyHistory = true;
         }

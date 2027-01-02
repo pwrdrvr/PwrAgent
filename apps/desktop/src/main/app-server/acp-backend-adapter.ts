@@ -151,6 +151,7 @@ import {
 } from "../acp/acp-rollout-store";
 import {
   ACP_SYNTHETIC_ARCHIVE_POSITIONS,
+  ACP_WORKSPACE_HANDOFF_RECORD,
   acpWorkspaceHistory,
   addAcpSyntheticArchivePositions,
   archivedAcpSyntheticPositions,
@@ -3557,8 +3558,8 @@ export class AcpBackendAdapter {
           : undefined
       );
       if (warmClient && warmClient.isSessionLoading?.(sessionId) !== true) {
-        this.applyClientObservation(observation, warmClient, sessionId);
         const replay = warmClient.readReplay(sessionId);
+        this.applyClientObservation(observation, warmClient, sessionId);
         if (replay.entries.length > 0 || warmClient.ownsSession?.(sessionId) === true) {
           if (observation) {
             observation.wakeDisposition = "metadata-only";
@@ -3584,17 +3585,31 @@ export class AcpBackendAdapter {
       const snapshot = await this.acpRolloutStore?.readArchiveReplay?.({ ...session, archivedAt: session.archivedAt }, !!tail);
       if (snapshot) {
         const projectionStartedAt = performance.now();
-        const records = tail?.source?.overlays ?? await (this.acpRolloutStore?.readUpdatesAsync?.(session)
-          ?? this.acpRolloutStore?.readUpdates(session) ?? []);
-        const merged = this.appendArchivedSyntheticHistory(snapshot, this.readSyntheticHistory(session, records).replay);
+        const overlayResult = tail?.source
+          ? { overlays: tail.source.overlays, cut: tail.source.overlayCut }
+          : this.acpRolloutStore?.readOverlayCut
+            ? this.acpRolloutStore.readOverlayCut({ backendId: session.backendId, sessionId: session.sessionId })
+            : {
+                overlays: await (this.acpRolloutStore?.readUpdatesAsync?.(session)
+                  ?? this.acpRolloutStore?.readUpdates(session) ?? []),
+                cut: `archive:${session.archivedAt}`,
+              };
+        const synthetic = this.readSyntheticHistory(session, overlayResult.overlays);
+        const hasSynthetic = synthetic.replay.entries.length > 0;
+        const merged = hasSynthetic
+          ? this.appendArchivedSyntheticHistory(snapshot, synthetic.replay)
+          : snapshot;
         if (observation) {
+          const overlayCount = overlayResult.overlays.filter(
+            (record) => record.update.kind === ACP_WORKSPACE_HANDOFF_RECORD || isPwrAgentSyntheticAcpUpdate(record.update),
+          ).length;
           observation.wakeDisposition = "archive-snapshot";
           observation.source = "archive-snapshot";
-          observation.overlayCut = tail?.source?.overlayCut ?? `archive:${session.archivedAt}`;
-          observation.overlayCount = records.length;
-          observation.projectionMode = records.length > 0 ? "archive-merge" : "none";
+          observation.overlayCut = overlayResult.cut;
+          observation.overlayCount = overlayCount;
+          observation.projectionMode = hasSynthetic ? "archive-merge" : "none";
           observation.projectionElapsedMs = performance.now() - projectionStartedAt;
-          observation.projectionVisits = records.length > 0 ? merged.entries.length : 0;
+          observation.projectionVisits = hasSynthetic ? merged.entries.length : 0;
           observation.entries = merged.entries.length;
           observation.messages = merged.messages.length;
         }
@@ -3635,8 +3650,8 @@ export class AcpBackendAdapter {
         : new AcpSessionReplayNormalizer().replay();
     }
     if (session?.archivedAt) {
-      this.applyClientObservation(observation, cachedClient, sessionId);
       const replay = cachedClient?.readReplay(sessionId);
+      this.applyClientObservation(observation, cachedClient, sessionId);
       if (replay?.entries.length) {
         if (observation) {
           observation.wakeDisposition = waitedForLoad ? "provider-load-waited" : "warm-memory";
@@ -3647,8 +3662,8 @@ export class AcpBackendAdapter {
       return this.readRolloutReplay(session, "archived-rollout", tail, observation, "archive-snapshot");
     }
     if (cachedClient) {
-      this.applyClientObservation(observation, cachedClient, sessionId);
       const replay = cachedClient.readReplay(sessionId);
+      this.applyClientObservation(observation, cachedClient, sessionId);
       const advertisedLoad = acpRuntimeSupportsSessionLoad(this.getInstalledAgent(backend)?.runtimeCapabilities);
       const canLoad = backend === "acp:antigravity"
         ? cachedClient.supportsSessionLoad?.() ?? advertisedLoad : advertisedLoad;
@@ -5035,6 +5050,14 @@ export class AcpBackendAdapter {
     const { overlays, overlayCut, overlayCount, cacheable } = this.resolveOverlayCut(session, tail);
     const ownerId = this.ownerIdForClient(client);
     const revision = client?.readReplayRevision?.(session.sessionId);
+    if (observation) {
+      if (ownerId !== undefined) observation.ownerId = ownerId;
+      if (revision) {
+        observation.sessionGeneration = revision.sessionGeneration;
+        observation.normalizerRevision = revision.normalizerRevision;
+        observation.cancelDelivered = revision.cancelDelivered;
+      }
+    }
     const canUseCache = Boolean(
       cacheable
       && ownerId !== undefined
