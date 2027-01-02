@@ -254,4 +254,44 @@ describe("grok-managed-runtime", () => {
     expect(entries).not.toContain("1.0.89-bbbbbbbbbbbbbbbb");
     expect(entries.some((name) => name.startsWith("1.0.92-"))).toBe(true);
   });
+
+  it("treats a below-floor managed Grok install as not-installed and refuses to activate a release below 1.0.70", async () => {
+    const rootDir = await makeTempDir();
+    const releaseDir = "1.0.69-0123456789abcdef";
+    const binDir = path.join(rootDir, "versions", releaseDir, "bin");
+    await mkdir(binDir, { recursive: true });
+    const binPath = path.join(binDir, "grok");
+    await writeFile(binPath, "#!/bin/sh\necho grok 1.0.69\n", { mode: 0o755 });
+    await writeFile(
+      path.join(rootDir, "active.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        version: "1.0.69",
+        releaseDir,
+        sha512: "a".repeat(128),
+        installedAt: 1_000,
+      }),
+    );
+
+    await expect(
+      readManagedGrokStatus({ rootDir, platform: "darwin", arch: "arm64" }),
+    ).resolves.toEqual({ status: "not-installed" });
+
+    const pkg = await buildNpmGrokTarball({ binaryContent: "v1.0.69" });
+    const mockFetch = makeNpmFetch({
+      version: "1.0.69",
+      platformPackage: "@xai-official/grok-darwin-arm64",
+      integrity: pkg.integrity,
+      tarball: pkg.tarball,
+    });
+    await expect(
+      installManagedGrokRuntime({
+        rootDir,
+        platform: "darwin",
+        arch: "arm64",
+        fetch: mockFetch,
+        probeVersion: async () => "grok 1.0.69",
+      }),
+    ).rejects.toThrow("1.0.70");
+  });
 });

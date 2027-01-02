@@ -801,6 +801,7 @@ describe("describeInstalledAcpBackend", () => {
       backendId: "acp:grok" as AcpBackendId,
       registryId: "grok",
       name: "Grok",
+      version: "1.0.70",
       runtimeCapabilities: {
         schemaVersion: 1,
         status: "discovered",
@@ -1953,7 +1954,7 @@ describe("AcpBackendAdapter", () => {
         backendId,
         registryId: "grok",
         name: "Grok",
-        version: "0.2.112",
+        version: "1.0.70",
         launchDescriptor: {
           backendId,
           registryId: "grok",
@@ -1975,8 +1976,8 @@ describe("AcpBackendAdapter", () => {
         update: {
           status: "available",
           checkedAt: 1000,
-          currentVersion: "0.2.112",
-          latestVersion: "1.0.0",
+          currentVersion: "1.0.70",
+          latestVersion: "1.0.92",
           dismissedAt: 1100,
         },
         updateCommand: "/Users/test/.grok/bin/grok",
@@ -1987,7 +1988,7 @@ describe("AcpBackendAdapter", () => {
       backendId,
       registryId: "grok",
       name: "Grok",
-      version: "0.2.112-pwragent.dev.4",
+      version: "1.0.92",
       updatedAt: 2000,
       launchDescriptor: {
         backendId,
@@ -2057,7 +2058,7 @@ describe("AcpBackendAdapter", () => {
         backendId,
         registryId: "grok",
         name: "Grok",
-        version: "0.2.112-pwragent.dev.4",
+        version: "1.0.92",
         launchDescriptor: {
           backendId,
           registryId: "grok",
@@ -3385,6 +3386,7 @@ describe("AcpBackendAdapter", () => {
       backendId,
       registryId: "grok",
       name: "Grok",
+      version: "1.0.70",
       launchDescriptor: {
         backendId,
         registryId: "grok",

@@ -1,4 +1,12 @@
-import { acpDiscoveryActionRequiredMessage } from "./acp-discovery-error.js";
+import {
+  hasUnsupportedGrokModeCatalog,
+  isSupportedGrokCliVersion,
+} from "./acp-agent-capabilities.js";
+import {
+  acpDiscoveryActionRequiredMessage,
+  formatGrokUnsupportedVersionError,
+  OBSOLETE_GROK_MISSING_PERMISSION_MODE_ERROR_RE,
+} from "./acp-discovery-error.js";
 import type { AcpInstalledAgentRecord } from "./acp-registry-types.js";
 
 /**
@@ -8,6 +16,139 @@ import type { AcpInstalledAgentRecord } from "./acp-registry-types.js";
  * over ACP — so we cache aggressively and only re-probe every couple of days.
  */
 export const ACP_CAPABILITY_MAX_AGE_MS = 48 * 60 * 60 * 1000; // 48 hours
+
+/**
+ * Return any explicit unsupported Grok CLI version carried on either the
+ * installed record (`record.version`) or its cached runtime capabilities
+ * (`runtimeCapabilities.agentInfo.version`).
+ */
+export function explicitUnsupportedGrokVersion(
+  record:
+    | Pick<AcpInstalledAgentRecord, "registryId" | "version" | "runtimeCapabilities">
+    | undefined,
+): string | undefined {
+  if (!record || record.registryId !== "grok") {
+    return undefined;
+  }
+  if (record.version !== undefined && !isSupportedGrokCliVersion(record.version)) {
+    return record.version;
+  }
+  const runtimeVersion = record.runtimeCapabilities?.agentInfo?.version;
+  if (runtimeVersion !== undefined && !isSupportedGrokCliVersion(runtimeVersion)) {
+    return runtimeVersion;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a persisted Grok capability cache satisfies the current minimum
+ * version floor and does not carry a planning-only or degenerate mode catalog
+ * without a usable `permission_mode` selector. Incompatible planning-only or
+ * below-floor catalogs cached before this requirement must be evicted across
+ * startup, Settings, and probe error handling instead of being carried forward.
+ */
+export function hasSupportedCachedGrokCapabilities(
+  record:
+    | Pick<AcpInstalledAgentRecord, "registryId" | "version" | "runtimeCapabilities">
+    | undefined,
+): boolean {
+  if (!record || record.registryId !== "grok" || !record.runtimeCapabilities) {
+    return true;
+  }
+  const effectiveVersion =
+    record.runtimeCapabilities.agentInfo?.version ?? record.version;
+  if (
+    explicitUnsupportedGrokVersion(record) !== undefined
+    || !isSupportedGrokCliVersion(effectiveVersion)
+  ) {
+    return false;
+  }
+  return !hasUnsupportedGrokModeCatalog(record.runtimeCapabilities);
+}
+
+/**
+ * Action-required restriction for an installed ACP record, combining
+ * persisted discovery errors with Grok's explicit CLI version floor check
+ * (across both top-level and cached runtime version evidence) so durable
+ * pre-floor records cannot appear available or launch before fresh discovery
+ * runs.
+ */
+export function installedAcpRecordActionRequiredMessage(
+  record: Pick<
+    AcpInstalledAgentRecord,
+    "registryId" | "installStatus" | "version" | "lastDiscoveryError" | "runtimeCapabilities"
+  >,
+): string | undefined {
+  const discoveryError = acpDiscoveryActionRequiredMessage(
+    record.registryId,
+    record.lastDiscoveryError,
+  );
+  if (discoveryError !== undefined) {
+    return discoveryError;
+  }
+  if (record.registryId === "grok" && record.installStatus === "installed") {
+    const unsupportedVersion = explicitUnsupportedGrokVersion(record);
+    if (unsupportedVersion !== undefined) {
+      return formatGrokUnsupportedVersionError(unsupportedVersion);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Whether a persisted Grok record carries the obsolete `permission_mode`
+ * rejection written by an earlier build that rejected official Grok 1.0.70+
+ * CLIs omitting ACP `modes` / `permission_mode`.
+ */
+export function hasObsoleteGrokMissingPermissionModeError(
+  record:
+    | Pick<AcpInstalledAgentRecord, "registryId" | "lastDiscoveryError">
+    | undefined,
+): boolean {
+  return (
+    record !== undefined
+    && record.registryId === "grok"
+    && record.lastDiscoveryError !== undefined
+    && OBSOLETE_GROK_MISSING_PERMISSION_MODE_ERROR_RE.test(record.lastDiscoveryError)
+  );
+}
+
+/**
+ * Decide whether a persisted `lastDiscoveryError` should survive a
+ * same-runtime discovery merge across startup and Settings refreshes. When an
+ * incompatible cached Grok catalog is evicted, clear prior transient errors so
+ * startup schedules one recovery probe while preserving actionable
+ * restrictions and the steady-state retry policy for records already lacking a
+ * cached catalog.
+ */
+export function retainedAcpDiscoveryErrorAfterMerge(params: {
+  cached:
+    | Pick<
+        AcpInstalledAgentRecord,
+        "registryId" | "installStatus" | "version" | "runtimeCapabilities" | "lastDiscoveryError"
+      >
+    | undefined;
+  sameRuntime: boolean;
+  carryCachedCapabilities: boolean;
+}): string | undefined {
+  const { cached, sameRuntime, carryCachedCapabilities } = params;
+  if (!sameRuntime || !cached) {
+    return undefined;
+  }
+  const evictedIncompatibleGrokCatalog =
+    cached.registryId === "grok"
+    && cached.runtimeCapabilities !== undefined
+    && !carryCachedCapabilities;
+  if (evictedIncompatibleGrokCatalog) {
+    return installedAcpRecordActionRequiredMessage(cached);
+  }
+  // Clear an obsolete permission_mode rejection persisted by an earlier build
+  // so startup discovery re-probes a supported official Grok CLI automatically.
+  if (hasObsoleteGrokMissingPermissionModeError(cached)) {
+    return installedAcpRecordActionRequiredMessage(cached);
+  }
+  return cached.lastDiscoveryError;
+}
 
 /**
  * Decide whether a discovered ACP agent needs its (expensive) runtime
@@ -56,6 +197,12 @@ export function shouldReprobeAcpCapabilities(
     cached.lastDiscoveredAt === undefined ||
     acpDiscoveryActionRequiredMessage(cached.registryId, cached.lastDiscoveryError)
   ) {
+    return true;
+  }
+  // Stale or incomplete Grok catalogs (for example cached before the version
+  // floor or carrying only planning modes without permission_mode) must be
+  // re-probed instead of staying cached for 48 hours.
+  if (!hasSupportedCachedGrokCapabilities(cached)) {
     return true;
   }
   // CLI upgraded/downgraded since the last probe → capabilities may differ.

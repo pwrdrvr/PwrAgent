@@ -27,6 +27,10 @@ import { promisify } from "node:util";
 import { createBrotliDecompress } from "node:zlib";
 import { extract } from "tar";
 import {
+  isSupportedGrokCliVersion,
+  MINIMUM_GROK_CLI_VERSION,
+} from "./acp-agent-capabilities.js";
+import {
   compareGrokVersions,
   type GrokReleaseStatus,
   type GrokRuntimeStatus,
@@ -225,6 +229,7 @@ async function readActiveGrokRuntime(
     raw.schemaVersion !== ACTIVE_RECORD_SCHEMA_VERSION
     || typeof raw.version !== "string"
     || !isGrokVersion(raw.version)
+    || !isSupportedGrokCliVersion(raw.version)
     || typeof raw.releaseDir !== "string"
     || !RELEASE_DIR_PATTERN.test(raw.releaseDir)
     || typeof raw.sha512 !== "string"
@@ -339,6 +344,11 @@ async function installRelease(
     : downloadTimeout;
 
   const release = await fetchLatestRelease(platformPackage, downloadSignal, fetchImpl);
+  if (!isSupportedGrokCliVersion(release.version)) {
+    throw new Error(
+      `Grok Build release ${release.version} is older than the minimum supported version ${MINIMUM_GROK_CLI_VERSION}.`,
+    );
+  }
   releaseChecks.set(`${root}:${platformPackage}`, {
     latestVersion: release.version,
     checkedAt: now(),

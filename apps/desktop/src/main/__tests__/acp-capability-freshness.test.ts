@@ -18,7 +18,7 @@ function record(
     backendId: "acp:grok",
     registryId: "grok",
     name: "Grok",
-    version: "0.2.3",
+    version: "1.0.92",
     distributionKind: "local",
     installStatus: "installed",
     authStatus: "not-required",
@@ -26,7 +26,24 @@ function record(
     installedAt: NOW - 10_000,
     updatedAt: NOW - 10_000,
     // A cached, fresh capability probe by default.
-    runtimeCapabilities: { discoveredAt: NOW } as never,
+    runtimeCapabilities: {
+      schemaVersion: 1,
+      status: "discovered",
+      discoveredAt: NOW,
+      configOptions: [
+        {
+          id: "permission_mode",
+          label: "Permissions",
+          category: "mode",
+          type: "select",
+          currentValue: "default",
+          values: [
+            { value: "default", label: "Default" },
+            { value: "auto", label: "Auto" },
+          ],
+        },
+      ],
+    },
     lastDiscoveredAt: NOW,
     ...overrides,
   } as AcpInstalledAgentRecord;
@@ -34,24 +51,24 @@ function record(
 
 describe("shouldReprobeAcpCapabilities", () => {
   it("reuses cache for a fresh, version-matched record", () => {
-    expect(shouldReprobeAcpCapabilities(record(), "0.2.3", NOW)).toBe(false);
+    expect(shouldReprobeAcpCapabilities(record(), "1.0.92", NOW)).toBe(false);
   });
 
   it("probes when forced, even if cache is fresh", () => {
     expect(
-      shouldReprobeAcpCapabilities(record(), "0.2.3", NOW, { force: true }),
+      shouldReprobeAcpCapabilities(record(), "1.0.92", NOW, { force: true }),
     ).toBe(true);
   });
 
   it("probes an undiscovered agent (no cached record)", () => {
-    expect(shouldReprobeAcpCapabilities(undefined, "0.2.3", NOW)).toBe(true);
+    expect(shouldReprobeAcpCapabilities(undefined, "1.0.92", NOW)).toBe(true);
   });
 
   it("probes when the record has no runtime capabilities yet", () => {
     expect(
       shouldReprobeAcpCapabilities(
         record({ runtimeCapabilities: undefined }),
-        "0.2.3",
+        "1.0.92",
         NOW,
       ),
     ).toBe(true);
@@ -61,7 +78,7 @@ describe("shouldReprobeAcpCapabilities", () => {
     expect(
       shouldReprobeAcpCapabilities(
         record({ lastDiscoveredAt: undefined }),
-        "0.2.3",
+        "1.0.92",
         NOW,
       ),
     ).toBe(true);
@@ -69,34 +86,92 @@ describe("shouldReprobeAcpCapabilities", () => {
 
   it("probes when the CLI version changed since the last probe", () => {
     expect(
-      shouldReprobeAcpCapabilities(record({ version: "0.2.3" }), "0.3.0", NOW),
+      shouldReprobeAcpCapabilities(record({ version: "1.0.92" }), "1.0.93", NOW),
     ).toBe(true);
   });
 
   it("does not treat an unknown discovered version as a change", () => {
     expect(
-      shouldReprobeAcpCapabilities(record({ version: "0.2.3" }), undefined, NOW),
+      shouldReprobeAcpCapabilities(record({ version: "1.0.92" }), undefined, NOW),
     ).toBe(false);
   });
 
   it("probes when the cached probe is older than the freshness window", () => {
     const stale = record({ lastDiscoveredAt: NOW - ACP_CAPABILITY_MAX_AGE_MS - 1 });
-    expect(shouldReprobeAcpCapabilities(stale, "0.2.3", NOW)).toBe(true);
+    expect(shouldReprobeAcpCapabilities(stale, "1.0.92", NOW)).toBe(true);
   });
 
   it("keeps using cache right at the freshness boundary", () => {
     const edge = record({ lastDiscoveredAt: NOW - ACP_CAPABILITY_MAX_AGE_MS });
-    expect(shouldReprobeAcpCapabilities(edge, "0.2.3", NOW)).toBe(false);
+    expect(shouldReprobeAcpCapabilities(edge, "1.0.92", NOW)).toBe(false);
   });
 
   it("honors a custom maxAgeMs", () => {
     const rec = record({ lastDiscoveredAt: NOW - 5_000 });
-    expect(shouldReprobeAcpCapabilities(rec, "0.2.3", NOW, { maxAgeMs: 1_000 })).toBe(
+    expect(shouldReprobeAcpCapabilities(rec, "1.0.92", NOW, { maxAgeMs: 1_000 })).toBe(
       true,
     );
-    expect(shouldReprobeAcpCapabilities(rec, "0.2.3", NOW, { maxAgeMs: 10_000 })).toBe(
+    expect(shouldReprobeAcpCapabilities(rec, "1.0.92", NOW, { maxAgeMs: 10_000 })).toBe(
       false,
     );
+  });
+
+  it("probes cached Grok records below the version floor or missing permission_mode", () => {
+    expect(
+      shouldReprobeAcpCapabilities(
+        record({ version: "1.0.69" }),
+        "1.0.69",
+        NOW,
+      ),
+    ).toBe(true);
+    expect(
+      shouldReprobeAcpCapabilities(
+        record({
+          version: "1.0.70",
+          runtimeCapabilities: {
+            schemaVersion: 1,
+            status: "discovered",
+            discoveredAt: NOW,
+            modes: {
+              currentModeId: "build",
+              availableModes: [
+                { id: "build", label: "Build" },
+                { id: "plan", label: "Plan" },
+              ],
+            },
+          },
+        }),
+        "1.0.70",
+        NOW,
+      ),
+    ).toBe(true);
+    expect(
+      shouldReprobeAcpCapabilities(
+        record({
+          version: "1.0.70",
+          runtimeCapabilities: {
+            schemaVersion: 1,
+            status: "discovered",
+            discoveredAt: NOW,
+            configOptions: [
+              {
+                id: "permission_mode",
+                label: "Permissions",
+                category: "mode",
+                type: "select",
+                currentValue: "default",
+                values: [
+                  { value: "default", label: "Default" },
+                  { value: "default", label: "Default Duplicate" },
+                ],
+              },
+            ],
+          },
+        }),
+        "1.0.70",
+        NOW,
+      ),
+    ).toBe(true);
   });
 });
 
@@ -222,6 +297,6 @@ describe("recordWithSessionRuntimeCapabilities", () => {
     expect(updated.lastDiscoveryError).toBe("probe failed");
     expect(updated.runtimeCapabilities).toMatchObject({ source: "session-load" });
     expect(updated.updatedAt).toBe(NOW);
-    expect(shouldReprobeAcpCapabilities(updated, "0.2.3", NOW)).toBe(true);
+    expect(shouldReprobeAcpCapabilities(updated, "1.0.92", NOW)).toBe(true);
   });
 });

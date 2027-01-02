@@ -1,4 +1,12 @@
+import {
+  hasUnsupportedGrokModeCatalog,
+  isSupportedGrokCliVersion,
+} from "./acp-agent-capabilities.js";
 import { readAcpClientInfo } from "./acp-client-info.js";
+import {
+  formatGrokMissingPermissionModeError,
+  formatGrokUnsupportedVersionError,
+} from "./acp-discovery-error.js";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   BackendAcpRuntimeCapabilities,
@@ -92,12 +100,25 @@ export async function discoverAcpRuntimeCapabilities(
   try {
     options.onStage?.("Starting the CLI");
     await client.initialize();
+    if (agent.backendId === "acp:grok") {
+      const reportedVersion = runtimeCapabilities?.agentInfo?.version ?? agent.version;
+      if (!isSupportedGrokCliVersion(reportedVersion)) {
+        throw new Error(formatGrokUnsupportedVersionError(reportedVersion));
+      }
+    }
     options.onStage?.("Opening a session");
     const session = await client.startSession({
       cwd: options.cwd,
       executionMode: "default",
       title: "ACP capability discovery",
     });
+    if (agent.backendId === "acp:grok" && hasUnsupportedGrokModeCatalog(runtimeCapabilities)) {
+      throw new Error(
+        formatGrokMissingPermissionModeError(
+          runtimeCapabilities?.agentInfo?.version ?? agent.version,
+        ),
+      );
+    }
     runtimeCapabilities = await discoverModelReasoningCapabilities({
       client,
       backendId: agent.backendId,
@@ -105,6 +126,13 @@ export async function discoverAcpRuntimeCapabilities(
       readRuntimeCapabilities: () => runtimeCapabilities,
       sessionId: session.sessionId,
     });
+    if (agent.backendId === "acp:grok" && hasUnsupportedGrokModeCatalog(runtimeCapabilities)) {
+      throw new Error(
+        formatGrokMissingPermissionModeError(
+          runtimeCapabilities?.agentInfo?.version ?? agent.version,
+        ),
+      );
+    }
     options.signal?.throwIfAborted();
     return { runtimeCapabilities, runtimeState };
   } catch (error) {

@@ -3079,7 +3079,7 @@ describe("settings ipc", () => {
       backendId: `acp:${registryId}` as const,
       registryId,
       name,
-      version: "1.0.0",
+      version: registryId === "grok" ? "1.0.92" : "0.30.0",
       distributionKind: "local" as const,
       distributionSource: `${registryId} acp`,
       installStatus: "installed" as const,
@@ -3115,6 +3115,19 @@ describe("settings ipc", () => {
       status: "discovered" as const,
       discoveredAt: 500,
       models: { availableModels: [{ id: "grok-4" }] },
+      configOptions: [
+        {
+          id: "permission_mode",
+          label: "Permissions",
+          category: "mode",
+          type: "select" as const,
+          currentValue: "default",
+          values: [
+            { value: "default", label: "Default" },
+            { value: "auto", label: "Auto" },
+          ],
+        },
+      ],
     };
     let grokSignal: AbortSignal | undefined;
     acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mockImplementation(
@@ -3229,6 +3242,691 @@ describe("settings ipc", () => {
     } finally {
       upsert.mockRestore();
       disposeAppState();
+    }
+  }, 20_000);
+
+  it("evicts stale Grok catalogs on Settings refresh without probing so startup recovers once after timeouts while preserving actionable errors", async () => {
+    const { initializeAppState, disposeAppState, getAppStateDb } = await import(
+      "../state/app-state"
+    );
+    const { AcpAgentStore } = await import("../storage/acp-agent-store");
+    const { AcpBackendAdapter } = await import("../app-server/acp-backend-adapter");
+    const { formatGrokMissingPermissionModeError } = await import("../acp/acp-discovery-error");
+    const { issueProviderDiscoveryPermit } = await import("../settings/provider-discovery-permit");
+    const { registerSettingsIpcHandlers, disposeSettingsIpcHandlers } = await import(
+      "../shell/ipc/settings"
+    );
+    const { ACP_AGENTS_LIST_CHANNEL } = await import("../../shared/ipc");
+    const baseGrok = {
+      backendId: "acp:grok" as const,
+      registryId: "grok",
+      name: "Grok",
+      version: "1.0.70",
+      distributionKind: "local" as const,
+      distributionSource: "grok agent stdio",
+      installStatus: "installed" as const,
+      authStatus: "not-required" as const,
+      verificationStatus: "not-applicable" as const,
+      allowlistRuleId: "local-grok-cli",
+      installedAt: 100,
+      updatedAt: 100,
+      launchDescriptor: {
+        backendId: "acp:grok" as const,
+        registryId: "grok",
+        distributionKind: "local" as const,
+        command: "/usr/local/bin/grok",
+        args: ["agent", "stdio"],
+        env: {},
+      },
+    };
+    const planningOnlyCapabilities = {
+      schemaVersion: 1 as const,
+      status: "discovered" as const,
+      discoveredAt: 500,
+      modes: {
+        currentModeId: "build",
+        availableModes: [
+          { id: "build", label: "Build" },
+          { id: "plan", label: "Plan" },
+        ],
+      },
+    };
+    const validCapabilities = {
+      schemaVersion: 1 as const,
+      status: "discovered" as const,
+      discoveredAt: 2_000,
+      configOptions: [
+        {
+          id: "permission_mode",
+          label: "Permissions",
+          category: "mode",
+          type: "select" as const,
+          currentValue: "default",
+          values: [
+            { value: "default", label: "Default" },
+            { value: "auto", label: "Auto" },
+          ],
+        },
+      ],
+    };
+    const actionableError = formatGrokMissingPermissionModeError("1.0.70");
+
+    for (const scenario of [
+      { kind: "timeout" as const, priorError: "ACP request timed out" },
+      { kind: "actionable" as const, priorError: actionableError },
+    ]) {
+      const tempRoot = fs.mkdtempSync(
+        path.join(os.tmpdir(), `pwragent-settings-grok-evict-${scenario.kind}-`),
+      );
+      tempRoots.push(tempRoot);
+      vi.stubEnv("PWRAGENT_HOME", tempRoot);
+      const service = new DesktopSettingsService({
+        configPath: path.join(tempRoot, "config.toml"),
+        env: {},
+        secretStore: new MemoryDesktopSecretStore(),
+        now: () => 20,
+      });
+      localAcpDiscoveryMock.discoverLocalAcpAgentRecords.mockResolvedValue([baseGrok]);
+      initializeAppState();
+      try {
+        registerSettingsIpcHandlers(service);
+        const store = new AcpAgentStore(getAppStateDb());
+        store.upsertInstalledAgent({
+          ...baseGrok,
+          lastDiscoveredAt: 500,
+          lastDiscoveryError: scenario.priorError,
+          runtimeCapabilities: planningOnlyCapabilities,
+        });
+
+        await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
+          {},
+          { refresh: true, discoveryIntent: "settings-user-action", probeCapabilities: false },
+        );
+        const afterEviction = store.getInstalledAgent("acp:grok");
+        expect(afterEviction?.runtimeCapabilities).toBeUndefined();
+        expect(afterEviction?.lastDiscoveredAt).toBeUndefined();
+        expect(afterEviction?.lastDiscoveryError).toBe(
+          scenario.kind === "timeout" ? undefined : actionableError,
+        );
+
+        const probed: unknown[] = [];
+        const probeDone = Promise.withResolvers<void>();
+        const adapter = new AcpBackendAdapter({
+          acpAgentStore: store,
+          acpRolloutStore: null,
+          acpSessionStore: null,
+          captureStores: [],
+          checkGrokCliUpdate: null,
+          discoverLocalAcpAgents: async () => [baseGrok],
+          probeAcpRuntimeCapabilities: async (agent) => {
+            probed.push(agent);
+            probeDone.resolve();
+            return {
+              ...agent,
+              runtimeCapabilities: validCapabilities,
+              lastDiscoveredAt: 2_000,
+              lastDiscoveryError: undefined,
+            };
+          },
+          emit: async () => undefined,
+          handleServerRequest: async () => ({ decision: "accept" }),
+        });
+        try {
+          await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("startup"));
+          if (scenario.kind === "timeout") {
+            await probeDone.promise;
+            expect(probed).toHaveLength(1);
+          } else {
+            expect(probed).toHaveLength(0);
+            expect(store.getInstalledAgent("acp:grok")?.lastDiscoveryError).toBe(
+              actionableError,
+            );
+          }
+        } finally {
+          await adapter.close();
+        }
+      } finally {
+        disposeSettingsIpcHandlers();
+        disposeAppState();
+      }
+    }
+  }, 20_000);
+
+  it("preserves a concurrent Grok incompatibility restriction when a late Settings probe times out", async () => {
+    const tempRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "pwragent-settings-grok-race-"),
+    );
+    tempRoots.push(tempRoot);
+    vi.stubEnv("PWRAGENT_HOME", tempRoot);
+    const { initializeAppState, disposeAppState, getAppStateDb } = await import(
+      "../state/app-state"
+    );
+    const { AcpAgentStore } = await import("../storage/acp-agent-store");
+    const { AcpBackendAdapter, describeInstalledAcpBackend } = await import(
+      "../app-server/acp-backend-adapter"
+    );
+    const { formatGrokMissingPermissionModeError } = await import("../acp/acp-discovery-error");
+    const { registerSettingsIpcHandlers, disposeSettingsIpcHandlers } = await import(
+      "../shell/ipc/settings"
+    );
+    const { ACP_AGENTS_LIST_CHANNEL } = await import("../../shared/ipc");
+    const service = new DesktopSettingsService({
+      configPath: path.join(tempRoot, "config.toml"),
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+      now: () => 20,
+    });
+    const baseGrok = {
+      backendId: "acp:grok" as const,
+      registryId: "grok",
+      name: "Grok",
+      version: "1.0.70",
+      distributionKind: "local" as const,
+      distributionSource: "grok agent stdio",
+      installStatus: "installed" as const,
+      authStatus: "not-required" as const,
+      verificationStatus: "not-applicable" as const,
+      allowlistRuleId: "local-grok-cli",
+      installedAt: 100,
+      updatedAt: 100,
+      launchDescriptor: {
+        backendId: "acp:grok" as const,
+        registryId: "grok",
+        distributionKind: "local" as const,
+        command: "/usr/local/bin/grok",
+        args: ["agent", "stdio"],
+        env: {},
+      },
+    };
+    const actionableError = formatGrokMissingPermissionModeError("1.0.70");
+    const probeStarted = Promise.withResolvers<void>();
+    const finishSettingsProbeWithTimeout = Promise.withResolvers<void>();
+
+    localAcpDiscoveryMock.discoverLocalAcpAgentRecords.mockResolvedValue([baseGrok]);
+    acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mockImplementationOnce(async () => {
+      probeStarted.resolve();
+      await finishSettingsProbeWithTimeout.promise;
+      throw new Error("ACP request timed out");
+    });
+
+    initializeAppState();
+    try {
+      registerSettingsIpcHandlers(service);
+      const store = new AcpAgentStore(getAppStateDb());
+      store.upsertInstalledAgent(baseGrok);
+
+      const settingsRefresh = handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
+        {},
+        { refresh: true, discoveryIntent: "settings-user-action" },
+      );
+      await probeStarted.promise;
+
+      // Simulate startup discovery finishing first with an actionable Grok
+      // incompatibility restriction while Settings's probe is still in-flight.
+      store.upsertInstalledAgent({
+        ...baseGrok,
+        runtimeCapabilities: undefined,
+        lastDiscoveryError: actionableError,
+        updatedAt: 200,
+      });
+
+      finishSettingsProbeWithTimeout.resolve();
+      await settingsRefresh;
+
+      const persisted = store.getInstalledAgent("acp:grok");
+      expect(persisted?.runtimeCapabilities).toBeUndefined();
+      expect(persisted?.lastDiscoveryError).toBe(actionableError);
+      expect(describeInstalledAcpBackend(persisted!)).toMatchObject({
+        available: false,
+        unavailableReason: actionableError,
+      });
+
+      const adapter = new AcpBackendAdapter({
+        acpAgentStore: store,
+        acpRolloutStore: null,
+        acpSessionStore: null,
+        captureStores: [],
+        checkGrokCliUpdate: null,
+        discoverLocalAcpAgents: async () => [],
+        emit: async () => undefined,
+        handleServerRequest: async () => ({ decision: "accept" }),
+      });
+      try {
+        await expect(adapter.resolveInstalledAgent("acp:grok")).rejects.toThrow(
+          actionableError,
+        );
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      disposeSettingsIpcHandlers();
+      disposeAppState();
+    }
+  }, 20_000);
+
+  it("retains explicit below-floor runtime version evidence through same-runtime Settings eviction and timeouts until compatible recovery", async () => {
+    const tempRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "pwragent-settings-grok-runtime-floor-"),
+    );
+    tempRoots.push(tempRoot);
+    vi.stubEnv("PWRAGENT_HOME", tempRoot);
+    const { initializeAppState, disposeAppState, getAppStateDb } = await import(
+      "../state/app-state"
+    );
+    const { AcpAgentStore } = await import("../storage/acp-agent-store");
+    const { AcpBackendAdapter, describeInstalledAcpBackend } = await import(
+      "../app-server/acp-backend-adapter"
+    );
+    const { formatGrokUnsupportedVersionError } = await import("../acp/acp-discovery-error");
+    const { registerSettingsIpcHandlers, disposeSettingsIpcHandlers } = await import(
+      "../shell/ipc/settings"
+    );
+    const { ACP_AGENTS_LIST_CHANNEL } = await import("../../shared/ipc");
+    const service = new DesktopSettingsService({
+      configPath: path.join(tempRoot, "config.toml"),
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+      now: () => 20,
+    });
+    const baseGrok = {
+      backendId: "acp:grok" as const,
+      registryId: "grok",
+      name: "Grok",
+      version: "1.0.70",
+      distributionKind: "local" as const,
+      distributionSource: "grok agent stdio",
+      installStatus: "installed" as const,
+      authStatus: "not-required" as const,
+      verificationStatus: "not-applicable" as const,
+      allowlistRuleId: "local-grok-cli",
+      installedAt: 100,
+      updatedAt: 100,
+      launchDescriptor: {
+        backendId: "acp:grok" as const,
+        registryId: "grok",
+        distributionKind: "local" as const,
+        command: "/usr/local/bin/grok",
+        args: ["agent", "stdio"],
+        env: {},
+      },
+    };
+    const validPermissionOptions = [
+      {
+        id: "permission_mode",
+        label: "Permissions",
+        category: "mode",
+        type: "select" as const,
+        currentValue: "default",
+        values: [
+          { value: "default", label: "Default" },
+          { value: "auto", label: "Auto" },
+        ],
+      },
+    ];
+    const expectedRestriction = formatGrokUnsupportedVersionError("1.0.69");
+    localAcpDiscoveryMock.discoverLocalAcpAgentRecords.mockResolvedValue([baseGrok]);
+
+    initializeAppState();
+    try {
+      registerSettingsIpcHandlers(service);
+      const store = new AcpAgentStore(getAppStateDb());
+      store.upsertInstalledAgent({
+        ...baseGrok,
+        lastDiscoveredAt: 500,
+        runtimeCapabilities: {
+          schemaVersion: 1,
+          status: "discovered",
+          discoveredAt: 500,
+          agentInfo: { name: "grok", version: "1.0.69" },
+          configOptions: validPermissionOptions,
+        },
+      });
+
+      // 1. Settings refresh with probeCapabilities: false evicts the stale
+      // catalog while preserving the derived below-floor restriction.
+      await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
+        {},
+        { refresh: true, discoveryIntent: "settings-user-action", probeCapabilities: false },
+      );
+      const afterDisabledProbe = store.getInstalledAgent("acp:grok")!;
+      expect(afterDisabledProbe.runtimeCapabilities).toBeUndefined();
+      expect(afterDisabledProbe.lastDiscoveryError).toBe(expectedRestriction);
+      expect(describeInstalledAcpBackend(afterDisabledProbe).available).toBe(false);
+
+      const adapter = new AcpBackendAdapter({
+        acpAgentStore: store,
+        acpRolloutStore: null,
+        acpSessionStore: null,
+        captureStores: [],
+        checkGrokCliUpdate: null,
+        discoverLocalAcpAgents: async () => [],
+        emit: async () => undefined,
+        handleServerRequest: async () => ({ decision: "accept" }),
+      });
+      try {
+        await expect(adapter.resolveInstalledAgent("acp:grok")).rejects.toThrow(
+          expectedRestriction,
+        );
+
+        // 2. A subsequent transient probe timeout keeps the restriction active.
+        disposeSettingsIpcHandlers();
+        registerSettingsIpcHandlers(service);
+        acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mockRejectedValueOnce(
+          new Error("ACP request timed out"),
+        );
+        await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
+          {},
+          { refresh: true, force: true, discoveryIntent: "settings-user-action" },
+        );
+        const afterTimeout = store.getInstalledAgent("acp:grok")!;
+        expect(afterTimeout.runtimeCapabilities).toBeUndefined();
+        expect(afterTimeout.lastDiscoveryError).toBe(expectedRestriction);
+        await expect(adapter.resolveInstalledAgent("acp:grok")).rejects.toThrow(
+          expectedRestriction,
+        );
+
+        // 3. A successful compatible probe clears the restriction and restores launchability.
+        disposeSettingsIpcHandlers();
+        registerSettingsIpcHandlers(service);
+        acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mockResolvedValueOnce({
+          runtimeCapabilities: {
+            schemaVersion: 1,
+            status: "discovered",
+            discoveredAt: 3_000,
+            agentInfo: { name: "grok", version: "1.0.70" },
+            configOptions: validPermissionOptions,
+          },
+        });
+        await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
+          {},
+          { refresh: true, force: true, discoveryIntent: "settings-user-action" },
+        );
+        const afterRecovery = store.getInstalledAgent("acp:grok")!;
+        expect(afterRecovery.lastDiscoveryError).toBeUndefined();
+        expect(afterRecovery.runtimeCapabilities?.agentInfo?.version).toBe("1.0.70");
+        expect(describeInstalledAcpBackend(afterRecovery).available).toBe(true);
+        await expect(adapter.resolveInstalledAgent("acp:grok")).resolves.toMatchObject({
+          backendId: "acp:grok",
+          version: "1.0.70",
+        });
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      disposeSettingsIpcHandlers();
+      disposeAppState();
+    }
+  }, 20_000);
+
+  it("preserves a concurrent successful Grok discovery when a late Settings probe times out or is cancelled", async () => {
+    const { initializeAppState, disposeAppState, getAppStateDb } = await import(
+      "../state/app-state"
+    );
+    const { AcpAgentStore } = await import("../storage/acp-agent-store");
+    const { registerSettingsIpcHandlers, disposeSettingsIpcHandlers } = await import(
+      "../shell/ipc/settings"
+    );
+    const {
+      ACP_AGENTS_LIST_CHANNEL,
+      PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL,
+      PROVIDER_CATALOG_REFRESH_READ_CHANNEL,
+      PROVIDER_CATALOG_REFRESH_START_CHANNEL,
+    } = await import("../../shared/ipc");
+    const { formatGrokMissingPermissionModeError } = await import(
+      "../acp/acp-discovery-error"
+    );
+    const baseGrok = {
+      backendId: "acp:grok" as const,
+      registryId: "grok",
+      name: "Grok",
+      version: "1.0.70",
+      distributionKind: "local" as const,
+      distributionSource: "grok agent stdio",
+      installStatus: "installed" as const,
+      authStatus: "not-required" as const,
+      verificationStatus: "not-applicable" as const,
+      allowlistRuleId: "local-grok-cli",
+      installedAt: 100,
+      updatedAt: 100,
+      launchDescriptor: {
+        backendId: "acp:grok" as const,
+        registryId: "grok",
+        distributionKind: "local" as const,
+        command: "/usr/local/bin/grok",
+        args: ["agent", "stdio"],
+        env: {},
+      },
+    };
+    const freshCatalog = {
+      schemaVersion: 1 as const,
+      status: "discovered" as const,
+      discoveredAt: 2_500,
+      agentInfo: { name: "grok", version: "1.0.70" },
+      configOptions: [
+        {
+          id: "permission_mode",
+          label: "Permissions",
+          category: "mode",
+          type: "select" as const,
+          currentValue: "default",
+          values: [
+            { value: "default", label: "Default" },
+            { value: "auto", label: "Auto" },
+          ],
+        },
+      ],
+    };
+
+    const priorRestriction = formatGrokMissingPermissionModeError("1.0.70");
+
+    for (const seedKind of ["clean", "prior-restriction"] as const) {
+      for (const outcomeKind of ["timeout", "cancel"] as const) {
+        const tempRoot = fs.mkdtempSync(
+          path.join(os.tmpdir(), `pwragent-settings-grok-fresh-${seedKind}-${outcomeKind}-`),
+        );
+        tempRoots.push(tempRoot);
+        vi.stubEnv("PWRAGENT_HOME", tempRoot);
+        const service = new DesktopSettingsService({
+          configPath: path.join(tempRoot, "config.toml"),
+          env: {},
+          secretStore: new MemoryDesktopSecretStore(),
+          now: () => 20,
+        });
+        const probeStarted = Promise.withResolvers<void>();
+        const releaseTimeout = Promise.withResolvers<void>();
+        localAcpDiscoveryMock.discoverLocalAcpAgentRecords.mockResolvedValue([baseGrok]);
+        acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mockImplementationOnce(
+          (async (_agent: unknown, options?: { signal?: AbortSignal }) => {
+            probeStarted.resolve();
+            if (outcomeKind === "timeout") {
+              await releaseTimeout.promise;
+              throw new Error("ACP request timed out");
+            }
+            await new Promise<void>((_, reject) => {
+              options?.signal?.addEventListener(
+                "abort",
+                () => reject(options.signal?.reason ?? new Error("Aborted")),
+                { once: true },
+              );
+            });
+            return {};
+          }) as never,
+        );
+
+        initializeAppState();
+        const upsertSpy = vi.spyOn(AcpAgentStore.prototype, "upsertInstalledAgent");
+        try {
+          registerSettingsIpcHandlers(service);
+          const store = new AcpAgentStore(getAppStateDb());
+          store.upsertInstalledAgent({
+            ...baseGrok,
+            ...(seedKind === "prior-restriction"
+              ? { lastDiscoveryError: priorRestriction }
+              : {}),
+          });
+
+          let settingsDone: Promise<unknown>;
+          let runId: number | undefined;
+          if (outcomeKind === "timeout") {
+            settingsDone = Promise.resolve(
+              handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
+                {},
+                { refresh: true, discoveryIntent: "settings-user-action" },
+              ),
+            );
+          } else {
+            const started = (await handlers
+              .get(PROVIDER_CATALOG_REFRESH_START_CHANNEL)
+              ?.({})) as ProviderCatalogRefreshState;
+            runId = started.runId;
+            settingsDone = Promise.resolve();
+          }
+          await probeStarted.promise;
+
+          // Concurrent startup discovery succeeds and persists a fresh catalog.
+          store.upsertInstalledAgent({
+            ...baseGrok,
+            runtimeCapabilities: freshCatalog,
+            lastDiscoveredAt: 2_500,
+            providerEnvRevision: "rev-concurrent",
+            lastDiscoveryError: undefined,
+            updatedAt: 2_500,
+          });
+          const writesAfterConcurrentSuccess = upsertSpy.mock.calls.filter(
+            ([record]) => record.registryId === "grok",
+          ).length;
+
+          if (outcomeKind === "timeout") {
+            releaseTimeout.resolve();
+            await settingsDone;
+          } else {
+            await handlers.get(PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL)?.({}, { runId });
+            await vi.waitFor(async () => {
+              const read = (await handlers.get(PROVIDER_CATALOG_REFRESH_READ_CHANNEL)?.({})) as {
+                state?: ProviderCatalogRefreshState;
+              };
+              expect(read.state?.status).toBe("cancelled");
+              const grokWrites = upsertSpy.mock.calls.filter(
+                ([record]) => record.registryId === "grok",
+              ).length;
+              expect(grokWrites).toBeGreaterThan(writesAfterConcurrentSuccess);
+            });
+          }
+
+          const persisted = store.getInstalledAgent("acp:grok");
+          expect(persisted, `${seedKind}/${outcomeKind}`).toMatchObject({
+            runtimeCapabilities: freshCatalog,
+            lastDiscoveredAt: 2_500,
+            providerEnvRevision: "rev-concurrent",
+          });
+          expect(persisted?.lastDiscoveryError, `${seedKind}/${outcomeKind}`).toBeUndefined();
+        } finally {
+          upsertSpy.mockRestore();
+          disposeSettingsIpcHandlers();
+          disposeAppState();
+        }
+      }
+    }
+  }, 20_000);
+
+  it("clears a stale below-floor restriction when Settings refresh upgrades an unversioned Grok record to 1.0.70+", async () => {
+    const { initializeAppState, disposeAppState, getAppStateDb } = await import(
+      "../state/app-state"
+    );
+    const { AcpAgentStore } = await import("../storage/acp-agent-store");
+    const { registerSettingsIpcHandlers, disposeSettingsIpcHandlers } = await import(
+      "../shell/ipc/settings"
+    );
+    const { ACP_AGENTS_LIST_CHANNEL } = await import("../../shared/ipc");
+    const { formatGrokUnsupportedVersionError } = await import(
+      "../acp/acp-discovery-error"
+    );
+
+    const staleFloorError = formatGrokUnsupportedVersionError("1.0.69");
+    const sharedLaunch = {
+      backendId: "acp:grok" as const,
+      registryId: "grok",
+      distributionKind: "local" as const,
+      command: "/usr/local/bin/grok",
+      args: ["agent", "stdio"],
+      env: {},
+    };
+    const unversionedStaleGrok = {
+      backendId: "acp:grok" as const,
+      registryId: "grok",
+      name: "Grok",
+      version: undefined,
+      distributionKind: "local" as const,
+      distributionSource: "grok agent stdio",
+      installStatus: "installed" as const,
+      authStatus: "not-required" as const,
+      verificationStatus: "not-applicable" as const,
+      allowlistRuleId: "local-grok-cli",
+      installedAt: 1_000,
+      updatedAt: 1_000,
+      lastDiscoveryError: staleFloorError,
+      runtimeCapabilities: {
+        schemaVersion: 1 as const,
+        status: "discovered" as const,
+        discoveredAt: 1_000,
+        agentInfo: { name: "grok", version: "1.0.69" },
+      },
+      launchDescriptor: sharedLaunch,
+    };
+    const upgradedGrok = {
+      ...unversionedStaleGrok,
+      version: "1.0.70",
+      lastDiscoveryError: undefined,
+      runtimeCapabilities: undefined,
+      updatedAt: 2_000,
+    };
+
+    for (const mode of ["no-probe", "probe-timeout"] as const) {
+      const tempRoot = fs.mkdtempSync(
+        path.join(os.tmpdir(), `pwragent-settings-grok-unversioned-${mode}-`),
+      );
+      tempRoots.push(tempRoot);
+      vi.stubEnv("PWRAGENT_HOME", tempRoot);
+      const service = new DesktopSettingsService({
+        configPath: path.join(tempRoot, "config.toml"),
+        env: {},
+        secretStore: new MemoryDesktopSecretStore(),
+        now: () => 20,
+      });
+      localAcpDiscoveryMock.discoverLocalAcpAgentRecords.mockResolvedValue([upgradedGrok]);
+      if (mode === "probe-timeout") {
+        acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mockRejectedValueOnce(
+          new Error("ACP request timed out"),
+        );
+      }
+
+      initializeAppState();
+      try {
+        registerSettingsIpcHandlers(service);
+        const store = new AcpAgentStore(getAppStateDb());
+        store.upsertInstalledAgent(unversionedStaleGrok);
+
+        await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
+          {},
+          {
+            refresh: true,
+            probeCapabilities: mode === "probe-timeout",
+            discoveryIntent: "settings-user-action",
+          },
+        );
+
+        const persisted = store.getInstalledAgent("acp:grok");
+        expect(persisted?.version, mode).toBe("1.0.70");
+        expect(persisted?.lastDiscoveryError, mode).not.toBe(staleFloorError);
+        if (mode === "no-probe") {
+          expect(persisted?.lastDiscoveryError).toBeUndefined();
+        } else {
+          expect(persisted?.lastDiscoveryError).toBe("ACP request timed out");
+        }
+      } finally {
+        disposeSettingsIpcHandlers();
+        disposeAppState();
+      }
     }
   }, 20_000);
 

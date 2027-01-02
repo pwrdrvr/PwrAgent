@@ -7156,6 +7156,7 @@ script = "printf setup"
           backendId: acpBackendId,
           registryId: "grok",
           name: "Gemini CLI",
+          version: "1.0.70",
           distributionKind: "local",
           distributionSource: "gemini --acp --skip-trust",
           runtimeCapabilities: {

@@ -146,7 +146,7 @@ function createFixture(backend: MultiSlotBackend, options?: {
       ...base,
       registryId: "grok",
       name: "Grok Build",
-      version: "0.4.0",
+      version: "1.0.70",
       launchDescriptor: {
         ...base.launchDescriptor!,
         registryId: "grok",

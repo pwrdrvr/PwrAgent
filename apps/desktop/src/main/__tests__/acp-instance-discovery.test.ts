@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import type { AcpAgentInstance, AcpRejectedAgentInstance } from "@pwragent/shared/contracts/backend";
@@ -157,8 +158,8 @@ describe("discoverAcpAgentInstances", () => {
   it("passes overridePath preferences to the kit and picks the override", async () => {
     const discover = vi.fn(async () => [
       group("grok", [
-        instance("/custom/grok", "override", "0.3.0"),
-        instance("/usr/bin/grok", "path", "0.2.0"),
+        instance("/custom/grok", "override", "1.0.92"),
+        instance("/usr/bin/grok", "path", "1.0.90"),
       ]),
     ]);
 
@@ -755,5 +756,279 @@ describe("discoverLocalAcpAgentRecords", () => {
         env: { GROK_INSTALLER: "pwragent", NO_COLOR: "1" },
       },
     });
+  });
+
+  it("ignores a below-floor Grok install when an at-floor install is present", async () => {
+    const legacy = "/usr/local/bin/grok";
+    const supported = "/opt/homebrew/bin/grok";
+    const [record, ...rest] = await discoverLocalAcpAgentRecords({
+      discover: async () => [
+        group("grok", [
+          instance(legacy, "path", "1.0.69"),
+          instance(supported, "fallback", "1.0.70"),
+        ]),
+      ],
+      enabledRegistryIds: ["grok"],
+    });
+
+    expect(rest).toHaveLength(0);
+    expect(record).toMatchObject({
+      backendId: "acp:grok",
+      installStatus: "installed",
+      version: "1.0.70",
+      activeCommand: supported,
+      instances: [expect.objectContaining({ command: supported, version: "1.0.70" })],
+      incompatibleInstances: [expect.objectContaining({ command: legacy, version: "1.0.69" })],
+      launchDescriptor: { command: supported },
+    });
+  });
+
+  it("marks Grok unavailable when only below-floor or prerelease-of-floor installs exist", async () => {
+    for (const version of ["1.0.69", "1.0.70-alpha.1"]) {
+      const legacy = "/usr/local/bin/grok";
+      const [record, ...rest] = await discoverLocalAcpAgentRecords({
+        discover: async () => [
+          group("grok", [instance(legacy, "path", version)]),
+        ],
+        enabledRegistryIds: ["grok"],
+        now: () => 4242,
+      });
+
+      expect(rest).toHaveLength(0);
+      expect(record).toMatchObject({
+        backendId: "acp:grok",
+        installStatus: "unavailable",
+        installedAt: 4242,
+        instances: [],
+        incompatibleInstances: [expect.objectContaining({ command: legacy, version })],
+        lastError: expect.stringContaining("1.0.70"),
+      });
+      expect(record).not.toHaveProperty("launchDescriptor");
+      expect(record).not.toHaveProperty("runtimeCapabilities");
+    }
+  });
+
+  it("rejects malformed raw Grok --version probe outputs instead of accepting lossy upstream extraction", async () => {
+    const badSuffix = "/fixtures/bad-suffix/grok";
+    const badFourthPart = "/fixtures/bad-fourth/grok";
+    const badLeadingZero = "/fixtures/bad-zero/grok";
+    const badBuild = "/fixtures/bad-build/grok";
+    const goodWithMeta = "/fixtures/good/grok";
+    const versionOutputs: Record<string, string> = {
+      [badSuffix]: "grok 1.0.70foo",
+      [badFourthPart]: "grok 1.0.70.1",
+      [badLeadingZero]: "grok 1.0.71-01",
+      [badBuild]: "grok 1.0.70+.",
+      [goodWithMeta]: "grok 1.0.70 (b06756fd)",
+    };
+
+    const [record, ...rest] = await discoverLocalAcpAgentRecords({
+      enabledRegistryIds: ["grok"],
+      fallbackRootDir: "/fixtures/empty",
+      listExecutables: (command) =>
+        command === "grok"
+          ? [badSuffix, badFourthPart, badLeadingZero, badBuild, goodWithMeta]
+          : [],
+      probe: async (command, args) => {
+        if (!(command in versionOutputs)) {
+          throw new Error("ENOENT");
+        }
+        if (args.includes("--version")) {
+          return { stdout: `${versionOutputs[command]}\n` };
+        }
+        return { stdout: "Run the agent over stdio\n" };
+      },
+    });
+
+    expect(rest).toHaveLength(0);
+    expect(record).toMatchObject({
+      backendId: "acp:grok",
+      installStatus: "installed",
+      version: "1.0.70",
+      activeCommand: goodWithMeta,
+      instances: [expect.objectContaining({ command: goodWithMeta, version: "1.0.70" })],
+      incompatibleInstances: [
+        expect.objectContaining({ command: badSuffix, version: "1.0.70foo" }),
+        expect.objectContaining({ command: badFourthPart, version: "1.0.70.1" }),
+        expect.objectContaining({ command: badLeadingZero, version: "1.0.71-01" }),
+        expect.objectContaining({ command: badBuild, version: "1.0.70+." }),
+      ],
+      launchDescriptor: { command: goodWithMeta },
+    });
+
+    // Real executable probe path (no mocked discover/probe/readVersionOutput):
+    // verifies raw output capture rejects malformed tokens end-to-end without
+    // double-spawning `grok --version`.
+    if (process.platform !== "win32") {
+      const root = mkdtempSync(path.join(tmpdir(), "pwragent-grok-malformed-"));
+      try {
+        const binDir = path.join(root, "bin");
+        mkdirSync(binDir, { recursive: true });
+        const counterPath = path.join(root, "version-spawns.log");
+        const malformedBin = path.join(binDir, "grok");
+        writeFileSync(
+          malformedBin,
+          `#!/usr/bin/env node
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+if (argv.includes("--version")) {
+  fs.appendFileSync(${JSON.stringify(counterPath)}, "1\\n");
+  process.stdout.write("grok 1.0.70foo\\n");
+  process.exit(0);
+}
+process.stdout.write("Run the agent over stdio\\n");
+`,
+        );
+        chmodSync(malformedBin, 0o755);
+
+        const [malformedRecord] = await discoverLocalAcpAgentRecords({
+          enabledRegistryIds: ["grok"],
+          fallbackRootDir: path.join(root, "empty-fallback"),
+          listExecutables: (command) => (command === "grok" ? [malformedBin] : []),
+        });
+        expect(malformedRecord).toMatchObject({
+          backendId: "acp:grok",
+          installStatus: "unavailable",
+          instances: [],
+          incompatibleInstances: [
+            expect.objectContaining({ command: malformedBin, version: "1.0.70foo" }),
+          ],
+          lastError: expect.stringContaining("could not be verified"),
+        });
+        expect(malformedRecord?.lastError).toContain("1.0.70");
+        expect(malformedRecord?.lastError).not.toContain("ACP permission_mode support");
+        expect(malformedRecord).not.toHaveProperty("launchDescriptor");
+        const spawnCount = readFileSync(counterPath, "utf8").trim().split(/\r?\n/).filter(Boolean).length;
+        expect(spawnCount).toBe(1);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("classifies Grok raw version probe timeouts into retryable rejectedInstances and empty outputs as unverified incompatibleInstances", async () => {
+    const candidate = "/usr/local/bin/grok";
+    for (const timeoutError of [
+      Object.assign(new Error("Command timed out"), { killed: true, code: "ETIMEDOUT" }),
+      Object.assign(new Error("acp probe did not answer within 5000ms"), { name: "TimeoutError" }),
+    ]) {
+      const [record, ...rest] = await discoverLocalAcpAgentRecords({
+        enabledRegistryIds: ["grok"],
+        discover: async () => [group("grok", [instance(candidate, "path", "1.0.70")])],
+        readVersionOutput: async () => {
+          throw timeoutError;
+        },
+      });
+      expect(rest).toHaveLength(0);
+      expect(record).toMatchObject({
+        backendId: "acp:grok",
+        installStatus: "unavailable",
+        instances: [],
+        rejectedInstances: [{ command: candidate, source: "path", reason: "probe-timed-out" }],
+        lastError: expect.stringContaining("timed out"),
+      });
+      expect(record?.incompatibleInstances).toBeUndefined();
+      expect(record).not.toHaveProperty("launchDescriptor");
+    }
+
+    const [spawnFailed, ...spawnRest] = await discoverLocalAcpAgentRecords({
+      enabledRegistryIds: ["grok"],
+      discover: async () => [group("grok", [instance(candidate, "path", "1.0.70")])],
+      readVersionOutput: async () => {
+        throw new Error("spawn EACCES");
+      },
+    });
+    expect(spawnRest).toHaveLength(0);
+    expect(spawnFailed).toMatchObject({
+      backendId: "acp:grok",
+      installStatus: "unavailable",
+      instances: [],
+      rejectedInstances: [{ command: candidate, source: "path", reason: "version-probe-failed" }],
+      lastError: expect.stringContaining("version check failed"),
+    });
+    expect(spawnFailed?.incompatibleInstances).toBeUndefined();
+
+    for (const testCase of [
+      { name: "returns undefined", readVersionOutput: async () => undefined },
+      { name: "returns whitespace", readVersionOutput: async () => "   \n  " },
+    ]) {
+      const [record, ...rest] = await discoverLocalAcpAgentRecords({
+        enabledRegistryIds: ["grok"],
+        discover: async () => [group("grok", [instance(candidate, "path", "1.0.70")])],
+        readVersionOutput: testCase.readVersionOutput,
+      });
+
+      expect(rest, testCase.name).toHaveLength(0);
+      expect(record, testCase.name).toMatchObject({
+        backendId: "acp:grok",
+        installStatus: "unavailable",
+        instances: [],
+        incompatibleInstances: [{ command: candidate, source: "path" }],
+        lastError: expect.stringContaining("could not be verified"),
+      });
+      expect(record?.incompatibleInstances?.[0]?.version, testCase.name).toBeUndefined();
+      expect(record, testCase.name).not.toHaveProperty("launchDescriptor");
+    }
+  });
+
+  it("does not spawn probes for an already-aborted signal and does not classify mid-probe abort as probe-timed-out", async () => {
+    const candidate = "/usr/local/bin/grok";
+    const abortedController = new AbortController();
+    abortedController.abort(new Error("user cancelled"));
+
+    const readVersionOutput = vi.fn(async () => "grok 1.0.122\n");
+    const abortedRecords = await discoverLocalAcpAgentRecords({
+      enabledRegistryIds: ["grok"],
+      signal: abortedController.signal,
+      discover: async () => [group("grok", [instance(candidate, "path", "1.0.122")])],
+      readVersionOutput,
+    });
+    expect(readVersionOutput).not.toHaveBeenCalled();
+    expect(abortedRecords).toHaveLength(0);
+
+    // Real default probe with an already-aborted signal must not spawn the binary.
+    if (process.platform !== "win32") {
+      const root = mkdtempSync(path.join(tmpdir(), "pwragent-grok-aborted-"));
+      try {
+        const binDir = path.join(root, "bin");
+        mkdirSync(binDir, { recursive: true });
+        const markerPath = path.join(root, "spawned.log");
+        const bin = path.join(binDir, "grok");
+        writeFileSync(
+          bin,
+          `#!/usr/bin/env node
+require("node:fs").appendFileSync(${JSON.stringify(markerPath)}, "spawned\\n");
+process.stdout.write("grok 1.0.122\\n");
+`,
+        );
+        chmodSync(bin, 0o755);
+
+        const records = await discoverLocalAcpAgentRecords({
+          enabledRegistryIds: ["grok"],
+          fallbackRootDir: path.join(root, "empty-fallback"),
+          listExecutables: (command) => (command === "grok" ? [bin] : []),
+          signal: abortedController.signal,
+        });
+        expect(records).toHaveLength(0);
+        expect(() => readFileSync(markerPath, "utf8")).toThrow();
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // Mid-probe external cancellation must not classify Grok as probe-timed-out.
+    const midController = new AbortController();
+    const midRecords = await discoverLocalAcpAgentRecords({
+      enabledRegistryIds: ["grok"],
+      signal: midController.signal,
+      discover: async () => [group("grok", [instance(candidate, "path", "1.0.122")])],
+      readVersionOutput: async () => {
+        midController.abort(new Error("cancelled mid-probe"));
+        const abortError = new Error("acp probe aborted");
+        abortError.name = "AbortError";
+        throw abortError;
+      },
+    });
+    expect(midRecords).toHaveLength(0);
   });
 });

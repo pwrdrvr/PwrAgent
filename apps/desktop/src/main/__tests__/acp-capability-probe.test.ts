@@ -3,8 +3,13 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { recordWithSessionRuntimeCapabilities, shouldReprobeAcpCapabilities } from "../acp/acp-capability-freshness";
 import { probeAcpRuntimeCapabilities, refreshAcpRuntimeCapabilities } from "../acp/acp-capability-probe";
+import {
+  formatGrokMissingPermissionModeError,
+  formatGrokUnsupportedVersionError,
+} from "../acp/acp-discovery-error";
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 import { discoverAcpRuntimeCapabilities } from "../acp/acp-runtime-discovery";
+import { describeInstalledAcpBackend } from "../app-server/acp-backend-adapter";
 
 vi.mock("../acp/acp-runtime-discovery", () => ({
   discoverAcpRuntimeCapabilities: vi.fn(),
@@ -223,4 +228,95 @@ it("gives a managed Antigravity probe with other environment rows its own proces
     pending.resolve({});
     await Promise.all([before, after]);
   }
+});
+
+it("clears cached Grok capabilities and marks Grok unavailable on below-floor or missing-permission_mode probes, then recovers on upgrade", async () => {
+  const now = Date.now();
+  const validGrokCapabilities = {
+    schemaVersion: 1 as const,
+    status: "discovered" as const,
+    configOptions: [
+      {
+        id: "permission_mode",
+        label: "Permissions",
+        category: "mode",
+        type: "select" as const,
+        currentValue: "default",
+        values: [
+          { value: "default", label: "Default" },
+          { value: "auto", label: "Auto" },
+        ],
+      },
+    ],
+  };
+  const grokRecord: AcpInstalledAgentRecord = {
+    backendId: "acp:grok",
+    registryId: "grok",
+    name: "Grok",
+    version: "1.0.70",
+    distributionKind: "local",
+    distributionSource: "grok agent stdio",
+    installStatus: "installed",
+    authStatus: "not-required",
+    verificationStatus: "not-applicable",
+    allowlistRuleId: "local-grok-cli",
+    installedAt: now,
+    updatedAt: now,
+    lastDiscoveredAt: now,
+    runtimeCapabilities: validGrokCapabilities,
+  };
+  const discover = vi.mocked(discoverAcpRuntimeCapabilities);
+
+  for (const rejection of [
+    formatGrokUnsupportedVersionError("1.0.69"),
+    formatGrokUnsupportedVersionError("1.0.69 (b06756fd)"),
+    formatGrokMissingPermissionModeError("1.0.70"),
+    formatGrokMissingPermissionModeError("1.0.70 (b06756fd)"),
+  ]) {
+    discover.mockRejectedValueOnce(new Error(rejection));
+    const failure = await probeAcpRuntimeCapabilities(grokRecord, os.tmpdir());
+    expect(failure.error).toBe(rejection);
+    expect(failure.record.lastDiscoveryError).toBe(rejection);
+    expect(failure.record.runtimeCapabilities).toBeUndefined();
+    expect(failure.record.lastDiscoveredAt).toBeUndefined();
+    expect(describeInstalledAcpBackend(failure.record)).toMatchObject({
+      available: false,
+      unavailableReason: rejection,
+    });
+    expect(shouldReprobeAcpCapabilities(failure.record, "1.0.70", now)).toBe(true);
+
+    // An inconclusive timeout preserves the incompatible-Grok restriction.
+    discover.mockRejectedValueOnce(new Error("ACP request timed out"));
+    const timeoutRecheck = await probeAcpRuntimeCapabilities(failure.record, os.tmpdir());
+    expect(timeoutRecheck.record.lastDiscoveryError).toBe(rejection);
+    expect(timeoutRecheck.record.runtimeCapabilities).toBeUndefined();
+
+    // Upgrading to a Grok CLI that advertises permission_mode clears the error.
+    discover.mockResolvedValueOnce({ runtimeCapabilities: validGrokCapabilities });
+    const recovery = await probeAcpRuntimeCapabilities(failure.record, os.tmpdir());
+    expect(recovery.error).toBeUndefined();
+    expect(recovery.record.lastDiscoveryError).toBeUndefined();
+    expect(recovery.record.runtimeCapabilities).toEqual(validGrokCapabilities);
+    expect(describeInstalledAcpBackend(recovery.record).available).toBe(true);
+  }
+
+  // A transient failure while re-probing a stale planning-only Grok cache
+  // still evicts that incompatible catalog instead of keeping it live.
+  discover.mockRejectedValueOnce(new Error("ACP request timed out"));
+  const stalePlanningRecord: AcpInstalledAgentRecord = {
+    ...grokRecord,
+    runtimeCapabilities: {
+      schemaVersion: 1,
+      status: "discovered",
+      modes: {
+        currentModeId: "build",
+        availableModes: [
+          { id: "build", label: "Build" },
+          { id: "plan", label: "Plan" },
+        ],
+      },
+    },
+  };
+  const transientOnStale = await probeAcpRuntimeCapabilities(stalePlanningRecord, os.tmpdir());
+  expect(transientOnStale.record.runtimeCapabilities).toBeUndefined();
 });

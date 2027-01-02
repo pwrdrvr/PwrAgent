@@ -92,10 +92,10 @@ describeExecutableAcp("ACP runtime path overrides", () => {
             {
               command: fixture.defaultCommand,
               source: "path",
-              version: "0.1.0-default",
+              version: fixture.defaultVersion,
             },
           ],
-          version: "0.1.0-default",
+          version: fixture.defaultVersion,
         });
         const persistDiscovered = vi.spyOn(agentStore, "upsertInstalledAgent");
 
@@ -140,12 +140,12 @@ describeExecutableAcp("ACP runtime path overrides", () => {
           {
             command: fixture.overrideCommand,
             source: "override",
-            version: "0.2.0-override",
+            version: fixture.overrideVersion,
           },
           {
             command: fixture.defaultCommand,
             source: "path",
-            version: "0.1.0-default",
+            version: fixture.defaultVersion,
           },
         ]);
 
@@ -165,7 +165,7 @@ describeExecutableAcp("ACP runtime path overrides", () => {
             argv: expectedLaunchArgs ?? expectedArgs,
             executable: fixture.overrideCommand,
             id: `${registryId}-override`,
-            version: "0.2.0-override",
+            version: fixture.overrideVersion,
           }),
         ]);
         const writesBeforeCachedLookup = persistDiscovered.mock.calls.length;
@@ -212,7 +212,7 @@ describeExecutableAcp("ACP runtime path overrides", () => {
           {
             command: first.defaultCommand,
             source: "path",
-            version: "0.1.0-default",
+            version: first.defaultVersion,
           },
         ],
       });
