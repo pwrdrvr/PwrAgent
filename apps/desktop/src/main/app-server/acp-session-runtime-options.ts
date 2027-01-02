@@ -74,6 +74,31 @@ export class AcpSessionRuntimeOptions {
   >();
   private readonly queuedAcpRuntimeOptionFlushes = new Map<string, Promise<void>>();
 
+  /**
+   * Returns the queued native permission mode value when a permission mode
+   * change is waiting for an active turn to finish on this ACP session.
+   * Grok's independent planning mode (`source === "mode"`) is excluded.
+   */
+  getQueuedModeOptionValue(
+    backend: AcpBackendId,
+    threadId: string,
+  ): string | undefined {
+    const queued = this.queuedAcpRuntimeOptions.get(
+      this.buildAcpRuntimeQueueKey(backend, threadId),
+    );
+    if (!queued) return undefined;
+    const agent = this.acpBackend.getInstalledAgent(backend);
+    if (agent?.registryId === "grok") {
+      return queued.source === "configOption"
+        && queued.optionId === findAcpPermissionModeConfigOption(agent.runtimeCapabilities)?.id
+        ? queued.value
+        : undefined;
+    }
+    return queued.source === "mode" || this.isAcpRuntimeModeConfigOption(backend, queued.optionId)
+      ? queued.value
+      : undefined;
+  }
+
   async setAcpSessionRuntimeOption(
     params: SetAcpSessionRuntimeOptionRequest,
   ): Promise<SetAcpSessionRuntimeOptionResponse> {

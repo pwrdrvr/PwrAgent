@@ -995,6 +995,7 @@ export type AgentAntigravityReviewAccess = {
 export type PendingReviewStartRecord = {
   agentRequestKey?: string;
   agentAntigravityAccess?: AgentAntigravityReviewAccess;
+  agentCallerExecutionMode?: ThreadExecutionMode;
   turnAttribution?: ReturnType<typeof delegatedTurnAttribution>;
   pendingReviewId: string;
   backend: AppServerBackendKind;

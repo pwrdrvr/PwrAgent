@@ -2,6 +2,11 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { AppServerBackendKind, ThreadExecutionMode } from "../contracts/normalized-app-server";
 import {
+  acpNativeAccessLevel,
+  acpSessionEffectiveExecutionMode,
+} from "../acp-permission-mode";
+import {
+  resolveHandoffAccess,
   resolveThreadTodoStartAccess,
   sameThreadTodoAccessOption,
   threadTodoAccessForPick,
@@ -356,5 +361,138 @@ describe("resolveThreadTodoStartAccess", () => {
       reason: "no_fit",
       options: [],
     });
+  });
+});
+
+describe("resolveHandoffAccess and acpSessionEffectiveExecutionMode", () => {
+  it("never escalates above requested/inherited access across all providers and pins Antigravity Default", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom<AppServerBackendKind>("codex", "claude", "acp:antigravity", "acp:grok", "acp:kimi", "acp:qwen", "acp:gemini", "acp:opencode"),
+        fc.constantFrom<ThreadExecutionMode>(...ORDER),
+        fc.constantFrom<AppServerBackendKind>("codex", "claude", "acp:antigravity", "acp:grok", "acp:kimi", "acp:qwen", "acp:gemini", "acp:opencode"),
+        fc.option(fc.constantFrom<ThreadExecutionMode>(...ORDER), { nil: undefined }),
+        fc.boolean(),
+        (sourceBackend, sourceExecutionMode, destinationBackend, requestedExecutionMode, antigravityOffersAuto) => {
+          const wanted = requestedExecutionMode ?? sourceExecutionMode;
+          const destination: ThreadTodoAccessDestination =
+            destinationBackend === "acp:antigravity"
+              ? {
+                  kind: destinationBackend,
+                  label: "Antigravity",
+                  executionModes: [
+                    { mode: "default", label: "Default Access", available: true },
+                    { mode: "full-access", label: "Full Access", available: true },
+                  ],
+                  acp: {
+                    runtime: {
+                      schemaVersion: 1,
+                      status: "discovered",
+                      configOptions: [{
+                        id: "mode",
+                        label: "Mode",
+                        type: "select",
+                        category: "mode",
+                        currentValue: antigravityOffersAuto ? "auto" : "default",
+                        values: [
+                          { value: "default" },
+                          ...(antigravityOffersAuto ? [{ value: "auto" }] : []),
+                          { value: "plan" },
+                        ],
+                      }],
+                    },
+                  },
+                } as unknown as ThreadTodoAccessDestination
+              : destinationBackend === "acp:kimi" || destinationBackend === "acp:qwen" || destinationBackend === "acp:gemini"
+                ? {
+                    kind: destinationBackend,
+                    label: destinationBackend,
+                    executionModes: [],
+                    acp: {
+                      runtime: {
+                        schemaVersion: 1,
+                        status: "discovered",
+                        modes: {
+                          currentModeId: "yolo",
+                          availableModes: [
+                            { id: "default", label: "Default" },
+                            ...(destinationBackend === "acp:kimi" ? [{ id: "auto", label: "Auto" }] : []),
+                            { id: "yolo", label: "Yolo" },
+                          ],
+                        },
+                      },
+                    },
+                  } as unknown as ThreadTodoAccessDestination
+                : destinationBackend === "acp:opencode"
+                  ? { kind: destinationBackend, label: "OpenCode", executionModes: [] }
+                  : {
+                      kind: destinationBackend,
+                      label: destinationBackend,
+                      executionModes: [
+                        { mode: "default", label: "Default Access", available: true },
+                        { mode: "auto", label: "Auto", available: true },
+                        { mode: "full-access", label: "Full Access", available: true },
+                      ],
+                    };
+          const result = resolveHandoffAccess({
+            requestedExecutionMode,
+            sourceBackend,
+            sourceExecutionMode,
+            destination,
+            destinationBackend,
+          });
+          if (result.status === "refused") {
+            expect(requestedExecutionMode).toBeDefined();
+            return;
+          }
+          const nativeId = result.acpRuntime?.currentModeId
+            ?? Object.values(result.acpRuntime?.configValues ?? {})[0];
+          const nativeLevel = nativeId ? acpNativeAccessLevel(nativeId) ?? "default" : "default";
+          const effectiveLevel: ThreadExecutionMode = ORDER[
+            Math.max(rank(result.executionMode), rank(nativeLevel))
+          ]!;
+          expect(rank(effectiveLevel)).toBeLessThanOrEqual(rank(wanted));
+          if (destinationBackend === "acp:antigravity" && wanted === "default") {
+            expect(result.executionMode).toBe("default");
+            expect(result.acpRuntime).toEqual({ configValues: { mode: "default" } });
+          }
+        },
+      ),
+    );
+  });
+
+  it("reads native Auto only from recorded session runtime, never from cached defaults or unconfirmed Yolo", () => {
+    const capabilities = {
+      schemaVersion: 1 as const,
+      status: "discovered" as const,
+      configOptions: [{
+        id: "mode",
+        label: "Mode",
+        type: "select" as const,
+        category: "mode" as const,
+        currentValue: "auto",
+        values: [{ value: "default" }, { value: "auto" }, { value: "plan" }, { value: "yolo" }],
+      }],
+    };
+    expect(acpSessionEffectiveExecutionMode({
+      executionMode: "default",
+      acpRuntime: undefined,
+      runtimeCapabilities: capabilities,
+    })).toBe("default");
+    expect(acpSessionEffectiveExecutionMode({
+      executionMode: "default",
+      acpRuntime: { configValues: { mode: "auto" }, currentModeId: "auto" },
+      runtimeCapabilities: capabilities,
+    })).toBe("auto");
+    expect(acpSessionEffectiveExecutionMode({
+      executionMode: "default",
+      acpRuntime: { configValues: { mode: "yolo" }, currentModeId: "yolo" },
+      runtimeCapabilities: capabilities,
+    })).toBe("default");
+    expect(acpSessionEffectiveExecutionMode({
+      executionMode: "full-access",
+      acpRuntime: { configValues: { mode: "default" }, currentModeId: "default" },
+      runtimeCapabilities: capabilities,
+    })).toBe("full-access");
   });
 });

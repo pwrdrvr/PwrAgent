@@ -242,3 +242,57 @@ export function acpSessionStartMode(
   const level = acpNativeAccessLevel(requested);
   return level ? highestNativeAccessMode(offered, level)?.[1] : undefined;
 }
+
+/**
+ * The native mode id explicitly recorded on an ACP session or draft, without
+ * falling back to global cached capability defaults. Uses the provider's mode
+ * selector when discovered, and falls back to recorded runtime fields (checking
+ * Grok's independent `permission_mode` before `currentModeId`) when capabilities
+ * are absent.
+ */
+export function acpRecordedNativeMode(params: {
+  acpRuntime?: Pick<BackendAcpSessionRuntimeState, "configValues" | "currentModeId">;
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+}): string | undefined {
+  const explicitPermissionMode = params.acpRuntime?.configValues?.[ACP_PERMISSION_MODE_OPTION_ID];
+  if (explicitPermissionMode !== undefined) {
+    return explicitPermissionMode;
+  }
+  const selector = acpRuntimeModeSelector(params.runtimeCapabilities);
+  if (selector) {
+    const offers = (value: string | undefined): value is string =>
+      value !== undefined && selector.choices.some((choice) => choice.id === value);
+    return selector.source === "mode"
+      ? params.acpRuntime?.currentModeId
+      : (selector.optionId !== ACP_PERMISSION_MODE_OPTION_ID && offers(params.acpRuntime?.currentModeId)
+          ? params.acpRuntime?.currentModeId
+          : undefined)
+        ?? params.acpRuntime?.configValues?.[selector.optionId];
+  }
+  return params.acpRuntime?.currentModeId
+    ?? params.acpRuntime?.configValues?.mode
+    ?? params.acpRuntime?.configValues?.["approval-mode"]
+    ?? params.acpRuntime?.configValues?.approval_mode;
+}
+
+/**
+ * The effective PwrAgent access level of a live ACP session for inheritance
+ * and caller-ceiling checks. Native `auto` (for example on Antigravity, Kimi,
+ * Qwen, or Grok's `permission_mode`) runs under the `default` process/envelope
+ * while carrying `auto` access. Native modes never promote a `default` session
+ * to `full-access` (which must be recorded on `executionMode` itself), and
+ * unrecorded sessions never inherit global cached capability defaults.
+ */
+export function acpSessionEffectiveExecutionMode(params: {
+  executionMode: ThreadExecutionMode;
+  acpRuntime?: Pick<BackendAcpSessionRuntimeState, "configValues" | "currentModeId">;
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+}): ThreadExecutionMode {
+  if (params.executionMode !== "default") {
+    return params.executionMode;
+  }
+  const recordedMode = acpRecordedNativeMode(params);
+  return recordedMode && acpNativeAccessLevel(recordedMode) === "auto"
+    ? "auto"
+    : "default";
+}

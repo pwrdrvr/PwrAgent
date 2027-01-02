@@ -3328,4 +3328,404 @@ describe("create_instance_thread access ceiling", () => {
     expect(await create("default")).toMatchObject({ ok: true });
     expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(1);
   });
+
+  it("pins native Default when a Default caller requests Default on a project saved at native Auto, and refuses implicit inheritance", async () => {
+    const backend = "acp:antigravity";
+    const listBackends = vi.fn(async () => ({
+      backends: [{
+        kind: backend,
+        label: "Antigravity",
+        available: true,
+        executionModes: [
+          { mode: "default", label: "Default Access", available: true },
+          { mode: "full-access", label: "Full Access", available: true },
+        ],
+        acp: {
+          runtime: {
+            schemaVersion: 1,
+            status: "discovered",
+            configOptions: [{
+              id: "mode",
+              label: "Mode",
+              type: "select",
+              category: "mode",
+              currentValue: "auto",
+              values: [{ value: "default" }, { value: "auto" }, { value: "plan" }],
+            }],
+          },
+        },
+      }],
+    }));
+    const materializeDirectoryLaunchpad = vi.fn(
+      async (_request: { launchpad?: { executionMode?: string; acpRuntime?: Record<string, unknown> } }) => ({
+        backend,
+        threadId: "child",
+        workMode: "worktree",
+        executionMode: "default",
+      }),
+    );
+    const handler = createFederationAgentToolsHandler({
+      collectHostInfo: async () => localHostInfo,
+      resolveCallerExecutionMode: async () => "default" as const,
+      runtime: buildRuntime({
+        health: async () => buildHealth({
+          peers: [{
+            id: "pwr_studio",
+            label: "Studio Mac",
+            role: "client",
+            status: "connected",
+            capabilities: ["thread_navigation"],
+          }],
+        }),
+        remoteBackend: (() => ({
+          readPopulation: async () => buildSnapshot({
+            directories: [{
+              key: "dir:/repo",
+              kind: "directory",
+              label: "Repo",
+              path: "/repo",
+              threadKeys: [],
+              needsAttentionCount: 0,
+              launchpad: {
+                ...projectLaunchpad,
+                backend,
+                executionMode: "default",
+                acpRuntime: {
+                  currentModeId: "auto",
+                  configValues: { mode: "auto" },
+                },
+              },
+            }],
+          }),
+          listBackends,
+          materializeDirectoryLaunchpad,
+        })) as never,
+      }),
+    });
+
+    // Omitted executionMode inherits the saved native Auto and is refused for a Default caller.
+    expect(await handler({
+      operation: "create_instance_thread",
+      context,
+      args: { instanceId: "pwr_studio", projectKey: "dir:/repo" },
+    })).toMatchObject({ ok: false, error: { code: "forbidden" } });
+    expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+
+    // Explicit executionMode="default" pins native Default and clears stale currentModeId.
+    expect(await handler({
+      operation: "create_instance_thread",
+      context,
+      args: { instanceId: "pwr_studio", projectKey: "dir:/repo", executionMode: "default" },
+    })).toMatchObject({ ok: true });
+    expect(materializeDirectoryLaunchpad).toHaveBeenCalledOnce();
+    expect(materializeDirectoryLaunchpad.mock.calls[0]?.[0]?.launchpad).toMatchObject({
+      executionMode: "default",
+      acpRuntime: { configValues: { mode: "default" }, currentModeId: undefined },
+    });
+  });
+
+  it("clears stale mirrored currentModeId when selecting Kimi native Auto while preserving Grok planning mode", async () => {
+    const runCase = async (params: {
+      backend: "acp:kimi" | "acp:grok";
+      optionId: "mode" | "permission_mode";
+      savedModeId: string;
+    }) => {
+      const listBackends = vi.fn(async () => ({
+        backends: [{
+          kind: params.backend,
+          label: params.backend === "acp:kimi" ? "Kimi" : "Grok Build",
+          available: true,
+          executionModes: [],
+          acp: {
+            runtime: {
+              schemaVersion: 1,
+              status: "discovered",
+              modes: {
+                currentModeId: params.savedModeId,
+                availableModes: params.backend === "acp:kimi"
+                  ? [{ id: "default", label: "Default" }, { id: "auto", label: "Auto" }, { id: "yolo", label: "Yolo" }]
+                  : [{ id: "build", label: "Build" }, { id: "plan", label: "Plan" }],
+              },
+              configOptions: [{
+                id: params.optionId,
+                label: "Mode",
+                type: "select",
+                category: "mode",
+                currentValue: "default",
+                values: [{ value: "default" }, { value: "auto" }, { value: "yolo" }],
+              }],
+            },
+          },
+        }],
+      }));
+      const materializeDirectoryLaunchpad = vi.fn(
+        async (_request: { launchpad?: { executionMode?: string; acpRuntime?: Record<string, unknown> } }) => ({
+          backend: params.backend,
+          threadId: "child",
+          workMode: "worktree",
+          executionMode: "default",
+        }),
+      );
+      const handler = createFederationAgentToolsHandler({
+        collectHostInfo: async () => localHostInfo,
+        resolveCallerExecutionMode: async () => "auto" as const,
+        runtime: buildRuntime({
+          health: async () => buildHealth({
+            peers: [{
+              id: "pwr_studio",
+              label: "Studio Mac",
+              role: "client",
+              status: "connected",
+              capabilities: ["thread_navigation"],
+            }],
+          }),
+          remoteBackend: (() => ({
+            readPopulation: async () => buildSnapshot({
+              directories: [{
+                key: "dir:/repo",
+                kind: "directory",
+                label: "Repo",
+                path: "/repo",
+                threadKeys: [],
+                needsAttentionCount: 0,
+                launchpad: {
+                  ...projectLaunchpad,
+                  backend: params.backend,
+                  executionMode: "default",
+                  acpRuntime: {
+                    currentModeId: params.savedModeId,
+                    configValues: { [params.optionId]: "default" },
+                  },
+                },
+              }],
+            }),
+            listBackends,
+            materializeDirectoryLaunchpad,
+          })) as never,
+        }),
+      });
+      const response = await handler({
+        operation: "create_instance_thread",
+        context,
+        args: { instanceId: "pwr_studio", projectKey: "dir:/repo", executionMode: "auto" },
+      });
+      return { response, launchpad: materializeDirectoryLaunchpad.mock.calls[0]?.[0]?.launchpad };
+    };
+
+    const kimi = await runCase({ backend: "acp:kimi", optionId: "mode", savedModeId: "default" });
+    expect(kimi.response).toMatchObject({ ok: true });
+    expect(kimi.launchpad?.acpRuntime).toMatchObject({
+      configValues: { mode: "auto" },
+      currentModeId: undefined,
+    });
+
+    const grok = await runCase({ backend: "acp:grok", optionId: "permission_mode", savedModeId: "plan" });
+    expect(grok.response).toMatchObject({ ok: true });
+    expect(grok.launchpad?.acpRuntime).toMatchObject({
+      configValues: { permission_mode: "auto" },
+      currentModeId: "plan",
+    });
+  });
+
+  it("refuses restricted ACP create_instance_thread when listBackends fails or omits capabilities over saved permission_mode Auto", async () => {
+    // 1. Failing listBackends on a restricted ACP launch refuses before materialization.
+    const failingMaterialize = vi.fn();
+    const failingHandler = createFederationAgentToolsHandler({
+      collectHostInfo: async () => localHostInfo,
+      resolveCallerExecutionMode: async () => "default" as const,
+      runtime: buildRuntime({
+        health: async () => buildHealth({
+          peers: [{
+            id: "pwr_studio",
+            label: "Studio Mac",
+            role: "client",
+            status: "connected",
+            capabilities: ["thread_navigation"],
+          }],
+        }),
+        remoteBackend: (() => ({
+          readPopulation: async () => buildSnapshot({
+            directories: [{
+              key: "dir:/repo",
+              kind: "directory",
+              label: "Repo",
+              path: "/repo",
+              threadKeys: [],
+              needsAttentionCount: 0,
+              launchpad: { ...projectLaunchpad, backend: "acp:antigravity", executionMode: "default" },
+            }],
+          }),
+          listBackends: async () => { throw new Error("catalog unavailable"); },
+          materializeDirectoryLaunchpad: failingMaterialize,
+        })) as never,
+      }),
+    });
+    expect(await failingHandler({
+      operation: "create_instance_thread",
+      context,
+      args: { instanceId: "pwr_studio", projectKey: "dir:/repo", executionMode: "default" },
+    })).toMatchObject({ ok: false, error: { code: "forbidden" } });
+    expect(failingMaterialize).not.toHaveBeenCalled();
+
+    // 2. Omitted or planning-only destination catalog with saved Grok
+    // permission_mode: "auto" refuses both a Default caller (forbidden) and an
+    // Auto caller explicitly requesting executionMode: "default" (invalid_arguments).
+    for (const scenario of [
+      { callerMode: "default" as const, requested: undefined, partialCatalog: false, expectedCode: "forbidden" },
+      { callerMode: "auto" as const, requested: "default" as const, partialCatalog: false, expectedCode: "invalid_arguments" },
+      { callerMode: "auto" as const, requested: "default" as const, partialCatalog: true, expectedCode: "invalid_arguments" },
+    ]) {
+      const materializeDirectoryLaunchpad = vi.fn();
+      const handler = createFederationAgentToolsHandler({
+        collectHostInfo: async () => localHostInfo,
+        resolveCallerExecutionMode: async () => scenario.callerMode,
+        runtime: buildRuntime({
+          health: async () => buildHealth({
+            peers: [{
+              id: "pwr_studio",
+              label: "Studio Mac",
+              role: "client",
+              status: "connected",
+              capabilities: ["thread_navigation"],
+            }],
+          }),
+          remoteBackend: (() => ({
+            readPopulation: async () => buildSnapshot({
+              directories: [{
+                key: "dir:/repo",
+                kind: "directory",
+                label: "Repo",
+                path: "/repo",
+                threadKeys: [],
+                needsAttentionCount: 0,
+                launchpad: {
+                  ...projectLaunchpad,
+                  backend: "acp:grok",
+                  executionMode: "default",
+                  acpRuntime: {
+                    currentModeId: "plan",
+                    configValues: { permission_mode: "auto" },
+                  },
+                },
+              }],
+            }),
+            listBackends: async () => ({
+              backends: scenario.partialCatalog
+                ? [{
+                    kind: "acp:grok",
+                    label: "Grok Build",
+                    available: true,
+                    executionModes: [],
+                    acp: {
+                      runtime: {
+                        schemaVersion: 1,
+                        status: "discovered",
+                        modes: {
+                          currentModeId: "plan",
+                          availableModes: [
+                            { id: "build", label: "Build" },
+                            { id: "plan", label: "Plan" },
+                          ],
+                        },
+                      },
+                    },
+                  }]
+                : [],
+            }),
+            materializeDirectoryLaunchpad,
+          })) as never,
+        }),
+      });
+      expect(await handler({
+        operation: "create_instance_thread",
+        context,
+        args: {
+          instanceId: "pwr_studio",
+          projectKey: "dir:/repo",
+          ...(scenario.requested ? { executionMode: scenario.requested } : {}),
+        },
+      })).toMatchObject({ ok: false, error: { code: scenario.expectedCode } });
+      expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+    }
+  });
+
+  it("refuses an Auto caller's explicit executionMode=default when the destination ACP menu offers only Auto and Plan", async () => {
+    const materializeDirectoryLaunchpad = vi.fn();
+    const handler = createFederationAgentToolsHandler({
+      collectHostInfo: async () => localHostInfo,
+      resolveCallerExecutionMode: async () => "auto" as const,
+      runtime: buildRuntime({
+        health: async () => buildHealth({
+          peers: [{
+            id: "pwr_studio",
+            label: "Studio Mac",
+            role: "client",
+            status: "connected",
+            capabilities: ["thread_navigation"],
+          }],
+        }),
+        remoteBackend: (() => ({
+          readPopulation: async () => buildSnapshot({
+            directories: [{
+              key: "dir:/repo",
+              kind: "directory",
+              label: "Repo",
+              path: "/repo",
+              threadKeys: [],
+              needsAttentionCount: 0,
+              launchpad: {
+                ...projectLaunchpad,
+                backend: "acp:antigravity",
+                executionMode: "default",
+                acpRuntime: { currentModeId: "auto", configValues: { mode: "auto" } },
+              },
+            }],
+          }),
+          listBackends: async () => ({
+            backends: [{
+              kind: "acp:antigravity",
+              label: "Antigravity",
+              available: true,
+              executionModes: [
+                { mode: "default", label: "Default", available: true },
+                { mode: "full-access", label: "Full Access", available: true },
+              ],
+              acp: {
+                runtime: {
+                  schemaVersion: 1,
+                  status: "discovered",
+                  modes: {
+                    currentModeId: "auto",
+                    availableModes: [
+                      { id: "auto", label: "Auto" },
+                      { id: "plan", label: "Plan" },
+                    ],
+                  },
+                  configOptions: [{
+                    id: "mode",
+                    label: "Mode",
+                    type: "select",
+                    category: "mode",
+                    currentValue: "auto",
+                    values: [
+                      { value: "auto", label: "Auto" },
+                      { value: "plan", label: "Plan" },
+                    ],
+                  }],
+                },
+              },
+            }],
+          }),
+          materializeDirectoryLaunchpad,
+        })) as never,
+      }),
+    });
+
+    expect(await handler({
+      operation: "create_instance_thread",
+      context,
+      args: { instanceId: "pwr_studio", projectKey: "dir:/repo", executionMode: "default" },
+    })).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
+    expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+  });
 });

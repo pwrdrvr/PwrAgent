@@ -1,6 +1,12 @@
-import { ACP_PERMISSION_MODE_OPTION_ID, acpRuntimeModeIsFullAccess } from "@pwragent/shared/acp-permission-mode";
+import {
+  ACP_PERMISSION_MODE_OPTION_ID,
+  acpNativeAccessLevel,
+  acpRecordedNativeMode,
+  acpRuntimeModeIsFullAccess,
+} from "@pwragent/shared/acp-permission-mode";
 import type { BackendAcpRuntimeCapabilities, BackendAcpSessionRuntimeState } from "@pwragent/shared/contracts/backend";
 import type { NavigationLaunchpadDraft } from "@pwragent/shared/contracts/navigation";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { mergeAcpRuntimeState } from "./acp-backend-adapter";
 import {
   acpRuntimeModeDefaultsFromCapabilities,
@@ -9,6 +15,41 @@ import {
 } from "./thread-model-options";
 
 export const NATIVE_ACCESS_REFUSAL = "The destination's native mode requires Full Access. Operator authorization is required for that launch.";
+export const NATIVE_AUTO_PROMOTION_REFUSAL = "The destination's native mode requires Auto access, which exceeds this Default Access launch.";
+
+/**
+ * Returns true when an unrequested Default Access ACP launch would be silently
+ * promoted to native Auto by owner-side capability defaults or the live session.
+ */
+export function promotesDefaultAcpLaunchToAuto(params: {
+  backend: AppServerBackendKind;
+  requestedRuntime?: BackendAcpSessionRuntimeState;
+  effectiveRuntime?: BackendAcpSessionRuntimeState;
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+}): boolean {
+  const requestedNative = acpRecordedNativeMode({
+    acpRuntime: resolveAcpLaunchRuntime({
+      backend: params.backend,
+      executionMode: "default",
+      runtime: params.requestedRuntime,
+      runtimeCapabilities: params.runtimeCapabilities,
+    }),
+    runtimeCapabilities: params.runtimeCapabilities,
+  });
+  if (requestedNative && acpNativeAccessLevel(requestedNative) === "auto") {
+    return false;
+  }
+  const effectiveNative = acpRecordedNativeMode({
+    acpRuntime: resolveAcpLaunchRuntime({
+      backend: params.backend,
+      executionMode: "default",
+      runtime: params.effectiveRuntime,
+      runtimeCapabilities: params.runtimeCapabilities,
+    }),
+    runtimeCapabilities: params.runtimeCapabilities,
+  });
+  return Boolean(effectiveNative && acpNativeAccessLevel(effectiveNative) === "auto");
+}
 
 /** Check the selected or applied values without treating an incomplete menu
  * as evidence that an unknown Yolo option is harmless. */

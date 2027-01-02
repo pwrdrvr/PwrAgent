@@ -1349,7 +1349,7 @@ describe("DesktopBackendRegistry", () => {
 
     if (expectedMode === undefined) {
       expect(response).toMatchObject({ success: false });
-      expect(JSON.stringify(response)).toContain("Auto access is supported only by Codex and Grok Build.");
+      expect(JSON.stringify(response)).toContain("Kimi does not offer Auto.");
       expect(acpClient.startSession).not.toHaveBeenCalled();
       await registry.close();
       return;

@@ -53,7 +53,12 @@ import type { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
 import type { HeadlessAutomationTurns } from "./headless-automation-turns";
 import type { TurnEventDelivery, TurnEventObservers } from "./turn-event-observer";
 import { codexModelProviderPickerValue, providerPickerValue } from "@pwragent/shared/provider-picker";
-import { acpRuntimeModeSelector, acpRuntimeModeValue } from "@pwragent/shared/acp-permission-mode";
+import {
+  acpNativeAccessLevel,
+  acpRuntimeModeSelector,
+  acpRuntimeModeValue,
+  acpSessionEffectiveExecutionMode,
+} from "@pwragent/shared/acp-permission-mode";
 import {
   applyProviderAccessAcpOptionToRuntime,
   formatAntigravityAccessStateLabel,
@@ -632,7 +637,13 @@ import {
 } from "./acp-backend-adapter";
 import { routeAcpTitleHelper } from "./acp-thread-title-generator";
 import { acpStartedExecutionMode, applyAcpRuntimeSelection } from "./acp-runtime-selection";
-import { exceedsRestrictedAcpAccess, exceedsRestrictedAcpLaunchAccess, NATIVE_ACCESS_REFUSAL } from "./acp-launch-access";
+import {
+  exceedsRestrictedAcpAccess,
+  exceedsRestrictedAcpLaunchAccess,
+  NATIVE_ACCESS_REFUSAL,
+  NATIVE_AUTO_PROMOTION_REFUSAL,
+  promotesDefaultAcpLaunchToAuto,
+} from "./acp-launch-access";
 import {
   CodexThreadBusyBeforeStartError,
   computeNextCodexArtifactCursor,
@@ -819,7 +830,10 @@ import {
   BACKGROUND_WORKTREE_WORKING_STATE_BATCH_SIZE,
   selectStaleWorktreeWorkingStatePaths,
 } from "./thread-working-state-refresh-policy";
-import type { AcpAvailableCommandsStorage } from "@pwragent/owner-core/acp-storage";
+import {
+  acpSessionExecutionMode,
+  type AcpAvailableCommandsStorage,
+} from "@pwragent/owner-core/acp-storage";
 import { WorktreeArchiveService } from "./worktree-archive-service";
 import { checkWorktreeDirectory } from "./worktree-directory-probe";
 import { WorktreeRecoveryService } from "./worktree-recovery-service";
@@ -4399,6 +4413,23 @@ export class DesktopBackendRegistry {
     return this.threadWorkspaceService.readThreadHandoffSettings(params);
   }
 
+  private resolveAcpEffectiveExecutionMode(
+    backend: AcpBackendId,
+    threadId: string,
+    overlay?: ThreadOverlayState,
+  ): ThreadExecutionMode {
+    const session = this.acpBackend.getSession(backend, threadId);
+    const base = this.usesMultiSlotAcpExecutionModes(backend)
+      ? (session ? acpSessionExecutionMode(session) : "default")
+      : (overlay?.executionMode ?? (session ? acpSessionExecutionMode(session) : "default"));
+    if (!session) return base;
+    return acpSessionEffectiveExecutionMode({
+      executionMode: base,
+      acpRuntime: session.acpRuntime,
+      runtimeCapabilities: this.acpBackend.getInstalledAgent(backend)?.runtimeCapabilities,
+    });
+  }
+
   private async resolveHandoffSourceExecutionMode(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -4406,8 +4437,8 @@ export class DesktopBackendRegistry {
     overlay?: ThreadOverlayState;
   }): Promise<ThreadExecutionMode> {
     const { backend, threadId, turnId, overlay } = params;
-    if (this.usesMultiSlotAcpExecutionModes(backend)) {
-      return this.acpBackend.getSession(backend, threadId)?.executionMode ?? "default";
+    if (isAcpBackendId(backend)) {
+      return this.resolveAcpEffectiveExecutionMode(backend, threadId, overlay);
     }
     return (
       (backend === "codex" && turnId
@@ -4416,9 +4447,7 @@ export class DesktopBackendRegistry {
       ?? overlay?.executionMode
       ?? (backend === "codex"
         ? await this.resolveCodexThreadExecutionModeForActiveTurn(threadId)
-        : isAcpBackendId(backend)
-          ? this.acpBackend.getSession(backend, threadId)?.executionMode ?? "default"
-          : "default")
+        : "default")
     );
   }
 
@@ -4446,7 +4475,33 @@ export class DesktopBackendRegistry {
       turnId: context.turnId?.trim() || undefined,
       overlay,
     });
-    const queued = this.getQueuedExecutionModeForThread(context)?.mode;
+    const queuedEntry = this.queuedExecutionModes.get(
+      buildThreadIdentityKey(context.backend, context.threadId),
+    );
+    let queued: ThreadExecutionMode | undefined;
+    if (queuedEntry) {
+      if (context.backend === "acp:antigravity") {
+        const target = normalizeAntigravityAccessTarget({
+          executionMode: queuedEntry.mode,
+          nativeMode: queuedEntry.acpMode?.value,
+        });
+        queued = target.executionMode === "full-access"
+          ? "full-access"
+          : acpNativeAccessLevel(target.nativeMode) === "auto"
+            ? "auto"
+            : "default";
+      } else {
+        queued = queuedEntry.mode;
+      }
+    } else if (isAcpBackendId(context.backend)) {
+      const queuedNative = this.acpSessionRuntimeOptions.getQueuedModeOptionValue(
+        context.backend,
+        context.threadId,
+      );
+      if (queuedNative !== undefined) {
+        queued = acpNativeAccessLevel(queuedNative) ?? "default";
+      }
+    }
     return queued ? lowerThreadExecutionMode(effective, queued) : effective;
   }
 
@@ -9056,8 +9111,20 @@ export class DesktopBackendRegistry {
         if (verifyStartAccess) {
           const applied = this.acpBackend.getSession(params.backend, session.sessionId);
           if (!applied) throw new Error("The destination could not confirm the session's access.");
-          if (exceedsRestrictedAcpAccess(applied.acpRuntime, this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities)) {
+          const appliedCapabilities = this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
+          if (exceedsRestrictedAcpAccess(applied.acpRuntime, appliedCapabilities)) {
             throw new Error(NATIVE_ACCESS_REFUSAL);
+          }
+          if (
+            params.executionMode === "default"
+            && promotesDefaultAcpLaunchToAuto({
+              backend: params.backend,
+              requestedRuntime: params.acpRuntime,
+              effectiveRuntime: applied.acpRuntime,
+              runtimeCapabilities: appliedCapabilities,
+            })
+          ) {
+            throw new Error(NATIVE_AUTO_PROMOTION_REFUSAL);
           }
         }
       } catch (error) {
@@ -13047,10 +13114,25 @@ export class DesktopBackendRegistry {
     const modelSettings = await this.admitNewThreadModelSettings(backend, request);
     // Direct phone and peer starts can bypass ThreadDirectoryService. Check
     // the owner's defaults before creating a directory or running setup.
-    if (rejectExecutionModePromotion && isAcpBackendId(backend)
-      && exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: request.acpRuntime },
-        this.acpBackend.getInstalledAgent(backend)?.runtimeCapabilities)) {
-      throw new Error(NATIVE_ACCESS_REFUSAL);
+    if (rejectExecutionModePromotion && isAcpBackendId(backend)) {
+      const preStartCapabilities = this.acpBackend.getInstalledAgent(backend)?.runtimeCapabilities;
+      if (exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: request.acpRuntime }, preStartCapabilities)) {
+        throw new Error(NATIVE_ACCESS_REFUSAL);
+      }
+      if (
+        executionMode === "default"
+        && promotesDefaultAcpLaunchToAuto({
+          backend,
+          requestedRuntime: request.acpRuntime,
+          effectiveRuntime: mergeAcpRuntimeState(
+            acpRuntimeModeDefaultsFromCapabilities(preStartCapabilities, 0),
+            request.acpRuntime,
+          ),
+          runtimeCapabilities: preStartCapabilities,
+        })
+      ) {
+        throw new Error(NATIVE_AUTO_PROMOTION_REFUSAL);
+      }
     }
     let cwd: string | undefined =
       !request.cwd?.trim()
@@ -13153,9 +13235,21 @@ export class DesktopBackendRegistry {
     };
     // Recheck the owner's actual native settings, including defaults that
     // were unavailable or changed since the caller read the project.
-    if (rejectExecutionModePromotion && isAcpBackendId(backend)
-      && exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: acpRuntimeWithModel }, acpRuntimeCapabilities)) {
-      throw new Error(NATIVE_ACCESS_REFUSAL);
+    if (rejectExecutionModePromotion && isAcpBackendId(backend)) {
+      if (exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: acpRuntimeWithModel }, acpRuntimeCapabilities)) {
+        throw new Error(NATIVE_ACCESS_REFUSAL);
+      }
+      if (
+        executionMode === "default"
+        && promotesDefaultAcpLaunchToAuto({
+          backend,
+          requestedRuntime: request.acpRuntime,
+          effectiveRuntime: acpRuntimeWithModel,
+          runtimeCapabilities: acpRuntimeCapabilities,
+        })
+      ) {
+        throw new Error(NATIVE_AUTO_PROMOTION_REFUSAL);
+      }
     }
     const acpRuntime = acpRuntimeForSessionStart(selection);
     const effectiveExecutionMode = acpAgent?.registryId === "qwen" && executionMode === "default"

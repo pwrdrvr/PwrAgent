@@ -74,11 +74,23 @@ import { resolveModelOptionReference } from "@pwragent/shared/codex-model-provid
 import { THREAD_ENVIRONMENT_NONE } from "@pwragent/shared/contracts/agent";
 import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
+import {
+  ACP_PERMISSION_MODE_OPTION_ID,
+  acpNativeAccessLevel,
+  acpRecordedNativeMode,
+  acpRuntimeModeIsFullAccess,
+  acpRuntimeModeSelector,
+  acpRuntimeModeValue,
+} from "@pwragent/shared/acp-permission-mode";
+import { applyProviderAccessAcpOptionToRuntime } from "@pwragent/shared/provider-access-mode";
+import { threadExecutionModeExceeds } from "@pwragent/shared/thread-execution-mode";
+import { resolveHandoffAccess } from "@pwragent/shared/thread-todo-access";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools";
 import { normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { describeCreatedThreadEnvironment } from "../app-server/created-thread-environment";
 import { exceedsRestrictedAcpLaunchAccess } from "../app-server/acp-launch-access";
+import { resolveAcpLaunchRuntime } from "../app-server/thread-model-options";
 import { getMainLogger } from "../log";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import type { RemoteThreadTargetStore } from "../storage/remote-thread-target-store";
@@ -837,24 +849,32 @@ async function createInstanceThread(
   let catalog: BackendLaunchpadOptions | undefined;
   let modelOption: BackendModelOption | undefined;
   let summary: BackendSummary | undefined;
+  let destinationSummary: BackendSummary | undefined;
   let runtimeCapabilities: BackendAcpRuntimeCapabilities | undefined;
   const checkNativeAccess = !operatorApproved && messageOrigin.kind === "agent"
     && isAcpBackendId(projectBackend) && args.executionMode !== "full-access";
+  const needsAcpAccessMapping = isAcpBackendId(projectBackend);
   const requestsSpeed = projectBackend === "codex" && (args.fastMode === true || args.serviceTier !== undefined);
-  if (args.model || requestsSpeed || checkNativeAccess) {
+  if (args.model || requestsSpeed || checkNativeAccess || needsAcpAccessMapping) {
     // Only discovery needs menus for every model. Apply owner policy just to
     // the selected model, even when the project uses a large catalog.
-    try {
-      const listed = await backend.listBackends({});
-      const destination = listed.backends.find((entry) => entry.kind === projectBackend);
-      runtimeCapabilities = destination?.acp?.runtime;
-      summary = destination?.available ? destination : undefined;
-      catalog = summary?.launchpadOptions;
-    } catch (error) {
-      if (args.modelOptions && Object.keys(args.modelOptions).length) {
-        return failure("invalid_arguments", `Cannot verify modelOptions on ${instance.label}: ${error instanceof Error ? error.message : String(error)}`);
+    if (typeof backend.listBackends === "function") {
+      try {
+        const listed = await backend.listBackends({});
+        const destination = listed.backends.find((entry) => entry.kind === projectBackend);
+        destinationSummary = destination;
+        runtimeCapabilities = destination?.acp?.runtime;
+        summary = destination?.available ? destination : undefined;
+        catalog = summary?.launchpadOptions;
+      } catch (error) {
+        if (args.modelOptions && Object.keys(args.modelOptions).length) {
+          return failure("invalid_arguments", `Cannot verify modelOptions on ${instance.label}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        if (checkNativeAccess) {
+          return failure("forbidden", `Cannot verify native access modes on ${instance.label}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        // Preserve owner-side admission for legacy calls without a readable catalog.
       }
-      // Preserve owner-side admission for legacy calls without a readable catalog.
     }
     if (requestsSpeed && summary?.codexFastAllowed === false) {
       return failure("invalid_arguments", `Codex Fast and service tiers are disabled on ${instance.label}.`);
@@ -938,17 +958,114 @@ async function createInstanceThread(
     isLocal: instance.isLocal,
     readCallerDetail,
   });
-  const draft = environment.draft;
+  let draft = environment.draft;
   // Check the same native selection as the owner before workspace setup can run.
   if (checkNativeAccess && exceedsRestrictedAcpLaunchAccess(draft, runtimeCapabilities)) {
     return failure("forbidden", "The selected runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.");
   }
+  const effectiveDraftExecutionMode = (
+    target: Pick<NavigationLaunchpadDraft, "backend" | "executionMode" | "acpRuntime">,
+  ): ThreadExecutionMode => {
+    if (!isAcpBackendId(target.backend) || target.executionMode !== "default") {
+      return target.executionMode;
+    }
+    const sanitizedRuntime = resolveAcpLaunchRuntime({
+      backend: target.backend,
+      executionMode: target.executionMode,
+      runtime: target.acpRuntime,
+      runtimeCapabilities,
+    });
+    const explicitPermissionMode = sanitizedRuntime?.configValues?.[ACP_PERMISSION_MODE_OPTION_ID];
+    const selector = acpRuntimeModeSelector(runtimeCapabilities);
+    const activeNative = explicitPermissionMode
+      ?? (selector
+        ? acpRuntimeModeValue(selector, sanitizedRuntime)
+        : acpRecordedNativeMode({ acpRuntime: sanitizedRuntime, runtimeCapabilities }));
+    if (!activeNative) {
+      return "default";
+    }
+    if (acpRuntimeModeIsFullAccess(activeNative)) {
+      return "full-access";
+    }
+    return acpNativeAccessLevel(activeNative) ?? "default";
+  };
+  let effectiveArgs = {
+    ...args,
+    executionMode: args.executionMode !== undefined
+      ? draft.executionMode
+      : effectiveDraftExecutionMode(draft),
+  };
+  const denied = await validatePlacement(effectiveArgs, messageOrigin);
+  if (denied) return denied;
+  if (
+    needsAcpAccessMapping
+    && (args.executionMode !== undefined
+      || draft.executionMode === "auto"
+      || (draft.executionMode === "full-access"
+        && destinationSummary !== undefined
+        && (destinationSummary.executionModes?.length ?? 0) === 0))
+  ) {
+    const resolvedAccess = resolveHandoffAccess({
+      requestedExecutionMode: args.executionMode,
+      sourceBackend: context.backend,
+      sourceExecutionMode: draft.executionMode,
+      destination: destinationSummary,
+      destinationBackend: draft.backend,
+    });
+    if (resolvedAccess.status === "refused") {
+      return failure("invalid_arguments", resolvedAccess.message);
+    }
+    if (resolvedAccess.executionMode !== draft.executionMode || resolvedAccess.acpRuntime) {
+      let nextAcpRuntime = draft.acpRuntime;
+      if (resolvedAccess.acpRuntime) {
+        const selector = acpRuntimeModeSelector(runtimeCapabilities);
+        const configEntry = resolvedAccess.acpRuntime.configValues
+          ? Object.entries(resolvedAccess.acpRuntime.configValues)[0]
+          : undefined;
+        if (configEntry) {
+          nextAcpRuntime = applyProviderAccessAcpOptionToRuntime(draft.acpRuntime, {
+            source: "configOption",
+            optionId: configEntry[0],
+            value: configEntry[1],
+          });
+        } else if (resolvedAccess.acpRuntime.currentModeId !== undefined) {
+          nextAcpRuntime = applyProviderAccessAcpOptionToRuntime(draft.acpRuntime, {
+            source: selector?.source ?? "mode",
+            optionId: selector?.optionId ?? "mode",
+            value: resolvedAccess.acpRuntime.currentModeId,
+          });
+        }
+      }
+      draft = applyNavigationLaunchpadProviderSettingsPatch(draft, {
+        executionMode: resolvedAccess.executionMode,
+        ...(nextAcpRuntime !== draft.acpRuntime ? { acpRuntime: nextAcpRuntime } : {}),
+      });
+    }
+  }
+  if (isAcpBackendId(draft.backend)) {
+    const finalEffectiveMode = effectiveDraftExecutionMode(draft);
+    const finalEffectiveArgs = {
+      ...args,
+      executionMode: finalEffectiveMode,
+    };
+    if (checkNativeAccess && finalEffectiveMode !== effectiveArgs.executionMode) {
+      const finalDenied = await validatePlacement(finalEffectiveArgs, messageOrigin);
+      if (finalDenied) return finalDenied;
+    }
+    if (
+      args.executionMode !== undefined
+      && threadExecutionModeExceeds(finalEffectiveMode, args.executionMode)
+    ) {
+      return failure(
+        "invalid_arguments",
+        `${destinationSummary?.label ?? draft.backend} cannot launch with executionMode="${args.executionMode}" because its active native mode requires "${finalEffectiveMode}".`,
+      );
+    }
+    effectiveArgs = finalEffectiveArgs;
+  }
   const attachmentInput = resolveSourceTurnAttachments
     ? await resolveSourceTurnAttachments(context)
     : [];
-  const effectiveArgs = { ...args, executionMode: draft.executionMode };
-  const denied = await validatePlacement(effectiveArgs, messageOrigin);
-  if (denied) return denied;
   const input: AppServerTurnInputItem[] = [];
   if (args.attachments) {
     if (!args.input) return failure("invalid_arguments", "Attachments require an initial prompt.");
@@ -972,7 +1089,9 @@ async function createInstanceThread(
   let admittedLocally = false;
   try {
     if (phoneStart) {
-      if (draft.executionMode !== phoneStart.mode) return failure("forbidden", "The phone cannot raise access.");
+      if (draft.executionMode !== phoneStart.mode || effectiveArgs.executionMode !== phoneStart.mode) {
+        return failure("forbidden", "The phone cannot raise access.");
+      }
       phoneStart.check();
     }
     if (instance.isLocal) onDispatch("local");

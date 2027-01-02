@@ -170,8 +170,15 @@ import {
   resolveCodexEnvironmentSelection,
   sameMcpConnectionIds,
 } from "./thread-launchpad-helpers";
-import { exceedsRestrictedAcpLaunchAccess, NATIVE_ACCESS_REFUSAL } from "./acp-launch-access";
 import {
+  exceedsRestrictedAcpLaunchAccess,
+  NATIVE_ACCESS_REFUSAL,
+  NATIVE_AUTO_PROMOTION_REFUSAL,
+  promotesDefaultAcpLaunchToAuto,
+} from "./acp-launch-access";
+import { mergeAcpRuntimeState } from "./acp-backend-adapter";
+import {
+  acpRuntimeModeDefaultsFromCapabilities,
   getAvailableExecutionMode,
   launchpadDefaultsEqual,
   resolveModelSettingsFromOptions,
@@ -1837,9 +1844,25 @@ export class ThreadDirectoryService {
       pending?.stage(id, change);
     };
     const restrictAccess = !!options?.admitPhoneStart || (options?.messageOrigin?.kind === "agent" && !options.messageOrigin.operatorApproved);
-    if (restrictAccess && isAcpBackendId(launchpad.backend)
-      && exceedsRestrictedAcpLaunchAccess(launchpad, this.context.providers.acp.getInstalledAgent(launchpad.backend)?.runtimeCapabilities)) {
-      throw new Error(NATIVE_ACCESS_REFUSAL);
+    if (restrictAccess && isAcpBackendId(launchpad.backend)) {
+      const runtimeCapabilities = this.context.providers.acp.getInstalledAgent(launchpad.backend)?.runtimeCapabilities;
+      if (exceedsRestrictedAcpLaunchAccess(launchpad, runtimeCapabilities)) {
+        throw new Error(NATIVE_ACCESS_REFUSAL);
+      }
+      if (
+        launchpad.executionMode === "default"
+        && promotesDefaultAcpLaunchToAuto({
+          backend: launchpad.backend,
+          requestedRuntime: launchpad.acpRuntime,
+          effectiveRuntime: mergeAcpRuntimeState(
+            acpRuntimeModeDefaultsFromCapabilities(runtimeCapabilities, 0),
+            launchpad.acpRuntime,
+          ),
+          runtimeCapabilities,
+        })
+      ) {
+        throw new Error(NATIVE_AUTO_PROMOTION_REFUSAL);
+      }
     }
     // Admission precedes the first effect, including worktree creation and environment setup.
     if (options?.admitPhoneStart) {
