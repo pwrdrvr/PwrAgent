@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { canonicalJson } from "@pwragent/shared/openai-decisions";
 import { factoryAgent } from "@pwragent/shared/turn-routing";
 import { suppressedScript, WorkflowTaskCancelled, WorkflowTaskTimeout, workflowStepId } from "@pwragent/owner-core/workflow-graph-engine";
@@ -157,10 +158,14 @@ export class WorkflowTasks {
       let before: string | undefined;
       for (let page = 0; page < 32; page++) {
         signal.throwIfAborted();
-        const { replay } = await this.host.readThread({
-          backend: turn.backend, threadId: turn.threadId, limit: 100, before,
-          viewOnly: true, preserveAutomaticArchive: true, countsAsActivity: false, includeAccounting: false,
-        });
+        const { replay } = await withAcpReplayReadScope(
+          { caller: "internal-automation", resource: "data" },
+          () => this.host.readThread({
+            backend: turn.backend, threadId: turn.threadId, limit: 100, before,
+            viewOnly: true, preserveAutomaticArchive: true, countsAsActivity: false, includeAccounting: false,
+          }),
+          { overrideCaller: true },
+        );
         if (replay.entries.some(item => item.turn?.id === turn.turnId && item.turn.status === "failed")) {
           throw new WorkflowTurnFailed();
         }

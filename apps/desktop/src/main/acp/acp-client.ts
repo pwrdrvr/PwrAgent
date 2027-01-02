@@ -742,8 +742,25 @@ type AcpJobMonitorCatalog = {
   fromLoad: boolean;
 };
 
+export type AcpClientReplayRevision = {
+  /** Monotonic per-client instance ID distinguishing different processes/slots. */
+  readonly clientInstanceId: number;
+  /** Incremented whenever a session's normalizer is created, replaced, or deleted. */
+  readonly sessionGeneration: number;
+  /** Monotonic revision of the session's `AcpSessionReplayNormalizer`. */
+  readonly normalizerRevision: number;
+  /** Reflects the `cancelDelivered` idle-status override on `readReplay`. */
+  readonly cancelDelivered: boolean;
+  /** True while `session/load` or resume is in flight for this session. */
+  readonly loading: boolean;
+};
+
+let nextAcpClientInstanceId = 0;
+
 export class AcpAgentClient {
+  private readonly clientInstanceId = ++nextAcpClientInstanceId;
   private readonly normalizers = new Map<string, AcpSessionReplayNormalizer>();
+  private readonly sessionNormalizerGenerations = new Map<string, number>();
   private readonly jobMonitorCatalogs = new Map<string, AcpJobMonitorCatalog>();
   private readonly grokPrompts = new Map<string, GrokSessionPrompts>();
   private readonly grokBackgroundSessions = new Set<string>();
@@ -1372,7 +1389,7 @@ export class AcpAgentClient {
       this.appSessionIdsByAgentSessionId.delete(protocolSessionId);
       this.retainableSessionIds.delete(sessionId);
       this.sessionAdditionalDirectories.delete(sessionId);
-      this.normalizers.delete(sessionId);
+      this.deleteNormalizer(sessionId);
       this.forgetSessionActivity(sessionId, protocolSessionId, false);
       return true;
     }, sessionId);
@@ -1554,7 +1571,7 @@ export class AcpAgentClient {
     if (!await this.closeOwnedSession(sessionId, true, undefined, allowLocalDetachWithoutClose)) {
       throw new Error(`This ${label} runtime cannot close the session for transfer.`);
     }
-    this.normalizers.delete(sessionId);
+    this.deleteNormalizer(sessionId);
   }
 
   hasActiveSessionWork(sessionId: string): boolean {
@@ -1593,7 +1610,7 @@ export class AcpAgentClient {
     this.pendingCommandDiscoveryCloses.delete(sessionId);
     try {
       if (await this.closeOwnedSession(sessionId, false, ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS)) {
-        this.normalizers.delete(sessionId);
+        this.deleteNormalizer(sessionId);
         this.sessionCloseGenerations.delete(sessionId);
       }
     } catch (error) {
@@ -3303,7 +3320,7 @@ export class AcpAgentClient {
     // Closed or deleted while local history was read: discard the hydrated
     // normalizer and do not load the session into the agent again.
     if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) {
-      this.normalizers.delete(metadata.sessionId);
+      this.deleteNormalizer(metadata.sessionId);
       return undefined;
     }
     const fallbackNormalizer = this.normalizers.get(metadata.sessionId);
@@ -3329,7 +3346,7 @@ export class AcpAgentClient {
       || !localHistory.hasReplay
       || Boolean(replayPrompts);
     if (useFreshProviderNormalizer) {
-      this.normalizers.delete(metadata.sessionId);
+      this.deleteNormalizer(metadata.sessionId);
     }
     const providerNormalizer = useFreshProviderNormalizer && replayPrompts
       ? this.normalizerFor(metadata.sessionId)
@@ -3350,9 +3367,9 @@ export class AcpAgentClient {
       loadSucceeded = !sessionClosedDuringLoad();
     } catch (error) {
       if (useFreshProviderNormalizer && fallbackNormalizer && !sessionClosedDuringLoad()) {
-        this.normalizers.set(metadata.sessionId, fallbackNormalizer);
+        this.setNormalizer(metadata.sessionId, fallbackNormalizer);
       } else if (sessionClosedDuringLoad()) {
-        this.normalizers.delete(metadata.sessionId);
+        this.deleteNormalizer(metadata.sessionId);
       }
       throw error;
     } finally {
@@ -3370,7 +3387,7 @@ export class AcpAgentClient {
       }
     }
     if (sessionClosedDuringLoad()) {
-      this.normalizers.delete(metadata.sessionId);
+      this.deleteNormalizer(metadata.sessionId);
       return undefined;
     }
     const sessionLoadReplay = this.sessionLoadReplays.get(protocolSessionId);
@@ -3378,7 +3395,7 @@ export class AcpAgentClient {
       sessionLoadReplay?.lastTimestampedTranscriptAt !== undefined
       || (!localHistory.isComplete && sessionLoadReplay !== undefined);
     if (!providerReplayedUsableHistory && fallbackNormalizer) {
-      this.normalizers.set(metadata.sessionId, fallbackNormalizer);
+      this.setNormalizer(metadata.sessionId, fallbackNormalizer);
     } else if (providerReplayedUsableHistory && localHistory.antigravityLocalReplay && localHistory.antigravityTurnOutcomes) {
       this.normalizerFor(metadata.sessionId).mergeLocalAntigravityHistory(
         localHistory.antigravityLocalReplay,
@@ -4373,6 +4390,17 @@ export class AcpAgentClient {
     return this.activeTurns.get(sessionId)?.cancelDelivered
       ? { ...replay, threadStatus: "idle" }
       : replay;
+  }
+
+  readReplayRevision(sessionId: string): AcpClientReplayRevision {
+    const normalizer = this.normalizers.get(sessionId);
+    return {
+      clientInstanceId: this.clientInstanceId,
+      sessionGeneration: this.sessionNormalizerGenerations.get(sessionId) ?? 0,
+      normalizerRevision: normalizer?.revision ?? 0,
+      cancelDelivered: Boolean(this.activeTurns.get(sessionId)?.cancelDelivered),
+      loading: this.sessionLoadsInFlight.has(sessionId),
+    };
   }
 
   /**
@@ -6097,6 +6125,24 @@ export class AcpAgentClient {
     };
   }
 
+  private setNormalizer(sessionId: string, normalizer: AcpSessionReplayNormalizer): void {
+    this.normalizers.set(sessionId, normalizer);
+    this.sessionNormalizerGenerations.set(
+      sessionId,
+      (this.sessionNormalizerGenerations.get(sessionId) ?? 0) + 1,
+    );
+  }
+
+  private deleteNormalizer(sessionId: string): void {
+    const existed = this.normalizers.delete(sessionId);
+    if (existed || this.sessionNormalizerGenerations.has(sessionId)) {
+      this.sessionNormalizerGenerations.set(
+        sessionId,
+        (this.sessionNormalizerGenerations.get(sessionId) ?? 0) + 1,
+      );
+    }
+  }
+
   private normalizerFor(sessionId: string): AcpSessionReplayNormalizer {
     let normalizer = this.normalizers.get(sessionId);
     if (!normalizer) {
@@ -6105,7 +6151,7 @@ export class AcpAgentClient {
           this.options.store.getSession(this.options.backendId, sessionId),
         ),
       );
-      this.normalizers.set(sessionId, normalizer);
+      this.setNormalizer(sessionId, normalizer);
     }
     return normalizer;
   }
@@ -6177,7 +6223,7 @@ export class AcpAgentClient {
         update: record.update,
       });
     }
-    this.normalizers.set(metadata.sessionId, normalizer);
+    this.setNormalizer(metadata.sessionId, normalizer);
     const replay = normalizer.replay();
     const hasReplay = replay.messages.length > 0 || replay.entries.length > 0;
     const needsPromptReplayOverlay =
@@ -6567,7 +6613,7 @@ export class AcpAgentClient {
     }
     if (closedDuringLoad()) {
       if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) {
-        this.normalizers.delete(metadata.sessionId);
+        this.deleteNormalizer(metadata.sessionId);
       }
       return undefined;
     }
@@ -6598,7 +6644,7 @@ export class AcpAgentClient {
     await Promise.resolve(mcpRegistration.bindThread?.(metadata.sessionId));
     if (closedDuringLoad()) {
       if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) {
-        this.normalizers.delete(metadata.sessionId);
+        this.deleteNormalizer(metadata.sessionId);
       }
       return undefined;
     }

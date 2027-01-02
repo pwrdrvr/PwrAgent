@@ -30,6 +30,7 @@ import type { EngineResolver, TurnEngine } from "./federation-coordinator";
 import { createHistoryJournal } from "./pwf3-history-journal";
 import { countHistory } from "./pwf3-telemetry";
 import { durableFileGrants, durableFileLayout, receiveDurableFiles } from "./pwf3-durable-turn";
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { readOwnerWindow } from "./pwf3-owner-window";
 import { requestHistoryWindow, ViewerHistory } from "@pwragent/federation/pwf3-client/history";
@@ -381,6 +382,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         }
       },
       async window(request, signal) {
+        return await withAcpReplayReadScope(
+          { caller: "pwf3-window", resource: "window" },
+          async () => {
         const { thread } = request;
         const lease = acquire(viewer, thread);
         if (!lease || !isAppServerBackendKind(thread.backend)) return failure(E.ERR_SCOPE_DENIED);
@@ -439,8 +443,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         } finally {
           release();
         }
+          },
+          { overrideCaller: true },
+        );
       },
       async capture(thread, signal, latestLimit, selection) {
+        return await withAcpReplayReadScope(
+          { caller: "pwf3-history", resource: "history" },
+          async () => {
         const lease = acquire(viewer, thread);
         if (!lease || !isAppServerBackendKind(thread.backend)) return;
         const { link, group, feed, release, id } = lease;
@@ -511,7 +521,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
               // A committed turn can precede its first provider row. Only
               // reuse the exact predecessor observed at that live cut.
               if (!prior.length || prior.at(prior.length - 1).turnId !== edge.previous) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-              return { ...prior, indexOf: id => id === edge.turnId ? prior.length : prior.indexOf(id) };
+              return { ...prior, indexOf: (id: string) => id === edge.turnId ? prior.length : prior.indexOf(id) };
             }
             // Re-read the active turn after source.capture so a turn that ended
             // while reading is never resurrected in the thread feed.
@@ -529,6 +539,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         } finally {
           release();
         }
+          },
+          { overrideCaller: true },
+        );
       },
     };
   };

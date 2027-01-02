@@ -1,3 +1,4 @@
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { detailReadKey, queueReadKey } from "./detail-admission";
 import { localEngine, ownerCapabilities } from "./owner-capabilities";
 import { recorder } from "@pwragent/shared/app-observability";
@@ -7773,16 +7774,20 @@ class DesktopAppServerService {
           // A page of status messages must not evict a fix. Stop at the
           // review boundary, the substantive limit or the protocol budget.
           for (let page = 0; page < 4; page++) {
-            const { replay } = await registry.readThread({
-              backend: thread.backend,
-              threadId: thread.threadId,
-              includeTurns: true,
-              limit: limit * 2,
-              ...(before ? { before } : {}),
-              viewOnly: true,
-              countsAsActivity: false,
-              allowProviderWake: false,
-            });
+            const { replay } = await withAcpReplayReadScope(
+              { caller: "internal-review-coverage", resource: "data" },
+              () => registry.readThread({
+                backend: thread.backend,
+                threadId: thread.threadId,
+                includeTurns: true,
+                limit: limit * 2,
+                ...(before ? { before } : {}),
+                viewOnly: true,
+                countsAsActivity: false,
+                allowProviderWake: false,
+              }),
+              { overrideCaller: true },
+            );
             history.unshift(...summarizePostReviewTurns(replay.messages, since, limit - history.length, observer));
             if (history.length >= limit || !replay.pagination?.hasPreviousPage
               || replay.messages.some((message) => message.createdAt !== undefined && message.createdAt < since)) {
@@ -18181,9 +18186,13 @@ class DesktopAppServerService {
   private async confirmDependencyConsumerIdle(target: { backend: AppServerBackendKind; threadId: string }): Promise<boolean> {
     const registry = getDesktopBackendRegistry();
     if (registry.getActiveTurnForThread(target) || await registry.isThreadLocked(target)) return false;
-    const response = await registry.readThread({
-      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
-    });
+    const response = await withAcpReplayReadScope(
+      { caller: "internal-dependency", resource: "data" },
+      () => registry.readThread({
+        ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
+      }),
+      { overrideCaller: true },
+    );
     return !response.replay.entries.some((entry) => entry.turn?.status === "in_progress");
   }
 
@@ -18194,9 +18203,13 @@ class DesktopAppServerService {
   private async readDependencyPrerequisiteActivity(target: { backend: AppServerBackendKind; threadId: string }):
     Promise<(ThreadDependencyPrerequisiteActivity & { requestedTurnId?: string; latestTurnId?: string; latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
     const registry = getDesktopBackendRegistry();
-    const response = await registry.readThread({
-      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
-    });
+    const response = await withAcpReplayReadScope(
+      { caller: "internal-dependency", resource: "data" },
+      () => registry.readThread({
+        ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
+      }),
+      { overrideCaller: true },
+    );
     // Entries arrive oldest first; a turn's latest metadata wins.
     const turns = new Map<string, AppServerThreadTurnMetadata>();
     for (const entry of response.replay.entries) {
@@ -18293,10 +18306,14 @@ class DesktopAppServerService {
       const missing = new Set(compareTurnIds);
       if (condition.turnId) missing.add(condition.turnId);
       for (let page = 0; page < 50; page++) {
-        const response = await registry.readThread({
-          backend: condition.backend, threadId: condition.threadId,
-          includeTurns: true, limit: 100, viewOnly: true, preserveAutomaticArchive: true, ...(before ? { before } : {}),
-        });
+        const response = await withAcpReplayReadScope(
+          { caller: "internal-dependency", resource: "data" },
+          () => registry.readThread({
+            backend: condition.backend, threadId: condition.threadId,
+            includeTurns: true, limit: 100, viewOnly: true, preserveAutomaticArchive: true, ...(before ? { before } : {}),
+          }),
+          { overrideCaller: true },
+        );
         const entries = response.replay.entries.flatMap((entry) => entry.turn ? [entry.turn] : []);
         pages.push(entries);
         for (const turn of entries) missing.delete(turn.id);

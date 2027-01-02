@@ -1,3 +1,4 @@
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { reviewStepTooLong, REVIEW_STEP_TOO_LONG } from "@pwragent/shared/contracts/review-continuation";
 import { isDaybreak, reviewCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import {
@@ -3495,10 +3496,14 @@ export class ManagedReviewService {
       return completedItemOutput.trim();
     }
     try {
-      const replay = await this.host().readThread({
-        backend: record.backend,
-        threadId: record.reviewThreadId,
-      });
+      const replay = await withAcpReplayReadScope(
+        { caller: "internal-managed-review", resource: "data" },
+        () => this.host().readThread({
+          backend: record.backend,
+          threadId: record.reviewThreadId,
+        }),
+        { overrideCaller: true },
+      );
       return assistantOutputForTurn(replay.replay, record.turnId)
         .map((item) => item.text)
         .join("\n\n")

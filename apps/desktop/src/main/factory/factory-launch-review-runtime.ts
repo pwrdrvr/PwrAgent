@@ -1,4 +1,5 @@
 import { realpath } from "node:fs/promises";
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { isAbsolute, relative, sep } from "node:path";
 import { resolveStepPromptText } from "@pwragent/shared/factory-workflow";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
@@ -162,10 +163,14 @@ export function createOwnerFactoryLaunchReview(
       const seen = new Set<string>();
       let before: string | undefined;
       do {
-        const { replay } = await registry.readThread({
-          ...identity(input), includeTurns: true, limit: 20, before, viewOnly: true,
-          preserveAutomaticArchive: true, countsAsActivity: false, includeAccounting: false,
-        });
+        const { replay } = await withAcpReplayReadScope(
+          { caller: "internal-factory", resource: "data" },
+          () => registry.readThread({
+            ...identity(input), includeTurns: true, limit: 20, before, viewOnly: true,
+            preserveAutomaticArchive: true, countsAsActivity: false, includeAccounting: false,
+          }),
+          { overrideCaller: true },
+        );
         const entries = replay.entries.filter((entry) => entry.turn?.id === turnId);
         const status = entries.findLast((entry) => entry.turn?.status)?.turn?.status;
         const message = entries.findLast((entry) => entry.type === "message" && entry.role === "assistant");

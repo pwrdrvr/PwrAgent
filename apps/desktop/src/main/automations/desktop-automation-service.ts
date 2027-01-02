@@ -1,3 +1,4 @@
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { ScriptService } from "../scripts/script-service";
 import { automationScriptBinding } from "@pwragent/shared/contracts/automations";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -1700,11 +1701,15 @@ export class DesktopAutomationService {
       };
     }
     try {
-      const response = await this.options.registry.readThread({
-        backend: params.automation.backend,
-        threadId,
-        limit: 200,
-      });
+      const response = await withAcpReplayReadScope(
+        { caller: "internal-automation", resource: "data" },
+        () => this.options.registry.readThread({
+          backend: params.automation.backend,
+          threadId,
+          limit: 200,
+        }),
+        { overrideCaller: true },
+      );
       return {
         backend: params.automation.backend,
         threadId,

@@ -83,6 +83,7 @@ import type {
   ReadThreadFamilyPricingResponse,
 } from "@pwragent/shared/thread-family-pricing";
 
+import { withAcpReplayReadScope } from "../../diagnostics/acp-replay-diagnostics";
 import { listingDiagnostics, listingRequestFields } from "../../diagnostics/listing-diagnostics";
 
 import { navigationIpcFailure, typedNavigationCode, type ThreadReadIpcResult } from "../../../shared/navigation-ipc-result";
@@ -788,14 +789,22 @@ export function registerAppServerIpcHandlers(
             backend: request.backend,
             threadId: request.threadId,
           },
-          operation: async () => {
-            if (request.backend === "acp:antigravity" && request.federationTarget?.scope !== "remote"
-              && parseAntigravityTranscriptId(request.threadId)) {
-              const view = localAntigravityTranscriptView(_event.sender, request.threadId);
-              if (view) return appServerService.readThread(request, view);
-            }
-            return appServerService.readThread(request);
-          },
+          operation: async () => await withAcpReplayReadScope(
+            {
+              caller: "renderer",
+              resource: request.display?.resource ?? "data",
+              readReason: request.readReason,
+            },
+            async () => {
+              if (request.backend === "acp:antigravity" && request.federationTarget?.scope !== "remote"
+                && parseAntigravityTranscriptId(request.threadId)) {
+                const view = localAntigravityTranscriptView(_event.sender, request.threadId);
+                if (view) return appServerService.readThread(request, view);
+              }
+              return appServerService.readThread(request);
+            },
+            { overrideCaller: true },
+          ),
         });
       } catch (error) {
         // Electron drops custom Error fields. Preserve a remote owner's

@@ -694,6 +694,7 @@ export type AcpSessionReasoningDelta = {
 
 export class AcpSessionReplayNormalizer {
   private readonly kitPlanNormalizer?: AcpSessionNormalizer;
+  private _revision = 0;
   private entries: AppServerThreadEntry[] = [];
   private messages: AppServerThreadMessage[] = [];
   // Arrays own replay order; indexes refer to slots, not entry objects (turn
@@ -799,11 +800,18 @@ export class AcpSessionReplayNormalizer {
     };
   }
 
+  /** Monotonic revision incremented on every state mutation of this normalizer. */
+  get revision(): number {
+    return this._revision;
+  }
+
   /**
    * Names later edits relative to the session's workspace. A live session can
    * receive updates before its metadata, and with it the workspace, is stored.
    */
   setWorkspace(cwd: string): void {
+    if (this.fileEditOptions.cwd === cwd) return;
+    this._revision += 1;
     this.fileEditOptions = { ...this.fileEditOptions, cwd };
   }
 
@@ -812,6 +820,7 @@ export class AcpSessionReplayNormalizer {
     useLocalTimestamps = false,
     outcomes?: ReadonlyMap<string, AcpReplayTurnOutcome>,
   ): void {
+    this._revision += 1;
     const indexesByDigest = new Map<string, number[]>();
     const attachmentIndexesByDigest = new Map<string, number[]>();
     const nextAttachmentFrom = new Int32Array(prompts.length + 1);
@@ -874,6 +883,7 @@ export class AcpSessionReplayNormalizer {
   }
 
   endProviderPromptReplay(completedAt: number | undefined): void {
+    this._revision += 1;
     this.flushProviderPromptText();
     const lastMatchedPromptAt = this.providerPromptReplay?.lastMatchedPromptAt;
     completedAt ??= this.providerPromptReplay?.localPromptAt;
@@ -896,6 +906,7 @@ export class AcpSessionReplayNormalizer {
     local: AppServerThreadReplay,
     outcomes: ReadonlyMap<string, AcpReplayTurnOutcome>,
   ): void {
+    this._revision += 1;
     const replay = this.replay();
     const localIds = new Set(local.entries.map(({ id }) => id));
     const unmatchedUserPrompts = new Map<string, number>();
@@ -1042,6 +1053,7 @@ export class AcpSessionReplayNormalizer {
     receivedAt?: number;
     waitingForAgent?: boolean;
   }): AppServerThreadReplay {
+    this._revision += 1;
     const createdAt = params.receivedAt ?? Date.now();
     const id = `user:${params.turnId}`;
     const normalizedPrompt = normalizeUserPrompt(params.prompt, params.parts);
@@ -1073,6 +1085,7 @@ export class AcpSessionReplayNormalizer {
     turnId?: string;
     receivedAt?: number;
   }): AppServerThreadReplay {
+    this._revision += 1;
     const createdAt = params.receivedAt ?? Date.now();
     const normalizedPrompt = normalizeUserPrompt(params.prompt, params.parts);
     const activeTurnId = params.turnId ?? this.currentTurnId;
@@ -1096,6 +1109,7 @@ export class AcpSessionReplayNormalizer {
     completedAt = Date.now(),
     status: "completed" | "interrupted" = "completed",
   ): AppServerThreadReplay {
+    this._revision += 1;
     const completedTurnId = turnId ?? this.currentTurnId;
     const settledStatus = status === "interrupted" ? "cancelled" : "completed";
     this.settleOpenRetry(settledStatus);
@@ -1124,6 +1138,7 @@ export class AcpSessionReplayNormalizer {
     httpStatusCode?: number;
     receivedAt?: number;
   }): AppServerThreadReplay {
+    this._revision += 1;
     const createdAt = params.receivedAt ?? Date.now();
     this.settleOpenRetry("failed");
     this.settleOpenCompaction("failed");
@@ -1149,6 +1164,7 @@ export class AcpSessionReplayNormalizer {
     if (!Number.isInteger(targetPromptIndex) || targetPromptIndex < 0) {
       throw new Error("ACP rewind target must be a non-negative prompt index");
     }
+    this._revision += 1;
     let promptIndex = 0;
     let boundary = this.entries.length;
     for (let index = 0; index < this.entries.length; index += 1) {
@@ -1214,6 +1230,7 @@ export class AcpSessionReplayNormalizer {
   }
 
   apply(update: AcpSessionUpdate): AppServerThreadReplay {
+    this._revision += 1;
     this.lastVendorTaskActivity = undefined;
     this.lastAppliedReasoningDelta = undefined;
     const kind = readKind(update.update);
@@ -1588,6 +1605,7 @@ export class AcpSessionReplayNormalizer {
     const [detail, ...otherDetails] = entry.details;
     const rawCommand = readString(snapshot, "command");
     if (detail?.kind !== "command" || !rawCommand) return;
+    this._revision += 1;
     const providerCommand = detail.command;
     // A replayed tool can include its own result, even if it used a
     // client terminal during the live turn. Keep those fields when present.

@@ -2,6 +2,7 @@ import path from "node:path";
 import fs from "node:fs";
 import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
 import type { SubmitDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { ensureNamedProfileExists } from "../profile";
 import { registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { DesktopMessagingBackendBridge } from "../messaging/desktop-backend-bridge";
@@ -25,7 +26,11 @@ export async function handleOutpostCommand(services: Services, method: string, p
     case "status": return { codex: await settings.resolveCodexCommand(), backends: await registry.listBackends(),
       federation: await federation.health(), ...federation.localOutpostHostPolicy() };
     case "list": return registry.listThreads({ callerReason: "outpost-cli", enrichDirectories: false, ...params });
-    case "show": return registry.readThread(params as Parameters<typeof registry.readThread>[0]);
+    case "show": return withAcpReplayReadScope(
+      { caller: "internal-outpost", resource: "data" },
+      () => registry.readThread(params as Parameters<typeof registry.readThread>[0]),
+      { overrideCaller: true },
+    );
     case "factory-admission": {
       if (!services.factoryAdmission) throw new Error("Factory requires an active owner profile.");
       return services.factoryAdmission.command(params);

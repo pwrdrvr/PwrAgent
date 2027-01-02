@@ -67,6 +67,7 @@ import type { CodexRuntimeSupervisor } from "./codex-runtime-supervisor";
 import type { RegistryContext } from "./registry-context";
 import type { CodexStartDeliveryReceipt } from "./registry-turn-state";
 import type { ForgeToolBridge } from "./forge-tool-bridge";
+import { currentAcpReplayReadScope, withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import type { ThreadInspectionTools } from "./thread-inspection-tools";
 import type { ThreadMcpConnections } from "./thread-mcp-connections";
 import type { ManagedReviewService } from "./managed-review-service";
@@ -10987,22 +10988,37 @@ export class DesktopBackendRegistry {
     const { backend, threadId } = request;
     this.assertOrdinaryThread(backend, threadId);
     checkTailBounds(request);
-    let result: TailResult;
-    if (backend === "codex") {
-      if (!this.codexClient.readHistoryTail) return { kind: "unavailable", reason: "unsupported" };
-      result = await withCodexRequestActivity({ countsAsActivity: false }, () => this.codexClient.readHistoryTail!(request));
-    } else if (backend === "acp:antigravity" && parseAntigravityTranscriptId(threadId)) {
-      return { kind: "unavailable", reason: "unsupported" };
-    } else if (isAcpBackendId(backend)) {
-      result = await this.acpBackend.readHistoryTail(backend, request);
-    } else if (backend !== "claude" || parseClaudeSubAgentTranscriptThreadId(threadId)) {
-      // A subagent transcript may need a separate SDK reader process. It
-      // remains on its existing explicit read path.
-      return { kind: "unavailable", reason: "unsupported" };
-    } else {
-      result = await this.claudeBackend.readHistoryTail(request);
-    }
-    return this.attachTailMessageOrigins(backend, threadId, request, result);
+    return await withAcpReplayReadScope(
+      {
+        caller: "internal-direct",
+        resource: "window",
+        hasBefore: request.before !== undefined,
+        hasAt: request.at !== undefined,
+        windowItems: request.items,
+        windowBytes: request.bytes,
+        includeTurns: true,
+        viewOnly: true,
+        includeAccounting: false,
+      },
+      async () => {
+        let result: TailResult;
+        if (backend === "codex") {
+          if (!this.codexClient.readHistoryTail) return { kind: "unavailable", reason: "unsupported" };
+          result = await withCodexRequestActivity({ countsAsActivity: false }, () => this.codexClient.readHistoryTail!(request));
+        } else if (backend === "acp:antigravity" && parseAntigravityTranscriptId(threadId)) {
+          return { kind: "unavailable", reason: "unsupported" };
+        } else if (isAcpBackendId(backend)) {
+          result = await this.acpBackend.readHistoryTail(backend, request);
+        } else if (backend !== "claude" || parseClaudeSubAgentTranscriptThreadId(threadId)) {
+          // A subagent transcript may need a separate SDK reader process. It
+          // remains on its existing explicit read path.
+          return { kind: "unavailable", reason: "unsupported" };
+        } else {
+          result = await this.claudeBackend.readHistoryTail(request);
+        }
+        return this.attachTailMessageOrigins(backend, threadId, request, result);
+      },
+    );
   }
 
   private async attachTailMessageOrigins(
@@ -11115,7 +11131,21 @@ export class DesktopBackendRegistry {
     if (!request.preserveAutomaticArchive) {
       this.threadArchiveCoordinator.cancelAutomaticArchive(request.backend ?? "codex", request.threadId);
     }
-    const read = () => listingDiagnostics.trace("workflow", { query: !request.display || request.display.resource === "transcript" ? "transcript" : "thread-detail" }, () => this.readThreadDisplay(request));
+    const read = () => withAcpReplayReadScope(
+      {
+        caller: request.searchOrigin ? "internal-search" : "internal-direct",
+        resource: request.display?.resource ?? currentAcpReplayReadScope()?.resource ?? "data",
+        ...(request.readReason !== undefined ? { readReason: request.readReason } : {}),
+        hasLimit: request.limit !== undefined,
+        limit: request.limit,
+        hasBefore: request.before !== undefined,
+        includeTurns: request.includeTurns !== false,
+        viewOnly: Boolean(request.viewOnly),
+        includeAccounting: request.includeAccounting !== false,
+        connectMessages: Boolean(request.connectMessages),
+      },
+      () => listingDiagnostics.trace("workflow", { query: !request.display || request.display.resource === "transcript" ? "transcript" : "thread-detail" }, () => this.readThreadDisplay(request)),
+    );
     const startedAt = performance.now();
     const response = await (request.countsAsActivity === false
       ? withCodexRequestActivity({ countsAsActivity: false }, read)
@@ -12236,7 +12266,11 @@ export class DesktopBackendRegistry {
       throw new Error("Usage analysis is only available for agent threads.");
     }
     const modelBackend = usageAnalysisModelBackend(request);
-    const read = (params: AppServerReadThreadRequest) => this.readThread(params);
+    const read = (params: AppServerReadThreadRequest) => withAcpReplayReadScope(
+      { caller: "internal-analysis", resource: "data" },
+      () => this.readThread(params),
+      { overrideCaller: true },
+    );
     if (modelBackend === "codex") {
       if (!this.codexClient.generateStructuredObject) throw new Error("Codex analysis unavailable on this instance.");
       return await analyzeUsageActivity(request, read, (params) => this.codexClient.generateStructuredObject!({
@@ -12292,14 +12326,18 @@ export class DesktopBackendRegistry {
     for (let page = 0; page < 1_000; page += 1) {
       let response: AppServerReadThreadResponse;
       try {
-        response = await this.readThread({
-          backend: request.backend,
-          ...(before ? { before } : {}),
-          includeAccounting: false,
-          limit: 100,
-          threadId: request.threadId,
-          viewOnly: true,
-        });
+        response = await withAcpReplayReadScope(
+          { caller: "internal-analysis", resource: "data" },
+          () => this.readThread({
+            backend: request.backend,
+            ...(before ? { before } : {}),
+            includeAccounting: false,
+            limit: 100,
+            threadId: request.threadId,
+            viewOnly: true,
+          }),
+          { overrideCaller: true },
+        );
       } catch (error) {
         if (pages.length === 0) {
           throw error;
@@ -18755,10 +18793,14 @@ export class DesktopBackendRegistry {
             threadId: params.threadId,
             turnId: params.turnId,
           })
-        : (await this.readThread({
-            backend: params.backend,
-            threadId: params.threadId,
-          })).replay;
+        : (await withAcpReplayReadScope(
+            { caller: "internal-completion-replay", resource: "data" },
+            () => this.readThread({
+              backend: params.backend,
+              threadId: params.threadId,
+            }),
+            { overrideCaller: true },
+          )).replay;
       // A partial answer is not proof of success after a terminal failure.
       if (this.getTurnError(params.backend, params.threadId, params.turnId)
         || replay.entries.some((entry) => entry.turn?.id === params.turnId && entry.turn.status === "failed")) return;
@@ -31629,7 +31671,11 @@ export class DesktopBackendRegistry {
   // selected-thread read's importReviews, status reconciliation or repairs.
   async readDreamingEntries(actor: { backend: AppServerBackendKind; threadId: string }) {
     this.assertOrdinaryThread(actor.backend, actor.threadId);
-    const { replay } = await this.readThreadForContentSearch({ ...actor, limit: 16 }, true);
+    const { replay } = await withAcpReplayReadScope(
+      { caller: "internal-dreaming", resource: "data", hasLimit: true, limit: 16, includeTurns: true, viewOnly: true, includeAccounting: false },
+      () => this.readThreadForContentSearch({ ...actor, limit: 16 }, true),
+      { overrideCaller: true },
+    );
     const entries = replay.entries.slice(-128);
     const messageIds = entries.flatMap(entry => entry.type === "message" && entry.role === "user" ? [entry.id] : []);
     const origins = await this.overlayStore.readThreadMessageOrigins?.({ ...actor, messageIds }) ?? {};
@@ -31650,7 +31696,18 @@ export class DesktopBackendRegistry {
       ? await this.claudeBackend.readThread(threadId, bounded ? { limit } : undefined)
       : isAcpBackendId(backend)
         ? pageNormalizedReplay(
-            await this.acpBackend.readReplay(backend, threadId, { allowProviderWake: false }),
+            await withAcpReplayReadScope(
+              {
+                caller: "internal-search",
+                resource: "replay",
+                hasLimit: true,
+                limit,
+                includeTurns: true,
+                viewOnly: true,
+                includeAccounting: false,
+              },
+              () => this.acpBackend.readReplay(backend, threadId, { allowProviderWake: false }),
+            ),
             request,
           )
         : await this.withCodexThreadClient(threadId,

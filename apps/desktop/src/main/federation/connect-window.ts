@@ -7,6 +7,7 @@ import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema
 import type { ConnectFeed } from "./connect-feed";
 import type { LiveText } from "./connect-live";
 import { refusal, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { readOwnerWindow } from "./pwf3-owner-window";
 
 // A page and the subscription that follows it share one committed prefix.
@@ -61,26 +62,30 @@ export async function readPhoneWindow(owner: ConnectThreadOwner, params: DetCbor
     const current = () => feed.thread === key && (feed.log.current.epoch === capture.epoch
       || (feed.holds(signal) && progress?.progressed()));
     let writers: readonly LiveText[] = [];
-    const result = await readOwnerWindow(owner.windows, request, signal, {
-      session: session.signal,
-      async revalidate() { selected = await visible(); },
-      current: () => !caller.allows(3n) ? undefined : {
-        subject: caller.receipts, generation: String(session.receiveScopes), projection: "text",
-        revision: current() ? String(capture.epoch) : "expired",
-      },
-      join(rows) {
-        const committed = new Map<string, number>();
-        writers = owner.live?.read(key, committed).texts ?? [];
-        const now = feed.log.current;
-        // Never stamp an old answer with a newer epoch. Following its original
-        // cut yields a reset and a fresh screen, just like paged history.
-        const snapshot = now.epoch === capture.epoch ? now : capture;
-        // Arm only the current producer before SUB_OPEN can arrive.
-        if (head && now.epoch === capture.epoch) feed.follow(new Set(), writers.find(writer => writer.kind === "thinking")?.id);
-        return { entries: joinWriters(rows, writers, committed), cut: String(snapshot.epoch) + "/" + snapshot.seq,
-          snapshot, working: selected.threadStatus === "active" };
-      },
-    });
+    const result = await withAcpReplayReadScope(
+      { caller: "connect-window", resource: "window" },
+      () => readOwnerWindow(owner.windows!, request, signal, {
+        session: session.signal,
+        async revalidate() { selected = await visible(); },
+        current: () => !caller.allows(3n) ? undefined : {
+          subject: caller.receipts, generation: String(session.receiveScopes), projection: "text",
+          revision: current() ? String(capture.epoch) : "expired",
+        },
+        join(rows) {
+          const committed = new Map<string, number>();
+          writers = owner.live?.read(key, committed).texts ?? [];
+          const now = feed.log.current;
+          // Never stamp an old answer with a newer epoch. Following its original
+          // cut yields a reset and a fresh screen, just like paged history.
+          const snapshot = now.epoch === capture.epoch ? now : capture;
+          // Arm only the current producer before SUB_OPEN can arrive.
+          if (head && now.epoch === capture.epoch) feed.follow(new Set(), writers.find(writer => writer.kind === "thinking")?.id);
+          return { entries: joinWriters(rows, writers, committed), cut: String(snapshot.epoch) + "/" + snapshot.seq,
+            snapshot, working: selected.threadStatus === "active" };
+        },
+      }),
+      { overrideCaller: true },
+    );
     signal.throwIfAborted();
     if (!caller.allows(3n) || session.signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
     if (!current()) {

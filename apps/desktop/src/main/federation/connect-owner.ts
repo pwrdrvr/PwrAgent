@@ -39,6 +39,7 @@ import {
 } from "./connect-launch";
 import { ConnectLive } from "./connect-live";
 import { describeThreadSettings } from "./connect-thread-settings";
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { ownerHistory } from "../app-server/owner-capabilities";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { normalizeFederationImage } from "./federation-image-normalization";
@@ -101,7 +102,11 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       return observation && Number.isSafeInteger(observation.fetchedAt) && observation.fetchedAt > 0 ? observation : undefined;
     },
     index: abort => loadLocalNavigationQueryIndex({ callerReason: "connect", reuseSettledLive: true, signal: abort }),
-    read: request => registry.readThread({ ...request, connectMessages: true }),
+    read: request => withAcpReplayReadScope(
+      { caller: "connect-history", resource: "history", connectMessages: true },
+      () => registry.readThread({ ...request, connectMessages: true }),
+      { overrideCaller: true },
+    ),
     replies: {
       ownerId: () => runtime.localFederationInstanceId(),
       get: (scope, lookup) => runtime.getDurableTurnRequest(scope, lookup),
@@ -276,10 +281,14 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           provider: "github", host: ref.provider, owner: ref.org, repo: ref.repo,
         }, card.backend, "approve_merge");
       },
-      entries: async ({ backend, threadId }) => (await registry.readThread({
-        backend, threadId, limit: 10, viewOnly: true, includeTurns: true, countsAsActivity: false,
-        includeAccounting: false, preserveAutomaticArchive: true,
-      })).replay.entries ?? [],
+      entries: async ({ backend, threadId }) => (await withAcpReplayReadScope(
+        { caller: "connect-inbox", resource: "data" },
+        () => registry.readThread({
+          backend, threadId, limit: 10, viewOnly: true, includeTurns: true, countsAsActivity: false,
+          includeAccounting: false, preserveAutomaticArchive: true,
+        }),
+        { overrideCaller: true },
+      )).replay.entries ?? [],
       respond: request => registry.submitServerRequest(request),
       reply: async ({ backend, threadId, text }) =>
         (await localOperatorQuestionOperations.reply({ backend, threadId, input: [{ type: "text", text }] })).queueEntryId,

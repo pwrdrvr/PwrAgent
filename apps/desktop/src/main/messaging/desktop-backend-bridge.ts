@@ -1,3 +1,4 @@
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { navigationDirectoriesWithActiveDemand, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
 import { createHash, randomUUID } from "node:crypto";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
@@ -1019,13 +1020,17 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     text: string;
     threadId: string;
   }): Promise<AppServerThreadMessage> {
-    const response = await this.registry.readThread({
-      backend: request.backend,
-      includeAccounting: false,
-      limit: 20,
-      threadId: request.threadId,
-      viewOnly: true,
-    });
+    const response = await withAcpReplayReadScope(
+      { caller: "internal-messaging", resource: "data" },
+      () => this.registry.readThread({
+        backend: request.backend,
+        includeAccounting: false,
+        limit: 20,
+        threadId: request.threadId,
+        viewOnly: true,
+      }),
+      { overrideCaller: true },
+    );
     return findAssistantMessageForText(response.replay, request.text) ?? {
       id: "turn:unknown:assistant",
       role: "assistant",
@@ -1630,7 +1635,11 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     if (remote) {
       return await remote.readThread(stripFederationTarget(request));
     }
-    return await this.registry.readThread(request);
+    return await withAcpReplayReadScope(
+      { caller: "internal-messaging", resource: "data" },
+      () => this.registry.readThread(request),
+      { overrideCaller: true },
+    );
   }
 }
 
