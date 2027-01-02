@@ -28,7 +28,10 @@ describe("ClaudeSessionWakeTracker", () => {
     expect(wakes.scheduledBy("/loop deploy")).toEqual(["turn-1"]);
     expect(wakes.scheduledBy("check CI")).toEqual(["turn-2"]);
     expect(wakes.scheduledBy("morning")).toEqual(["turn-3"]);
-    expect(wakes.scheduledBy("expanded").sort()).toEqual(["turn-1", "turn-2", "turn-3"]);
+    expect(wakes.scheduledBy("expanded", true).sort()).toEqual(["turn-1", "turn-2", "turn-3"]);
+    // A durable job's prompt. The tracker does not hold it, so no tracked wake's turn may answer for it.
+    wakes.applyToolResult("CronCreate", { cron: "0 9 * * *", prompt: "durable" }, { id: "durable", durable: true }, "turn-4");
+    expect(wakes.scheduledBy("durable")).toEqual([]);
     expect(wakes.pending().every((wake) => !("turnId" in wake))).toBe(true);
   });
 

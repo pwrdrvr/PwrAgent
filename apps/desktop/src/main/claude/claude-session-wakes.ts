@@ -192,13 +192,14 @@ export class ClaudeSessionWakeTracker {
   }
 
   /**
-   * The turns that can have scheduled a fire, by its prompt. A /loop fire can
-   * submit expanded text, so a prompt no wake has could be any of them.
+   * The turns that can have scheduled a fire, by its prompt. A /loop wake-up
+   * can submit expanded text, so with `expanded` a prompt no wake has could be
+   * any of them. A cron's cannot: it can be a durable job, which is not here.
    */
-  scheduledBy(prompt: string): string[] {
+  scheduledBy(prompt: string, expanded = false): string[] {
     const wakes = [...this.loopWakeups, ...this.wakes.values()];
     const matches = wakes.filter((wake) => wake.prompt === prompt || samePrompt(prompt, wake.prompt));
-    return (matches.length ? matches : wakes).flatMap(({ turnId }) => turnId ?? []);
+    return (matches.length || !expanded ? matches : wakes).flatMap(({ turnId }) => turnId ?? []);
   }
 
   /** Whether any wake is still to come; cheaper than `pending()`. */

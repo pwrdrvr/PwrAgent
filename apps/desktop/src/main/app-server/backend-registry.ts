@@ -1663,7 +1663,7 @@ export class DesktopBackendRegistry {
     }),
     submit: async (threadId, queueEntryId, message, resumed) => {
       // Resuming a goal approves its work again. It does not take the goal over.
-      const context = resumed ? await this.selfStartedTurns.goalContext(threadId) ?? {} : {};
+      const context = resumed ? await this.selfStartedTurns.goalContext(threadId, this.threadGoals.observedGoal(threadId) ?? undefined) ?? {} : {};
       const result = await this.submitTurn({
         backend: "codex", threadId, queueEntryId,
         input: [{ type: "text", text: message }],
@@ -2022,7 +2022,11 @@ export class DesktopBackendRegistry {
   }
 
   /** Turn starts waiting on Codex. Until one answers, a new turn can be the one it asked for. */
-  private readonly codexTurnStarts = new Map<string, { pending: number; accepted?: string }>();
+  private readonly codexTurnStarts = new Map<string, {
+    pending: number; accepted?: string;
+    /** A turn that opened meanwhile. It is Codex's own unless a start answers with its id. */
+    unclaimed?: { turnId: string; previousTurnId?: string };
+  }>();
 
   private beginCodexTurnStart(threadId: string): (acceptedTurnId?: string) => void {
     const starts = this.codexTurnStarts.get(threadId) ?? { pending: 0 };
@@ -2031,6 +2035,12 @@ export class DesktopBackendRegistry {
     return (acceptedTurnId) => {
       starts.pending -= 1;
       if (acceptedTurnId) starts.accepted = acceptedTurnId;
+      const { unclaimed } = starts;
+      if (unclaimed && unclaimed.turnId === acceptedTurnId) starts.unclaimed = undefined;
+      else if (unclaimed && !starts.pending) {
+        starts.unclaimed = undefined;
+        this.bindCodexGoalTurn(threadId, unclaimed.turnId, unclaimed.previousTurnId);
+      }
     };
   }
 
@@ -2042,16 +2052,23 @@ export class DesktopBackendRegistry {
   private bindGoalTurn(threadId: string, turnId: string): void {
     const starts = this.codexTurnStarts.get(threadId);
     const previous = this.codexRequestedTurns.get(threadId);
-    if (isPendingTurnId(threadId, turnId) || starts?.pending || starts?.accepted === turnId
-      || previous?.compacting || previous?.compaction === turnId || previous?.requested === turnId) return;
+    if (isPendingTurnId(threadId, turnId) || starts?.accepted === turnId
+      || previous?.compacting || previous?.compaction === turnId || previous?.requested === turnId
+      || this.context.turnState.retryOperation(threadId)?.kind === "compact") return;
+    if (starts?.pending) starts.unclaimed = { turnId, previousTurnId: previous?.requested };
+    else if (this.currentTurnInputSource({ backend: "codex", threadId, turnId }) === "unknown") {
+      this.bindCodexGoalTurn(threadId, turnId, previous?.requested);
+    }
+  }
+
+  private bindCodexGoalTurn(threadId: string, turnId: string, previousTurnId: string | undefined): void {
     const turn = { backend: "codex" as const, threadId, turnId };
-    if (this.currentTurnInputSource(turn) !== "unknown" || this.context.turnState.retryOperation(threadId)?.kind === "compact") return;
     void this.selfStartedTurns.bind(turn, async () => {
       const goal = this.threadGoals.observedGoal(threadId)
         ?? await this.withActiveCodexThreadClient(threadId, async (client) => await client.readThreadGoal?.({ threadId }));
       if (!goal || goal.status === "complete") return {};
       return await this.selfStartedTurns.goalContext(threadId, goal)
-        ?? (previous?.requested ? await this.registeredWorkContext({ ...turn, turnId: previous.requested }) : {});
+        ?? (previousTurnId ? await this.registeredWorkContext({ ...turn, turnId: previousTurnId }) : {});
     });
   }
 
@@ -19854,6 +19871,7 @@ export class DesktopBackendRegistry {
     }
     if (result.disposition === "steered" && messageOrigin && !isHostNoticeSteer(messageOrigin)) {
       const turn = { backend: params.backend, threadId: params.threadId, turnId: result.turnId };
+      this.selfStartedTurns.join(turn, downstreamCausalMessagingContext(messageOrigin));
       // Read-modify-write: overlapping steers must merge, not overwrite.
       await this.turnCausalContextLocks.run(`${turn.backend}:${turn.threadId}:${turn.turnId}`, async () => {
         const previous = await this.readTurnCausalMessagingOrigin(turn);
@@ -19865,6 +19883,12 @@ export class DesktopBackendRegistry {
           await this.persistThreadMessageOrigin({ backend: turn.backend, threadId: turn.threadId,
             messageId: buildTurnCausalMessagingContextId(turn.turnId),
             origin: { kind: messageOrigin.kind, ...merged } });
+        } else if (messageOrigin.kind === "messaging" && previous?.kind !== "messaging") {
+          // Nothing can verify this contact after the turn, so work that
+          // follows it must not read as the operator's alone.
+          this.selfStartedTurns.noteRequest(turn, downstreamCausalMessagingContext(messageOrigin));
+          await this.persistThreadMessageOrigin({ ...turn,
+            messageId: buildTurnCausalMessagingContextId(turn.turnId), origin: { kind: "messaging" } });
         }
       });
     }

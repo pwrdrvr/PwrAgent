@@ -3425,7 +3425,7 @@ export class ClaudeBackend {
   ): string[] | undefined {
     const turns = source === "task_notification"
       ? [...prompt.matchAll(/<(?:task-id|tool-use-id)>([^<>\n]+)<\//g)].map(([, id]) => live.taskTurnIds.get(id!))
-      : live.sessionWakes.scheduledBy(prompt);
+      : live.sessionWakes.scheduledBy(prompt, source === "loop_wakeup");
     // A CLI that names no source may be firing a wake.
     const named = !turns.length && sourceUnreported ? live.sessionWakes.scheduledBy(prompt) : turns;
     return named[0] ? [...new Set(named.filter((turnId) => turnId !== undefined))] : undefined;

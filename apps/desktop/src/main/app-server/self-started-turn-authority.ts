@@ -29,7 +29,9 @@ const goalRecordId = (goal: ThreadGoalView) =>
  */
 export class SelfStartedTurnAuthority {
   /** A thread runs one turn at a time, so its newest self-started turn is enough. */
-  private readonly newest = new Map<string, { turnId: string; context: Promise<CausalMessagingContext> }>();
+  private readonly newest = new Map<string, {
+    turnId: string; context: Promise<CausalMessagingContext>; joined: CausalMessagingContext[];
+  }>();
   /** Everyone each thread has worked for since launch, for a turn nothing can name. */
   private readonly requesters = new Map<string, CausalMessagingContext>();
   private readonly goals = new Map<string, { id: string; context: Promise<CausalMessagingContext> }>();
@@ -73,18 +75,25 @@ export class SelfStartedTurnAuthority {
   bind(turn: Turn, resolve: () => Promise<CausalMessagingContext>): Promise<CausalMessagingContext> {
     const key = threadKey(turn);
     const current = this.newest.get(key);
-    const earlier = current?.turnId === turn.turnId ? current.context : undefined;
+    const { context: earlier, joined = [] } = current?.turnId === turn.turnId ? current : {};
     const context = (async () => {
       const before = await earlier;
-      const next = await resolve().catch(() => AMBIGUOUS);
+      const scheduled = await resolve().catch(() => AMBIGUOUS);
+      const next = joined.length ? compact(mergeCausalMessagingContext([scheduled, ...joined])) : scheduled;
       // The operator's own turns need no record, and so cost no write.
       if (Object.keys(next).length || Object.keys(before ?? {}).length) {
         await this.ports.persist(turn, this.ports.turnRecordId(turn.turnId), { kind: "pwragent", ...next });
       }
       return next;
     })();
-    this.newest.set(key, { turnId: turn.turnId, context });
+    this.newest.set(key, { turnId: turn.turnId, context, joined });
     return context;
+  }
+
+  /** A steer joined the turn. Call it before the steer is saved, so a later `bind` cannot drop it. */
+  join(turn: Turn, context: CausalMessagingContext): void {
+    const newest = this.newest.get(threadKey(turn));
+    if (newest?.turnId === turn.turnId) newest.joined.push(context);
   }
 
   /** The turn's context once it is recorded, or undefined for a turn somebody requested. */

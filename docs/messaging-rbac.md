@@ -289,7 +289,7 @@ operator's own wake-up would lose it once a contact did.
 | --- | --- |
 | Claude `/loop` wake-up or session cron | The turn that scheduled it. |
 | Claude's answer to a finished background task | The turn that started the task. |
-| Claude turn that nothing can name | Everyone the thread has worked for since PwrAgent started. Two different requesters make it ambiguous. |
+| Claude turn that nothing can name, such as a durable cron job's | Everyone the thread has worked for since PwrAgent started. Two different requesters make it ambiguous. |
 | A turn an ACP provider starts by itself, such as Grok's | The same as a Claude turn that nothing can name. ACP does not report what scheduled the turn. |
 | Codex goal turn | The turn whose agent set the goal, or the operator for a goal set in the app. PwrAgent saves this with the goal, so it holds after a restart. |
 

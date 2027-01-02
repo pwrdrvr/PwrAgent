@@ -671,6 +671,75 @@ it("keeps a contact's goal theirs when the operator resumes it, and not when the
   await expectAuthority(await started(setter.threadId, "goal-turn"), "operator");
 });
 
+it("reads who set a goal from the saved record when the operator resumes it after a restart", async () => {
+  const setter = await request("contact");
+  const goal = { createdAt: ++sequence };
+  await goalReport(setter.threadId, setter.turnId, goal);
+  await end(setter);
+  savedGoal = {
+    threadId: setter.threadId, objective: "Ship it", status: "paused", tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0,
+    updatedAt: ++sequence, ...goal,
+  };
+  await registry.close();
+  launch();
+  // Codex answers the resume before it reports the goal, so only the record names the contact.
+  const resumed = await nextTurn(setter, () => registry.controlThreadGoal({ threadId: setter.threadId, action: "resume" }));
+  await expectAuthority(resumed, "contact");
+});
+
+it.each(["rejected", "answered with its own turn"])("binds a goal turn that opens while another start is %s", async (outcome) => {
+  const setter = await request("contact");
+  await goalReport(setter.threadId, setter.turnId);
+  await end(setter);
+  vi.mocked(codexClient.startTurn).mockImplementationOnce(async ({ threadId }) => {
+    await started(threadId, "goal-turn");
+    if (outcome === "rejected") throw new Error("A turn is already running");
+    return { threadId, turnId: "requested-turn" };
+  });
+  await registry.submitTurn({ backend: "codex", threadId: setter.threadId, input: text("Also this") }).catch(() => undefined);
+  await expectAuthority({ ...setter, turnId: "goal-turn" }, "contact");
+});
+
+it("does not take a requested turn for the goal's when it opens before its start answers", async () => {
+  const setter = await request("contact");
+  await goalReport(setter.threadId, setter.turnId);
+  await end(setter);
+  vi.mocked(codexClient.startTurn).mockImplementationOnce(async ({ threadId }) => {
+    await started(threadId, "requested-turn");
+    return { threadId, turnId: "requested-turn" };
+  });
+  await registry.submitTurn({ backend: "codex", threadId: setter.threadId, input: text("Also this") });
+  await expectAuthority({ ...setter, turnId: "requested-turn" }, "operator");
+});
+
+const steerClaude = (thread: { backend: "claude"; threadId: string }, turnId: string, origin: AppServerThreadMessageOrigin) =>
+  registry["completeSteerTurn"](
+    { ...thread, expectedTurnId: turnId, requestId: `steer-${++sequence}`, input: text("Also this") },
+    { ...thread, turnId, disposition: "steered" }, origin,
+  );
+
+it("keeps a steer that joined a self-started turn before its scheduler was named", async () => {
+  const thread = { backend: "claude" as const, threadId: "claude-thread" };
+  await claudeTurn(thread, "scheduling", "operator");
+  await claudeTurn(thread, "earlier", "contact");
+  registry["bindSelfStartedTurn"]({ ...thread, turnId: "woken" });
+  await steerClaude(thread, "woken", otherContact());
+  registry["bindSelfStartedTurn"]({ ...thread, turnId: "woken" }, ["scheduling"]);
+  await expectClaudeAuthority({ ...thread, turnId: "woken" }, "ambiguous");
+});
+
+it("does not carry on a turn as the operator's after a contact nobody can verify steered it", async () => {
+  const thread = { backend: "claude" as const, threadId: "claude-thread" };
+  for (const [actor, context] of [["operator", {}], ["contact", { causalMessagingAmbiguous: true }]] as const) {
+    await claudeTurn(thread, `turn-of-${actor}`, actor);
+    await steerClaude(thread, `turn-of-${actor}`, { kind: "messaging" });
+    const turn = { ...thread, turnId: `turn-of-${actor}` };
+    // The live turn keeps its own check of whoever is writing in it.
+    expect(await registry.readCausalMessagingContext(turn)).toEqual(context);
+    expect(await registry.continuationMessageOrigin({ kind: "pwragent" }, turn)).toEqual({ kind: "pwragent", causalMessagingAmbiguous: true });
+  }
+});
+
 it("writes one row for a contact's self-started turn or goal, and none for the operator's turn", async () => {
   // Only a database on disk has a WAL to measure.
   const db = StateDb.open(path.join(root, "state.db"));
@@ -690,6 +759,13 @@ it("writes one row for a contact's self-started turn or goal, and none for the o
     budgetFile: "self-started-turn-write-budgets.json", scenario: "contact-self-started-turn",
     note: "One turn a provider starts by itself for a contact's work: one origin row, ~1.2 MB/day at 100 such turns a day. The operator's own write nothing.",
     writes: await wake("contact-turn"),
+  });
+  expectSqliteWriteBudget({
+    budgetFile: "self-started-turn-write-budgets.json", scenario: "unverifiable-contact-steers-operator-turn",
+    note: "Two steers from a contact nobody can verify later, into one operator turn: one row for the turn. ~1.2 MB/day at 100 such turns a day.",
+    writes: (await measureSqliteWrites(async () => {
+      for (let steer = 0; steer < 2; steer += 1) await steerClaude(thread, "operator-turn", { kind: "messaging" });
+    })).writes,
   });
   const setter = await request("contact");
   expectSqliteWriteBudget({
