@@ -283,15 +283,22 @@ export function applyProviderAccessAcpOptionToRuntime(
   currentAcpRuntime: BackendAcpSessionRuntimeState | undefined,
   acpOption: ProviderAccessAcpOption,
 ): BackendAcpSessionRuntimeState {
+  const nextConfigValues = { ...(currentAcpRuntime?.configValues ?? {}) };
+  if (
+    acpOption.source === "mode"
+    || (acpOption.source === "configOption" && acpOption.optionId !== ACP_PERMISSION_MODE_OPTION_ID)
+  ) {
+    delete nextConfigValues.mode;
+    delete nextConfigValues["approval-mode"];
+    delete nextConfigValues.approval_mode;
+  }
+  if (acpOption.source === "configOption") {
+    nextConfigValues[acpOption.optionId] = acpOption.value;
+  }
+  const hasConfigValues = Object.keys(nextConfigValues).length > 0;
   return {
     ...currentAcpRuntime,
-    configValues:
-      acpOption.source === "configOption"
-        ? {
-            ...(currentAcpRuntime?.configValues ?? {}),
-            [acpOption.optionId]: acpOption.value,
-          }
-        : currentAcpRuntime?.configValues,
+    configValues: hasConfigValues ? nextConfigValues : undefined,
     currentModeId:
       acpOption.source === "mode"
         ? acpOption.value

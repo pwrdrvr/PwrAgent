@@ -156,7 +156,10 @@ import { PlanLimitStore, planLimitKey } from "./plan-limit-store";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { assertFactoryTurnPin, FactoryDispatchRefused, factoryReasoningEffort, factoryReservation, type FactoryTurnPin } from "./factory-turn-pin";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
-import { lowerThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
+import {
+  lowerThreadExecutionMode,
+  threadExecutionModeExceeds,
+} from "@pwragent/shared/thread-execution-mode";
 import {
   applySetupProgressToStartupStages,
   changeThreadStartupStage,
@@ -4424,6 +4427,7 @@ export class DesktopBackendRegistry {
       : (overlay?.executionMode ?? (session ? acpSessionExecutionMode(session) : "default"));
     if (!session) return base;
     return acpSessionEffectiveExecutionMode({
+      backend,
       executionMode: base,
       acpRuntime: session.acpRuntime,
       runtimeCapabilities: this.acpBackend.getInstalledAgent(backend)?.runtimeCapabilities,
@@ -4478,31 +4482,35 @@ export class DesktopBackendRegistry {
     const queuedEntry = this.queuedExecutionModes.get(
       buildThreadIdentityKey(context.backend, context.threadId),
     );
-    let queued: ThreadExecutionMode | undefined;
+    let ceiling = effective;
     if (queuedEntry) {
+      let queuedMode: ThreadExecutionMode;
       if (context.backend === "acp:antigravity") {
         const target = normalizeAntigravityAccessTarget({
           executionMode: queuedEntry.mode,
           nativeMode: queuedEntry.acpMode?.value,
         });
-        queued = target.executionMode === "full-access"
+        queuedMode = target.executionMode === "full-access"
           ? "full-access"
           : acpNativeAccessLevel(target.nativeMode) === "auto"
             ? "auto"
             : "default";
       } else {
-        queued = queuedEntry.mode;
+        queuedMode = queuedEntry.mode;
       }
-    } else if (isAcpBackendId(context.backend)) {
+      ceiling = lowerThreadExecutionMode(ceiling, queuedMode);
+    }
+    if (isAcpBackendId(context.backend)) {
       const queuedNative = this.acpSessionRuntimeOptions.getQueuedModeOptionValue(
         context.backend,
         context.threadId,
       );
       if (queuedNative !== undefined) {
-        queued = acpNativeAccessLevel(queuedNative) ?? "default";
+        const queuedNativeMode = acpNativeAccessLevel(queuedNative) ?? "default";
+        ceiling = lowerThreadExecutionMode(ceiling, queuedNativeMode);
       }
     }
-    return queued ? lowerThreadExecutionMode(effective, queued) : effective;
+    return ceiling;
   }
 
   /**
@@ -9006,6 +9014,7 @@ export class DesktopBackendRegistry {
     cwd?: string;
     executionMode: ThreadExecutionMode;
     rejectExecutionModePromotion?: true;
+    maxExecutionMode?: ThreadExecutionMode;
     title?: string;
     titleSource?: AcpSessionMetadata["titleSource"];
     promptPlaceholderTitle?: true;
@@ -9097,7 +9106,9 @@ export class DesktopBackendRegistry {
             executionMode: params.executionMode,
           });
         }
-        const verifyStartAccess = params.rejectExecutionModePromotion && params.executionMode !== "full-access";
+        const verifyStartAccess =
+          (params.rejectExecutionModePromotion || params.maxExecutionMode !== undefined)
+          && params.executionMode !== "full-access";
         await this.applyAcpRuntimeSelection(
           params.backend,
           client,
@@ -9122,6 +9133,7 @@ export class DesktopBackendRegistry {
               requestedRuntime: params.acpRuntime,
               effectiveRuntime: applied.acpRuntime,
               runtimeCapabilities: appliedCapabilities,
+              maxExecutionMode: params.maxExecutionMode,
             })
           ) {
             throw new Error(NATIVE_AUTO_PROMOTION_REFUSAL);
@@ -12785,6 +12797,7 @@ export class DesktopBackendRegistry {
     restrictWorker?: (thread: { backend: AppServerBackendKind; threadId: string }) => void;
     executionMode?: ThreadExecutionMode;
     rejectExecutionModePromotion?: true;
+    maxExecutionMode?: ThreadExecutionMode;
     cwd?: string;
     directoryKey?: string;
     model?: string;
@@ -13069,6 +13082,7 @@ export class DesktopBackendRegistry {
       backend,
       executionMode: requestedExecutionMode = "default",
       rejectExecutionModePromotion,
+      maxExecutionMode,
       restrictWorker,
       directoryKey,
       linkedDirectories,
@@ -13114,7 +13128,13 @@ export class DesktopBackendRegistry {
     const modelSettings = await this.admitNewThreadModelSettings(backend, request);
     // Direct phone and peer starts can bypass ThreadDirectoryService. Check
     // the owner's defaults before creating a directory or running setup.
-    if (rejectExecutionModePromotion && isAcpBackendId(backend)) {
+    if (maxExecutionMode && threadExecutionModeExceeds(executionMode, maxExecutionMode)) {
+      throw new Error(
+        executionMode === "full-access" ? NATIVE_ACCESS_REFUSAL : NATIVE_AUTO_PROMOTION_REFUSAL,
+      );
+    }
+    const enforcePromotionCeiling = Boolean(rejectExecutionModePromotion || maxExecutionMode !== undefined);
+    if (enforcePromotionCeiling && isAcpBackendId(backend)) {
       const preStartCapabilities = this.acpBackend.getInstalledAgent(backend)?.runtimeCapabilities;
       if (exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: request.acpRuntime }, preStartCapabilities)) {
         throw new Error(NATIVE_ACCESS_REFUSAL);
@@ -13129,6 +13149,7 @@ export class DesktopBackendRegistry {
             request.acpRuntime,
           ),
           runtimeCapabilities: preStartCapabilities,
+          maxExecutionMode,
         })
       ) {
         throw new Error(NATIVE_AUTO_PROMOTION_REFUSAL);
@@ -13235,7 +13256,7 @@ export class DesktopBackendRegistry {
     };
     // Recheck the owner's actual native settings, including defaults that
     // were unavailable or changed since the caller read the project.
-    if (rejectExecutionModePromotion && isAcpBackendId(backend)) {
+    if (enforcePromotionCeiling && isAcpBackendId(backend)) {
       if (exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: acpRuntimeWithModel }, acpRuntimeCapabilities)) {
         throw new Error(NATIVE_ACCESS_REFUSAL);
       }
@@ -13246,6 +13267,7 @@ export class DesktopBackendRegistry {
           requestedRuntime: request.acpRuntime,
           effectiveRuntime: acpRuntimeWithModel,
           runtimeCapabilities: acpRuntimeCapabilities,
+          maxExecutionMode,
         })
       ) {
         throw new Error(NATIVE_AUTO_PROMOTION_REFUSAL);
@@ -13462,6 +13484,7 @@ export class DesktopBackendRegistry {
             cwd,
             executionMode: effectiveExecutionMode,
             rejectExecutionModePromotion,
+            ...(maxExecutionMode ? { maxExecutionMode } : {}),
             ...(initialPromptTitle
               ? {
                   title: initialPromptTitle,

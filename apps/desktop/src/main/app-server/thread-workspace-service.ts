@@ -23,9 +23,8 @@ import {
   NATIVE_AUTO_PROMOTION_REFUSAL,
 } from "./acp-launch-access";
 import {
-  acpNativeAccessLevel,
   acpRecordedNativeMode,
-  acpRuntimeModeIsFullAccess,
+  acpRecordedNativeRequiredExecutionMode,
 } from "@pwragent/shared/acp-permission-mode";
 import { threadExecutionModeExceeds } from "@pwragent/shared/thread-execution-mode";
 import { resolveHandoffAccess } from "@pwragent/shared/thread-todo-access";
@@ -3578,7 +3577,10 @@ export class ThreadWorkspaceService {
           backend,
           executionMode,
           ...(isAcpBackendId(backend) && executionMode !== "full-access"
-            ? { rejectExecutionModePromotion: true as const }
+            ? {
+                rejectExecutionModePromotion: true as const,
+                maxExecutionMode: request.args.executionMode ?? callerExecutionMode,
+              }
             : {}),
           ...(handoffAcpRuntime ? { acpRuntime: handoffAcpRuntime } : {}),
           cwd: cwdForChild,
@@ -3626,14 +3628,15 @@ export class ThreadWorkspaceService {
             ? this.context.providers.acp.getInstalledAgent(backend)?.runtimeCapabilities
             : undefined;
           const actualNativeMode = acpRecordedNativeMode({
+            backend,
             acpRuntime: liveSession?.acpRuntime,
             runtimeCapabilities: liveCapabilities,
           });
-          const actualNativeLevel: ThreadExecutionMode | undefined = actualNativeMode
-            ? (acpRuntimeModeIsFullAccess(actualNativeMode)
-                ? "full-access"
-                : acpNativeAccessLevel(actualNativeMode))
-            : undefined;
+          const actualNativeLevel = acpRecordedNativeRequiredExecutionMode({
+            backend,
+            acpRuntime: liveSession?.acpRuntime,
+            runtimeCapabilities: liveCapabilities,
+          });
           const appliedMode = typeof this.host().resolveHandoffSourceExecutionMode === "function"
             ? await this.host().resolveHandoffSourceExecutionMode({
                 backend,
@@ -3655,6 +3658,7 @@ export class ThreadWorkspaceService {
           }
           if (request.args.executionMode !== undefined) {
             const requestedNativeMode = acpRecordedNativeMode({
+              backend,
               acpRuntime: handoffAcpRuntime,
               runtimeCapabilities: destinationSummary?.acp?.runtime ?? liveCapabilities,
             });

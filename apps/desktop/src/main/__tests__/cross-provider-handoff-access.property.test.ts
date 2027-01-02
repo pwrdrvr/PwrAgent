@@ -1,7 +1,7 @@
-import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type {
   BackendAcpRuntimeCapabilities,
+  BackendAcpSessionRuntimeState,
 } from "@pwragent/shared/contracts/backend";
 import type {
   AcpBackendId,
@@ -13,6 +13,8 @@ import type {
   PwrAgentThreadOrchestrationResponse,
 } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { acpNativeAccessLevel } from "@pwragent/shared/acp-permission-mode";
+import { promotesDefaultAcpLaunchToAuto } from "../app-server/acp-launch-access";
+import { AcpSessionRuntimeOptions } from "../app-server/acp-session-runtime-options";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import {
@@ -282,6 +284,36 @@ async function runHandoffProbe(options: {
       },
       status: "idle",
     });
+  } else if (options.sourceBackend === "acp:grok") {
+    sessions.upsertSession({
+      backendId: "acp:grok",
+      sessionId: sourceThreadId,
+      title: "Grok Parent",
+      cwd: nonRepositoryCwd,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+      executionMode: options.sourceExecutionMode,
+      status: "idle",
+    });
+  } else if (options.sourceBackend === "acp:kimi") {
+    const nativeMode = options.sourceExecutionMode === "full-access"
+      ? "yolo"
+      : options.sourceExecutionMode;
+    sessions.upsertSession({
+      backendId: "acp:kimi",
+      sessionId: sourceThreadId,
+      title: "Kimi Parent",
+      cwd: nonRepositoryCwd,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+      executionMode: options.sourceExecutionMode === "full-access" ? "full-access" : "default",
+      acpRuntime: {
+        currentModeId: nativeMode,
+        configValues: { mode: nativeMode },
+        updatedAt: 1_000,
+      },
+      status: "idle",
+    });
   }
 
   const overlayStore = createOverlayStoreMock({
@@ -527,15 +559,19 @@ describe("cross-provider handoff access matching", () => {
     expect(escalate.response).toMatchObject({ ok: false, error: { code: "forbidden" } });
   });
 
-  it("never escalates above caller access across generated cross-provider handoffs", async () => {
-    const order: ThreadExecutionMode[] = ["default", "auto", "full-access"];
-    const rank = (mode: ThreadExecutionMode) => order.indexOf(mode);
-    await fc.assert(
-      fc.asyncProperty(
-        fc.constantFrom<ThreadExecutionMode>("default", "auto", "full-access"),
-        fc.constantFrom<AcpBackendId>("acp:antigravity", "acp:grok", "acp:kimi", "acp:qwen"),
-        fc.option(fc.constantFrom<ThreadExecutionMode>("default", "auto", "full-access"), { nil: undefined }),
-        async (sourceMode, destinationBackend, requestedMode) => {
+  it.each<AcpBackendId>(["acp:antigravity", "acp:grok", "acp:kimi", "acp:qwen"])(
+    "never escalates above caller access across all 48 cross-provider handoff states (%s)",
+    async (destinationBackend) => {
+      const order: ThreadExecutionMode[] = ["default", "auto", "full-access"];
+      const rank = (mode: ThreadExecutionMode) => order.indexOf(mode);
+      const requestedModes: ReadonlyArray<ThreadExecutionMode | undefined> = [
+        undefined,
+        "default",
+        "auto",
+        "full-access",
+      ];
+      for (const sourceMode of order) {
+        for (const requestedMode of requestedModes) {
           const result = await runHandoffProbe({
             sourceBackend: "codex",
             sourceExecutionMode: sourceMode,
@@ -547,12 +583,12 @@ describe("cross-provider handoff access matching", () => {
           });
           if (requestedMode && rank(requestedMode) > rank(sourceMode)) {
             expect(result.response).toMatchObject({ ok: false, error: { code: "forbidden" } });
-            return;
+            continue;
           }
           if (!result.response.ok) {
             expect(requestedMode).toBe("auto");
             expect(destinationBackend).toBe("acp:qwen");
-            return;
+            continue;
           }
           const promptModes = result.transports.get(destinationBackend)?.[0]?.promptModes ?? [];
           if (destinationBackend !== "acp:grok") {
@@ -593,11 +629,42 @@ describe("cross-provider handoff access matching", () => {
               ]);
             }
           }
-        },
-      ),
-      { numRuns: 12 },
-    );
-  });
+        }
+      }
+    },
+  );
+
+  it.each<AppServerBackendKind>(["codex", "acp:antigravity", "acp:grok", "acp:kimi"])(
+    "respects caller ceiling from multiple source backends (%s) across destination providers",
+    async (sourceBackend) => {
+      const order: ThreadExecutionMode[] = ["default", "auto", "full-access"];
+      const rank = (mode: ThreadExecutionMode) => order.indexOf(mode);
+      const sourceMode: ThreadExecutionMode = sourceBackend === "acp:antigravity" ? "default" : "auto";
+      for (const destinationBackend of ["codex", "acp:antigravity", "acp:grok", "acp:kimi", "acp:qwen"] as const) {
+        const result = await runHandoffProbe({
+          sourceBackend,
+          sourceExecutionMode: sourceMode,
+          ...(sourceBackend === "acp:antigravity" ? { sourceAntigravityNativeMode: "auto" } : {}),
+          destinationBackend,
+          antigravityCachedDefault: "auto",
+          kimiCachedDefault: "yolo",
+          qwenCachedDefault: "yolo",
+        });
+        expect(result.response.ok, `${sourceBackend} -> ${destinationBackend}`).toBe(true);
+        const promptMode = destinationBackend === "codex"
+          ? undefined
+          : result.transports.get(destinationBackend)?.[0]?.promptModes?.[0];
+        const nativeLevel: ThreadExecutionMode = promptMode
+          ? acpNativeAccessLevel(promptMode) ?? "default"
+          : "default";
+        const recordedLevel: ThreadExecutionMode =
+          result.childAcpSession?.executionMode
+          ?? (destinationBackend === "codex" ? "auto" : "default");
+        const effectiveChild = order[Math.max(rank(recordedLevel), rank(nativeLevel))]!;
+        expect(rank(effectiveChild)).toBeLessThanOrEqual(rank("auto"));
+      }
+    },
+  );
 
   it("refuses and cleans up explicit native access when the live session menu lacks it, while retaining inherited fallback", async () => {
     const explicitAntigravity = await runHandoffProbe({
@@ -1442,6 +1509,347 @@ describe("cross-provider handoff access matching", () => {
         executionMode: "default",
         rejectExecutionModePromotion: true,
       })).rejects.toThrow("requires Auto access");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("rejects caller-supplied native Auto/edit/case-variant/unknown modes on phoneStartMode=default launches", async () => {
+    const antigravityBase = createKimiAgentRecord("acp:antigravity");
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{
+        ...antigravityBase,
+        registryId: "antigravity",
+        name: "Antigravity",
+        version: "1.5.15",
+        runtimeCapabilities: modeCapabilities(["default", "accept-edits", "auto", "plan"], {
+          currentValue: "default",
+          configOptionId: "mode",
+        }),
+      }]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      threadTitleGenerationService: null,
+      createAcpTransport: () => new TrackingAcpTransport({
+        offered: ["default", "accept-edits", "auto", "plan"],
+        initialMode: "default",
+        configOptionId: "mode",
+      }),
+    });
+    try {
+      const badRuntimes: BackendAcpSessionRuntimeState[] = [
+        { currentModeId: "auto", updatedAt: 1 },
+        { configValues: { mode: "auto" }, updatedAt: 1 },
+        { currentModeId: "Auto", updatedAt: 1 },
+        { configValues: { mode: "accept-edits" }, updatedAt: 1 },
+        { configValues: { mode: "auto_edit" }, updatedAt: 1 },
+        { configValues: { mode: "custom_unrestricted" }, updatedAt: 1 },
+        { currentModeId: "plan", configValues: { "approval-mode": "auto" }, updatedAt: 1 },
+      ];
+      for (const badRuntime of badRuntimes) {
+        let admitted = false;
+        await expect(registry.materializeDirectoryLaunchpad(
+          {
+            directoryKey: `directory:${nonRepositoryCwd}`,
+            launchpad: {
+              directoryKey: `directory:${nonRepositoryCwd}`,
+              directoryKind: "directory",
+              directoryLabel: "Workspace",
+              directoryPath: nonRepositoryCwd,
+              backend: "acp:antigravity",
+              executionMode: "default",
+              workMode: "local",
+              prompt: "Hello",
+              acpRuntime: badRuntime,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          },
+          {
+            phoneStartMode: "default",
+            admitPhoneStart: async () => {
+              admitted = true;
+            },
+          },
+        )).rejects.toThrow("requires Auto access");
+        expect(admitted).toBe(false);
+      }
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("catches case variants, edit modes, unknown modes, and multi-field bypasses in promotesDefaultAcpLaunchToAuto", () => {
+    const staleCaps = modeCapabilities(["default", "plan"], {
+      currentValue: "default",
+      configOptionId: "mode",
+    });
+    expect(promotesDefaultAcpLaunchToAuto({
+      backend: "acp:antigravity",
+      requestedRuntime: undefined,
+      effectiveRuntime: { currentModeId: "auto" },
+      runtimeCapabilities: staleCaps,
+    })).toBe(true);
+    expect(promotesDefaultAcpLaunchToAuto({
+      backend: "acp:kimi",
+      requestedRuntime: undefined,
+      effectiveRuntime: { currentModeId: "default", configValues: { mode: "auto" } },
+      runtimeCapabilities: modeCapabilities(["default", "auto"], { currentValue: "default" }),
+    })).toBe(true);
+    expect(promotesDefaultAcpLaunchToAuto({
+      backend: "acp:antigravity",
+      requestedRuntime: undefined,
+      effectiveRuntime: { currentModeId: "plan", configValues: { mode: "auto" } },
+      runtimeCapabilities: undefined,
+    })).toBe(true);
+    for (const mode of ["Auto", "AUTO", "accept-edits", "auto_edit", "unknown_mode"]) {
+      expect(promotesDefaultAcpLaunchToAuto({
+        backend: "acp:antigravity",
+        requestedRuntime: undefined,
+        effectiveRuntime: { currentModeId: mode },
+        runtimeCapabilities: undefined,
+      }), mode).toBe(true);
+    }
+    // Plan and Default remain allowed
+    expect(promotesDefaultAcpLaunchToAuto({
+      backend: "acp:antigravity",
+      requestedRuntime: undefined,
+      effectiveRuntime: { currentModeId: "plan" },
+      runtimeCapabilities: undefined,
+    })).toBe(false);
+  });
+
+  it("evaluates both queuedExecutionModes and queuedAcpRuntimeOptions and handles missing capabilities in getQueuedModeOptionValue", async () => {
+    // 1. Capabilities-absent getQueuedModeOptionValue for Grok (must use permission_mode, never planning mode)
+    // and non-Grok (must recognize mode / approval-mode / approval_mode).
+    const makeRuntimeOptions = (backend: AcpBackendId) => new AcpSessionRuntimeOptions(
+      {
+        getSession: () => ({
+          backendId: backend,
+          sessionId: "sess-1",
+          executionMode: "default",
+          acpRuntime: { currentModeId: "auto", updatedAt: 1 },
+          updatedAt: 1,
+        } as never),
+        getInstalledAgent: () => undefined,
+        upsertSession: () => {},
+        acquireClientForSession: async () => { throw new Error("unexpected"); },
+      },
+      {
+        setThreadExecutionMode: async () => ({
+          backend,
+          threadId: "sess-1",
+          executionMode: "default" as const,
+          extraLinkedDirectories: [],
+        }),
+      },
+      async () => {},
+      () => ({
+        threadHasActiveTurn: () => true,
+        appendPermissionTransition: async () => {},
+      }),
+    );
+
+    const grokOpts = makeRuntimeOptions("acp:grok");
+    await grokOpts.setAcpSessionRuntimeOption({
+      backend: "acp:grok",
+      threadId: "sess-1",
+      source: "mode",
+      optionId: "mode",
+      value: "plan",
+    });
+    expect(grokOpts.getQueuedModeOptionValue("acp:grok", "sess-1")).toBeUndefined();
+    await grokOpts.setAcpSessionRuntimeOption({
+      backend: "acp:grok",
+      threadId: "sess-1",
+      source: "configOption",
+      optionId: "permission_mode",
+      value: "default",
+    });
+    expect(grokOpts.getQueuedModeOptionValue("acp:grok", "sess-1")).toBe("default");
+
+    for (const optionId of ["mode", "approval-mode", "approval_mode"] as const) {
+      const kimiOpts = makeRuntimeOptions("acp:kimi");
+      await kimiOpts.setAcpSessionRuntimeOption({
+        backend: "acp:kimi",
+        threadId: "sess-1",
+        source: "configOption",
+        optionId,
+        value: "default",
+      });
+      expect(kimiOpts.getQueuedModeOptionValue("acp:kimi", "sess-1"), optionId).toBe("default");
+    }
+
+    // 2. Dual-queue downgrade: queuedExecutionModes keeps full-access/auto while
+    // queuedAcpRuntimeOptions downgrades to default -> caller ceiling must lower to default.
+    const antigravityBase = createKimiAgentRecord("acp:antigravity");
+    const sessions = createAcpSessionStoreMock([{
+      backendId: "acp:antigravity",
+      sessionId: "ag-dual-queue",
+      cwd: nonRepositoryCwd,
+      title: "Antigravity Dual Queue",
+      executionMode: "default",
+      acpRuntime: { currentModeId: "auto", configValues: { mode: "auto" }, updatedAt: 1 },
+      createdAt: 1,
+      updatedAt: 1,
+      status: "idle",
+    }]);
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{
+        ...antigravityBase,
+        registryId: "antigravity",
+        name: "Antigravity",
+        version: "1.5.15",
+        runtimeCapabilities: modeCapabilities(ANTIGRAVITY_MODES, {
+          currentValue: "default",
+          configOptionId: "mode",
+        }),
+      }]),
+      acpSessionStore: sessions,
+      threadTitleGenerationService: null,
+      createAcpTransport: () => new TrackingAcpTransport({
+        offered: ANTIGRAVITY_MODES,
+        initialMode: "auto",
+        configOptionId: "mode",
+      }),
+    });
+    try {
+      await registry.publishLocalEvent({
+        backend: "acp:antigravity",
+        notification: {
+          method: "turn/started",
+          params: { threadId: "ag-dual-queue", turnId: "turn-1", turn: { id: "turn-1" } },
+        },
+      });
+      // Queue a full-access execution mode change AND a native default downgrade
+      await registry.setThreadExecutionMode({
+        backend: "acp:antigravity",
+        threadId: "ag-dual-queue",
+        executionMode: "full-access",
+      });
+      await registry.setAcpSessionRuntimeOption({
+        backend: "acp:antigravity",
+        threadId: "ag-dual-queue",
+        source: "configOption",
+        optionId: "mode",
+        value: "default",
+      });
+      const callerMode = await registry.resolveAgentCallerExecutionMode({
+        backend: "acp:antigravity",
+        threadId: "ag-dual-queue",
+        turnId: "turn-1",
+      });
+      expect(callerMode).toBe("default");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("clamps Grok permission_mode and rejects live promotion for operator-initiated cross-provider managed reviews", async () => {
+    const parentThreadId = "codex-default-operator-grok-review";
+    const grokBase = createKimiAgentRecord("acp:grok");
+    const promptCalls: string[] = [];
+    const sessionRecords: Parameters<typeof createAcpSessionStoreMock>[0] = [];
+    const sessions = {
+      ...createAcpSessionStoreMock(sessionRecords),
+      deleteSession: (backendId: string, sessionId: string) => {
+        const index = sessionRecords.findIndex(
+          (record) => record.backendId === backendId && record.sessionId === sessionId,
+        );
+        if (index !== -1) sessionRecords.splice(index, 1);
+      },
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({
+        initializeResult: { methods: ["turn/start", "thread/resume"] },
+        threads: [{
+          id: parentThreadId,
+          source: "codex",
+          title: "Codex Default Parent",
+          titleSource: "explicit",
+          linkedDirectories: [],
+          updatedAt: 1_000,
+        }],
+      }),
+      overlayStore: createOverlayStoreMock({
+        overlays: {
+          [`codex:${parentThreadId}`]: {
+            backend: "codex",
+            threadId: parentThreadId,
+            executionMode: "default",
+            extraLinkedDirectories: [],
+          },
+        },
+      }),
+      acpAgentStore: createAcpAgentStoreMock([{
+        ...grokBase,
+        registryId: "grok",
+        name: "Grok Build",
+        runtimeCapabilities: {
+          schemaVersion: 1,
+          status: "discovered",
+          configOptions: [{
+            id: "permission_mode",
+            label: "Permissions",
+            category: "mode",
+            type: "select",
+            currentValue: "yolo",
+            values: [
+              { value: "default", label: "Default" },
+              { value: "auto", label: "Auto" },
+              { value: "yolo", label: "Yolo" },
+            ],
+          }],
+        },
+      }]),
+      acpSessionStore: sessions,
+      threadTitleGenerationService: null,
+      createAcpTransport: () => new class extends FakeAcpAgentTransport {
+        constructor() {
+          super({ initialize: { protocolVersion: 1 } });
+        }
+        override async request(method: string, params?: Record<string, unknown>, timeoutMs?: number) {
+          if (method === "initialize") {
+            return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } } };
+          }
+          if (method === "session/new") {
+            return {
+              sessionId: "grok-op-review-child",
+              configOptions: [{
+                id: "permission_mode",
+                name: "Permissions",
+                category: "mode",
+                type: "select",
+                currentValue: "auto",
+                options: [
+                  { value: "auto", name: "Auto" },
+                  { value: "yolo", name: "Yolo" },
+                ],
+              }],
+            };
+          }
+          if (method === "session/prompt") {
+            promptCalls.push(String(params?.sessionId ?? ""));
+            return { stopReason: "end_turn" };
+          }
+          return await super.request(method, params, timeoutMs);
+        }
+      }(),
+    });
+    try {
+      await expect(registry.startReview({
+        backend: "codex",
+        threadId: parentThreadId,
+        reviewBackend: "acp:grok",
+        runMode: "pwragent-sub-agent",
+        cwd: nonRepositoryCwd,
+        target: { type: "uncommittedChanges" },
+      })).rejects.toThrow();
+      expect(promptCalls).toEqual([]);
+      expect(sessions.listSessions("acp:grok", { includeHidden: true })).toEqual([]);
     } finally {
       await registry.close();
     }

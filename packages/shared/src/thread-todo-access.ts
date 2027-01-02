@@ -4,6 +4,7 @@ import {
   acpNativeAccessMode,
   acpNativeAccessOptions,
   acpNativeAccessRuntime,
+  findAcpPermissionModeConfigOption,
   type AcpNativeAccessMode,
 } from "./acp-permission-mode";
 
@@ -298,6 +299,10 @@ export function resolveHandoffAccess(input: {
   }
 
   const runtime = destination.acp?.runtime;
+  const permissionRuntime =
+    destinationBackend === "acp:grok" && !findAcpPermissionModeConfigOption(runtime)
+      ? undefined
+      : runtime;
   const listed = destination.executionModes ?? [];
 
   if (listed.length > 0) {
@@ -310,13 +315,32 @@ export function resolveHandoffAccess(input: {
           ...destination,
           executionModes: listed.map((entry) => ({ ...entry, available: true })),
         };
-    const resolved = resolveThreadTodoStartAccess({
+    let resolved = resolveThreadTodoStartAccess({
       card: explicit ? { executionMode: wanted } : {},
       sourceBackend: input.sourceBackend,
       sourceExecutionMode: input.sourceExecutionMode,
       destination: effectiveDestination,
       destinationBackend,
     });
+    // Inherited Full Access on listed-mode providers falls back to Auto (when
+    // offered/available, including Antigravity native Auto) before Default,
+    // matching native-mode providers.
+    if (
+      !explicit
+      && wanted === "full-access"
+      && (resolved.status === "refused" || resolved.source === "lowered")
+    ) {
+      const autoFallback = resolveThreadTodoStartAccess({
+        card: {},
+        sourceBackend: input.sourceBackend,
+        sourceExecutionMode: "auto",
+        destination: effectiveDestination,
+        destinationBackend,
+      });
+      if (autoFallback.status === "ready") {
+        resolved = autoFallback;
+      }
+    }
     if (resolved.status === "refused") {
       return { status: "refused", message: resolved.message };
     }
@@ -325,14 +349,16 @@ export function resolveHandoffAccess(input: {
       && !resolved.acpRuntime
       && (resolved.executionMode === "default" || resolved.executionMode === "auto")
     ) {
-      const targetNativeId = resolved.executionMode;
-      if (acpNativeAccessOptions(runtime).some((option) => option.id === targetNativeId)) {
+      const matchedOption = acpNativeAccessOptions(permissionRuntime).find(
+        (option) => option.executionMode === resolved.executionMode,
+      );
+      if (matchedOption) {
         // Pin the matching native mode so a cached or saved capability value
         // (such as Auto, Plan, or Yolo) cannot leak into the handoff.
         return {
           status: "ready",
           executionMode: resolved.executionMode,
-          acpRuntime: acpNativeAccessRuntime(runtime, targetNativeId),
+          acpRuntime: acpNativeAccessRuntime(permissionRuntime, matchedOption.id),
         };
       }
     }
@@ -343,7 +369,7 @@ export function resolveHandoffAccess(input: {
     };
   }
 
-  const native = acpNativeAccessMode(runtime, wanted);
+  const native = acpNativeAccessMode(permissionRuntime, wanted);
   if (native) {
     if (explicit && native.executionMode !== wanted) {
       return {
@@ -356,6 +382,17 @@ export function resolveHandoffAccess(input: {
       executionMode: recordedNativeMode(native.executionMode),
       acpRuntime: native.runtime,
     };
+  }
+
+  const offeredNativeOptions = acpNativeAccessOptions(permissionRuntime);
+  if (offeredNativeOptions.length > 0) {
+    if (explicit) {
+      return {
+        status: "refused",
+        message: `${destination.label} does not offer ${MODE_WORDS[wanted]}. Choose one of its modes.`,
+      };
+    }
+    return { status: "ready", executionMode: "default" };
   }
 
   if (

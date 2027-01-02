@@ -19,9 +19,8 @@ import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
 import {
   ACP_PERMISSION_MODE_OPTION_ID,
-  acpNativeAccessLevel,
   acpNativeAccessMode,
-  acpRuntimeModeIsFullAccess,
+  acpNativeModeRequiredExecutionMode,
   findAcpPermissionModeConfigOption,
 } from "@pwragent/shared/acp-permission-mode";
 import { applyProviderAccessAcpOptionToRuntime } from "@pwragent/shared/provider-access-mode";
@@ -1568,20 +1567,27 @@ export class ManagedReviewService {
         parentRuntime: parentSession?.acpRuntime,
         runtimeCapabilities,
       });
-      const resolveCurrentParentMode = async (): Promise<ThreadExecutionMode> =>
-        typeof this.host().resolveAgentCallerExecutionMode === "function"
-          ? await this.host().resolveAgentCallerExecutionMode({
-              backend: params.parentBackend,
-              threadId: params.parentThreadId,
-              overlay: params.overlay,
-            })
-          : this.host().resolveHandoffSourceExecutionMode
-            ? await this.host().resolveHandoffSourceExecutionMode!({
+      let cachedCurrentParentMode: ThreadExecutionMode | undefined;
+      const resolveCurrentParentMode = async (): Promise<ThreadExecutionMode> => {
+        if (cachedCurrentParentMode !== undefined) {
+          return cachedCurrentParentMode;
+        }
+        cachedCurrentParentMode =
+          typeof this.host().resolveAgentCallerExecutionMode === "function"
+            ? await this.host().resolveAgentCallerExecutionMode({
                 backend: params.parentBackend,
                 threadId: params.parentThreadId,
                 overlay: params.overlay,
               })
-            : parentSession?.executionMode ?? params.overlay?.executionMode ?? "default";
+            : this.host().resolveHandoffSourceExecutionMode
+              ? await this.host().resolveHandoffSourceExecutionMode!({
+                  backend: params.parentBackend,
+                  threadId: params.parentThreadId,
+                  overlay: params.overlay,
+                })
+              : parentSession?.executionMode ?? params.overlay?.executionMode ?? "default";
+        return cachedCurrentParentMode;
+      };
       let rawInheritedExecutionMode =
         (inheritsParentSession
           && params.backend !== "acp:antigravity"
@@ -1604,17 +1610,21 @@ export class ManagedReviewService {
             })()
           : undefined)
         ?? "default";
-      if (params.backend === "acp:grok" && params.agentCallerExecutionMode !== undefined) {
+      let grokMaxExecutionMode: ThreadExecutionMode | undefined;
+      if (
+        params.backend === "acp:grok"
+        && (params.agentCallerExecutionMode !== undefined || !inheritsParentSession)
+      ) {
         const currentParentMode = await resolveCurrentParentMode();
-        const grokCeiling = lowerThreadExecutionMode(
-          currentParentMode,
-          params.agentCallerExecutionMode,
-        );
+        const grokCeiling = params.agentCallerExecutionMode !== undefined
+          ? lowerThreadExecutionMode(currentParentMode, params.agentCallerExecutionMode)
+          : currentParentMode;
         const maxGrokMode: ThreadExecutionMode = inheritsParentSession
           ? grokCeiling
           : grokCeiling === "full-access"
             ? "auto"
             : grokCeiling;
+        grokMaxExecutionMode = maxGrokMode;
         rawInheritedExecutionMode = lowerThreadExecutionMode(
           rawInheritedExecutionMode,
           maxGrokMode,
@@ -1622,11 +1632,7 @@ export class ManagedReviewService {
         const effectivePermissionMode =
           acpRuntime?.configValues?.[ACP_PERMISSION_MODE_OPTION_ID]
           ?? findAcpPermissionModeConfigOption(runtimeCapabilities)?.currentValue;
-        const effectivePermissionLevel = effectivePermissionMode
-          ? (acpRuntimeModeIsFullAccess(effectivePermissionMode)
-              ? "full-access"
-              : acpNativeAccessLevel(effectivePermissionMode))
-          : undefined;
+        const effectivePermissionLevel = acpNativeModeRequiredExecutionMode(effectivePermissionMode);
         if (
           effectivePermissionMode !== undefined
           && (effectivePermissionLevel === undefined
@@ -1655,8 +1661,11 @@ export class ManagedReviewService {
         backend: params.backend,
         cwd: params.cwd,
         executionMode,
-        ...(params.backend === "acp:grok" && params.agentCallerExecutionMode !== undefined
-          ? { rejectExecutionModePromotion: true as const }
+        ...(grokMaxExecutionMode !== undefined
+          ? {
+              rejectExecutionModePromotion: true as const,
+              maxExecutionMode: grokMaxExecutionMode,
+            }
           : {}),
         acpRuntime,
         // The replay re-selects the parent's model, so it carries the parent's

@@ -218,6 +218,7 @@ export interface RegistryHostPorts {
     cwd?: string;
     executionMode: ThreadExecutionMode;
     rejectExecutionModePromotion?: true;
+    maxExecutionMode?: ThreadExecutionMode;
     title?: string;
     titleSource?: AppServerThreadTitleSource;
     promptPlaceholderTitle?: true;
@@ -250,6 +251,7 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind;
     executionMode?: ThreadExecutionMode;
     rejectExecutionModePromotion?: true;
+    maxExecutionMode?: ThreadExecutionMode;
     cwd?: string;
     directoryKey?: string;
     model?: string;

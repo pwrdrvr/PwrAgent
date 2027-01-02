@@ -1843,7 +1843,11 @@ export class ThreadDirectoryService {
       operation?.stage(id, change);
       pending?.stage(id, change);
     };
-    const restrictAccess = !!options?.admitPhoneStart || (options?.messageOrigin?.kind === "agent" && !options.messageOrigin.operatorApproved);
+    const restrictAccess = !!options?.admitPhoneStart
+      || (options?.messageOrigin !== undefined && !options.messageOrigin.operatorApproved);
+    const maxExecutionMode = options?.admitPhoneStart
+      ? (options.phoneStartMode ?? "default")
+      : undefined;
     if (restrictAccess && isAcpBackendId(launchpad.backend)) {
       const runtimeCapabilities = this.context.providers.acp.getInstalledAgent(launchpad.backend)?.runtimeCapabilities;
       if (exceedsRestrictedAcpLaunchAccess(launchpad, runtimeCapabilities)) {
@@ -1859,6 +1863,7 @@ export class ThreadDirectoryService {
             launchpad.acpRuntime,
           ),
           runtimeCapabilities,
+          maxExecutionMode,
         })
       ) {
         throw new Error(NATIVE_AUTO_PROMOTION_REFUSAL);
@@ -2051,6 +2056,7 @@ export class ThreadDirectoryService {
       backend: launchpad.backend,
       executionMode: launchpad.executionMode,
       ...(restrictAccess ? { rejectExecutionModePromotion: true } : {}),
+      ...(maxExecutionMode ? { maxExecutionMode } : {}),
       agent: launchpadAgent,
       ...(initialPromptTitle ? { initialPromptTitle } : {}),
       cwd: workspace.cwd,

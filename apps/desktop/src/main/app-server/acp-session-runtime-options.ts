@@ -5,6 +5,7 @@ import {
   type ThreadPermissionTransition,
 } from "@pwragent/shared/contracts/navigation";
 import {
+  ACP_PERMISSION_MODE_OPTION_ID,
   acpRuntimeModeIsFullAccess,
   findAcpMirroredModeConfigOption,
   findAcpPermissionModeConfigOption,
@@ -88,15 +89,31 @@ export class AcpSessionRuntimeOptions {
     );
     if (!queued) return undefined;
     const agent = this.acpBackend.getInstalledAgent(backend);
-    if (agent?.registryId === "grok") {
-      return queued.source === "configOption"
-        && queued.optionId === findAcpPermissionModeConfigOption(agent.runtimeCapabilities)?.id
+    if (backend === "acp:grok" || agent?.registryId === "grok") {
+      const permissionOptionId =
+        findAcpPermissionModeConfigOption(agent?.runtimeCapabilities)?.id
+        ?? ACP_PERMISSION_MODE_OPTION_ID;
+      return queued.source === "configOption" && queued.optionId === permissionOptionId
         ? queued.value
         : undefined;
     }
-    return queued.source === "mode" || this.isAcpRuntimeModeConfigOption(backend, queued.optionId)
-      ? queued.value
-      : undefined;
+    if (queued.source === "mode") {
+      return queued.value;
+    }
+    if (queued.source === "configOption") {
+      if (this.isAcpRuntimeModeConfigOption(backend, queued.optionId)) {
+        return queued.value;
+      }
+      if (
+        !agent?.runtimeCapabilities?.configOptions?.length
+        && (queued.optionId === "mode"
+          || queued.optionId === "approval-mode"
+          || queued.optionId === "approval_mode")
+      ) {
+        return queued.value;
+      }
+    }
+    return undefined;
   }
 
   async setAcpSessionRuntimeOption(

@@ -21,7 +21,8 @@ import { lstat, opendir, realpath } from "node:fs/promises";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { PhoneStartRefused } from "./connect-start-admission";
 import { CommandError, wallDeadline } from "@pwragent/owner-core/pwf3-command-receipts";
-import { isAppServerBackendKind, projectFederatedLaunchpad, redactLaunchpadAgentDraft, type NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
+import { acpRecordedNativeRequiredExecutionMode } from "@pwragent/shared/acp-permission-mode";
+import { isAcpBackendId, isAppServerBackendKind, projectFederatedLaunchpad, redactLaunchpadAgentDraft, type NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { rankedThreadFilter, type Dispatch, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
@@ -518,6 +519,18 @@ function bindWorkspacePorts(desktop: DesktopEngineServices, owner: string): Desk
         if (phone && (phone.mode === "full-access"
           ? launchpad?.executionMode !== "auto" || !_fullAccess
           : launchpad?.executionMode !== "default" || _fullAccess)) return false;
+        if (
+          phone
+          && phone.mode === "default"
+          && launchpad?.backend
+          && isAcpBackendId(launchpad.backend)
+        ) {
+          const requiredNative = acpRecordedNativeRequiredExecutionMode({
+            backend: launchpad.backend,
+            acpRuntime: launchpad.acpRuntime,
+          });
+          if (requiredNative && requiredNative !== "default") return false;
+        }
         const text = input === undefined ? undefined : [{ type: "text" as const, text: input }];
         const result = await requireFn(backend.materializeDirectoryLaunchpad)({
           ...settings, directoryKey: dirId, input: text,
