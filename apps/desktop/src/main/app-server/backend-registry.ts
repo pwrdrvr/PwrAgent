@@ -32169,8 +32169,19 @@ export class DesktopBackendRegistry {
     return event;
   }
 
-  private async observeTurnMessageContext(delivery: TurnEventDelivery): Promise<void> {
+  private isRetiredCodexTurnStart(delivery: TurnEventDelivery): boolean {
+    return (
+      delivery.event.backend === "codex"
+      && delivery.event.notification.method === "turn/started"
+      && delivery.codexStartDelivery !== undefined
+      && !this.context.turnState.canCommitStart(delivery.codexStartDelivery)
+    );
+  }
+
+  private async observeTurnMessageContext(delivery: TurnEventDelivery): Promise<void | false> {
+    if (this.isRetiredCodexTurnStart(delivery)) return false;
     delivery.event = await this.withThreadMessageContext(delivery.event);
+    if (this.isRetiredCodexTurnStart(delivery)) return false;
     this.rememberFileChangeApprovalContext(delivery.event);
     delivery.event = this.withEmbeddedFileChangeApprovalContext(delivery.event);
   }
@@ -32217,6 +32228,9 @@ export class DesktopBackendRegistry {
     ) {
       return false;
     }
+    if (this.isRetiredCodexTurnStart(delivery)) {
+      return false;
+    }
 
     this.rememberThreadTitleFromEvent(event);
     if (this.shouldInvalidateThreadListCacheForNotification(event.notification)) {
@@ -32254,9 +32268,12 @@ export class DesktopBackendRegistry {
     }
   }
 
-  private async observeTurnStarted(delivery: TurnEventDelivery): Promise<void> {
+  private async observeTurnStarted(delivery: TurnEventDelivery): Promise<void | false> {
     const { event, codexStatusSequence, codexStartDelivery } = delivery;
     if (event.notification.method === "turn/started") {
+      if (this.isRetiredCodexTurnStart(delivery)) {
+        return false;
+      }
       const notification = event.notification as {
         params: {
           threadId: string;
@@ -32267,9 +32284,7 @@ export class DesktopBackendRegistry {
         };
       };
       const turnId = turnIdFromStartedNotification(notification);
-      const commitCodexStart = event.backend !== "codex" || !codexStartDelivery
-        || this.context.turnState.canCommitStart(codexStartDelivery);
-      if (event.backend === "codex" && commitCodexStart) {
+      if (event.backend === "codex") {
         this.reconcileBackendCodexThreadStatus(
           notification.params.threadId,
           "active",
@@ -32282,11 +32297,11 @@ export class DesktopBackendRegistry {
           threadId: notification.params.threadId,
         });
       }
-      if (commitCodexStart) this.context.turnState.registerTurn(
+      this.context.turnState.registerTurn(
         { backend: event.backend, threadId: notification.params.threadId, turnId: turnId },
         codexStartDelivery,
       );
-      if (commitCodexStart) void this.unsettleThreadAndAncestors(event.backend, notification.params.threadId);
+      void this.unsettleThreadAndAncestors(event.backend, notification.params.threadId);
       if (isAcpBackendId(event.backend)) {
         backendRegistryLog.info("ACP active turn registered", {
           backend: event.backend,
@@ -32294,7 +32309,7 @@ export class DesktopBackendRegistry {
           turnId,
         });
       }
-      if (event.backend === "codex" && commitCodexStart) {
+      if (event.backend === "codex") {
         const { threadId } = notification.params;
         const pendingTurnId = buildPendingTurnId(threadId);
         const pendingActiveKey = buildActiveTurnKey("codex", threadId, pendingTurnId);
@@ -32358,6 +32373,11 @@ export class DesktopBackendRegistry {
           // Terminal delivery can remove this turn while the overlay read is
           // pending. A finished turn must never regain execution-mode ownership.
           if (registration !== undefined) this.context.turnState.resolveExecution(key, registration, mode);
+        }
+        // Recheck after awaiting mode resolution: a terminal event can retire
+        // this start while suspended, and a newer turn may already own pending:.
+        if (this.isRetiredCodexTurnStart(delivery)) {
+          return false;
         }
         if (collaborationMode && turnId !== pendingTurnId) {
           // Transfer ownership before removing the placeholder and its guard.
@@ -32915,6 +32935,9 @@ export class DesktopBackendRegistry {
       && delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(event.notification.params.threadId)
       && readStatusType(event.notification.params.status) !== "systemError"
     ) {
+      return;
+    }
+    if (this.isRetiredCodexTurnStart(delivery)) {
       return;
     }
     delivery.event = { ...delivery.event, navigationDirectoryScope: this.navigationDirectoryScope.forEvent(delivery.event) };

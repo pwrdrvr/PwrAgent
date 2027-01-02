@@ -122,6 +122,7 @@ async function runConsecutiveCodexTurnScenario(
   }
 
   const completedTurns: string[] = [];
+  const startedTurnsAfterTurn1Completed: string[] = [];
   const statusEventsAfterTurn1Completed: string[] = [];
   const statusEventsAfterTurn2Announced: string[] = [];
   let turn2Requested = false;
@@ -130,8 +131,13 @@ async function runConsecutiveCodexTurnScenario(
   const completedDelivered = new Promise<void>((resolve) => { onCompletedDelivered = resolve; });
   registry.onEvent(({ backend, notification }) => {
     if (backend !== "codex") return;
-    if (notification.method === "turn/started" && notification.params.threadId === threadId && turn2Requested) {
-      turn2Announced = true;
+    if (notification.method === "turn/started" && notification.params.threadId === threadId) {
+      const turnId = notification.params.turnId ?? (notification.params.turn as { id?: string } | undefined)?.id ?? "";
+      if (completedTurns.length >= 1) startedTurnsAfterTurn1Completed.push(turnId);
+      if (turn2Requested) {
+        turn2Announced = true;
+        return;
+      }
       return;
     }
     if (notification.method === "turn/completed" && notification.params.threadId === threadId) {
@@ -280,6 +286,7 @@ async function runConsecutiveCodexTurnScenario(
     await drainUntil(() => emitsSettled);
     await allEmits;
     expect(turn2Announced).toBe(true);
+    expect(startedTurnsAfterTurn1Completed).not.toContain("turn-1");
     expect(statusEventsAfterTurn2Announced).not.toContain("idle");
     expect(statusEventsAfterTurn2Announced).not.toContain("active");
     expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(true);
@@ -743,6 +750,249 @@ describe("Codex consecutive turn readiness", () => {
       await registry.close();
     }
   });
+
+  // Shrunk MBT counterexample (seed -60230510, path 23:3): turn 1's provider
+  // turn/started was delayed in withThreadMessageContext while turn/completed
+  // retired turn 1. Resuming that retired turn/started fanned it out to
+  // listeners after turn/completed, ahead of turn 1's trailing idle and turn 2.
+  it("suppresses stale turn/started fan-out when turn/completed finishes first", async () => {
+    const threadId = "thread-1";
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "thread/read"] },
+    });
+    let turnCounter = 0;
+    vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+      turnCounter += 1;
+      return { threadId: params.threadId, turnId: `turn-${turnCounter}` };
+    });
+    const overlayStore = createOverlayStoreMock({ executionMode: "default" });
+    const baseGetOverlay = overlayStore.getThreadOverlayState.bind(overlayStore);
+    let pauseTurn2Overlay = false;
+    const turn2OverlayEntered = Promise.withResolvers<void>();
+    const releaseTurn2Overlay = Promise.withResolvers<void>();
+    overlayStore.getThreadOverlayState = async (params) => {
+      if (pauseTurn2Overlay) {
+        pauseTurn2Overlay = false;
+        turn2OverlayEntered.resolve();
+        await releaseTurn2Overlay.promise;
+      }
+      return await baseGetOverlay(params);
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore,
+      threadTitleGenerationService: null,
+    });
+
+    const internal = registry as unknown as {
+      withThreadMessageContext: (event: unknown) => Promise<unknown>;
+    };
+    const originalWithMessageContext = internal.withThreadMessageContext.bind(registry);
+    const turn1StartEntered = Promise.withResolvers<void>();
+    const releaseTurn1Start = Promise.withResolvers<void>();
+    internal.withThreadMessageContext = async (event: unknown) => {
+      const typed = event as { notification?: AppServerNotification };
+      if (
+        typed.notification?.method === "turn/started"
+        && (typed.notification.params.turnId ?? (typed.notification.params.turn as { id?: string } | undefined)?.id) === "turn-1"
+      ) {
+        turn1StartEntered.resolve();
+        await releaseTurn1Start.promise;
+      }
+      return await originalWithMessageContext(event);
+    };
+
+    const completedTurns: string[] = [];
+    const startedAfterTurn1Completed: string[] = [];
+    const statusesAfterTurn2Announced: string[] = [];
+    let turn2Requested = false;
+    let turn2Announced = false;
+    registry.onEvent(({ backend, notification }) => {
+      if (backend !== "codex") return;
+      if (notification.method === "turn/started" && notification.params.threadId === threadId) {
+        const turnId = notification.params.turnId ?? (notification.params.turn as { id?: string } | undefined)?.id ?? "";
+        if (completedTurns.length >= 1) startedAfterTurn1Completed.push(turnId);
+        if (turn2Requested) turn2Announced = true;
+        return;
+      }
+      if (notification.method === "turn/completed" && notification.params.threadId === threadId) {
+        const turnId = notification.params.turnId ?? (notification.params.turn as { id?: string } | undefined)?.id ?? "";
+        completedTurns.push(turnId);
+        return;
+      }
+      if (notification.method === "thread/status/changed" && notification.params.threadId === threadId && turn2Announced) {
+        statusesAfterTurn2Announced.push((notification.params.status as { type?: string } | undefined)?.type ?? "unknown");
+      }
+    });
+
+    let turn1StartEmit: Promise<void> | undefined;
+    let turn2StartPromise: Promise<unknown> | undefined;
+    try {
+      await registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "first turn" }],
+      });
+
+      turn1StartEmit = codexClient.emit({
+        method: "turn/started",
+        params: { threadId, turnId: "turn-1", turn: { id: "turn-1", status: "inProgress" } },
+      });
+      await turn1StartEntered.promise;
+
+      await codexClient.emit({
+        method: "turn/completed",
+        params: { threadId, turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+      });
+      expect(completedTurns).toEqual(["turn-1"]);
+
+      // Begin turn 2 and pause it in prepare before its synthetic pending start.
+      pauseTurn2Overlay = true;
+      turn2Requested = true;
+      turn2StartPromise = registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "second turn" }],
+      });
+      await turn2OverlayEntered.promise;
+
+      // Release the retired turn-1 start and deliver turn-1's trailing idle
+      // before turn 2 announces its pending start.
+      releaseTurn1Start.resolve();
+      await turn1StartEmit;
+      await codexClient.emit({
+        method: "thread/status/changed",
+        params: { threadId, status: { type: "idle" } },
+      });
+
+      releaseTurn2Overlay.resolve();
+      await expect(turn2StartPromise).resolves.toMatchObject({ backend: "codex", threadId, turnId: "turn-2" });
+
+      expect(turn2Announced).toBe(true);
+      expect(startedAfterTurn1Completed).not.toContain("turn-1");
+      expect(statusesAfterTurn2Announced).not.toContain("idle");
+      expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(true);
+      expect(registry.getActiveTurnForThread({ backend: "codex", threadId })).toMatchObject({
+        turnId: "turn-2",
+      });
+    } finally {
+      releaseTurn1Start.resolve();
+      releaseTurn2Overlay.resolve();
+      await Promise.allSettled([
+        ...(turn1StartEmit ? [turn1StartEmit] : []),
+        ...(turn2StartPromise ? [turn2StartPromise] : []),
+      ]);
+      await registry.close();
+    }
+  });
+
+  it.each<"mode-resolution" | "notifications">([
+    "mode-resolution",
+    "notifications",
+  ])(
+    "suppresses stale turn/started fan-out when turn/completed retires it during %s",
+    async (pausePoint) => {
+      const threadId = "thread-1";
+      const codexClient = new MockBackendClient({
+        initializeResult: { methods: ["turn/start", "thread/read"] },
+      });
+      let turnCounter = 1;
+      vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+        turnCounter += 1;
+        return { threadId: params.threadId, turnId: `turn-${turnCounter}` };
+      });
+      const registry = createDesktopBackendRegistry({
+        codexClient,
+        overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+        threadTitleGenerationService: null,
+      });
+
+      const internal = registry as unknown as {
+        resolveCodexThreadExecutionModeForActiveTurn: (id: string) => Promise<string>;
+        observeTurnNotifications: (delivery: { event: { notification?: AppServerNotification } }) => Promise<void>;
+      };
+      const paused = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let armed = true;
+      if (pausePoint === "mode-resolution") {
+        const originalResolveMode = internal.resolveCodexThreadExecutionModeForActiveTurn.bind(registry);
+        internal.resolveCodexThreadExecutionModeForActiveTurn = async (id: string) => {
+          const mode = await originalResolveMode(id);
+          if (armed) {
+            armed = false;
+            paused.resolve();
+            await release.promise;
+          }
+          return mode;
+        };
+      } else {
+        const originalObserveNotifications = internal.observeTurnNotifications.bind(registry);
+        internal.observeTurnNotifications = async (delivery) => {
+          await originalObserveNotifications(delivery);
+          if (
+            armed
+            && delivery.event.notification?.method === "turn/started"
+            && (delivery.event.notification.params.turnId ?? (delivery.event.notification.params.turn as { id?: string } | undefined)?.id) === "turn-1"
+          ) {
+            armed = false;
+            paused.resolve();
+            await release.promise;
+          }
+        };
+      }
+
+      const completedTurns: string[] = [];
+      const startedAfterTurn1Completed: string[] = [];
+      registry.onEvent(({ backend, notification }) => {
+        if (backend !== "codex") return;
+        if (notification.method === "turn/completed" && notification.params.threadId === threadId) {
+          const turnId = notification.params.turnId ?? (notification.params.turn as { id?: string } | undefined)?.id ?? "";
+          completedTurns.push(turnId);
+          return;
+        }
+        if (notification.method === "turn/started" && notification.params.threadId === threadId && completedTurns.length >= 1) {
+          const turnId = notification.params.turnId ?? (notification.params.turn as { id?: string } | undefined)?.id ?? "";
+          startedAfterTurn1Completed.push(turnId);
+        }
+      });
+
+      let turn1StartEmit: Promise<void> | undefined;
+      try {
+        // Start turn-1 via provider notification without pre-accepted execution so mode-resolution awaits.
+        turn1StartEmit = codexClient.emit({
+          method: "turn/started",
+          params: { threadId, turnId: "turn-1", turn: { id: "turn-1", status: "inProgress" } },
+        });
+        await paused.promise;
+
+        await codexClient.emit({
+          method: "turn/completed",
+          params: { threadId, turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+        });
+        expect(completedTurns).toEqual(["turn-1"]);
+
+        // Start turn-2 while turn-1's start delivery is still paused.
+        await expect(registry.startTurn({
+          backend: "codex",
+          threadId,
+          input: [{ type: "text", text: "second turn" }],
+        })).resolves.toMatchObject({ backend: "codex", threadId, turnId: "turn-2" });
+
+        release.resolve();
+        await turn1StartEmit;
+
+        expect(startedAfterTurn1Completed).not.toContain("turn-1");
+        expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(true);
+        expect(registry.getActiveTurnForThread({ backend: "codex", threadId })).toMatchObject({
+          turnId: "turn-2",
+        });
+      } finally {
+        release.resolve();
+        await turn1StartEmit?.catch(() => undefined);
+        await registry.close();
+      }
+    },
+  );
 
   it("does not let a concurrent readThread suppress status-only idle teardown", async () => {
     const threadId = "thread-1";
