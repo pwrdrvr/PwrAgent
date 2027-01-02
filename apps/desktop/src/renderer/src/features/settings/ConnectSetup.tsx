@@ -124,6 +124,29 @@ function RouteNode({ glyph, label, node: [tone, note] }: { glyph: ReactNode; lab
   </div>;
 }
 
+function stripIpcError(error: unknown, fallback: string): string {
+  if (!(error instanceof Error)) return fallback;
+  return error.message.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, "") || fallback;
+}
+
+function formatRouteAddress(status: Status): string {
+  const host = status.hostname ?? "";
+  if (!host) return "";
+  if (status.route === "tailscale-serve" && status.port !== undefined && status.port !== 443) {
+    return `${host}:${status.port}`;
+  }
+  if (status.route === "tailscale-direct" && status.port !== undefined) {
+    return `${host}:${status.port}`;
+  }
+  return host;
+}
+
+function routeDisplayName(route: Status["route"]): string {
+  if (route === "tailscale-direct") return "Direct over tailnet";
+  if (route === "tailscale-serve") return "Tailscale Serve";
+  return "Cloudflare Access";
+}
+
 export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = false, repair: gatewayRepair = false, renewBy: gatewayRenewBy, canRepair = false, showToken, onRepaired, pairRef }: {
   api?: DesktopApi;
   enabled?: boolean;
@@ -139,7 +162,8 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
 }) {
   const configure = api?.configureFederationCloudflare;
   const [status, setStatus] = useState<Status>();
-  const tailscale = status?.tailscale === true;
+  const routeKind = status?.route;
+  const tailscale = routeKind === "tailscale-serve" || routeKind === "tailscale-direct";
   const enabled = tailscale || gatewayEnabled;
   const repair = !tailscale && gatewayRepair;
   const renewBy = tailscale ? undefined : gatewayRenewBy;
@@ -252,8 +276,8 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
     try {
       setStatus((await configure(request)).connect);
       setConfirmUnlink(false);
-    } catch {
-      setError("Connect could not complete that change. Check the connection and try again.");
+    } catch (err) {
+      setError(stripIpcError(err, "Connect could not complete that change. Check the connection and try again."));
     } finally {
       setRemoving(undefined);
     }
@@ -300,6 +324,12 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
     node.scrollIntoView?.({ block: "center", inline: "nearest" });
   }, [qrNonce]);
   const repairing = busy === "connect-repair";
+  if (!status && configure) {
+    return <div className="cloudflare-setup">
+      <strong>iPhones</strong>
+      <SettingsPendingIndicator pending label="Checking Connect…" />
+    </div>;
+  }
   const showRepair = available && ((repair && !repaired) || readiness === "verification-metadata" || expired || !!stopped || repairing);
   const tailnetPair = <div className="settings-button-row">
     <button type="button" className="button button--secondary" disabled={!configure || !status || !!busy}
@@ -386,7 +416,8 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
             onClick={() => void run({ action: "connect-gateway" }, true)}>Pair iPhone</button>
         </div>
       </> : <>
-        <p>{tailscale && "Tailscale · "}End-to-end encrypted · {status.hostname}</p>
+        <p>{tailscale ? `${routeDisplayName(routeKind)} · ` : ""}End-to-end encrypted{formatRouteAddress(status) ? ` · ${formatRouteAddress(status)}` : ""}</p>
+        {status.state !== "online" && status.devices?.length ? <p role="note">You can revoke an iPhone or remove a permission now. It applies before any iPhone reconnects.</p> : null}
         {status.state === "online" && !showRepair && available && renewBy && Date.parse(renewBy) > Date.now() && <>
           <p role="note">This gateway’s Cloudflare token expires {new Date(renewBy).toLocaleDateString()}. After that, iPhones cannot reconnect until it is renewed.</p>
           <div className="settings-button-row">
@@ -440,7 +471,7 @@ export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = f
           </div>
         </>}
         <div className="settings-button-row">
-          {status.state === "failed" && (!showRepair || (renewing && !repairing)) && button("Retry Connect", { action: "connect-retry" }, !showRepair)}
+          {status.state === "failed" && (!showRepair || (renewing && !repairing)) && button(tailscale ? "Retry connection" : "Retry Connect", { action: "connect-retry" }, !showRepair)}
           {enabled && !showRepair && status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
           {status.invite && button("Cancel pairing", { action: "connect-dismiss" })}
           {!confirmUnlink && <button type="button" className="button button--secondary"

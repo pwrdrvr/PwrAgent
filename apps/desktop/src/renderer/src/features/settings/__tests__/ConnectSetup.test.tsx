@@ -14,18 +14,42 @@ const off: CloudflareSetupStatus = {
 it("offers a Tailscale QR without a Cloudflare gateway", async () => {
   let state = off;
   const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
-    if (request.action === "connect-tailscale") state = { ...off, connect: { linked: true, state: "online", tailscale: true } };
-    if (request.action === "connect-pair") state = { ...off, connect: { linked: true, state: "online", tailscale: true,
+    if (request.action === "connect-tailscale") state = { ...off, connect: { linked: true, state: "online", route: "tailscale-serve", hostname: "studio.example.ts.net" } };
+    if (request.action === "connect-pair") state = { ...off, connect: { linked: true, state: "online", route: "tailscale-serve", hostname: "studio.example.ts.net",
       invite: { url: "pwragent-mobile://pair?access=tailscale", nonce: "token", expires: Date.now() + 300000 } } };
     return state;
   });
   render(<ConnectSetup enabled={false} api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  const button = screen.getByRole("button", { name: "Pair iPhone over Tailscale" });
+  const button = await screen.findByRole("button", { name: "Pair iPhone over Tailscale" });
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
   await screen.findByText(/Connect your iPhone to Tailscale/);
   expect(configure.mock.calls.map(([call]) => call.action).filter(name => name !== "connect-status"))
     .toEqual(["connect-tailscale", "connect-pair"]);
+});
+
+it("shows saved phones and allows offline revocation when Tailscale Serve is unavailable", async () => {
+  const devices = [{ key: "A".repeat(43), send: true, permissions: ["attachments" as const] }, { key: "B".repeat(43), send: false }];
+  let current = devices;
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-revoke") current = current.filter(d => d.key !== request.key);
+    if (request.action === "connect-permission") current = current.map(d => d.key === request.key ? { ...d, permissions: undefined } : d);
+    return { ...off, connect: { linked: true, state: "failed", route: "tailscale-serve", hostname: "studio.example.ts.net",
+      detail: "Tailscale Serve isn’t set up for PwrAgent.", devices: current } };
+  });
+  render(<ConnectSetup enabled={false} repair api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  expect(await screen.findByText(/Tailscale Serve · End-to-end encrypted · studio\.example\.ts\.net/)).toBeVisible();
+  expect(screen.getByText(/You can revoke an iPhone or remove a permission now/)).toBeVisible();
+  expect(screen.queryByText(/Cloudflare Access/)).toBeNull();
+  const attachments = screen.getByRole("checkbox", { name: /Attach files.*AAAAAAAA/ });
+  expect(attachments).toBeChecked();
+  expect(attachments).toBeEnabled();
+  fireEvent.click(attachments);
+  await waitFor(() => expect(attachments).not.toBeChecked());
+  expect(attachments).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Revoke BBBBBBBB" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Revoke BBBBBBBB" })).toBeNull());
+  expect(screen.getByRole("button", { name: "Retry connection" })).toBeEnabled();
 });
 
 it("uses an existing protected gateway and unlinks only phone access", async () => {
@@ -37,7 +61,7 @@ it("uses an existing protected gateway and unlinks only phone access", async () 
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
   expect(screen.queryByLabelText("Cloudflare domain")).not.toBeInTheDocument();
-  const signIn = screen.getByRole("button", { name: "Pair iPhone" });
+  const signIn = await screen.findByRole("button", { name: "Pair iPhone" });
   await waitFor(() => expect(signIn).toBeEnabled());
   fireEvent.click(signIn);
   await screen.findByRole("button", { name: "Unlink this computer" });
@@ -54,7 +78,7 @@ it("keeps pairing unavailable when Access could not be verified", async () => {
     return off;
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  const button = screen.getByRole("button", { name: "Pair iPhone" });
+  const button = await screen.findByRole("button", { name: "Pair iPhone" });
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
   await screen.findByText("Access unavailable");
@@ -115,14 +139,14 @@ it("repairs an older sign-in gateway in one click, showing each step, then shows
     return current;
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  const use = screen.getByRole("button", { name: "Pair iPhone" });
+  const use = await screen.findByRole("button", { name: "Pair iPhone" });
   await waitFor(() => expect(use).toBeEnabled());
   fireEvent.click(use);
   await screen.findByText(detail);
   expect(screen.getByRole("group", { name: "iPhone route" })).toHaveTextContent(/iPhone.*Cloudflare Access.*This Mac.*Access values missing/);
   expect(screen.queryByRole("button", { name: "Pair iPhone" })).toBeNull();
   expect(screen.queryByRole("note")).toBeNull();
-  const repair = screen.getByRole("button", { name: "Repair and pair iPhone" });
+  const repair = await screen.findByRole("button", { name: "Repair and pair iPhone" });
   await waitFor(() => expect(repair).toBeEnabled());
   step = "read";
   fireEvent.click(repair);
@@ -171,7 +195,7 @@ it("cancels the repair's browser sign-in from its step", async () => {
     return off;
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} repair />);
-  const repair = screen.getByRole("button", { name: "Repair and pair iPhone" });
+  const repair = await screen.findByRole("button", { name: "Repair and pair iPhone" });
   await waitFor(() => expect(repair).toBeEnabled());
   fireEvent.click(repair);
   await screen.findByText("Finish in your browser…");
@@ -199,7 +223,7 @@ it.each(stopCases)("names the $stopped stop on the route and offers only its way
   const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> =>
     request.action === "connect-repair" ? { ...off, connect: { linked: false, state: "failed" }, connectRepair: { stopped } } : off);
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} repair />);
-  const repair = screen.getByRole("button", { name: "Repair and pair iPhone" });
+  const repair = await screen.findByRole("button", { name: "Repair and pair iPhone" });
   await waitFor(() => expect(repair).toBeEnabled());
   fireEvent.click(repair);
   await screen.findByRole("alert");
@@ -249,7 +273,7 @@ async function replayRepair({ signIn, seen, end }: RepairRun) {
   });
   const view = render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} repair />);
   try {
-    const repair = view.getByRole("button", { name: "Repair and pair iPhone" });
+    const repair = await view.findByRole("button", { name: "Repair and pair iPhone" });
     await waitFor(() => expect(repair).toBeEnabled());
     fireEvent.click(repair);
     const list = await view.findByRole("list", { name: "Repair steps" });
@@ -373,7 +397,7 @@ it("pairs an unlinked iPhone on a ready gateway with one click and no account to
       ? { nonce: "fixture", url: "pwragent-mobile://pair?example", expires: Date.now() + 300_000 } : undefined } };
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  const pair = screen.getByRole("button", { name: "Pair iPhone" });
+  const pair = await screen.findByRole("button", { name: "Pair iPhone" });
   await waitFor(() => expect(pair).toBeEnabled());
   fireEvent.click(pair);
   await screen.findByTitle("Pair this computer with PwrAgent on iPhone");

@@ -6,7 +6,7 @@ import { federationSocketPath, type ConnectHostOptions } from "@pwragent/federat
 import { PhoneRelay } from "@pwragent/federation/pwf3-transport/phone-relay";
 import { phoneGatewayTag } from "@pwragent/federation/pwr-connect/phone";
 import type {
-  CloudflareSetupRequest, CloudflareSetupStatus, ConnectGatewayReadiness,
+  CloudflareSetupRequest, CloudflareSetupStatus, ConnectGatewayReadiness, PhoneRoute,
 } from "@pwragent/shared/contracts/federation-cloudflare";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { deviceScopes, pairedDevice, phonePermissions, phoneScope, phoneScopePermissions } from "@pwragent/shared/contracts/pwf3-phone";
@@ -21,13 +21,13 @@ import { validateCloudflareBoundary } from "./cloudflare-security-validation";
 import { pendingDnsCheck } from "./cloudflare-dns";
 import { getCloudflareAccessSignIn } from "./cloudflare-access-sign-in";
 import {
-  getCloudflareSetupStorageVersion, loadCloudflareSetup, loadConnectRegistration, requireSecureStorage,
-  saveConnectRegistration, type ConnectRegistration,
+  getCloudflareSetupStorageVersion, hasConnectRegistration, loadCloudflareSetup, loadConnectRegistration,
+  phoneRegistrationRoute, requireSecureStorage, saveConnectRegistration, type ConnectRegistration,
 } from "./cloudflare-setup-storage";
 import { connectOwnerPort } from "./connect-owner";
 import { getFederationTailscaleService } from "./federation-tailscale";
 import { PhonePairing } from "./connect-pairing";
-import { connectCompatibilityDetail, connectGatewayReadiness, connectReadinessDetail } from "./connect-readiness";
+import { connectCompatibilityDetailFor, connectGatewayReadiness, connectReadinessDetail } from "./connect-readiness";
 import { startsFor } from "./connect-start-admission";
 import { ConnectReads } from "./connect-reads";
 import { getConnectOwner } from "./owner-access";
@@ -59,6 +59,9 @@ class GatewayPending extends Error {
     super(connectReadinessDetail(readiness), options);
   }
 }
+
+/** Transient tailnet/listener unavailability; retried with backoff while linked. */
+class TailnetPending extends Error {}
 
 const unready = (readiness: ConnectGatewayReadiness) => new SetupFailure(connectReadinessDetail(readiness), readiness);
 
@@ -140,16 +143,18 @@ async function protectedGateway(saved: Awaited<ReturnType<typeof savedGateway>>,
 
 async function tailnetGateway(savedHost: string | undefined, signal: AbortSignal, claim: () => void) {
   const read = () => getFederationTailscaleService().readStatus();
-  const { dnsName, serve, connected } = await read();
+  const { dnsName, serve, connected, diagnostic } = await read();
   signal.throwIfAborted();
+  if (!connected) throw new TailnetPending("Tailscale isn’t connected on this computer.");
+  if (diagnostic?.command === "serve-status") throw new TailnetPending("Tailscale didn’t report its Serve settings.");
   const port = serve?.proxyPort;
-  if (!connected || !dnsName?.endsWith(".ts.net") || !port || serve?.state !== "on" || serve.funnel) {
+  if (!dnsName?.endsWith(".ts.net") || !port || serve?.state !== "on" || serve.funnel) {
     throw new SetupFailure("Enable Tailscale Serve for the Federation listener with Funnel off, then retry.");
   }
   if (savedHost && savedHost !== dnsName) throw new SetupFailure("Tailscale address changed. Unlink and pair again.");
   const current = () => getConnectOwner().connectGateway(port, true);
   const gateway = current();
-  if (!gateway) throw new SetupFailure("Start the Federation listener on the port used by Tailscale Serve.");
+  if (!gateway) throw new TailnetPending("Start the Federation listener on the port used by Tailscale Serve.");
   claim();
   const active = () => !signal.aborted && current() === gateway;
   const tailnetReady = async () => {
@@ -182,7 +187,10 @@ interface Service {
 class ManagedConnect {
   private state: Status = { linked: false, state: "off" };
   private readonly pairing = new PhonePairing();
+  /** Approvals currently in force (attached or servable). Stays empty while offline on cold start. */
   private registration?: ConnectRegistration;
+  /** Last loaded registration on disk, kept across offline failures so saved phones stay visible and revocable. */
+  private saved?: ConnectRegistration;
   private pins: Pin[] = [];
   private publicKey?: string;
   /** Tell every live phone session, on either route, to check its approval again. */
@@ -208,62 +216,120 @@ class ManagedConnect {
   private readonly mismatches = new Map<string, number>();
 
   get status(): Status {
-    const record = this.registration;
+    const record = this.registration ?? this.saved;
+    const route = phoneRegistrationRoute(record);
     // The note sits beside an online status only, so no failure is explained
     // as a build mismatch, and only a phone still paired counts.
     const observed = this.state.state !== "online" ? [] : (record?.devices ?? [])
       .flatMap(device => this.mismatches.get("device-" + device.key) ?? []);
     const observedAt = observed.length ? Math.max(...observed) : undefined;
     const state: Status = observedAt === undefined ? this.state
-      : { ...this.state, compatibility: { observedAt, detail: connectCompatibilityDetail } };
+      : { ...this.state, compatibility: { observedAt, detail: connectCompatibilityDetailFor(route) } };
     if (!record) return state;
     const runtime = record.devices.length && this.active?.() ? getConnectOwner() : undefined;
     const omitted = runtime?.phoneOmissions() ?? [];
     const relayGateway = runtime?.localFederationInstanceId?.();
-    const status = { ...state, ...(record.tailscale && { tailscale: true }), hostname: record.hostname, devices: record.devices,
-      ...(relayGateway && { relayGateway }), ...(omitted.length && { omitted }) };
+    const status: Status = {
+      ...state,
+      ...(route && { route }),
+      ...(record.port !== undefined && { port: record.port }),
+      hostname: record.hostname,
+      devices: record.devices,
+      ...(relayGateway && { relayGateway }),
+      ...(omitted.length && { omitted }),
+    };
     const pending = this.pairing.current;
-    if (!pending || !this.publicKey || (!record.gateway && !record.tailscale) || !this.active?.()) return status;
+    if (!pending || !this.publicKey || !route || !this.active?.()) return status;
     const params = new URLSearchParams({ id: record.host, host: record.hostname, key: this.publicKey,
-      ...(record.gateway ? { access: "oauth", team: record.gateway.team } : { access: "tailscale" }),
+      ...(route === "cloudflare" ? { access: "oauth", team: record.gateway!.team } : { access: "tailscale" }),
+      ...(route === "tailscale-serve" && record.port !== undefined && record.port !== 443 ? { port: String(record.port) } : {}),
       name: ownerName(), nonce: pending.nonce, expires: String(pending.expires) });
     return { ...status, invite: { ...pending, url: "pwragent-mobile://pair?" + params } };
+  }
+
+  private withOfflineLease<T>(work: () => Promise<T>): Promise<T> {
+    return (async () => {
+      let tempLease = false;
+      if (!this.held) {
+        if (!getRuntimeLeaseManager().acquire("federation", "connect").acquired
+          || !getRuntimeLeaseManager().snapshot("federation").leaseHeld) {
+          throw new Error("Another PwrAgent instance is using this profile. Make this change there.");
+        }
+        tempLease = true;
+      } else if (!getRuntimeLeaseManager().snapshot("federation").leaseHeld) {
+        throw new Error("Another PwrAgent instance is using this profile. Make this change there.");
+      }
+      try {
+        return await work();
+      } finally {
+        if (tempLease) getRuntimeLeaseManager().release("federation", "connect");
+      }
+    })();
   }
 
   run(request: Action) {
     if (request.action === "connect-permission") {
       const { key, permission, allow } = request;
       if (!phonePermissions.includes(permission) || typeof allow !== "boolean") return Promise.reject(new Error("Invalid phone permission."));
-      if (!this.registration?.devices.some(device => device.key === key && device.send) || this.removed.has(key)) {
+      const visible = this.registration ?? this.saved;
+      if (!visible?.devices.some(device => device.key === key && device.send) || this.removed.has(key)) {
         return Promise.reject(new Error("Choose a paired phone with sending enabled."));
       }
       const id = key + ":" + permission;
       if (!allow) {
         this.withdrawn.set(id, request);
-        this.setRegistration(this.registration);
-        this.refreshPhones();
+        if (this.registration) {
+          this.setRegistration(this.registration);
+          this.refreshPhones();
+        }
       }
       const withdrawal = this.withdrawn.get(id);
       const job = this.work.then(async () => {
-        const record = this.registration;
-        const current = record?.devices.find(device => device.key === key);
-        if (this.stopped || this.unlinking || !record || !current?.send || this.removed.has(key)
-          || !this.service?.current() || !getRuntimeLeaseManager().snapshot("federation").leaseHeld
-          || (allow && (!this.held || !this.active?.() || this.controller?.signal.aborted))) throw new Error("Connect is offline.");
-        const permissions = new Set(current.permissions);
-        if (allow && permission === "merge" && (!permissions.has("git") || this.withdrawn.has(key + ":git"))) {
-          throw new Error("Allow Git reads before enabling merge.");
+        if (this.stopped || this.unlinking || this.removed.has(key)) throw new Error("Connect is offline.");
+        if (allow) {
+          const record = this.registration;
+          const current = record?.devices.find(device => device.key === key);
+          if (!record || !current?.send || !this.service?.current()
+            || !getRuntimeLeaseManager().snapshot("federation").leaseHeld
+            || !this.held || !this.active?.() || this.controller?.signal.aborted) {
+            throw new Error("Connect is offline.");
+          }
+          const permissions = new Set(current.permissions);
+          if (permission === "merge" && (!permissions.has("git") || this.withdrawn.has(key + ":git"))) {
+            throw new Error("Allow Git reads before enabling merge.");
+          }
+          permissions.add(permission);
+          const device = pairedDevice({ ...current, permissions: [...permissions] });
+          const updated = { ...record, devices: record.devices.map(entry => entry === current ? device : entry) };
+          await saveConnectRegistration(updated);
+          this.saved = updated;
+          if (this.registration === record) {
+            this.setRegistration(updated);
+            this.refreshPhones();
+          }
+          return;
         }
-        if (allow) permissions.add(permission);
-        else permissions.delete(permission);
-        const device = pairedDevice({ ...current, permissions: [...permissions] });
-        const updated = { ...record, devices: record.devices.map(entry => entry === current ? device : entry) };
-        await saveConnectRegistration(updated);
-        if (this.withdrawn.get(id) === withdrawal) this.withdrawn.delete(id);
-        if (this.registration === record) {
-          this.setRegistration(updated);
-          this.refreshPhones();
-        }
+        await this.withOfflineLease(async () => {
+          const live = this.registration;
+          const record = live ?? await loadConnectRegistration() ?? this.saved;
+          const current = record?.devices.find(device => device.key === key);
+          if (!record || !current?.send) throw new Error("Connect is offline.");
+          const permissions = new Set(current.permissions);
+          permissions.delete(permission);
+          const device = pairedDevice({ ...current, permissions: [...permissions] });
+          const updated = { ...record, devices: record.devices.map(entry => entry === current ? device : entry) };
+          try {
+            await saveConnectRegistration(updated);
+          } catch {
+            throw new Error("Couldn’t save that change. It’s blocked until PwrAgent restarts. Try again.");
+          }
+          if (this.withdrawn.get(id) === withdrawal) this.withdrawn.delete(id);
+          this.saved = updated;
+          if (this.registration === live && live) {
+            this.setRegistration(updated);
+            this.refreshPhones();
+          }
+        });
       });
       this.work = job.catch(() => {});
       return job;
@@ -271,6 +337,7 @@ class ManagedConnect {
     if (request.action === "connect-unlink") {
       this.cancel();
       this.withdraw();
+      this.saved = undefined;
       this.unlinking++;
       return this.enqueue(request, false).finally(() => { this.unlinking--; });
     }
@@ -280,6 +347,9 @@ class ManagedConnect {
       this.removed.add(request.key);
       if (this.registration) this.setRegistration(this.registration);
       this.refreshPhones();
+    }
+    if (request.action === "restore" && !this.state.linked && this.state.state === "off") {
+      this.state = { linked: false, state: "starting" };
     }
     return this.enqueue(request, false);
   }
@@ -365,6 +435,9 @@ class ManagedConnect {
     await this.work;
     this.stop();
     this.withdraw();
+    this.saved = undefined;
+    this.removed.clear();
+    this.withdrawn.clear();
     this.mismatches.clear();
     this.state = { linked: false, state: "off" };
   }
@@ -373,12 +446,35 @@ class ManagedConnect {
     if (this.stopped) return;
     const { action } = request;
     if (action === "connect-dismiss") return this.pairing.cancel();
-    if (action === "connect-pair" || action === "connect-approve" || action === "connect-revoke") {
+    if (action === "connect-revoke") {
+      if (!("key" in request)) throw new Error("Device key required.");
+      await this.withOfflineLease(async () => {
+        const live = this.registration;
+        const record = live ?? await loadConnectRegistration() ?? this.saved;
+        if (!record) throw new Error("Connect is offline.");
+        const devices = record.devices.filter(device => device.key !== request.key);
+        if (devices.length === record.devices.length) return;
+        this.mismatches.delete("device-" + request.key);
+        const others = (record.removed ?? []).filter(key => key !== request.key);
+        const removed = [...others, request.key].slice(-rememberedRemovals);
+        const updated = { ...record, devices, removed };
+        try {
+          await saveConnectRegistration(updated);
+        } catch {
+          throw new Error("Couldn’t save that change. It’s blocked until PwrAgent restarts. Try again.");
+        }
+        this.saved = updated;
+        if (this.registration === live && live) {
+          this.setRegistration(updated);
+          this.refreshPhones();
+        }
+      });
+      return;
+    }
+    if (action === "connect-pair" || action === "connect-approve") {
       const record = this.registration;
       const online = !!this.active?.() && !this.controller?.signal.aborted && this.held;
-      // Removing a phone must not wait for Cloudflare while another route can still admit it.
-      if (!record || !(online || (action === "connect-revoke" && this.service?.current()))
-        || !getRuntimeLeaseManager().snapshot("federation").leaseHeld) throw new Error("Connect is offline.");
+      if (!record || !online || !getRuntimeLeaseManager().snapshot("federation").leaseHeld) throw new Error("Connect is offline.");
       if (action === "connect-pair") {
         if (this.state.state !== "online" || record.devices.length >= 16) throw new Error("Cannot add a phone.");
         this.pairing.begin();
@@ -386,17 +482,14 @@ class ManagedConnect {
       }
       if (!("key" in request)) throw new Error("Device key required.");
       const devices = record.devices.filter(device => device.key !== request.key);
-      if (action === "connect-approve") {
-        if (typeof request.send !== "boolean" || !this.pairing.consume(request.nonce, request.key)
-          || devices.length !== record.devices.length || devices.length >= 16) throw new Error("Pairing expired.");
-        this.removed.delete(request.key);
-        devices.push({ key: request.key, send: request.send });
-      } else if (devices.length === record.devices.length) return;
-      else this.mismatches.delete("device-" + request.key);
-      const others = (record.removed ?? []).filter(key => key !== request.key);
-      const removed = action === "connect-revoke" ? [...others, request.key].slice(-rememberedRemovals) : others;
+      if (typeof request.send !== "boolean" || !this.pairing.consume(request.nonce, request.key)
+        || devices.length !== record.devices.length || devices.length >= 16) throw new Error("Pairing expired.");
+      this.removed.delete(request.key);
+      devices.push({ key: request.key, send: request.send });
+      const removed = (record.removed ?? []).filter(key => key !== request.key);
       const updated = { ...record, devices, removed };
       await saveConnectRegistration(updated);
+      this.saved = updated;
       this.setRegistration(updated);
       this.refreshPhones();
       return;
@@ -405,14 +498,71 @@ class ManagedConnect {
     if (this.unlinking && action !== "connect-unlink") return;
     // A check queued behind the one that opened the route has nothing to do.
     if (automatic && this.state.state === "online" && this.active?.()) return;
+    // Reject a wrong-route request before touching a live route.
+    const existing = this.registration ?? this.saved;
+    const existingRoute = phoneRegistrationRoute(existing);
+    if (existing && (
+      (action === "connect-tailscale" && existingRoute !== "tailscale-serve")
+      || (action === "connect-gateway" && existingRoute !== "cloudflare")
+    )) {
+      throw new SetupFailure("Unlink the existing gateway first.");
+    }
     if (!automatic) this.failures = 0;
 
     let linked = this.state.linked;
+    let routeHint: PhoneRoute | undefined = existingRoute
+      ?? (action === "connect-tailscale" ? "tailscale-serve" : action === "connect-gateway" ? "cloudflare" : undefined);
     this.stop();
     const { signal } = this.controller = new AbortController();
     const version = getCloudflareSetupStorageVersion();
     try {
-      let record = await loadConnectRegistration();
+      if (action === "connect-unlink") {
+        let existingRecord: ConnectRegistration | undefined;
+        try {
+          existingRecord = await loadConnectRegistration();
+        } catch {
+          existingRecord = undefined;
+        }
+        signal.throwIfAborted();
+        const oldRoute = phoneRegistrationRoute(existingRecord);
+        this.claim();
+        await saveConnectRegistration(undefined);
+        this.stop();
+        this.withdraw();
+        this.saved = undefined;
+        this.removed.clear();
+        this.withdrawn.clear();
+        this.mismatches.clear();
+        this.logged = undefined;
+        this.state = {
+          linked: false,
+          state: "off",
+          detail: oldRoute === "tailscale-serve"
+            ? "Phone access removed. Tailscale Serve is unchanged."
+            : oldRoute === "tailscale-direct"
+              ? "Phone access removed. The Federation listener is unchanged."
+              : oldRoute === "cloudflare"
+                ? "Phone access removed. Your gateway is unchanged."
+                : existingRecord?.hostname
+                  ? "Remove the unused DNS record for " + existingRecord.hostname + " and tunnel pwragent-" + existingRecord.host + " in Cloudflare."
+                  : "Phone access removed.",
+        };
+        return;
+      }
+      let record: ConnectRegistration | undefined;
+      try {
+        record = await loadConnectRegistration();
+      } catch {
+        const exists = await hasConnectRegistration?.().catch(() => false);
+        if (exists) linked = true;
+        try {
+          requireSecureStorage();
+        } catch {
+          throw new StorageFailure("Connect requires secure storage. Use a signed PwrAgent build with OS credential storage enabled.");
+        }
+        throw new SetupFailure("PwrAgent can’t read the saved iPhone pairings. Unlock your keychain and retry, or unlink and pair again.", undefined);
+      }
+      this.saved = record;
       linked = !!record;
       signal.throwIfAborted();
       if (!record && action !== "connect-gateway" && action !== "connect-tailscale") {
@@ -420,33 +570,24 @@ class ManagedConnect {
         this.state = { linked: false, state: "off" };
         return;
       }
-      if (action === "connect-unlink") {
-        this.claim();
-        await saveConnectRegistration(undefined);
-        this.stop();
-        this.withdraw();
-        this.mismatches.clear();
-        this.logged = undefined;
-        this.state = { linked: false, state: "off", detail: record?.tailscale ? "Phone access removed. Tailscale Serve is unchanged." : record?.gateway
-          ? "Phone access removed. Your gateway is unchanged."
-          : "Remove the unused DNS record for " + record?.hostname + " and tunnel pwragent-" + record?.host + " in Cloudflare." };
-        return;
-      }
       try {
         requireSecureStorage();
       } catch {
         throw new StorageFailure("Connect requires secure storage. Use a signed PwrAgent build with OS credential storage enabled.");
       }
+      const recordRoute = phoneRegistrationRoute(record);
+      if (record) routeHint = recordRoute;
       // A background check can take a minute. Leave the reason the route is
       // closed, and Retry Connect, on screen until it has an answer.
       if (!automatic || this.state.state === "online") this.state = { linked, state: "starting" };
-      if (record?.tailscale || action === "connect-tailscale") {
-        if (record && (!record.tailscale || record.gateway)) throw new SetupFailure("Unlink the existing gateway first.");
+      if (recordRoute === "tailscale-serve" || (!record && action === "connect-tailscale")) {
+        if (record && recordRoute !== "tailscale-serve") throw new SetupFailure("Unlink the existing gateway first.");
         const target = await tailnetGateway(record?.hostname, signal, this.claim);
         if (!record) {
           record = { host: randomUUID(), hostname: target.hostname, tailscale: true,
             privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem, devices: [] };
           await saveConnectRegistration(record);
+          this.saved = record;
           linked = true;
         }
         signal.throwIfAborted();
@@ -455,6 +596,10 @@ class ManagedConnect {
         this.state = { linked: true, state: "online" };
         this.failures = 0;
         return;
+      }
+      if (record && !recordRoute) {
+        this.withdraw();
+        throw unready({ kind: "legacy-link" });
       }
       const saved = await savedGateway(record, signal).catch(error => {
         if (!signal.aborted) this.withdraw();
@@ -467,6 +612,7 @@ class ManagedConnect {
         record = { host: randomUUID(), hostname: target.hostname, gateway: target.policy,
           privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem, devices: [] };
         await saveConnectRegistration(record);
+        this.saved = record;
         linked = true;
       }
       signal.throwIfAborted();
@@ -487,10 +633,10 @@ class ManagedConnect {
         return;
       }
       const readiness = error instanceof SetupFailure || error instanceof GatewayPending ? error.readiness : undefined;
-      const reason = readiness?.kind ?? (error instanceof SetupFailure ? "setup" : "unexpected");
+      const reason = readiness?.kind ?? (error instanceof SetupFailure ? "setup" : error instanceof TailnetPending ? "tailnet-pending" : "unexpected");
       const rechecking = linked && action !== "connect-unlink" && !(error instanceof StorageFailure);
       // A setup saved during the check may already hold the repair.
-      const retrying = rechecking && (!(error instanceof SetupFailure) || version !== getCloudflareSetupStorageVersion());
+      const retrying = rechecking && (!(error instanceof SetupFailure) || (routeHint === "cloudflare" && version !== getCloudflareSetupStorageVersion()));
       if (linked && this.logged !== reason) {
         this.logged = reason;
         // Kinds and check labels only. Error text can name the account's hosts.
@@ -506,13 +652,22 @@ class ManagedConnect {
         this.recheckIn(Math.min(MAX_RETRY_MS, 2000 * 2 ** Math.min(this.failures, QUIET_RETRIES)));
         this.failures++;
         if (quiet) {
-          this.state = { linked, state: "reconnecting", ...(readiness && { readiness, detail: connectReadinessDetail(readiness) }) };
+          this.state = {
+            linked,
+            state: "reconnecting",
+            ...(readiness ? { readiness, detail: connectReadinessDetail(readiness) } : error instanceof TailnetPending ? { detail: error.message } : {}),
+          };
           return;
         }
       }
+      const fallbackDetail = routeHint === "tailscale-serve"
+        ? "Check that Tailscale is connected, Serve is enabled for PwrAgent with Funnel off, and Federation is running."
+        : routeHint === "tailscale-direct"
+          ? "Check that Tailscale is connected and the Federation listener is running on a tailnet-reachable address."
+          : "Check that this gateway is online, secure storage is available and Cloudflare Access sign-in is enabled.";
       this.state = { linked, state: "failed", ...(readiness && { readiness }),
-        detail: error instanceof SetupFailure || error instanceof GatewayPending ? error.message
-          : "Check that this gateway is online, secure storage is available and Cloudflare Access sign-in is enabled." };
+        detail: error instanceof SetupFailure || error instanceof GatewayPending || error instanceof TailnetPending ? error.message
+          : fallbackDetail };
     }
   }
 
@@ -521,15 +676,16 @@ class ManagedConnect {
    * PwrDrvr Connect uses it only while the operator turned that on.
    */
   private serve(record: ConnectRegistration, version: number) {
-    // Someone saved another setup meanwhile. Another check follows, and these approvals wait for it.
-    if (getCloudflareSetupStorageVersion() !== version) return;
+    const route = phoneRegistrationRoute(record);
+    // Someone saved another Cloudflare setup meanwhile. Another check follows, and these approvals wait for it.
+    if (route === "cloudflare" && getCloudflareSetupStorageVersion() !== version) return;
     if (this.service?.current() && this.registration && sameRegistration(this.registration, record)) return;
     this.withdraw();
     this.setRegistration(record);
     const stopping = new AbortController();
     const { signal } = stopping;
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);
-    const current = () => !signal.aborted && getCloudflareSetupStorageVersion() === version;
+    const current = () => !signal.aborted && (route !== "cloudflare" || getCloudflareSetupStorageVersion() === version);
     const open = () => current() && getRuntimeLeaseManager().snapshot("federation").leaseHeld;
     let reads: ConnectReads | undefined;
     const options: Service["options"] = () => {
@@ -557,7 +713,7 @@ class ManagedConnect {
       };
     };
     let relay: PhoneRelay | undefined;
-    if (!record.tailscale) getConnectOwner().setPhoneIngress({
+    if (route === "cloudflare") getConnectOwner().setPhoneIngress({
       tag: phoneGatewayTag(identity.key),
       keys: () => open() ? this.pins.map(pin => pin.id.slice("device-".length)) : [],
       removed: () => open() ? this.gone() : [],
@@ -577,15 +733,15 @@ class ManagedConnect {
         return relay.answer(key, join, attempt, quic);
       },
     });
-    const timer = setInterval(() => {
+    const timer = route === "cloudflare" ? setInterval(() => {
       if (current()) return;
       // The saved gateway changed. Approve again only what still matches it.
       this.withdraw();
       this.recheck();
-    }, 2000);
+    }, 2000) : undefined;
     this.service = { identity, current, options, stop: () => {
-      clearInterval(timer);
-      getConnectOwner().setPhoneIngress(undefined);
+      if (timer) clearInterval(timer);
+      if (route === "cloudflare") getConnectOwner().setPhoneIngress(undefined);
       stopping.abort();
     } };
   }

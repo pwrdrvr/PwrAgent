@@ -219,9 +219,13 @@ export type ConnectGatewayReadiness =
  */
 export type ConnectOmission = "protocol" | "relayed" | "update" | "access" | "read-only";
 
+export type PhoneRoute = "cloudflare" | "tailscale-serve" | "tailscale-direct";
+
 export type CloudflareSetupStatus = {
   connect?: {
-    tailscale?: boolean;
+    route?: PhoneRoute;
+    /** External HTTPS port for Serve (omitted for 443) or listen port for Direct over tailnet. */
+    port?: number;
     linked: boolean;
     state: "off" | "starting" | "online" | "reconnecting" | "failed";
     detail?: string;

@@ -1,5 +1,5 @@
 import type {
-  AccessTeamDomainReadFailure, CloudflareFederationGate, ConnectGatewayReadiness, ConnectVerificationField,
+  AccessTeamDomainReadFailure, CloudflareFederationGate, ConnectGatewayReadiness, ConnectVerificationField, PhoneRoute,
 } from "@pwragent/shared/contracts/federation-cloudflare";
 
 /** The saved setup fields Connect reads, by shape, so this module stays free of the setup service. */
@@ -95,6 +95,18 @@ export function connectReadinessDetail(readiness: ConnectGatewayReadiness): stri
 /** Shown beside the status, never in place of a setup failure. */
 export const connectCompatibilityDetail = "A paired iPhone signed in through Cloudflare but closed before the Connect session role exchange this computer requires."
   + " That usually means its PwrAgent build does not match this one. Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";
+
+export function connectCompatibilityDetailFor(route?: PhoneRoute): string {
+  if (route === "tailscale-serve") {
+    return "A paired iPhone reached this computer over Tailscale Serve but closed before the Connect session role exchange this computer requires."
+      + " That usually means its PwrAgent build does not match this one. Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";
+  }
+  if (route === "tailscale-direct") {
+    return "A paired iPhone reached this computer over Direct over tailnet but closed before the Connect session role exchange this computer requires."
+      + " That usually means its PwrAgent build does not match this one. Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";
+  }
+  return connectCompatibilityDetail;
+}
 
 /** The repair for a team-domain read the last audit could not complete; it names no value. */
 export const teamDomainReadRepair: Record<AccessTeamDomainReadFailure, string> = {

@@ -22,7 +22,16 @@ import { phoneGatewayTag } from "@pwragent/federation/pwr-connect/phone";
 
 const tailHost = "studio.example.ts.net";
 const tailHeaders = { host: tailHost, "tailscale-user-login": "operator@example.com" };
-const serve = vi.hoisted(() => vi.fn(async () => ({
+const serve = vi.hoisted(() => vi.fn<() => Promise<{
+  connected: boolean;
+  dnsName?: string;
+  deviceState?: string;
+  tailnetIPv4?: string;
+  tailnetIPv6?: string;
+  magicDnsEnabled?: boolean;
+  diagnostic?: { code: string; command: string; checkedAt: string };
+  serve: { state: string; proxyPort?: number; funnel: boolean; handlers?: Array<{ host: string; port: number; https: boolean; funnel: boolean; proxyPort?: number; loopbackTarget: boolean }> };
+}>>(async () => ({
   connected: true, dnsName: "studio.example.ts.net", serve: { state: "on", proxyPort: 12345, funnel: false },
 })));
 vi.mock("../federation/federation-tailscale", () => ({ getFederationTailscaleService: () => ({ readStatus: serve }) }));
@@ -70,13 +79,18 @@ vi.mock("../runtime-lease-manager", () => ({
     acquire: () => ({ acquired: true }), release: state.release, snapshot: () => ({ leaseHeld: state.lease }),
   }),
 }));
-vi.mock("../federation/cloudflare-setup-storage", () => ({
-  requireSecureStorage: state.secure,
-  loadCloudflareSetup: state.load,
-  getCloudflareSetupStorageVersion: () => state.version,
-  loadConnectRegistration: async () => state.saved,
-  saveConnectRegistration: async (registration?: ConnectRegistration) => { state.saved = registration; },
-}));
+vi.mock("../federation/cloudflare-setup-storage", async importOriginal => {
+  const actual = await importOriginal<typeof import("../federation/cloudflare-setup-storage")>();
+  return {
+    ...actual,
+    requireSecureStorage: state.secure,
+    loadCloudflareSetup: state.load,
+    getCloudflareSetupStorageVersion: () => state.version,
+    hasConnectRegistration: async () => Boolean(state.saved),
+    loadConnectRegistration: async () => state.saved,
+    saveConnectRegistration: async (registration?: ConnectRegistration) => { state.saved = registration; },
+  };
+});
 async function prepare(verify: (token: string) => boolean | Promise<boolean> = token => token === "valid") {
   const keys = generateFederationIdentityKeyPair();
   gateway = new FederationGatewayWebSocketServer({
@@ -509,6 +523,162 @@ it.each([[false, false], [true, false], [false, true], [true, true]])("restores 
   await disposeManagedConnect();
   expect((await restore()).status.devices).toEqual([]);
   await expect(connect("device-" + key)).rejects.toBeDefined();
+});
+
+it("restores saved Tailscale Serve phones on offline cold start and allows durable revocation without attaching the route", async () => {
+  await prepare();
+  const attach = vi.spyOn(gateway, "attachPhone");
+  const phoneA = Buffer.alloc(32, 1).toString("base64url");
+  const phoneB = Buffer.alloc(32, 2).toString("base64url");
+  state.saved = {
+    host: randomUUID(),
+    hostname: tailHost,
+    tailscale: true,
+    privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+    devices: [
+      { key: phoneA, send: true, permissions: ["attachments", "git"] },
+      { key: phoneB, send: false },
+    ],
+  };
+  serve.mockResolvedValue({ connected: true, dnsName: tailHost, serve: { state: "off", funnel: false } });
+  const service = getManagedConnect();
+  await service.run({ action: "restore" });
+  expect(service.status.linked).toBe(true);
+  expect(service.status.state).toBe("failed");
+  expect(service.status.hostname).toBe(tailHost);
+  expect(service.status.devices).toEqual([
+    { key: phoneA, send: true, permissions: ["attachments", "git"] },
+    { key: phoneB, send: false },
+  ]);
+  expect(attach).not.toHaveBeenCalled();
+  expect(state.ingress).toBeUndefined();
+  await expect(service.run({ action: "connect-pair" })).rejects.toThrow("offline");
+  await expect(service.run({ action: "connect-permission", key: phoneA, permission: "terminal", allow: true })).rejects.toThrow("offline");
+
+  await service.run({ action: "connect-permission", key: phoneA, permission: "attachments", allow: false });
+  await service.run({ action: "connect-revoke", key: phoneB });
+  expect(attach).not.toHaveBeenCalled();
+  expect(state.ingress).toBeUndefined();
+  expect(state.saved.devices).toEqual([{ key: phoneA, send: true, permissions: ["git"] }]);
+  expect(state.saved.removed).toEqual([phoneB]);
+  expect(service.status.devices).toEqual([{ key: phoneA, send: true, permissions: ["git"] }]);
+
+  // Restart while still offline, then recover Serve.
+  await disposeManagedConnect();
+  const restarted = getManagedConnect();
+  await restarted.run({ action: "restore" });
+  expect(restarted.status.devices).toEqual([{ key: phoneA, send: true, permissions: ["git"] }]);
+  expect(attach).not.toHaveBeenCalled();
+
+  serve.mockResolvedValue({ connected: true, dnsName: tailHost, serve: { state: "on", proxyPort: 12345, funnel: false } });
+  await restarted.run({ action: "connect-retry" });
+  expect(restarted.status.state).toBe("online");
+  expect(attach).toHaveBeenCalledTimes(1);
+  expect(state.ingress).toBeUndefined();
+  expect(restarted.status.devices).toEqual([{ key: phoneA, send: true, permissions: ["git"] }]);
+  expect(attach.mock.calls[0]![1].local!.pins().map(pin => pin.id)).toEqual(["device-" + phoneA]);
+});
+
+it("model: offline restore, revoke, permission withdrawal and restart never re-enable revoked phones or attach offline", async () => {
+  await prepare();
+  const attach = vi.spyOn(gateway, "attachPhone");
+  const keys = [1, 2, 3].map(n => Buffer.alloc(32, n).toString("base64url"));
+  try {
+    await fc.assert(fc.asyncProperty(
+    fc.array(fc.oneof(
+      fc.record({ kind: fc.constant("serve-state" as const), online: fc.boolean() }),
+      fc.record({ kind: fc.constant("restore" as const) }),
+      fc.record({ kind: fc.constant("retry" as const) }),
+      fc.record({ kind: fc.constant("restart" as const) }),
+      fc.record({ kind: fc.constant("revoke" as const), key: fc.constantFrom(...keys) }),
+      fc.record({ kind: fc.constant("withdraw-attachments" as const), key: fc.constantFrom(...keys) }),
+    ), { minLength: 4, maxLength: 16 }),
+    async steps => {
+      await disposeManagedConnect();
+      attach.mockClear();
+      let serveOnline = false;
+      serve.mockImplementation(async () => serveOnline
+        ? { connected: true, dnsName: tailHost, serve: { state: "on", proxyPort: 12345, funnel: false } }
+        : { connected: true, dnsName: tailHost, serve: { state: "off", funnel: false } });
+      state.saved = {
+        host: randomUUID(),
+        hostname: tailHost,
+        tailscale: true,
+        privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+        devices: keys.map(key => ({ key, send: true, permissions: ["attachments"] })),
+      };
+      const expectedKeys = new Set(keys);
+      const expectedAttachments = new Set(keys);
+      let loaded = false;
+      for (const step of steps) {
+        const service = getManagedConnect();
+        if (step.kind === "serve-state") {
+          serveOnline = step.online;
+        } else if (step.kind === "restart") {
+          await disposeManagedConnect();
+          loaded = false;
+        } else if (step.kind === "restore" || step.kind === "retry") {
+          const beforeAttach = attach.mock.calls.length;
+          await service.run({ action: step.kind === "restore" ? "restore" : "connect-retry" });
+          loaded = true;
+          expect(service.status.linked).toBe(true);
+          expect(service.status.route).toBe("tailscale-serve");
+          expect(service.status.devices?.map(d => d.key)).toEqual([...expectedKeys]);
+          expect(state.ingress).toBeUndefined();
+          if (!serveOnline) {
+            expect(attach.mock.calls.length).toBe(beforeAttach);
+            expect(service.status.state).toBe("failed");
+          } else {
+            expect(service.status.state).toBe("online");
+            const latestPins = attach.mock.calls.at(-1)![1].local!.pins();
+            expect(latestPins.map(pin => pin.id)).toEqual([...expectedKeys].map(k => "device-" + k));
+          }
+        } else if (step.kind === "revoke") {
+          if (!loaded) continue;
+          const beforeAttach = attach.mock.calls.length;
+          await service.run({ action: "connect-revoke", key: step.key });
+          expectedKeys.delete(step.key);
+          expectedAttachments.delete(step.key);
+          expect(attach.mock.calls.length).toBe(beforeAttach);
+          expect(state.ingress).toBeUndefined();
+          expect(state.saved?.devices.map(d => d.key)).toEqual([...expectedKeys]);
+        } else if (step.kind === "withdraw-attachments") {
+          if (!loaded || !expectedKeys.has(step.key)) continue;
+          const beforeAttach = attach.mock.calls.length;
+          await service.run({ action: "connect-permission", key: step.key, permission: "attachments", allow: false });
+          expectedAttachments.delete(step.key);
+          expect(attach.mock.calls.length).toBe(beforeAttach);
+          expect(state.ingress).toBeUndefined();
+          const savedDevice = state.saved?.devices.find(d => d.key === step.key);
+          expect(savedDevice?.permissions?.includes("attachments") ?? false).toBe(false);
+        }
+      }
+    },
+  ), { numRuns: 12 });
+  } finally {
+    serve.mockImplementation(async () => ({
+      connected: true, dnsName: "studio.example.ts.net", serve: { state: "on", proxyPort: 12345, funnel: false },
+    }));
+  }
+});
+
+it("does not drop a live Tailscale Serve route on Cloudflare storage changes or a wrong-route request", async () => {
+  await prepare();
+  const service = getManagedConnect();
+  await service.run({ action: "connect-tailscale" });
+  expect(service.status.state).toBe("online");
+  expect(service.status.route).toBe("tailscale-serve");
+  // Cloudflare setup changes and closeCloudflareConnections must leave Serve open.
+  state.version++;
+  gateway.closeCloudflareConnections();
+  // A mismatched Cloudflare link request must fail without tearing down Serve.
+  await expect(service.run({ action: "connect-gateway" })).rejects.toThrow(/Unlink/);
+  expect(service.status.state).toBe("online");
+  expect(service.status.route).toBe("tailscale-serve");
+  await service.run({ action: "connect-pair" });
+  const socket = new WebSocket(endpoint, subprotocol, { headers: { ...deviceHeaders, ...tailHeaders } });
+  await once(socket, "open");
+  socket.close();
 });
 
 it("explains missing computers only while a phone is paired", async () => {

@@ -3,7 +3,7 @@ import { secretEncryption } from "../owner-host";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { CloudflareSetupDraft } from "@pwragent/shared/contracts/federation-cloudflare";
+import type { CloudflareSetupDraft, PhoneRoute } from "@pwragent/shared/contracts/federation-cloudflare";
 import { resolveDesktopConfigPath } from "../settings/desktop-config";
 import { isSecretStorageDisabledByEnv } from "../settings/desktop-secret-store";
 import { pairedDevice, type ConnectDevice } from "@pwragent/shared/contracts/pwf3-phone";
@@ -25,11 +25,39 @@ export interface ConnectRegistration {
   hostname: string;
   // Absent on early direct-tunnel registrations. Never reconnect those.
   tailscale?: true;
+  direct?: true;
+  /** External HTTPS port for Serve (omitted when 443) or listen port for Direct over tailnet. */
+  port?: number;
   gateway?: { applicationId: string; audience: string; team: string };
   devices: ConnectDevice[];
   /** Phones removed here, the last ones. They get nothing, but are told so when they come back. */
   removed?: string[];
   privateKeyPem: string;
+}
+
+/**
+ * Derives the single phone route from a saved registration. Zero or multiple
+ * route markers fail closed as an unrecognized legacy link.
+ */
+export function phoneRegistrationRoute(
+  record: Pick<ConnectRegistration, "gateway" | "tailscale" | "direct"> | undefined,
+): PhoneRoute | undefined {
+  if (!record) return undefined;
+  const markers: PhoneRoute[] = [];
+  if (record.gateway) markers.push("cloudflare");
+  if (record.tailscale === true) markers.push("tailscale-serve");
+  if (record.direct === true) markers.push("tailscale-direct");
+  return markers.length === 1 ? markers[0] : undefined;
+}
+
+export async function hasConnectRegistration(): Promise<boolean> {
+  try {
+    await fs.access(stateFile(CONNECT_FILE));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    return true;
+  }
 }
 
 export async function loadConnectRegistration(): Promise<ConnectRegistration | undefined> {
@@ -42,8 +70,20 @@ export async function loadConnectRegistration(): Promise<ConnectRegistration | u
   // so it has no phone route of its own. Drop that mode's other options too.
   if (saved.viaOnly) return undefined;
   const { host, hostname, gateway, privateKeyPem } = saved;
-  return { host, hostname, ...(saved.tailscale === true && { tailscale: true as const }), ...(gateway && { gateway }), privateKeyPem,
-    devices: saved.devices.map(pairedDevice), ...(saved.removed && { removed: saved.removed }) };
+  const port = typeof saved.port === "number" && Number.isInteger(saved.port) && saved.port >= 1 && saved.port <= 65_535
+    ? saved.port
+    : undefined;
+  return {
+    host,
+    hostname,
+    ...(saved.tailscale === true && { tailscale: true as const }),
+    ...(saved.direct === true && { direct: true as const }),
+    ...(port !== undefined && { port }),
+    ...(gateway && { gateway }),
+    privateKeyPem,
+    devices: saved.devices.map(pairedDevice),
+    ...(saved.removed && { removed: saved.removed }),
+  };
 }
 
 export async function saveConnectRegistration(value?: ConnectRegistration) {

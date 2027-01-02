@@ -293,7 +293,7 @@ export function registerCloudflareSetupIpc(): void {
         case "connect-permission":
           if (!_event.sender || isFederationWindowWebContents(_event.sender)) throw new Error("Manage phones from a local window.");
           if ((request.action === "connect-pair" || request.action === "connect-approve"
-            || request.action === "connect-permission") && !getManagedConnect().status.tailscale) setup.requirePhonePairingAllowed();
+            || request.action === "connect-permission") && getManagedConnect().status.route === "cloudflare") setup.requirePhonePairingAllowed();
           await getManagedConnect().run(request);
           return connectStatus();
         // One click from a phone that cannot reach this Mac: sign in only when

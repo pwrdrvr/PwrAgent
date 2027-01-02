@@ -622,12 +622,14 @@ export class FederationGatewayWebSocketServer {
   private cloudflareEpoch = 0;
   private pwf3?: ReturnType<typeof createRoutes>;
   private phone?: ReturnType<typeof createConnectRoute>;
+  private phoneRouteKind?: "cloudflare" | "tailscale-serve" | "tailscale-direct";
 
   attachPhone(hostname: string, options: ConnectHostOptions, tailnetReady?: () => Promise<boolean>) {
     const verify = this.options.verifyCloudflareAccessAssertion;
     if (!this.httpServer || this.stopping || this.phone || (!tailnetReady && (!verify || this.options.cloudflareEnabled?.() === false))) {
       throw new Error("Protected gateway unavailable");
     }
+    const routeKind = tailnetReady ? "tailscale-serve" : "cloudflare";
     const route = createConnectRoute(options, {
       hostname,
       verify: async request => {
@@ -647,8 +649,12 @@ export class FederationGatewayWebSocketServer {
       },
     });
     this.phone = route;
+    this.phoneRouteKind = routeKind;
     options.signal.addEventListener("abort", () => {
-      if (this.phone === route) this.phone = undefined;
+      if (this.phone === route) {
+        this.phone = undefined;
+        this.phoneRouteKind = undefined;
+      }
     }, { once: true });
     return () => this.phone === route;
   }
@@ -979,8 +985,11 @@ export class FederationGatewayWebSocketServer {
 
   closeCloudflareConnections(): void {
     this.closeCloudflareCarriers();
-    this.phone?.close();
-    this.phone = undefined;
+    if (this.phoneRouteKind === "cloudflare") {
+      this.phone?.close();
+      this.phone = undefined;
+      this.phoneRouteKind = undefined;
+    }
     for (const connection of this.connections.values()) {
       if (connection.via === "cloudflare-tunnel") (connection.terminate ?? connection.close)();
     }
