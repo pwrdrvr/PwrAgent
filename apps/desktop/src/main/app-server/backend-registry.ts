@@ -32352,6 +32352,9 @@ export class DesktopBackendRegistry {
           this.bindCodexTurnToolAvailability(threadId, turnId);
         }
         const collaborationMode = canTransferPending ? this.context.turnState.collaborationMode(pendingActiveKey) : undefined;
+        const pendingRegistration = collaborationMode && turnId !== pendingTurnId
+          ? this.context.turnState.registration(pendingModeKey)
+          : undefined;
         const pendingMode = collaborationMode ? this.context.turnState.executionMode(pendingModeKey) : undefined;
         if (collaborationMode) {
           this.context.turnState.setCollaboration(
@@ -32384,16 +32387,27 @@ export class DesktopBackendRegistry {
           // pending. A finished turn must never regain execution-mode ownership.
           if (registration !== undefined) this.context.turnState.resolveExecution(key, registration, mode);
         }
-        // Recheck after awaiting mode resolution: a terminal event can retire
-        // this start while suspended, and a newer turn may already own pending:.
-        if (this.isRetiredCodexTurnStart(delivery)) {
-          return false;
-        }
-        if (collaborationMode && turnId !== pendingTurnId) {
+        const retiredAfterModeLookup = this.isRetiredCodexTurnStart(delivery);
+        if (
+          collaborationMode
+          && turnId !== pendingTurnId
+          && (
+            !retiredAfterModeLookup
+            || (
+              this.context.turnState.registration(pendingModeKey) === pendingRegistration
+              && !this.context.turnState.hasStartReservation(threadId)
+            )
+          )
+        ) {
           // Transfer ownership before removing the placeholder and its guard.
           this.context.turnState.forgetExecution(pendingModeKey);
           this.context.turnState.unregisterTurn(pendingActiveKey);
           this.context.turnState.forgetCollaboration(pendingActiveKey);
+        }
+        // Recheck after awaiting mode resolution: a terminal event can retire
+        // this start while suspended, so do not fan out to downstream observers.
+        if (retiredAfterModeLookup) {
+          return false;
         }
       }
     }

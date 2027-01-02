@@ -306,6 +306,10 @@ describe("Codex turn terminal ownership", () => {
     await exerciseTerminalDuringModeLookup("turn/completed", "default", false, true, fc.schedulerFor([1]));
   });
 
+  it("cleans up the turn's pending placeholder when a real start is retired during its mode lookup", async () => {
+    await exerciseTerminalDuringModeLookup("turn/completed", "default", true, true, fc.schedulerFor([1, 2]));
+  });
+
   it("terminal ownership survives mode-read ordering and pending-to-real handoff", async () => {
     await fc.assert(fc.asyncProperty(
       fc.constantFrom("turn/completed", "turn/failed", "turn/cancelled"),
