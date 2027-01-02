@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { lock } from "proper-lockfile";
@@ -93,6 +93,37 @@ function completed(input: FactoryLaunchInput, detail: string, headOid = input.he
 
 // The run owns admission. An exclusive owner-profile receipt also fences distinct
 // runs targeting one branch and survives a lost response or a process restart.
+/**
+ * Checks whether any durable create receipt (base `.create` or closed-PR generation
+ * `.create-after-<n>`) for this branch exists on disk without a matching `.delivered*` receipt.
+ */
+export async function hasPendingCreateReceiptForBranch(
+  dir: string,
+  origin: Pick<GitHubRepoRef, "host" | "owner" | "repo">,
+  branch: string,
+): Promise<boolean> {
+  const key = createHash("sha256")
+    .update(JSON.stringify([origin.host.toLowerCase(), origin.owner.toLowerCase(), origin.repo.toLowerCase(), branch]))
+    .digest("hex");
+  const root = join(dir, "publication");
+  let entries: string[];
+  try {
+    entries = await readdir(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    return true;
+  }
+  const names = new Set(entries);
+  const prefix = `${key}.create`;
+  for (const name of entries) {
+    if (!name.startsWith(prefix)) continue;
+    const suffix = name.slice(prefix.length);
+    if (suffix !== "" && !/^-after-\d+$/.test(suffix)) continue;
+    if (!names.has(`${key}.delivered${suffix}`)) return true;
+  }
+  return false;
+}
+
 export function publicationReceipts(
   dir: string, target: FactoryLaunchTarget,
   input: Pick<FactoryLaunchInput, "backend" | "threadId" | "ownerProjectKey" | "worktreePath" | "headOid" | "baseOid" | "policyKey" | "baseBranch" | "claimId">,

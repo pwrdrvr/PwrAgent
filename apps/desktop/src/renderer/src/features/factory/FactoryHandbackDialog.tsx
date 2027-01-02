@@ -55,6 +55,12 @@ export function FactoryHandbackDialog(props: FactoryHandbackDialogProps) {
 
   const loadPreview = useCallback(async () => {
     const seq = ++seqRef.current;
+    // Keep focus inside the dialog before unmounting Retry/Refresh buttons and clear any stale preview.
+    if (dialogRef.current && dialogRef.current.contains(document.activeElement)
+      && document.activeElement !== safeCancelRef.current) {
+      dialogRef.current.focus();
+    }
+    setPreview(undefined);
     setLoading(true);
     setError(undefined);
     setIsGithubError(false);
@@ -71,19 +77,26 @@ export function FactoryHandbackDialog(props: FactoryHandbackDialogProps) {
         if (response.ok) {
           setPreview(response.preview);
         } else {
+          setPreview(undefined);
           setError(response.refusal);
           setIsGithubError(response.refusal.includes("Couldn't check GitHub"));
         }
       }
     } catch (cause) {
       if (seqRef.current !== seq) return;
+      setPreview(undefined);
       const message = cause instanceof Error ? cause.message : "Could not prepare publication handback.";
       setError(message);
       setIsGithubError(message.includes("Couldn't check GitHub"));
     } finally {
-      if (seqRef.current === seq) setLoading(false);
+      if (seqRef.current === seq) {
+        setLoading(false);
+        if (dialogRef.current && (document.activeElement === dialogRef.current || !dialogRef.current.contains(document.activeElement))) {
+          safeCancelRef.current?.focus();
+        }
+      }
     }
-  }, [item.backend, item.ownerProjectKey, item.projectKey, item.threadId, onAction]);
+  }, [dialogRef, item.backend, item.ownerProjectKey, item.projectKey, item.threadId, onAction]);
 
   useEffect(() => {
     void loadPreview();
@@ -95,6 +108,8 @@ export function FactoryHandbackDialog(props: FactoryHandbackDialogProps) {
 
   const handleConfirm = async () => {
     if (!preview || saving || loading) return;
+    // Retain focus on the focusable dialog surface while action buttons disable during save.
+    dialogRef.current?.focus();
     setSaving(true);
     setError(undefined);
     setStaleDigest(false);
@@ -112,7 +127,10 @@ export function FactoryHandbackDialog(props: FactoryHandbackDialogProps) {
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : "Could not hand back publication.";
       setError(message);
-      if (message.includes("Review it again")) setStaleDigest(true);
+      if (message.includes("Review it again")) {
+        setStaleDigest(true);
+        setPreview(undefined);
+      }
     } finally {
       setSaving(false);
     }
@@ -134,6 +152,7 @@ export function FactoryHandbackDialog(props: FactoryHandbackDialogProps) {
     >
       <div
         ref={dialogRef}
+        tabIndex={-1}
         className="factory-golive factory-handback-dialog"
         role="dialog"
         aria-modal="true"

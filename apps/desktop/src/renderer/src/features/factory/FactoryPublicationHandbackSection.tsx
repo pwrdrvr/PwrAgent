@@ -90,6 +90,9 @@ export function FactoryHandbackReceiptCard(props: {
           This thread is opening the PR for <code>{active.headOid}</code> on <code>{active.branch}</code> → <code>{active.baseBranch}</code>.
           PR Late stays paused until it finishes.
         </p>
+        <p className="factory-handback-card__meta">
+          Receipt <code>{active.id}</code> · Handed back from {active.blocking.stepLabel}: {active.blocking.reason}
+        </p>
       </div>
     );
   }
@@ -105,7 +108,10 @@ export function FactoryHandbackReceiptCard(props: {
           Ask this thread to push this exact commit and call <code>create_pull_request</code>, or return publication to PR Late.
         </p>
         <p className="factory-handback-card__meta">
-          Handed back {new Date(active.confirmedAt).toLocaleString()} · Settings → Git → Agent forge tools still applies.
+          Receipt <code>{active.id}</code> · Handed back {new Date(active.confirmedAt).toLocaleString()} · Settings → Git → Agent forge tools still applies.
+        </p>
+        <p className="factory-handback-card__meta">
+          Handed back from {active.blocking.stepLabel}: {active.blocking.reason}
         </p>
         {returnError ? <p role="alert">{returnError}</p> : null}
         {!item.peer && onAction ? (
@@ -166,6 +172,9 @@ export function FactoryHandbackReceiptCard(props: {
         <p>
           Opened from commit <code>{handback.headOid}</code> on <code>{handback.branch}</code>.
         </p>
+        <p className="factory-handback-card__meta">
+          Receipt <code>{handback.id}</code> · Handed back from {handback.blocking.stepLabel}: {handback.blocking.reason}
+        </p>
       </div>
     );
   }
@@ -178,6 +187,9 @@ export function FactoryHandbackReceiptCard(props: {
       </h3>
       <p>
         Previous handback for <code>{handback.headOid}</code> ended because {endedBecause}.
+      </p>
+      <p className="factory-handback-card__meta">
+        Receipt <code>{handback.id}</code> · Handed back from {handback.blocking.stepLabel}: {handback.blocking.reason}
       </p>
     </div>
   );
@@ -219,9 +231,23 @@ export function FactoryLocalBlockingSection(props: {
   const { nextStep, pausedAfter, stoppedTurn } = item.disposition;
   const issue = item.plan.find((entry) => entry.currentFailure);
   const head10 = (blocking.headOid ?? item.headOid ?? "").slice(0, 10);
+  const headingSuffix = head10 ? ` · ${head10}` : "";
   const heading = blocking.source === "failed"
-    ? `${blocking.stepLabel} failed${head10 ? ` · ${head10}` : ""}`
-    : `${blocking.stepLabel} blocked${head10 ? ` · ${head10}` : ""}`;
+    ? `${blocking.stepLabel} failed${headingSuffix}`
+    : blocking.source === "ux"
+      ? `${blocking.stepLabel} waiting for UX review${headingSuffix}`
+      : blocking.source === "quota"
+        ? `${blocking.stepLabel} waiting for quota${headingSuffix}`
+        : `${blocking.stepLabel} not started${headingSuffix}`;
+  const runningTurnNote = activeHandback
+    ? "A turn is running. PR Late stays paused while publication is handed to this thread."
+    : blocking.source === "failed" && blocking.recoverable
+      ? "A turn is running. Retry becomes available when it ends and the branch is clean."
+      : blocking.source === "ux"
+        ? "A turn is running. PR Late continues when the UX child clears this commit."
+        : blocking.source === "quota"
+          ? "A turn is running. PR Late continues when plan quota returns."
+          : "A turn is running. PR Late stays held until this is resolved or handed back.";
   const actionCopy = factoryBlockingAction(blocking, item.harnessLabel ?? item.backend);
   const unavailable = canApprove === false ? "Refresh Factory first." : handbackUnavailableReason(item);
   const canSkipPrompt = Boolean(
@@ -241,11 +267,7 @@ export function FactoryLocalBlockingSection(props: {
       <strong>{heading}</strong>
       <p role="status">{blocking.reason}</p>
       {item.agentRunning ? (
-        <p>
-          {blocking.recoverable
-            ? "A turn is running. Retry becomes available when it ends and the branch is clean."
-            : "A turn is running. PR Late stays held until this is resolved or handed back."}
-        </p>
+        <p>{runningTurnNote}</p>
       ) : null}
       {item.peer ? (
         <p>Act on {item.peer.instanceLabel}. Only that computer can hand back publication.</p>

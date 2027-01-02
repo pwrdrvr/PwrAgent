@@ -554,6 +554,8 @@ export interface FactoryPublicationHandback {
   steps: FactoryPublicationHandbackStep[];
   /** Present only when handed back from a proven-settled post-turn UX hold. */
   heldClaim?: { claimId: string; stepId: string; turnId?: string };
+  /** Single-attempt owner token while `state === "publishing"`. */
+  attemptToken?: string;
   confirmedAt: number;
   endedAt?: number;
   endReason?: string;

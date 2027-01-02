@@ -697,6 +697,83 @@ const api: Partial<DesktopApi> = {
   materializeDirectoryLaunchpad: (async () => ({ backend: "codex", threadId: "fixture-brief" })) as unknown as DesktopApi["materializeDirectoryLaunchpad"],
   submitThreadReply: (async () => ({ backend: "codex", threadId: "fixture-brief", queueStatus: "started" })) as unknown as DesktopApi["submitThreadReply"],
   listBackends: async () => ({ fetchedAt: NOW, backends: fixtureBackends }),
+  factoryPublicationHandback: params.has("late-failure") ? async (request) => {
+    const item = localItems[0]!;
+    const headOid = item.headOid!;
+    const baseOid = item.git.baseTipCommit!;
+    const policyKey = item.policyKey!;
+    const blocking = {
+      source: "failed" as const,
+      stepId: "investigate",
+      stepLabel: "Investigate",
+      reason: "Implementing session is pinned to its provider. Choose a compatible Antigravity model in PR Late setup or hand back publication for this exact commit.",
+      headOid,
+      recoverable: false,
+    };
+    const steps = [
+      { stepId: "commit", label: "Commit", state: "done" as const },
+      { stepId: "investigate", label: "Investigate", state: "failed" as const },
+      { stepId: "review", label: "/review", state: "not_done" as const },
+      { stepId: "verify", label: "Verify", state: "not_done" as const },
+    ];
+    if (request.action === "preview") {
+      return {
+        ok: true,
+        action: "preview",
+        digest: "fixture-handback-digest",
+        preview: {
+          projectKey: item.projectKey,
+          backend: item.backend,
+          threadId: item.threadId,
+          threadRef: item.threadRef,
+          title: item.title,
+          repository: "pwrdrvr/PwrAgnt",
+          branch: item.branch!,
+          headOid,
+          baseBranch: item.baseBranch,
+          baseOid,
+          policyKey,
+          enrollment: "fixture-enrollment",
+          blocking,
+          steps,
+          forgeAccess: "ask",
+          digest: "fixture-handback-digest",
+        },
+      };
+    }
+    if (request.action === "confirm") {
+      const handback = {
+        id: "hb-fixture-0001",
+        state: "active" as const,
+        projectKey: item.projectKey,
+        backend: item.backend,
+        threadId: item.threadId,
+        threadRef: item.threadRef,
+        worktreePath: item.worktreePath!,
+        branch: item.branch!,
+        headOid,
+        baseBranch: item.baseBranch,
+        baseOid,
+        policyKey,
+        enrollment: "fixture-enrollment",
+        blocking,
+        steps,
+        confirmedAt: NOW,
+      };
+      item.run = { ...item.run!, handback };
+      item.disposition = disposeLocalThread({ ...item, autopilotMode: "semi_auto", now: NOW });
+      return { ok: true, action: "confirm", handback };
+    }
+    const ended = {
+      ...item.run!.handback!,
+      state: "ended" as const,
+      endedAt: NOW + 1000,
+      endReason: "You returned it",
+    };
+    item.run = { ...item.run!, handback: ended };
+    item.disposition = disposeLocalThread({ ...item, autopilotMode: "semi_auto", now: NOW });
+    return { ok: true, action: "return", handback: ended };
+  } : undefined,
   factoryProjectSetup: params.has("pr-late") ? async (request) => {
     const { projectKey } = request;
     const assignment = "assignment" in request ? request.assignment : { workflowId: "pr-late" };

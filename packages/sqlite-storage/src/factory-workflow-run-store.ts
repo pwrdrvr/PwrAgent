@@ -146,6 +146,7 @@ export class SqliteFactoryWorkflowRunStore {
               resumed_json, held_until, log_json, handback_json, updated_at
          FROM factory_workflow_runs
         WHERE handback_json IS NOT NULL
+          AND json_extract(handback_json, '$.state') IN ('active', 'publishing')
         ORDER BY updated_at DESC
         LIMIT ?`,
     ).all(bounded) as WorkflowRunRow[];

@@ -189,17 +189,29 @@ describe("factory publication handback DST & oracle properties", () => {
     }
 
     class PublishAttemptCmd implements fc.AsyncCommand<Model, Real> {
-      constructor(readonly outcome: "deliver" | "unsent" | "crash_unreserved") {}
+      constructor(readonly outcome: "deliver" | "unsent" | "crash_unreserved" | "concurrent_lost_ack") {}
       check = () => true;
       toString = () => `publish(${this.outcome})`;
       async run(m: Model, r: Real) {
         const item = r.buildItem();
         const active = activeFactoryHandback(item);
         if (!active || active.state !== "active" || !m.enrolled || m.prCount > 0) return;
-        const moved = transitionHandbackToPublishing(r.ports.store, "codex", "ordinary", active.id, 200);
+        const tok1 = `tok-${++m.headIndex}-1`;
+        const moved = transitionHandbackToPublishing(r.ports.store, "codex", "ordinary", active.id, 200, tok1);
         if (!moved) return;
-        if (this.outcome === "unsent") {
-          expect(revertHandbackToActive(r.ports.store, "codex", "ordinary", active.id, 201)).toBe(true);
+        if (this.outcome === "concurrent_lost_ack") {
+          // Competing second attempt arrives while first is `publishing` (with lost ack):
+          // second attempt must NOT enter `publishing` and must NOT revert first attempt to `active`!
+          const tok2 = `tok-${m.headIndex}-2`;
+          expect(transitionHandbackToPublishing(r.ports.store, "codex", "ordinary", active.id, 201, tok2)).toBeUndefined();
+          expect(revertHandbackToActive(r.ports.store, "codex", "ordinary", active.id, 201, tok2)).toBe(false);
+          expect(r.ports.store.get("codex", "ordinary")?.handback?.state).toBe("publishing");
+          // Now simulate lost ack reconciled into PR #42.
+          m.prCount += 1;
+          r.recordOpenPr(active.headOid);
+          expect(completeHandbackPublished(r.ports.store, "codex", "ordinary", active.id, 42, "https://github.com/sample/project/pull/42", 203)).toBe(true);
+        } else if (this.outcome === "unsent") {
+          expect(revertHandbackToActive(r.ports.store, "codex", "ordinary", active.id, 201, tok1)).toBe(true);
         } else if (this.outcome === "crash_unreserved") {
           const rec = await recoverUnreservedPublishingHandback({
             directory: r.ports.evidenceDir,
@@ -292,7 +304,8 @@ describe("factory publication handback DST & oracle properties", () => {
     const commands = fc.commands([
       fc.constant(new ConfirmCmd()),
       fc.constant(new ReturnCmd()),
-      fc.constantFrom("deliver" as const, "unsent" as const, "crash_unreserved" as const).map((o) => new PublishAttemptCmd(o)),
+      fc.constantFrom("deliver" as const, "unsent" as const, "crash_unreserved" as const, "concurrent_lost_ack" as const)
+        .map((o) => new PublishAttemptCmd(o)),
       fc.constant(new PrLateAttemptCmd()),
       fc.constant(new DriftHeadCmd()),
       fc.constant(new ToggleEnrollCmd()),

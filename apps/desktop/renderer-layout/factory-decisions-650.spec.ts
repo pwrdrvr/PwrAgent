@@ -103,6 +103,51 @@ test.describe("Factory decision surfaces at 650px", () => {
     await expect(page.getByRole("dialog", { name: "PR Late setup" })).toBeVisible();
   });
 
+  for (const width of [650, 1440]) {
+    test(`PR Late blocking section, handback preview dialog, and receipt pass layout and axe at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: HEIGHT });
+      await page.goto("/factory-v3-1.html?theme=light&local=1&late-failure&pr-late");
+      await settle(page);
+      await selectRailRow(page, "Stream checksum validation");
+      const drawer = page.getByTestId("factory-local-drawer");
+      await expect(drawer.getByTestId("factory-blocking-section")).toBeVisible();
+      await expectNoAxeViolations(page, `pr-late-blocking-${width}`);
+
+      // Open handback preview dialog: full 40-char SHA & long reason wrap with zero overlap and zero axe violations.
+      const openBtn = drawer.getByTestId("factory-handback-open");
+      await openBtn.scrollIntoViewIfNeeded();
+      await openBtn.click();
+      const dialog = page.getByTestId("factory-handback-dialog");
+      await expect(dialog).toBeVisible();
+      await expect(dialog.locator(".factory-handback-dialog__sha")).toBeVisible();
+      const dialogOverflow = await dialog.evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+      expect(dialogOverflow).toBe(false);
+      await expectNoAxeViolations(page, `pr-late-handback-dialog-${width}`);
+
+      // Confirm handback and verify receipt card layout + axe.
+      await dialog.getByTestId("factory-handback-confirm").click();
+      await expect(dialog).toBeHidden();
+      const receipt = drawer.getByTestId("factory-handback-receipt");
+      await expect(receipt).toBeVisible();
+      await expect(receipt).toContainText("hb-fixture-0001");
+      if (width <= 760) {
+        await expectSheet(page, {
+          surface: `pr-late-handback-receipt-${width}`,
+          root: "[data-testid='factory-local-drawer']",
+          primary: "[data-testid='factory-local-drawer'] .button--primary",
+          scroller: "[data-testid='factory-local-drawer'] .factory-drawer-v3__scroll",
+        });
+      } else {
+        const overflow = await drawer.evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+        expect(overflow).toBe(false);
+        const primary = drawer.locator(".button--primary").first();
+        await primary.scrollIntoViewIfNeeded();
+        await expect(primary).toBeInViewport();
+      }
+      await expectNoAxeViolations(page, `pr-late-handback-receipt-${width}`);
+    });
+  }
+
   test("the Local drawer is a full-width sheet with a pinned action bar", async ({ page }) => {
     await open(page, "&local=1");
     await selectRailRow(page, "Stream checksum validation");

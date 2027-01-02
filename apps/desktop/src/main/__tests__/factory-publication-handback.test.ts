@@ -19,6 +19,7 @@ import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr } from "
 import { createFactoryLaunchPublisher } from "../factory-launch-publish";
 import { publishOperatorPullRequest, type OperatorPublication } from "../factory-operator-publication";
 import {
+  acquireHandbackPublishInFlight,
   completeHandbackPublished,
   endFactoryPublicationHandback,
   factoryHandbackEnrollmentDigest,
@@ -735,10 +736,29 @@ describe("PR Late blocking reasons & deliberate scoped publication handback", ()
         reopenedDb.close();
       }
 
-      // Crash recovery: unreserved `publishing` recovers to `active`.
+      // Crash recovery: unreserved `publishing` recovers to `active` (also guarded by in-flight publish & Return).
       const handbackId = (c1 as { handback: { id: string } }).handback.id;
-      const pubRun = transitionHandbackToPublishing(f.store, f.backend, f.threadId, handbackId, 200);
+      const pubRun = transitionHandbackToPublishing(f.store, f.backend, f.threadId, handbackId, 200, "tok-1");
       expect(pubRun?.handback?.state).toBe("publishing");
+      // Second concurrent transition is refused (never overwrites or succeeds on `publishing`).
+      expect(transitionHandbackToPublishing(f.store, f.backend, f.threadId, handbackId, 200, "tok-2")).toBeUndefined();
+      // Wrong attempt token cannot revert `publishing` -> `active`.
+      expect(revertHandbackToActive(f.store, f.backend, f.threadId, handbackId, 200, "tok-2")).toBe(false);
+      // In-flight guard prevents crash recovery from racing a live create.
+      const releaseInFlight = acquireHandbackPublishInFlight(f.backend, f.threadId)!;
+      try {
+        const stillPublishing = await recoverUnreservedPublishingHandback({
+          directory: f.evidenceDir,
+          store: f.store,
+          run: pubRun!,
+          origin: f.origin,
+          now: 201,
+        });
+        expect(stillPublishing.handback?.state).toBe("publishing");
+      } finally {
+        releaseInFlight();
+      }
+      // Once not in flight and no create receipt exists on disk, recovery moves `publishing` -> `active`.
       const recovered = await recoverUnreservedPublishingHandback({
         directory: f.evidenceDir,
         store: f.store,
@@ -748,6 +768,28 @@ describe("PR Late blocking reasons & deliberate scoped publication handback", ()
       });
       expect(recovered.handback?.state).toBe("active");
 
+      // Crash recovery also works via Return when unreserved, and refuses Return when a suffixed `.create-after-12` receipt exists.
+      const pubRun2 = transitionHandbackToPublishing(f.store, f.backend, f.threadId, handbackId, 202, "tok-3")!;
+      const pubDir = join(f.evidenceDir, "publication");
+      mkdirSync(pubDir, { recursive: true });
+      const branchKey = createHash("sha256")
+        .update(JSON.stringify(["github.com", "sample", "project", baseItem.branch]))
+        .digest("hex");
+      writeFileSync(join(pubDir, `${branchKey}.create`), "old");
+      writeFileSync(join(pubDir, `${branchKey}.delivered`), "old:12");
+      writeFileSync(join(pubDir, `${branchKey}.create-after-12`), "new-pending");
+      await expect(handleFactoryPublicationHandbackAction(f.ports, {
+        action: "return", backend: f.backend, threadId: f.threadId, handbackId,
+      })).rejects.toThrow(/already have reached GitHub/);
+      // Removing the pending post-closed-PR receipt lets crash recovery restore `active` cleanly.
+      rmSync(join(pubDir, `${branchKey}.create-after-12`));
+      const recovered2 = await recoverUnreservedPublishingHandback({
+        directory: f.evidenceDir, store: f.store, run: pubRun2, origin: f.origin, now: 203,
+      });
+      expect(recovered2.handback?.state).toBe("active");
+      rmSync(join(pubDir, `${branchKey}.create`));
+      rmSync(join(pubDir, `${branchKey}.delivered`));
+
       // Re-enrollment: live -> observe ends active handback; observe -> live does NOT resurrect it.
       f.setMode("observe");
       const ended = await reconcileActivePublicationHandbacks({
@@ -756,8 +798,40 @@ describe("PR Late blocking reasons & deliberate scoped publication handback", ()
       });
       expect(ended).toBe(1);
       expect(f.store.get(f.backend, f.threadId)?.handback?.state).toBe("ended");
+      // listWithHandback filters out ended/published rows so open handbacks are never crowded out.
+      expect((f.store as SqliteFactoryWorkflowRunStore).listWithHandback()).toHaveLength(0);
       f.setMode("live");
       expect(activeFactoryHandback(f.buildItem())).toBeUndefined();
+
+      // Ingress explains why the previous handback ended AND does not offer handback on quota holds.
+      const endedItem = f.buildItem();
+      const repo = { provider: "github" as const, host: "github.com", owner: "sample", repo: "project" };
+      await expect(guardFactoryLaunchCreatePullRequest(
+        f.readConfig(),
+        { repository: repo, head: endedItem.branch, backend: f.backend, threadId: f.threadId },
+        async () => "github.com/sample/project",
+        async () => [endedItem],
+        { base: "main" },
+      )).rejects.toThrow(/ended because/);
+      const quotaItem: FactoryLocalItem = {
+        ...endedItem,
+        dispatchHold: undefined,
+        run: {
+          ...endedItem.run!,
+          handback: undefined,
+          running: { stepId: "investigate", startedAt: 100, quotaHold: "Plan quota reached." },
+        },
+      };
+      await expect(guardFactoryLaunchCreatePullRequest(
+        f.readConfig(),
+        { repository: repo, head: quotaItem.branch, backend: f.backend, threadId: f.threadId },
+        async () => "github.com/sample/project",
+        async () => [quotaItem],
+        { base: "main" },
+      )).rejects.toSatisfy((error: unknown) => {
+        const msg = String(error);
+        return msg.includes("Plan quota reached.") && !msg.includes("Hand back publication");
+      });
 
       // New handback + branch drift (headOid advances) ends it automatically.
       const p2 = await handleFactoryPublicationHandbackAction(f.ports, {
@@ -813,7 +887,7 @@ describe("PR Late blocking reasons & deliberate scoped publication handback", ()
         head: { ref: itemForCreate.branch, sha: itemForCreate.headOid, repo: repoFull },
         base: { ref: "main", sha: itemForCreate.git.baseTipCommit, repo: repoFull },
       };
-      const pubPorts: OperatorPublication = {
+      const makePubPorts = (token: string): OperatorPublication => ({
         directory: f.evidenceDir,
         item: itemForCreate,
         origin: f.origin,
@@ -836,18 +910,21 @@ describe("PR Late blocking reasons & deliberate scoped publication handback", ()
         },
         attach: async () => {},
         beforeReserve: () => {
-          if (!transitionHandbackToPublishing(f.store, f.backend, f.threadId, c4.handback.id, 300)) {
+          if (!transitionHandbackToPublishing(f.store, f.backend, f.threadId, c4.handback.id, 300, token)) {
             throw new Error("Already publishing");
           }
         },
         onUnsent: () => {
-          revertHandbackToActive(f.store, f.backend, f.threadId, c4.handback.id, 301);
+          revertHandbackToActive(f.store, f.backend, f.threadId, c4.handback.id, 301, token);
         },
         onDelivered: (num, url) => {
           completeHandbackPublished(f.store, f.backend, f.threadId, c4.handback.id, num, url, 302);
         },
-      };
-      await Promise.allSettled([publishOperatorPullRequest(pubPorts), publishOperatorPullRequest(pubPorts)]);
+      });
+      await Promise.allSettled([
+        publishOperatorPullRequest(makePubPorts("attempt-a")),
+        publishOperatorPullRequest(makePubPorts("attempt-b")),
+      ]);
       expect(sentCount).toBe(1);
       expect(f.store.get(f.backend, f.threadId)?.handback).toMatchObject({
         state: "published",

@@ -76,6 +76,7 @@ import { resolveActiveProfileDir } from "../profile";
 import { handbackIdentity, handbackMessage, operatorPublicationPending, publishOperatorPullRequest, type OperatorPublication } from "../factory-operator-publication";
 import { isIdleSameWorkspaceUxChild } from "../factory/factory-launch-ux";
 import {
+  acquireHandbackPublishInFlight,
   completeHandbackPublished,
   endFactoryPublicationHandback,
   factoryHandbackEnrollmentDigest,
@@ -6532,6 +6533,8 @@ class DesktopAppServerService {
     await reconcileActivePublicationHandbacks({
       store,
       readConfig: () => getExistingDesktopConfigStore()?.read("factory"),
+      evidenceDir: path.join(resolveActiveProfileDir(), "state", "factory-launch"),
+      resolveOrigin: async (projectKey) => (await this.resolveFactoryProject(projectKey))?.origin,
       readCheckout: options?.checkWorktrees ? async (backend, threadId) => {
         let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
         try {
@@ -10166,6 +10169,13 @@ class DesktopAppServerService {
       await recoverUnreservedPublishingHandback({ directory, store, run: initialRun, origin, now: Date.now() });
     }
     const initialHandback = activeFactoryHandback(item);
+    const releaseInFlight = initialHandback && !preview
+      ? acquireHandbackPublishInFlight(backend, threadId)
+      : undefined;
+    if (initialHandback && !preview && !releaseInFlight) {
+      throw new ForgeReadError("cancelled", "Another pull request creation is already running for this handback.");
+    }
+    const attemptToken = initialHandback ? randomUUID() : undefined;
     const reservation = {
       kind: "turn" as const, turnId,
       ownsReservation: () => registry.getActiveTurnForThread({ backend, threadId })?.turnId === turnId && !signal?.aborted,
@@ -10246,31 +10256,35 @@ class DesktopAppServerService {
       };
     };
     const ports = this.factoryLaunchPublicationPorts();
-    return publishOperatorPullRequest({
-      item, directory,
-      draft: args.draft === true, origin, git: defaultThreadGitRunner, request: ports.requestGithub, authorize,
-      execute: prepare => this.forgePrToolService(context, prepare).execute("create_pull_request", args, scope, signal),
-      attach: async url => {
-        const result = await registry.attachThreadPullRequest({ backend, threadId, url });
-        if (!result || typeof result !== "object" || !("ok" in result) || !result.ok) {
-          throw new ForgeReadError("cancelled", "The PR exists. Refresh Factory and attach " + url + " to this thread.");
-        }
-      },
-      ...(initialHandback ? {
-        beforeReserve: () => {
-          const moved = transitionHandbackToPublishing(store, backend, threadId, initialHandback.id, Date.now());
-          if (!moved) {
-            throw new ForgeReadError("cancelled", "Publication handback changed or another create is already running.");
+    try {
+      return await publishOperatorPullRequest({
+        item, directory,
+        draft: args.draft === true, origin, git: defaultThreadGitRunner, request: ports.requestGithub, authorize,
+        execute: prepare => this.forgePrToolService(context, prepare).execute("create_pull_request", args, scope, signal),
+        attach: async url => {
+          const result = await registry.attachThreadPullRequest({ backend, threadId, url });
+          if (!result || typeof result !== "object" || !("ok" in result) || !result.ok) {
+            throw new ForgeReadError("cancelled", "The PR exists. Refresh Factory and attach " + url + " to this thread.");
           }
         },
-        onUnsent: () => {
-          revertHandbackToActive(store, backend, threadId, initialHandback.id, Date.now());
-        },
-        onDelivered: (prNumber, prUrl) => {
-          completeHandbackPublished(store, backend, threadId, initialHandback.id, prNumber, prUrl, Date.now());
-        },
-      } : {}),
-    }, preview, reconcileOnly);
+        ...(initialHandback && attemptToken ? {
+          beforeReserve: () => {
+            const moved = transitionHandbackToPublishing(store, backend, threadId, initialHandback.id, Date.now(), attemptToken);
+            if (!moved) {
+              throw new ForgeReadError("cancelled", "Publication handback changed or another create is already running.");
+            }
+          },
+          onUnsent: () => {
+            revertHandbackToActive(store, backend, threadId, initialHandback.id, Date.now(), attemptToken);
+          },
+          onDelivered: (prNumber, prUrl) => {
+            completeHandbackPublished(store, backend, threadId, initialHandback.id, prNumber, prUrl, Date.now());
+          },
+        } : {}),
+      }, preview, reconcileOnly);
+    } finally {
+      releaseInFlight?.();
+    }
   }
 
   /** The repository and settled arguments of a call, so an approval prompt names them and a bad call fails first. */

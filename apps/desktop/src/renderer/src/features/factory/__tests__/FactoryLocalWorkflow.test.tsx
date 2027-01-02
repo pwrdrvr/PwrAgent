@@ -899,7 +899,7 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
       now: NOW,
     });
 
-    const onHandback = vi.fn(async (req: import("@pwragent/shared/factory-workflow").FactoryPublicationHandbackRequest) => {
+    const onHandback = vi.fn(async (req: import("@pwragent/shared/factory-workflow").FactoryPublicationHandbackRequest): Promise<import("@pwragent/shared/factory-workflow").FactoryPublicationHandbackResponse> => {
       if (req.action === "preview") {
         return {
           ok: true as const,
@@ -999,45 +999,54 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     const view = render(renderDrawer(item));
 
     // Blocking reason appears ONCE, inside role="status", even while status turn is running.
+    // Denied hold uses distinct "not started" heading and tailored running-turn copy (not Retry).
     expect(screen.getAllByText(reason)).toHaveLength(1);
     expect(screen.getByText(reason)).toHaveAttribute("role", "status");
+    expect(screen.getByText(`Investigate not started · ${head.slice(0, 10)}`)).toBeVisible();
+    expect(screen.getByText("A turn is running. PR Late stays held until this is resolved or handed back.")).toBeVisible();
     // Ordinary running turn does NOT disable handback.
     const openBtn = screen.getByTestId("factory-handback-open");
     expect(openBtn).not.toHaveAttribute("aria-disabled");
 
-    // Open preview dialog: initial focus lands on Cancel, full 40-char SHA is shown, Confirm succeeds.
+    // Open preview dialog: focusable dialog surface (tabIndex=-1), initial focus on Cancel, full 40-char SHA shown.
     await act(async () => {
       fireEvent.click(openBtn);
     });
     const dialog = await screen.findByTestId("factory-handback-dialog");
+    expect(dialog).toHaveAttribute("tabindex", "-1");
     expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
     expect(await within(dialog).findByText(head)).toBeVisible();
     expect(within(dialog).getByText("Done")).toBeVisible();
     expect(within(dialog).getByText("Not done")).toBeVisible();
+
+    // If a stale confirm triggers refresh and refresh fails, old preview is cleared so Confirm stays disabled!
+    onHandback.mockRejectedValueOnce(new Error("The branch or its evidence changed. Review it again."));
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("factory-handback-confirm"));
+    });
+    expect(within(dialog).getByTestId("factory-handback-confirm")).toBeDisabled();
+    onHandback.mockResolvedValueOnce({ ok: false as const, action: "preview" as const, refusal: "Couldn't check GitHub for an existing PR." });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Refresh preview" }));
+    });
+    expect(within(dialog).getByTestId("factory-handback-confirm")).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "Try again" })).toBeVisible();
+
+    // Retry preview succeeds and Confirm closes dialog & requests refresh.
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
+    });
+    expect(await within(dialog).findByText(head)).toBeVisible();
     await act(async () => {
       fireEvent.click(within(dialog).getByTestId("factory-handback-confirm"));
     });
     await waitFor(() => expect(onRefresh).toHaveBeenCalledOnce());
 
-    // Dirty tree keeps button mounted with aria-disabled="true" + aria-describedby.
-    const dirtyItem = { ...item, git: { ...item.git, dirtyFiles: 1 } };
-    view.rerender(renderDrawer(dirtyItem));
-    const disabledBtn = screen.getByTestId("factory-handback-open");
-    expect(disabledBtn).toHaveAttribute("aria-disabled", "true");
-    const descId = disabledBtn.getAttribute("aria-describedby");
-    expect(descId).toBeTruthy();
-    expect(document.getElementById(descId!)?.textContent).toContain("Hand back unavailable.");
-
-    // Peer row omits Hand back publication… and directs operator to owning computer.
-    const peerItem = { ...item, peer: { instanceId: "studio", instanceLabel: "Studio" } };
-    view.rerender(renderDrawer(peerItem));
-    expect(screen.queryByTestId("factory-handback-open")).toBeNull();
-    expect(screen.getByText("Act on Studio. Only that computer can hand back publication.")).toBeVisible();
-
-    // Active receipt card hides Retry/Approve/Skip/Continue and supports inline Return confirmation.
+    // Async refresh renders active receipt card -> focus moves to receipt heading, shows receipt ID & preserved reason,
+    // hides PR Late actions, and tailors running-turn copy for active handback!
     const handedItem = {
       ...item,
-      agentRunning: false,
+      agentRunning: true,
       run: {
         backend: item.backend,
         threadId: item.threadId,
@@ -1067,14 +1076,55 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
       },
     };
     view.rerender(renderDrawer(handedItem));
-    expect(screen.getByTestId("factory-handback-receipt")).toHaveTextContent(`Publication handed to this thread · ${head.slice(0, 10)}`);
+    const receipt = screen.getByTestId("factory-handback-receipt");
+    expect(receipt).toHaveTextContent(`Publication handed to this thread · ${head.slice(0, 10)}`);
+    expect(receipt).toHaveTextContent("hb-ui-1");
+    expect(receipt).toHaveTextContent(`Handed back from Investigate: ${reason}`);
+    expect(within(receipt).getByRole("heading", { level: 3 })).toHaveFocus();
+    expect(screen.getByText(`Investigate waiting for UX review · ${head.slice(0, 10)}`)).toBeVisible();
+    expect(screen.getByText("A turn is running. PR Late stays paused while publication is handed to this thread.")).toBeVisible();
     expect(screen.getByText(/Waiting · investigate/i)).toBeVisible();
     expect(screen.queryByRole("button", { name: /Retry|Approve ready PR/ })).toBeNull();
+
+    // Return to PR Late -> inline confirmation -> async refresh renders ended receipt -> focus moves to ended heading!
     fireEvent.click(screen.getByTestId("factory-handback-return"));
     expect(screen.getByTestId("factory-handback-return-confirm")).toHaveFocus();
     await act(async () => {
       fireEvent.click(screen.getByTestId("factory-handback-return-confirm"));
     });
     await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(2));
+    const endedItem = {
+      ...handedItem,
+      agentRunning: false,
+      run: {
+        ...handedItem.run,
+        handback: {
+          ...handedItem.run.handback,
+          state: "ended" as const,
+          endedAt: NOW + 10,
+          endReason: "You returned it",
+        },
+      },
+    };
+    view.rerender(renderDrawer(endedItem));
+    const endedReceipt = screen.getByTestId("factory-handback-receipt");
+    expect(endedReceipt).toHaveTextContent("hb-ui-1");
+    expect(endedReceipt).toHaveTextContent(`Handed back from Investigate: ${reason}`);
+    expect(within(endedReceipt).getByRole("heading", { level: 3 })).toHaveFocus();
+
+    // Dirty tree keeps button mounted with aria-disabled="true" + aria-describedby.
+    const dirtyItem = { ...item, git: { ...item.git, dirtyFiles: 1 } };
+    view.rerender(renderDrawer(dirtyItem));
+    const disabledBtn = screen.getByTestId("factory-handback-open");
+    expect(disabledBtn).toHaveAttribute("aria-disabled", "true");
+    const descId = disabledBtn.getAttribute("aria-describedby");
+    expect(descId).toBeTruthy();
+    expect(document.getElementById(descId!)?.textContent).toContain("Hand back unavailable.");
+
+    // Peer row omits Hand back publication… and directs operator to owning computer.
+    const peerItem = { ...item, peer: { instanceId: "studio", instanceLabel: "Studio" } };
+    view.rerender(renderDrawer(peerItem));
+    expect(screen.queryByTestId("factory-handback-open")).toBeNull();
+    expect(screen.getByText("Act on Studio. Only that computer can hand back publication.")).toBeVisible();
   });
 });

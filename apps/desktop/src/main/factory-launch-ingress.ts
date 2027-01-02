@@ -297,26 +297,39 @@ export async function guardFactoryLaunchCreatePullRequest(
       );
     }
 
-    // No active handback: check active working claim, active UX child, then blocking reason.
+    // No active handback: check ended handback note, active working claim, active UX child, then blocking reason.
+    const endedHandback = handback?.state === "ended" && handback.endReason ? handback : undefined;
+    const endedPrefix = endedHandback
+      ? `The handback for ${endedHandback.headOid.slice(0, 10)} ended because ${endedHandback.endReason}. `
+      : "";
     if (isRunningActiveClaim(self)) {
       const label = stepLabelOf(self, self.run!.running!.stepId);
       throw new ForgeReadError(
         "forbidden",
-        `PR Late can't confirm this request. ${label} is running. Wait for it to finish, then check Factory.`,
+        `${endedPrefix}PR Late can't confirm this request. ${label} is running. Wait for it to finish, then check Factory.`,
       );
     }
     if (activeUxChild) {
       throw new ForgeReadError(
         "forbidden",
-        "PR Late can't confirm this request. The UX child is still running on this checkout. Wait for it to finish, then check Factory.",
+        `${endedPrefix}PR Late can't confirm this request. The UX child is still running on this checkout. Wait for it to finish, then check Factory.`,
       );
     }
     const blocking = factoryBlockingReason(self);
     if (blocking && !(offer && blocking.source === "unconfirmed_pr")) {
       const head10 = (blocking.headOid ?? self.headOid ?? "").slice(0, 10) || "current head";
+      const guidance = blocking.source === "quota"
+        ? "Tell the operator. Factory continues when plan quota returns, or they can check project budget in Factory."
+        : "Tell the operator. In Factory, they can fix this step or choose Hand back publication for this commit.";
       throw new ForgeReadError(
         "forbidden",
-        `PR Late can't confirm this request. ${blocking.stepLabel} is blocked at ${head10}: ${blocking.reason} Tell the operator. In Factory, they can fix this step or choose Hand back publication for this commit. Do not use gh to bypass this workflow.`,
+        `${endedPrefix}PR Late can't confirm this request. ${blocking.stepLabel} is blocked at ${head10}: ${blocking.reason} ${guidance} Do not use gh to bypass this workflow.`,
+      );
+    }
+    if (endedHandback) {
+      throw new ForgeReadError(
+        "forbidden",
+        `${endedPrefix}PR Late owns publication again. Check Factory. Do not use gh to bypass this workflow.`,
       );
     }
     if (self.review?.open || self.review?.status === "running") {

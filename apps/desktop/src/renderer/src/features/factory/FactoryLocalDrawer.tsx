@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
 import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import {
   activeFactoryHandback,
@@ -119,8 +119,19 @@ function FactoryLocalDrawerSheet(props: {
   const [confirmOpenPrNow, setConfirmOpenPrNow] = useState(false);
   const [landingMethod, setLandingMethod] = useState<FactoryLocalLandingMethod>("squash");
   const [handbackDialogOpen, setHandbackDialogOpen] = useState(false);
+  const [pendingReceiptFocus, setPendingReceiptFocus] = useState<"active" | "ended" | null>(null);
   const handbackOpenerRef = useRef<HTMLButtonElement>(null);
   const receiptHeadingRef = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    if (!pendingReceiptFocus) return;
+    const state = item.run?.handback?.state;
+    if ((pendingReceiptFocus === "active" && (state === "active" || state === "publishing"))
+      || (pendingReceiptFocus === "ended" && state === "ended")) {
+      receiptHeadingRef.current?.focus();
+      setPendingReceiptFocus(null);
+    }
+  }, [pendingReceiptFocus, item.run?.handback?.state, item.run?.handback?.id]);
 
   const nextStep = item.disposition.nextStep;
   const { pausedAfter, stoppedTurn } = item.disposition;
@@ -556,7 +567,10 @@ function FactoryLocalDrawerSheet(props: {
               busy={busy}
               receiptHeadingRef={receiptHeadingRef}
               onAction={props.onHandback}
-              onReturned={props.onRefreshAfterHandback}
+              onReturned={() => {
+                setPendingReceiptFocus("ended");
+                props.onRefreshAfterHandback?.();
+              }}
             />
           ) : null}
           {protectedLate ? (
@@ -918,9 +932,9 @@ function FactoryLocalDrawerSheet(props: {
           returnFocus={handbackOpenerRef}
           onAction={props.onHandback}
           onConfirmed={() => {
+            setPendingReceiptFocus("active");
             setHandbackDialogOpen(false);
             props.onRefreshAfterHandback?.();
-            requestAnimationFrame(() => receiptHeadingRef.current?.focus());
           }}
           onClose={() => setHandbackDialogOpen(false)}
         />

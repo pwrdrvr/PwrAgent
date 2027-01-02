@@ -20,7 +20,7 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import type { FactoryAutomaticSchedulerPorts } from "../factory-automatic-scheduler";
 import { findFactoryLaunchPull } from "../factory-launch-forge";
-import { publicationReceipts } from "../factory-launch-publish";
+import { hasPendingCreateReceiptForBranch, publicationReceipts } from "../factory-launch-publish";
 import { operatorPublicationPending } from "../factory-operator-publication";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import type { GitHubRepoRef } from "../pr-status/git-remote";
@@ -184,20 +184,65 @@ export function endFactoryPublicationHandback(
   return store.compareAndSet(run, next) ? next : undefined;
 }
 
+const inFlightHandbackPublishes = new Set<string>();
+
+function inFlightKey(backend: FactoryWorkflowRun["backend"], threadId: string): string {
+  return `${backend}\u0000${threadId}`;
+}
+
+/** Acquires an exclusive in-process publish guard for this thread; returns release fn or undefined if busy. */
+export function acquireHandbackPublishInFlight(
+  backend: FactoryWorkflowRun["backend"],
+  threadId: string,
+): (() => void) | undefined {
+  const key = inFlightKey(backend, threadId);
+  if (inFlightHandbackPublishes.has(key)) return undefined;
+  inFlightHandbackPublishes.add(key);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    inFlightHandbackPublishes.delete(key);
+  };
+}
+
+export function isHandbackPublishInFlight(
+  backend: FactoryWorkflowRun["backend"],
+  threadId: string,
+): boolean {
+  return inFlightHandbackPublishes.has(inFlightKey(backend, threadId));
+}
+
+function handbackOperatorPendingItem(handback: FactoryPublicationHandback): FactoryLocalItem {
+  return {
+    workflowId: BUILTIN_PR_LATE_WORKFLOW_ID,
+    projectKey: handback.projectKey,
+    ownerProjectKey: handback.projectKey,
+    backend: handback.backend,
+    threadId: handback.threadId,
+    threadRef: handback.threadRef,
+    worktreePath: handback.worktreePath,
+    branch: handback.branch,
+    headOid: handback.headOid,
+    baseBranch: handback.baseBranch,
+  } as FactoryLocalItem;
+}
+
 export function transitionHandbackToPublishing(
   store: FactoryAutomaticSchedulerPorts["store"],
   backend: FactoryWorkflowRun["backend"],
   threadId: string,
   handbackId: string,
   at: number,
+  attemptToken: string,
 ): FactoryWorkflowRun | undefined {
   const run = store.get(backend, threadId);
   if (!run?.handback || run.handback.id !== handbackId) return undefined;
-  if (run.handback.state === "publishing") return run;
+  // Only one attempt may move `active` -> `publishing`; never admit a second concurrent caller.
   if (run.handback.state !== "active") return undefined;
   const next: FactoryWorkflowRun = {
     ...run,
-    handback: { ...run.handback, state: "publishing" },
+    handback: { ...run.handback, state: "publishing", attemptToken },
     updatedAt: at,
   };
   return store.compareAndSet(run, next) ? next : undefined;
@@ -209,12 +254,15 @@ export function revertHandbackToActive(
   threadId: string,
   handbackId: string,
   at: number,
+  attemptToken: string,
 ): boolean {
   const run = store.get(backend, threadId);
   if (!run?.handback || run.handback.id !== handbackId || run.handback.state !== "publishing") return false;
+  if (!attemptToken || run.handback.attemptToken !== attemptToken) return false;
+  const { attemptToken: _cleared, ...rest } = run.handback;
   const next: FactoryWorkflowRun = {
     ...run,
-    handback: { ...run.handback, state: "active" },
+    handback: { ...rest, state: "active" },
     updatedAt: at,
   };
   return store.compareAndSet(run, next);
@@ -233,10 +281,11 @@ export function completeHandbackPublished(
   if (!run?.handback || run.handback.id !== handbackId) return false;
   if (run.handback.state === "published" && run.handback.prNumber === prNumber) return true;
   if (run.handback.state !== "publishing" && run.handback.state !== "active") return false;
+  const { attemptToken: _cleared, ...rest } = run.handback;
   const next = appendHandbackLog(
     {
       ...run,
-      handback: { ...run.handback, state: "published", prNumber, prUrl },
+      handback: { ...rest, state: "published", prNumber, prUrl },
     },
     run.handback.headOid,
     at,
@@ -246,8 +295,9 @@ export function completeHandbackPublished(
 }
 
 /**
- * If the process crashed after CAS-entering `publishing` but before reserving the
- * durable create receipt on disk, no GitHub create was ever sent. Recover to `active`.
+ * If the process crashed after CAS-entering `publishing` but before reserving a
+ * durable create receipt on disk (base or post-closed-PR generation), no GitHub
+ * create was ever sent. Guarded against live in-flight creates in this process.
  */
 export async function recoverUnreservedPublishingHandback(params: {
   directory: string;
@@ -259,36 +309,18 @@ export async function recoverUnreservedPublishingHandback(params: {
   const { directory, store, run, origin, now } = params;
   const handback = run.handback;
   if (!handback || handback.state !== "publishing") return run;
-  const dummyTarget = {
-    branch: handback.branch,
-    headOid: handback.headOid,
-    worktreePath: handback.worktreePath,
-    baseBranch: handback.baseBranch,
-    baseOid: handback.baseOid,
-    origin,
-    remote: origin.remoteName ?? "origin",
-    authorize: async () => {},
-  };
-  const checkCreate = async (claimId: "operator-draft" | "operator-ready") => {
-    const receipts = publicationReceipts(directory, dummyTarget, {
-      ...dummyTarget,
-      backend: handback.backend,
-      threadId: handback.threadId,
-      ownerProjectKey: handback.projectKey,
-      baseOid: "",
-      policyKey: "",
-      claimId,
-    });
-    return await receipts.prior("create");
-  };
-  const [readyPrior, draftPrior] = await Promise.all([
-    checkCreate("operator-ready"),
-    checkCreate("operator-draft"),
+  if (isHandbackPublishInFlight(run.backend, run.threadId)) return run;
+  const [hasCreate, hasPending] = await Promise.all([
+    hasPendingCreateReceiptForBranch(directory, origin, handback.branch),
+    operatorPublicationPending(directory, handbackOperatorPendingItem(handback)),
   ]);
-  if (readyPrior || draftPrior) return run;
+  if (hasCreate || hasPending) return run;
+  // Re-check in-flight guard after async filesystem reads so a live create cannot be raced.
+  if (isHandbackPublishInFlight(run.backend, run.threadId)) return run;
+  const { attemptToken: _cleared, ...rest } = handback;
   const recovered: FactoryWorkflowRun = {
     ...run,
-    handback: { ...handback, state: "active" },
+    handback: { ...rest, state: "active" },
     updatedAt: now,
   };
   return store.compareAndSet(run, recovered) ? recovered : (store.get(run.backend, run.threadId) ?? run);
@@ -561,6 +593,20 @@ export async function handleFactoryPublicationHandbackAction(
       now,
       `Publication handed to thread for ${preview.branch} at ${preview.headOid.slice(0, 10)}.`,
     );
+    // Synchronous recheck right before CAS after any awaited evaluation work.
+    const liveConfig = ports.readConfig();
+    const liveEnrollment = factoryHandbackEnrollmentDigest(preview.projectKey, liveConfig, preview.threadRef);
+    const liveActiveTurn = ports.activeTurnId(request.backend, request.threadId);
+    if (!ports.leaseHeld()
+      || ports.isSchedulerBusy(evaluated.item.key)
+      || ports.isOpeningPullRequest(request.backend, request.threadId)
+      || ports.isLiveReviewRunning(request.backend, request.threadId)
+      || isHandbackPublishInFlight(request.backend, request.threadId)
+      || !isThreadEnrolledInPrLate(preview.projectKey, liveConfig, preview.threadRef)
+      || liveEnrollment !== preview.enrollment
+      || (preview.heldClaim?.turnId && liveActiveTurn === preview.heldClaim.turnId)) {
+      throw new Error("The branch or its evidence changed. Review it again.");
+    }
     if (!ports.store.compareAndSet(run, next)) {
       // Re-check for concurrent duplicate confirm winning CAS.
       const raced = ports.store.get(request.backend, request.threadId)?.handback;
@@ -585,19 +631,55 @@ export async function handleFactoryPublicationHandbackAction(
   if (!ports.leaseHeld()) {
     throw new Error("Another PwrAgent process runs Factory for this profile.");
   }
-  const run = ports.store.get(request.backend, request.threadId);
-  const current = run?.handback;
+  if (isHandbackPublishInFlight(request.backend, request.threadId)) {
+    throw new Error("The thread is already opening this PR.");
+  }
+  let run = ports.store.get(request.backend, request.threadId);
+  let current = run?.handback;
   if (!run || !current || current.id !== request.handbackId) {
     throw new Error("This publication handback is no longer active. Refresh Factory.");
-  }
-  if (current.state === "publishing") {
-    throw new Error("The thread is already opening this PR.");
   }
   if (current.state === "published") {
     throw new Error("A PR was already opened from this handback.");
   }
   if (current.state === "ended") {
     return { ok: true, action: "return", handback: current };
+  }
+  const origin = await ports.resolveOrigin(current.projectKey);
+  if (current.state === "publishing") {
+    if (!origin || origin.host !== "github.com") {
+      throw new Error("The thread is already opening this PR.");
+    }
+    run = await recoverUnreservedPublishingHandback({
+      directory: ports.evidenceDir,
+      store: ports.store,
+      run,
+      origin,
+      now,
+    });
+    current = run.handback;
+    if (!current || current.id !== request.handbackId) {
+      throw new Error("This publication handback is no longer active. Refresh Factory.");
+    }
+    if (current.state === "publishing") {
+      throw new Error("A PR request may already have reached GitHub. Check GitHub first.");
+    }
+    if (current.state === "published") {
+      throw new Error("A PR was already opened from this handback.");
+    }
+    if (current.state === "ended") {
+      return { ok: true, action: "return", handback: current };
+    }
+  }
+  // Never accept Return if a create receipt or pending operator publication exists on disk.
+  const [hasCreate, hasPending] = await Promise.all([
+    origin && origin.host === "github.com"
+      ? hasPendingCreateReceiptForBranch(ports.evidenceDir, origin, current.branch)
+      : Promise.resolve(false),
+    operatorPublicationPending(ports.evidenceDir, handbackOperatorPendingItem(current)),
+  ]);
+  if (hasCreate || hasPending || isHandbackPublishInFlight(request.backend, request.threadId)) {
+    throw new Error("A PR request may already have reached GitHub. Check GitHub first.");
   }
   const updated = endFactoryPublicationHandback(ports.store, run, "You returned it", now);
   if (!updated?.handback) {
@@ -620,6 +702,8 @@ export async function handleFactoryPublicationHandbackAction(
 export async function reconcileActivePublicationHandbacks(ports: {
   store: FactoryAutomaticSchedulerPorts["store"] & { listWithHandback?: () => FactoryWorkflowRun[] };
   readConfig(): HandbackConfigSlice | undefined;
+  evidenceDir?: string;
+  resolveOrigin?: (projectKey: string) => Promise<(GitHubRepoRef & { remoteName?: string }) | undefined>;
   readCheckout?: (backend: FactoryWorkflowRun["backend"], threadId: string) => Promise<{
     worktreePath?: string;
     branch?: string;
@@ -634,8 +718,23 @@ export async function reconcileActivePublicationHandbacks(ports: {
   const config = ports.readConfig();
   const now = ports.now?.() ?? Date.now();
   let endedCount = 0;
-  for (const run of runs) {
-    const handback = run.handback;
+  for (let run of runs) {
+    let handback = run.handback;
+    if (!handback) continue;
+    if (handback.state === "publishing" && ports.evidenceDir && ports.resolveOrigin
+      && !isHandbackPublishInFlight(run.backend, run.threadId)) {
+      const origin = await ports.resolveOrigin(handback.projectKey).catch(() => undefined);
+      if (origin && origin.host === "github.com") {
+        run = await recoverUnreservedPublishingHandback({
+          directory: ports.evidenceDir,
+          store: ports.store,
+          run,
+          origin,
+          now,
+        });
+        handback = run.handback;
+      }
+    }
     if (!handback || handback.state !== "active") continue;
     const enrolled = isThreadEnrolledInPrLate(handback.projectKey, config, handback.threadRef);
     const enrollment = factoryHandbackEnrollmentDigest(handback.projectKey, config, handback.threadRef);
