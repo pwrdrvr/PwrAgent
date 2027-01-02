@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.50 - 2027-01-02
+- Local Thread Access - New local threads default to Full Access for Codex, Claude, Antigravity, and Grok when you have no provider access default set. Eligible routine prompts can be approved automatically during a turn.
+- iPhone - Pair over a private Tailscale network with explicit device approval. Change model and access on existing threads, and browse or type while a GPT Live call stays connected.
+- iPhone History and Drafts - Pull down at the top of a transcript to load older messages. Restore unsent drafts offline.
+- Factory and Reviews - Retry Verify from the thread or Factory, see what upfront UX evidence is missing, and review contributor PRs through a private, isolated review path.
+- Agents - Detect Antigravity CLI on Windows and recover more Antigravity sub-agent transcripts. Grok requires CLI 1.0.70 or newer.
+- Composer - Choose whether the keyboard shortcuts steer by default.
+
 ## v1.6.49 - 2027-01-01
 - Factory Verify - Run verification in a repository's Codex environment. Keep setup errors, review findings, and verification failures visible while PR checks update.
 - Pull Requests - Show when GitHub polling is unavailable or PR details are still loading, and resume polling sooner after a network interruption.
