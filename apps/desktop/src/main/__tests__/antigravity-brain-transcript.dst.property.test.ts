@@ -18,7 +18,7 @@ import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 interface ColdOpenDstScenario {
   initialTurns: number;
   concurrentReaderCount: number;
-  appendTurnMidFlight: boolean;
+  appendMode: "none" | "both" | "brain-only";
   abortPassiveTail: boolean;
   wakeWithPromptAfter: boolean;
 }
@@ -81,26 +81,28 @@ async function runColdOpenDstScenario(
   await fs.mkdir(logsDir, { recursive: true });
   const brainFile = path.join(logsDir, "transcript_full.jsonl");
 
-  const appendTurn = async (turnIndex: number) => {
+  const appendTurn = async (turnIndex: number, brainOnly = false) => {
     const at = baseAt + turnIndex * 10_000;
     const turnId = `dst-turn-${turnIndex}`;
-    rolloutStore.appendUpdate({
-      backendId: "acp:antigravity",
-      sessionId,
-      receivedAt: at,
-      update: {
-        kind: "pwragent_user_prompt",
-        turnId,
-        prompt: `DST prompt ${turnIndex}`,
-        pwragentAntigravityProviderHistory: true,
-      },
-    });
-    rolloutStore.appendUpdate({
-      backendId: "acp:antigravity",
-      sessionId,
-      receivedAt: at + 3_000,
-      update: { kind: "turn_finished", turnId, pwragentHadAssistantOutput: true },
-    });
+    if (!brainOnly) {
+      rolloutStore.appendUpdate({
+        backendId: "acp:antigravity",
+        sessionId,
+        receivedAt: at,
+        update: {
+          kind: "pwragent_user_prompt",
+          turnId,
+          prompt: `DST prompt ${turnIndex}`,
+          pwragentAntigravityProviderHistory: true,
+        },
+      });
+      rolloutStore.appendUpdate({
+        backendId: "acp:antigravity",
+        sessionId,
+        receivedAt: at + 3_000,
+        update: { kind: "turn_finished", turnId, pwragentHadAssistantOutput: true },
+      });
+    }
     const lines = [
       JSON.stringify({
         step_index: turnIndex * 2,
@@ -208,11 +210,14 @@ async function runColdOpenDstScenario(
       }
     });
 
-    if (scenario.appendTurnMidFlight) {
+    if (scenario.appendMode !== "none") {
+      // Seed the full-replay cache before the mid-flight append so stat-based
+      // invalidation is exercised even when rollout.jsonl (overlayCut) is unchanged.
+      await adapter.readReplay("acp:antigravity", sessionId, { allowProviderWake: true });
       pending += 1;
       void scheduler.schedule(Promise.resolve(), "append-turn").then(async () => {
         try {
-          await appendTurn(scenario.initialTurns);
+          await appendTurn(scenario.initialTurns, scenario.appendMode === "brain-only");
         } finally {
           pending -= 1;
         }
@@ -233,7 +238,7 @@ async function runColdOpenDstScenario(
 
     // After append completes, a fresh read must observe the new turn (stat invalidation).
     const settled = await adapter.readReplay("acp:antigravity", sessionId, { allowProviderWake: true });
-    const expectedTurnCount = scenario.initialTurns + (scenario.appendTurnMidFlight ? 1 : 0);
+    const expectedTurnCount = scenario.initialTurns + (scenario.appendMode !== "none" ? 1 : 0);
     expect(settled.messages.filter((m) => m.role === "user")).toHaveLength(expectedTurnCount);
     expect(spawns).toBe(0);
 
@@ -260,7 +265,7 @@ describe("antigravity cold-open brain hydration DST", () => {
         fc.record<ColdOpenDstScenario>({
           initialTurns: fc.integer({ min: 1, max: 4 }),
           concurrentReaderCount: fc.integer({ min: 1, max: 3 }),
-          appendTurnMidFlight: fc.boolean(),
+          appendMode: fc.constantFrom("none" as const, "both" as const, "brain-only" as const),
           abortPassiveTail: fc.boolean(),
           wakeWithPromptAfter: fc.boolean(),
         }),
@@ -268,7 +273,7 @@ describe("antigravity cold-open brain hydration DST", () => {
           await runColdOpenDstScenario(scheduler, scenario);
         },
       ),
-      { numRuns: Math.min(dstRunCount(8), 5) },
+      { numRuns: dstRunCount(5) },
     );
   });
 });
