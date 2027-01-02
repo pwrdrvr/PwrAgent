@@ -88,6 +88,8 @@ describe.skipIf(process.platform === "win32")("POSIX environment bootstrap", () 
     existingNvmPnpm = false,
     miseInstallFail = false,
     miseWhichFail = false,
+    miseWhichOutput,
+    nodeShadowFunction = false,
     corepackExitCode = 0,
     corepackRaceCreatesPnpm = false,
     readOnlyNodeBin = false,
@@ -191,6 +193,7 @@ exit ${corepackExitCode}
     }
 
     if (mode === "mise") {
+      const whichOut = miseWhichOutput !== undefined ? miseWhichOutput : `${miseNodeBin}/node`;
       writeExecutable(path.join(toolBin, "mise"), `#!/bin/sh
 echo "mise PREFIX=\${PREFIX-<unset>} IDIOMATIC=\${MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS-<unset>} $*" >> "$BOOTSTRAP_TRACE"
 case "$1" in
@@ -198,7 +201,7 @@ case "$1" in
     ${miseInstallFail ? "echo 'mise install failed' >&2; exit 19" : "exit 0"}
     ;;
   which)
-    ${miseWhichFail ? "echo 'mise ERROR node is not installed' >&2; exit 1" : `printf '%s\\n' '${miseNodeBin.replaceAll("'", "'\\''")}/node'`}
+    ${miseWhichFail ? "echo 'mise ERROR node is not installed' >&2; exit 1" : `printf '%s\\n' '${whichOut.replaceAll("'", "'\\''")}'`}
     ;;
   env)
     printf "export PATH='%s'\\n" "${(systemBeforeShims
@@ -216,7 +219,7 @@ esac
       writeFileSync(path.join(nvmDir, "nvm.sh"), `echo "nvm.sh sourced arg1=\${1-<none>} PREFIX=\${PREFIX-<unset>}" >> "$BOOTSTRAP_TRACE"
 nvm() {
   echo "nvm-from-script PREFIX=\${PREFIX-<unset>} $*" >> "$BOOTSTRAP_TRACE"
-  ${nvmActionFail ? "echo 'nvm command failed' >&2; return 17" : `PATH="${nvmNodeBin}:$PATH"; export PATH; return 0`}
+  ${nvmActionFail ? "echo 'nvm command failed' >&2; return 17" : `PATH="${nvmNodeBin}:$PATH"; export PATH; NVM_BIN="${nvmNodeBin}"; export NVM_BIN; return 0`}
 }
 ${nvmSourceFails ? "return 3" : "return 0"}
 `);
@@ -250,6 +253,7 @@ ${nvmSourceFails ? "return 3" : "return 0"}
         : "";
       const runner = [
         strictNounset ? "set -eu" : "set -e",
+        nodeShadowFunction ? 'node() { echo "shadow-node" >> "$BOOTSTRAP_TRACE"; }' : "",
         preloadedNvm,
         scriptBody,
         'echo "AFTER_PREFIX=${PREFIX-<unset>}" >> "$BOOTSTRAP_STATE"',
@@ -257,6 +261,7 @@ ${nvmSourceFails ? "return 3" : "return 0"}
         'echo "AFTER_HELPER_FN=$(command -v _pwragent_posix_env_main 2>/dev/null || echo UNSET)" >> "$BOOTSTRAP_STATE"',
         'echo "AFTER_NODE=$(command -v node 2>/dev/null || echo UNSET)" >> "$BOOTSTRAP_STATE"',
         'echo "AFTER_PNPM=$(command -v pnpm 2>/dev/null || echo UNSET)" >> "$BOOTSTRAP_STATE"',
+        'echo "AFTER_PATH_LEN=${#PATH}" >> "$BOOTSTRAP_STATE"',
       ].join("\n");
 
       const result = spawnSync(shell, ["-c", runner], {
@@ -268,6 +273,7 @@ ${nvmSourceFails ? "return 3" : "return 0"}
       if (result.error) throw result.error;
       return {
         ...result,
+        directory,
         trace: existsSync(traceFile) ? readFileSync(traceFile, "utf8") : "",
         state: existsSync(stateFile) ? readFileSync(stateFile, "utf8") : "",
         miseShimsPnpm: readFileSync(path.join(miseShims, "pnpm"), "utf8"),
@@ -453,5 +459,44 @@ ${nvmSourceFails ? "return 3" : "return 0"}
     }).runScript(work.command);
     expect(nvmAction.status, nvmAction.stderr).toBe(0);
     expect(nvmAction.trace).toContain("nvm-pnpm PREFIX=<unset> PROFILE=work INSTALL_FLAG=<unset> dev");
+  });
+
+  // Pinned MBT counterexample: a lingering lazy-nvm `node()` shell function caused
+  // `command -v node` -> "node" -> `dirname` "." -> writing `./pnpm` into repo root.
+  it("never writes pnpm into the working directory when a node() shell function shadows PATH", () => {
+    const miseResult = createFixture({ mode: "mise", nodeShadowFunction: true }).runScript(extractPosixSetup());
+    expect(miseResult.status, miseResult.stderr).toBe(0);
+    expect(existsSync(path.join(miseResult.directory, "pnpm"))).toBe(false);
+    expect(existsSync(path.join(miseResult.directory, "pnpx"))).toBe(false);
+    expect(miseResult.trace).toContain(`mise-corepack PREFIX=<unset> enable --install-directory ${miseResult.miseNodeBin} pnpm`);
+    expect(miseResult.trace).toContain("mise-pnpm PREFIX=<unset> PROFILE=<unset> INSTALL_FLAG=<unset> install");
+
+    const nvmResult = createFixture({ mode: "nvm", nodeShadowFunction: true }).runScript(extractPosixSetup());
+    expect(nvmResult.status, nvmResult.stderr).toBe(0);
+    expect(existsSync(path.join(nvmResult.directory, "pnpm"))).toBe(false);
+    expect(nvmResult.trace).toContain(`nvm-corepack PREFIX=<unset> enable --install-directory ${nvmResult.nvmNodeBin} pnpm`);
+    expect(nvmResult.trace).toContain("nvm-pnpm PREFIX=<unset> PROFILE=<unset> INSTALL_FLAG=<unset> install");
+  });
+
+  // Pinned MBT counterexample: empty or relative `mise which node` output must fail
+  // instead of resolving `.` and prepending the current working directory to PATH.
+  it.each(["", "node"])("rejects non-absolute `mise which node` output (%j)", (miseWhichOutput) => {
+    const result = createFixture({ mode: "mise", miseWhichOutput }).runScript(extractPosixSetup());
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("mise did not resolve an absolute node path");
+    expect(result.trace).not.toContain("pnpm");
+  });
+
+  // Scaling check: repeated sourcing keeps PATH length O(1) and runs corepack at most once.
+  it("keeps PATH length constant and runs corepack only once across repeated sourcing", () => {
+    const once = createFixture({ mode: "mise" }).runScript(". ./scripts/posix-environment.sh");
+    const repeated = createFixture({ mode: "mise" }).runScript(
+      Array.from({ length: 10 }, () => ". ./scripts/posix-environment.sh").join("\n"),
+    );
+    expect(once.status).toBe(0);
+    expect(repeated.status).toBe(0);
+    const pathLen = (state) => state.match(/AFTER_PATH_LEN=(\d+)/)?.[1];
+    expect(pathLen(repeated.state)).toBe(pathLen(once.state));
+    expect(repeated.trace.split("\n").filter((line) => line.includes("mise-corepack"))).toHaveLength(1);
   });
 });

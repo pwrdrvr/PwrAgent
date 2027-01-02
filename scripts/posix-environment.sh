@@ -8,11 +8,24 @@
 # shells that forward arguments to `.`).
 
 _pwragent_ensure_pnpm() {
-  _pwragent_node_path="$(command -v node 2>/dev/null || true)"
-  if [ -z "$_pwragent_node_path" ]; then
-    return 0
+  _pwragent_node_bin_dir="${1:-}"
+  if [ -z "$_pwragent_node_bin_dir" ]; then
+    if [ -n "${NVM_BIN:-}" ] && [ -d "$NVM_BIN" ]; then
+      _pwragent_node_bin_dir="$NVM_BIN"
+    else
+      _pwragent_node_path="$(command -v node 2>/dev/null || true)"
+      case "$_pwragent_node_path" in
+        /*) _pwragent_node_bin_dir="${_pwragent_node_path%/*}" ;;
+        *) return 0 ;;
+      esac
+      : "${_pwragent_node_bin_dir:=/}"
+    fi
   fi
-  _pwragent_node_bin_dir="$(dirname "$_pwragent_node_path")"
+
+  case "$_pwragent_node_bin_dir" in
+    /*) ;;
+    *) return 0 ;;
+  esac
 
   if [ -x "$_pwragent_node_bin_dir/pnpm" ]; then
     return 0
@@ -77,19 +90,28 @@ _pwragent_posix_env_main() {
     fi
 
     _pwragent_mise_node="$(MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS="$_pwragent_mise_idiomatic" mise which node)" || return $?
+    case "$_pwragent_mise_node" in
+      /*) ;;
+      *)
+        printf '%s\n' "mise did not resolve an absolute node path: $_pwragent_mise_node" >&2
+        return 1
+        ;;
+    esac
+
     _pwragent_mise_env="$(MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS="$_pwragent_mise_idiomatic" mise env -s bash)" || return $?
     eval "$_pwragent_mise_env" || return $?
 
     # Ensure the mise-selected Node bin directory precedes any system Node/pnpm
     # (for example Homebrew) even if another PATH entry sits before mise shims.
-    _pwragent_mise_node_bin_dir="$(dirname "$_pwragent_mise_node")"
+    _pwragent_mise_node_bin_dir="${_pwragent_mise_node%/*}"
+    : "${_pwragent_mise_node_bin_dir:=/}"
     case "${PATH:-}" in
       "$_pwragent_mise_node_bin_dir"|"$_pwragent_mise_node_bin_dir:"*) ;;
       *) PATH="$_pwragent_mise_node_bin_dir${PATH:+:$PATH}"; export PATH ;;
     esac
     hash -r 2>/dev/null || true
 
-    _pwragent_ensure_pnpm || return $?
+    _pwragent_ensure_pnpm "$_pwragent_mise_node_bin_dir" || return $?
     return 0
   fi
 
