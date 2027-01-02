@@ -3,7 +3,10 @@ import type {
   BackendAcpRuntimeConfigOption,
   BackendAcpSessionRuntimeState,
 } from "./contracts/backend";
-import type { ThreadExecutionMode } from "./contracts/normalized-app-server";
+import type {
+  AppServerBackendKind,
+  ThreadExecutionMode,
+} from "./contracts/normalized-app-server";
 
 /** The id of Grok's permission config option. */
 export const ACP_PERMISSION_MODE_OPTION_ID = "permission_mode";
@@ -129,6 +132,10 @@ export function formatAcpRuntimeModeLabel(value: string): string {
     .replace(/\b\w/g, (match) => match.toUpperCase());
 }
 
+function normalizeAcpNativeModeKey(value: string): string {
+  return value.trim().toLowerCase().replace(/[-_\s]+/g, "");
+}
+
 /**
  * Whether an agent's own mode skips every permission request, which only
  * Yolo does. Auto and Auto Edit are the agent's own judgment, not PwrAgent
@@ -149,7 +156,28 @@ const ACP_NATIVE_ACCESS_MODE_IDS: ReadonlyArray<readonly [ThreadExecutionMode, s
 
 /** The PwrAgent level a native mode id carries, if any. */
 export function acpNativeAccessLevel(id: string): ThreadExecutionMode | undefined {
-  return ACP_NATIVE_ACCESS_MODE_IDS.find(([, nativeId]) => nativeId === id)?.[0];
+  const key = normalizeAcpNativeModeKey(id);
+  return ACP_NATIVE_ACCESS_MODE_IDS.find(([, nativeId]) => nativeId === key)?.[0];
+}
+
+/**
+ * Minimum PwrAgent execution mode required to allow a native ACP mode under
+ * restricted/ceiling checks. Aligns with `provider-access-levels.ts`:
+ * - `plan` and `default` stay within `default`
+ * - `yolo` / `full-access` require `full-access`
+ * - `auto`, intermediate edit modes (`accept-edits`, `auto_edit`, `auto_edits`),
+ *   and unknown non-empty native modes require at least `auto` so they never
+ *   fail open to `default` on Default-ceiling checks.
+ */
+export function acpNativeModeRequiredExecutionMode(
+  value: string | undefined,
+): ThreadExecutionMode | undefined {
+  if (!value) return undefined;
+  const key = normalizeAcpNativeModeKey(value);
+  if (!key) return undefined;
+  if (key === "plan" || key === "default") return "default";
+  if (key === "yolo" || key === "fullaccess") return "full-access";
+  return "auto";
 }
 
 /** One of an agent's own access modes, as it lists them. */
@@ -217,9 +245,13 @@ function highestNativeAccessMode(
   executionMode: ThreadExecutionMode,
 ): readonly [ThreadExecutionMode, string] | undefined {
   const ceiling = ACP_NATIVE_ACCESS_MODE_IDS.findIndex(([mode]) => mode === executionMode);
-  return ACP_NATIVE_ACCESS_MODE_IDS.slice(0, ceiling + 1)
-    .reverse()
-    .find(([, id]) => offered.includes(id));
+  for (const [mode] of ACP_NATIVE_ACCESS_MODE_IDS.slice(0, ceiling + 1).reverse()) {
+    const matched = offered.find((id) => acpNativeAccessLevel(id) === mode);
+    if (matched !== undefined) {
+      return [mode, matched];
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -241,4 +273,140 @@ export function acpSessionStartMode(
   if (offered.includes(requested)) return requested;
   const level = acpNativeAccessLevel(requested);
   return level ? highestNativeAccessMode(offered, level)?.[1] : undefined;
+}
+
+const FALLBACK_MODE_CONFIG_OPTION_IDS = [
+  ACP_PERMISSION_MODE_OPTION_ID,
+  "mode",
+  "approval-mode",
+  "approval_mode",
+] as const;
+
+const EXECUTION_MODE_RANK: Readonly<Record<ThreadExecutionMode, number>> = {
+  default: 0,
+  auto: 1,
+  "full-access": 2,
+};
+
+function nativeModeCeilingSortRank(value: string): number {
+  const required = acpNativeModeRequiredExecutionMode(value);
+  if (!required) return -1;
+  const base = EXECUTION_MODE_RANK[required] * 10;
+  const key = normalizeAcpNativeModeKey(value);
+  // Rank `default` above `plan` within the `default` tier so explicit `default`
+  // wins over planning mode when both are recorded.
+  return key === "plan" ? base : base + 1;
+}
+
+/**
+ * All native permission/mode ids explicitly recorded on an ACP session or draft,
+ * without trusting stale cached `selector.choices` or falling back to global
+ * capability defaults. Excludes Grok's independent planning `currentModeId`
+ * when `permission_mode` is authoritative (unless `currentModeId` itself is Yolo).
+ */
+export function acpRecordedNativeModes(params: {
+  backend?: AppServerBackendKind;
+  acpRuntime?: Pick<BackendAcpSessionRuntimeState, "configValues" | "currentModeId">;
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+}): string[] {
+  const runtime = params.acpRuntime;
+  if (!runtime) return [];
+  const configValues = runtime.configValues ?? {};
+  const grokPermissionAuthoritative =
+    params.backend === "acp:grok"
+    || findAcpPermissionModeConfigOption(params.runtimeCapabilities) !== undefined
+    || configValues[ACP_PERMISSION_MODE_OPTION_ID] !== undefined;
+
+  const modeOptionIds = new Set<string>(FALLBACK_MODE_CONFIG_OPTION_IDS);
+  for (const option of params.runtimeCapabilities?.configOptions ?? []) {
+    if (option.category === "mode") {
+      modeOptionIds.add(option.id);
+    }
+  }
+
+  const seen = new Set<string>();
+  const values: string[] = [];
+  const push = (candidate: string | undefined): void => {
+    if (candidate !== undefined && candidate.trim().length > 0 && !seen.has(candidate)) {
+      seen.add(candidate);
+      values.push(candidate);
+    }
+  };
+
+  for (const optionId of modeOptionIds) {
+    push(configValues[optionId]);
+  }
+  if (
+    runtime.currentModeId !== undefined
+    && (!grokPermissionAuthoritative || acpRuntimeModeIsFullAccess(runtime.currentModeId))
+  ) {
+    push(runtime.currentModeId);
+  }
+  return values;
+}
+
+/**
+ * Highest required PwrAgent execution mode across all recorded native mode
+ * fields on an ACP session or draft.
+ */
+export function acpRecordedNativeRequiredExecutionMode(params: {
+  backend?: AppServerBackendKind;
+  acpRuntime?: Pick<BackendAcpSessionRuntimeState, "configValues" | "currentModeId">;
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+}): ThreadExecutionMode | undefined {
+  let highest: ThreadExecutionMode | undefined;
+  for (const value of acpRecordedNativeModes(params)) {
+    const required = acpNativeModeRequiredExecutionMode(value);
+    if (!required) continue;
+    if (!highest || EXECUTION_MODE_RANK[required] > EXECUTION_MODE_RANK[highest]) {
+      highest = required;
+    }
+  }
+  return highest;
+}
+
+/**
+ * The highest-access native mode id explicitly recorded on an ACP session or
+ * draft, scanning all mode fields without filtering `currentModeId` through
+ * stale cached `selector.choices` or falling back to global capability defaults.
+ */
+export function acpRecordedNativeMode(params: {
+  backend?: AppServerBackendKind;
+  acpRuntime?: Pick<BackendAcpSessionRuntimeState, "configValues" | "currentModeId">;
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+}): string | undefined {
+  const recorded = acpRecordedNativeModes(params);
+  if (recorded.length === 0) return undefined;
+  let best = recorded[0]!;
+  let bestRank = nativeModeCeilingSortRank(best);
+  for (const candidate of recorded.slice(1)) {
+    const rank = nativeModeCeilingSortRank(candidate);
+    if (rank > bestRank) {
+      best = candidate;
+      bestRank = rank;
+    }
+  }
+  return best;
+}
+
+/**
+ * The effective PwrAgent access level of a live ACP session for inheritance
+ * and caller-ceiling checks. Native `auto` (for example on Antigravity, Kimi,
+ * Qwen, or Grok's `permission_mode`) runs under the `default` process/envelope
+ * while carrying `auto` access. Native modes never promote a `default` session
+ * to `full-access` (which must be recorded on `executionMode` itself), and
+ * unrecorded sessions never inherit global cached capability defaults.
+ */
+export function acpSessionEffectiveExecutionMode(params: {
+  backend?: AppServerBackendKind;
+  executionMode: ThreadExecutionMode;
+  acpRuntime?: Pick<BackendAcpSessionRuntimeState, "configValues" | "currentModeId">;
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+}): ThreadExecutionMode {
+  if (params.executionMode !== "default") {
+    return params.executionMode;
+  }
+  return acpRecordedNativeModes(params).some((mode) => acpNativeAccessLevel(mode) === "auto")
+    ? "auto"
+    : "default";
 }

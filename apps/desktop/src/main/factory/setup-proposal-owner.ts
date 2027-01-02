@@ -194,7 +194,7 @@ export function desktopSetupProposals(
       const started = await registry.startSetupWorker({
         backend: origin.backend, cwd: project.slice("directory:".length), directoryKey: project,
         workMode: "local", requiredWorkMode: "local", model: source.model, reasoningEffort: source.reasoningEffort,
-        executionMode: "default", rejectExecutionModePromotion: true, agent: setupAgent,
+        executionMode: "default", rejectExecutionModePromotion: true, maxExecutionMode: "default", agent: setupAgent,
         prAutoDispatchEnabled: false, mcpConnectionIds: [], mcpProviderServersEnabled: false,
         parentThreadBackend: origin.backend, parentThreadId: origin.threadId,
         restrictWorker(child) {

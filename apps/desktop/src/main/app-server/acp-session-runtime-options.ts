@@ -5,11 +5,14 @@ import {
   type ThreadPermissionTransition,
 } from "@pwragent/shared/contracts/navigation";
 import {
+  ACP_PERMISSION_MODE_OPTION_ID,
+  acpNativeAccessLevel,
   acpRuntimeModeIsFullAccess,
   findAcpMirroredModeConfigOption,
   findAcpPermissionModeConfigOption,
   formatAcpRuntimeModeLabel,
 } from "@pwragent/shared/acp-permission-mode";
+import { threadExecutionModeRank } from "@pwragent/shared/thread-execution-mode";
 import {
   type AcpBackendId,
   type AppServerBackendKind,
@@ -52,6 +55,21 @@ type AcpRuntimeOptionProvider = Pick<AcpBackendAdapter, "getSession" | "getInsta
     Promise<AcpClientLease<Pick<AcpRuntimeClient, "ensureSession" | "setRuntimeOption">>>;
 };
 
+type QueuedAcpRuntimeOption = {
+  source: BackendAcpRuntimeOptionSource;
+  optionId: string;
+  value: string;
+  queuedAt: number;
+  queueId: string;
+  flushAttempts: number;
+  autoApprovedCount?: number;
+  fromValue?: string;
+  fromLabel?: string;
+  toLabel?: string;
+};
+
+const ACP_PERMISSION_MODE_QUEUE_SLOT = "__permission_mode__";
+
 /** Owns the runtime selection and queued provider write for each ACP session. */
 export class AcpSessionRuntimeOptions {
   constructor(
@@ -61,22 +79,38 @@ export class AcpSessionRuntimeOptions {
     private readonly host: RegistryHost<AcpSessionRuntimeOptionsHost>,
   ) {}
 
-  private readonly queuedAcpRuntimeOptions = new Map<
-    string,
-    {
-      source: BackendAcpRuntimeOptionSource;
-      optionId: string;
-      value: string;
-      queuedAt: number;
-      queueId: string;
-      flushAttempts: number;
-      autoApprovedCount?: number;
-      fromValue?: string;
-      fromLabel?: string;
-      toLabel?: string;
-    }
-  >();
+  private readonly queuedAcpRuntimeOptions = new Map<string, Map<string, QueuedAcpRuntimeOption>>();
+  private readonly inflightAcpRuntimeOptions = new Map<string, Map<string, QueuedAcpRuntimeOption>>();
+  private readonly queuedAcpRuntimeOptionVersions = new Map<string, number>();
   private readonly queuedAcpRuntimeOptionFlushes = new Map<string, Promise<void>>();
+
+  /**
+   * Returns the lowest queued or in-flight native permission mode value when a
+   * permission mode change is waiting for an active turn to finish or flushing
+   * on this ACP session. Grok's independent planning mode (`source === "mode"`)
+   * and unrelated options (such as model or thought level) are excluded.
+   */
+  getQueuedModeOptionValue(
+    backend: AcpBackendId,
+    threadId: string,
+  ): string | undefined {
+    const queueKey = this.buildAcpRuntimeQueueKey(backend, threadId);
+    const candidates = [
+      this.queuedAcpRuntimeOptions.get(queueKey)?.get(ACP_PERMISSION_MODE_QUEUE_SLOT),
+      this.inflightAcpRuntimeOptions.get(queueKey)?.get(ACP_PERMISSION_MODE_QUEUE_SLOT),
+    ].filter((entry): entry is QueuedAcpRuntimeOption => entry !== undefined);
+    if (candidates.length === 0) return undefined;
+    let lowest = candidates[0]!.value;
+    let lowestRank = threadExecutionModeRank(acpNativeAccessLevel(lowest) ?? "default");
+    for (const candidate of candidates.slice(1)) {
+      const rank = threadExecutionModeRank(acpNativeAccessLevel(candidate.value) ?? "default");
+      if (rank < lowestRank) {
+        lowest = candidate.value;
+        lowestRank = rank;
+      }
+    }
+    return lowest;
+  }
 
   /**
    * Returns the queued native full-access (e.g. `yolo`) runtime mode entry
@@ -86,7 +120,9 @@ export class AcpSessionRuntimeOptions {
     backend: AcpBackendId,
     threadId: string,
   ): { queueId: string; value: string; autoApprovedCount: number } | undefined {
-    const entry = this.queuedAcpRuntimeOptions.get(this.buildAcpRuntimeQueueKey(backend, threadId));
+    const entry = this.queuedAcpRuntimeOptions
+      .get(this.buildAcpRuntimeQueueKey(backend, threadId))
+      ?.get(ACP_PERMISSION_MODE_QUEUE_SLOT);
     if (!entry || !this.isAcpRuntimeExecutionModeOption({ backend, source: entry.source, optionId: entry.optionId })) {
       return undefined;
     }
@@ -102,7 +138,9 @@ export class AcpSessionRuntimeOptions {
 
   /** Records one routine prompt auto-approved while a native full-access option is queued. */
   recordQueuedAutoApproved(backend: AcpBackendId, threadId: string): number {
-    const entry = this.queuedAcpRuntimeOptions.get(this.buildAcpRuntimeQueueKey(backend, threadId));
+    const entry = this.queuedAcpRuntimeOptions
+      .get(this.buildAcpRuntimeQueueKey(backend, threadId))
+      ?.get(ACP_PERMISSION_MODE_QUEUE_SLOT);
     if (!entry) return 0;
     entry.autoApprovedCount = (entry.autoApprovedCount ?? 0) + 1;
     return entry.autoApprovedCount;
@@ -121,14 +159,20 @@ export class AcpSessionRuntimeOptions {
 
     const currentValue = this.readAcpRuntimeOptionValue(session.acpRuntime, params);
     const queueKey = this.buildAcpRuntimeQueueKey(params.backend, params.threadId);
-    if (currentValue === params.value) {
+    const slot = this.acpRuntimeOptionQueueSlot(params.backend, params.source, params.optionId);
+    const inflightEntry = this.inflightAcpRuntimeOptions.get(queueKey)?.get(slot);
+    if (currentValue === params.value && (!inflightEntry || inflightEntry.value === params.value)) {
       // Re-selecting the currently applied mode while a switch for the SAME
-      // option is queued cancels the pending queue synchronously so mid-turn
+      // slot is queued cancels the pending queue synchronously so mid-turn
       // auto-approval stops immediately. Re-selecting an unrelated option
       // (e.g. model) must not cancel a queued permission mode.
-      const queued = this.queuedAcpRuntimeOptions.get(queueKey);
-      if (queued && queued.source === params.source && queued.optionId === params.optionId) {
-        this.queuedAcpRuntimeOptions.delete(queueKey);
+      const threadQueue = this.queuedAcpRuntimeOptions.get(queueKey);
+      const queued = threadQueue?.get(slot);
+      if (queued) {
+        threadQueue!.delete(slot);
+        if (threadQueue!.size === 0) {
+          this.queuedAcpRuntimeOptions.delete(queueKey);
+        }
         const autoNote = formatMidTurnAutoApprovalAuditNote(queued.autoApprovedCount ?? 0);
         const antigravityAccess = params.backend === "acp:antigravity"
           ? session.executionMode : undefined;
@@ -147,17 +191,28 @@ export class AcpSessionRuntimeOptions {
             ...(autoNote ? { note: autoNote } : {}),
           },
         });
-        await this.emit({
-          backend: params.backend,
-          notification: {
-            method: "thread/executionMode/queueCleared",
-            params: {
-              threadId: params.threadId,
-              reason: "cancelled",
+        if (slot === ACP_PERMISSION_MODE_QUEUE_SLOT) {
+          await this.emit({
+            backend: params.backend,
+            notification: {
+              method: "thread/executionMode/queueCleared",
+              params: {
+                threadId: params.threadId,
+                reason: "cancelled",
+              },
             },
-          },
-        });
-        await this.host().onFullAccessOptionCancelled?.(params.backend, params.threadId);
+          });
+        }
+        const cancelledFullAccess =
+          this.isAcpRuntimeExecutionModeOption({
+            backend: params.backend,
+            source: queued.source,
+            optionId: queued.optionId,
+          })
+          && acpRuntimeModeIsFullAccess(queued.value);
+        if (cancelledFullAccess) {
+          await this.host().onFullAccessOptionCancelled?.(params.backend, params.threadId);
+        }
       }
       return {
         backend: params.backend,
@@ -166,8 +221,8 @@ export class AcpSessionRuntimeOptions {
       };
     }
 
-    if (this.host().threadHasActiveTurn(params.threadId, params.backend)) {
-      await this.queueAcpSessionRuntimeOption(params, currentValue);
+    if (this.host().threadHasActiveTurn(params.threadId, params.backend) || inflightEntry) {
+      await this.queueAcpSessionRuntimeOption(params, inflightEntry?.value ?? currentValue);
       return {
         backend: params.backend,
         threadId: params.threadId,
@@ -188,12 +243,18 @@ export class AcpSessionRuntimeOptions {
     const queuedAt = Date.now();
     const queueId = randomUUID();
     const queueKey = this.buildAcpRuntimeQueueKey(params.backend, params.threadId);
-    const existingQueue = this.queuedAcpRuntimeOptions.get(queueKey);
+    const slot = this.acpRuntimeOptionQueueSlot(params.backend, params.source, params.optionId);
+    let threadQueue = this.queuedAcpRuntimeOptions.get(queueKey);
+    if (!threadQueue) {
+      threadQueue = new Map();
+      this.queuedAcpRuntimeOptions.set(queueKey, threadQueue);
+    }
+    const existingQueue = threadQueue.get(slot);
     const fromLabel = this.formatAcpRuntimeOptionLabel(params.backend, params, fromValue);
     const toLabel = this.formatAcpRuntimeOptionLabel(params.backend, params, params.value);
     const antigravityAccess = params.backend === "acp:antigravity"
       ? this.acpBackend.getSession(params.backend, params.threadId)?.executionMode : undefined;
-    this.queuedAcpRuntimeOptions.set(queueKey, {
+    threadQueue.set(slot, {
       source: params.source,
       optionId: params.optionId,
       value: params.value,
@@ -205,6 +266,10 @@ export class AcpSessionRuntimeOptions {
       toLabel,
       ...(existingQueue?.autoApprovedCount ? { autoApprovedCount: existingQueue.autoApprovedCount } : {}),
     });
+    this.queuedAcpRuntimeOptionVersions.set(
+      queueKey,
+      (this.queuedAcpRuntimeOptionVersions.get(queueKey) ?? 0) + 1,
+    );
 
     await this.host().appendPermissionTransition({
       backend: params.backend,
@@ -392,25 +457,73 @@ export class AcpSessionRuntimeOptions {
     threadId: string,
   ): Promise<void> {
     const queueKey = this.buildAcpRuntimeQueueKey(backend, threadId);
-    const activeFlush = this.queuedAcpRuntimeOptionFlushes.get(queueKey);
-    if (activeFlush) {
-      await activeFlush;
+    for (;;) {
+      const activeFlush = this.queuedAcpRuntimeOptionFlushes.get(queueKey);
+      if (activeFlush) {
+        const versionAtStart = this.queuedAcpRuntimeOptionVersions.get(queueKey) ?? 0;
+        await activeFlush;
+        // Coalesced callers return unless new entries were queued after the
+        // in-flight flush started.
+        const versionAfter = this.queuedAcpRuntimeOptionVersions.get(queueKey) ?? 0;
+        if (versionAfter === versionAtStart || !this.queuedAcpRuntimeOptions.has(queueKey)) {
+          return;
+        }
+        continue;
+      }
+      const threadQueue = this.queuedAcpRuntimeOptions.get(queueKey);
+      if (!threadQueue || threadQueue.size === 0) {
+        return;
+      }
+      const claimed = [...threadQueue.entries()].sort(([slotA], [slotB]) => {
+        if (slotA === ACP_PERMISSION_MODE_QUEUE_SLOT && slotB !== ACP_PERMISSION_MODE_QUEUE_SLOT) return -1;
+        if (slotB === ACP_PERMISSION_MODE_QUEUE_SLOT && slotA !== ACP_PERMISSION_MODE_QUEUE_SLOT) return 1;
+        return 0;
+      });
+      const versionAtClaim = this.queuedAcpRuntimeOptionVersions.get(queueKey) ?? 0;
+      this.queuedAcpRuntimeOptions.delete(queueKey);
+      const inflight = new Map(claimed);
+      this.inflightAcpRuntimeOptions.set(queueKey, inflight);
+      const flush = this.applyClaimedQueuedAcpRuntimeOptions(
+        backend,
+        threadId,
+        queueKey,
+        claimed,
+        inflight,
+      );
+      this.queuedAcpRuntimeOptionFlushes.set(queueKey, flush);
+      try {
+        await flush;
+      } finally {
+        if (this.inflightAcpRuntimeOptions.get(queueKey) === inflight) {
+          this.inflightAcpRuntimeOptions.delete(queueKey);
+        }
+        if (this.queuedAcpRuntimeOptionFlushes.get(queueKey) === flush) {
+          this.queuedAcpRuntimeOptionFlushes.delete(queueKey);
+        }
+      }
+      if (
+        (this.queuedAcpRuntimeOptionVersions.get(queueKey) ?? 0) !== versionAtClaim
+        && this.queuedAcpRuntimeOptions.has(queueKey)
+        && !this.host().threadHasActiveTurn(threadId, backend)
+      ) {
+        continue;
+      }
       return;
     }
-    const queue = this.queuedAcpRuntimeOptions.get(queueKey);
-    if (!queue) {
-      return;
-    }
-    if (!this.queuedAcpRuntimeOptions.delete(queueKey)) {
-      return;
-    }
-    const flush = this.applyClaimedQueuedAcpRuntimeOption(backend, threadId, queue);
-    this.queuedAcpRuntimeOptionFlushes.set(queueKey, flush);
-    try {
-      await flush;
-    } finally {
-      if (this.queuedAcpRuntimeOptionFlushes.get(queueKey) === flush) {
-        this.queuedAcpRuntimeOptionFlushes.delete(queueKey);
+  }
+
+  private async applyClaimedQueuedAcpRuntimeOptions(
+    backend: AcpBackendId,
+    threadId: string,
+    queueKey: string,
+    claimed: ReadonlyArray<readonly [string, QueuedAcpRuntimeOption]>,
+    inflight: Map<string, QueuedAcpRuntimeOption>,
+  ): Promise<void> {
+    for (const [slot, queue] of claimed) {
+      try {
+        await this.applyClaimedQueuedAcpRuntimeOption(backend, threadId, queueKey, slot, queue);
+      } finally {
+        inflight.delete(slot);
       }
     }
   }
@@ -418,17 +531,9 @@ export class AcpSessionRuntimeOptions {
   private async applyClaimedQueuedAcpRuntimeOption(
     backend: AcpBackendId,
     threadId: string,
-    queue: {
-      source: BackendAcpRuntimeOptionSource;
-      optionId: string;
-      value: string;
-      queueId: string;
-      flushAttempts: number;
-      autoApprovedCount?: number;
-      fromValue?: string;
-      fromLabel?: string;
-      toLabel?: string;
-    },
+    queueKey: string,
+    slot: string,
+    queue: QueuedAcpRuntimeOption,
   ): Promise<void> {
     const autoNote = formatMidTurnAutoApprovalAuditNote(queue.autoApprovedCount ?? 0);
     try {
@@ -484,11 +589,20 @@ export class AcpSessionRuntimeOptions {
         );
         return;
       }
-      this.queuedAcpRuntimeOptions.set(this.buildAcpRuntimeQueueKey(backend, threadId), {
+      const existingThreadQueue = this.queuedAcpRuntimeOptions.get(queueKey);
+      if (existingThreadQueue?.has(slot)) {
+        // A newer choice for the same slot was queued while we were mid-flush.
+        return;
+      }
+      const nextThreadQueue = existingThreadQueue ?? new Map<string, QueuedAcpRuntimeOption>();
+      nextThreadQueue.set(slot, {
         ...queue,
         queuedAt: Date.now(),
         flushAttempts: attempts,
       });
+      if (!existingThreadQueue) {
+        this.queuedAcpRuntimeOptions.set(queueKey, nextThreadQueue);
+      }
       backendRegistryLog.warn("queued ACP runtime option flush failed; will retry", {
         backend,
         threadId,
@@ -497,6 +611,47 @@ export class AcpSessionRuntimeOptions {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  private isAcpPermissionModeOption(
+    backend: AcpBackendId,
+    source: BackendAcpRuntimeOptionSource,
+    optionId: string,
+  ): boolean {
+    const agent = this.acpBackend.getInstalledAgent(backend);
+    if (backend === "acp:grok" || agent?.registryId === "grok") {
+      const permissionOptionId =
+        findAcpPermissionModeConfigOption(agent?.runtimeCapabilities)?.id
+        ?? ACP_PERMISSION_MODE_OPTION_ID;
+      return source === "configOption" && optionId === permissionOptionId;
+    }
+    if (source === "mode") {
+      return true;
+    }
+    if (source === "configOption") {
+      if (this.isAcpRuntimeModeConfigOption(backend, optionId)) {
+        return true;
+      }
+      if (
+        !agent?.runtimeCapabilities?.configOptions?.length
+        && (optionId === "mode"
+          || optionId === "approval-mode"
+          || optionId === "approval_mode")
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private acpRuntimeOptionQueueSlot(
+    backend: AcpBackendId,
+    source: BackendAcpRuntimeOptionSource,
+    optionId: string,
+  ): string {
+    return this.isAcpPermissionModeOption(backend, source, optionId)
+      ? ACP_PERMISSION_MODE_QUEUE_SLOT
+      : `${source}:${optionId}`;
   }
 
   private buildAcpRuntimeQueueKey(backend: AcpBackendId, threadId: string): string {

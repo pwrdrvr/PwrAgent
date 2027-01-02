@@ -18,6 +18,16 @@ import {
   buildRedirectTodoDedupeKey,
 } from "./provider-automation-todo-redirect";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
+import {
+  NATIVE_ACCESS_REFUSAL,
+  NATIVE_AUTO_PROMOTION_REFUSAL,
+} from "./acp-launch-access";
+import {
+  acpRecordedNativeMode,
+  acpRecordedNativeRequiredExecutionMode,
+} from "@pwragent/shared/acp-permission-mode";
+import { threadExecutionModeExceeds } from "@pwragent/shared/thread-execution-mode";
+import { resolveHandoffAccess } from "@pwragent/shared/thread-todo-access";
 import { factoryAgent, parseFactorySelection, type TurnRouteDecision } from "@pwragent/shared/turn-routing";
 import { canonicalServiceTier, resolveModelOptions } from "@pwragent/shared/model-option-selections";
 import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
@@ -225,7 +235,7 @@ type CheckoutOccupantRequest = {
  * launchpads, and missing Codex thread tracking stay registry-owned.
  */
 export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
-  "assertThreadNotLocked" | "findThreadForWorkspaceHandoff" | "getCachedThreadSummary"
+  "archiveThread" | "assertThreadNotLocked" | "findThreadForWorkspaceHandoff" | "getCachedThreadSummary"
   | "getClient" | "getPendingRequestForThread" | "invalidateThreadListCache" | "isLiveDynamicToolCall"
   | "publishLocalEvent" | "continuationMessageOrigin" | "registeredWorkContext" | "readDelegatedTurnAncestry"
   | "readProjectPathRedirects" | "renameThread" | "resolveAgentCallerExecutionMode"
@@ -306,6 +316,9 @@ export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
     retainWorktree?: LinkedDirectorySummary;
     preserveOtherWorktrees?: boolean;
   }): Promise<ThreadOverlayState>;
+  listBackends?: (params?: {
+    includeUnavailable?: boolean;
+  }) => Promise<{ backends: import("@pwragent/shared/contracts/backend").BackendSummary[] }>;
   resolveHandoffSourceExecutionMode(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -3113,6 +3126,22 @@ export class ThreadWorkspaceService {
       return threadOrchestrationFailure(accessRefusal.code, accessRefusal.message);
     }
 
+    const destinationSummary = this.host().listBackends
+      ? (await this.host().listBackends!({ includeUnavailable: true })).backends.find(
+          (entry) => entry.kind === backend,
+        )
+      : undefined;
+    const resolvedAccess = resolveHandoffAccess({
+      requestedExecutionMode: request.args.executionMode,
+      sourceBackend,
+      sourceExecutionMode: callerExecutionMode,
+      destination: destinationSummary,
+      destinationBackend: backend,
+    });
+    if (resolvedAccess.status === "refused") {
+      return threadOrchestrationFailure("invalid_arguments", resolvedAccess.message);
+    }
+
     const seedMode: HandoffTaskSeedMode = request.args.seedMode ?? "clean";
     const requestedGroupingMode: HandoffTaskGroupingMode =
       request.args.groupingMode ?? "subthread";
@@ -3226,18 +3255,8 @@ export class ThreadWorkspaceService {
       linkedDirectory: sourceLinkedDirectory,
       mode: "same_workspace",
     });
-    // Inheriting takes the same ceiling as asking, so a lower mode the
-    // operator queued for this thread is not passed over by omission.
-    const requestedOrInheritedExecutionMode =
-      request.args.executionMode ?? callerExecutionMode;
-    // Auto review belongs to Codex. An implicit cross-provider handoff keeps
-    // approvals enabled using ACP's default mode; explicit Auto remains invalid.
-    const executionMode =
-      request.args.executionMode === undefined
-      && isAcpBackendId(backend)
-      && requestedOrInheritedExecutionMode === "auto"
-        ? "default"
-        : requestedOrInheritedExecutionMode;
+    const executionMode = resolvedAccess.executionMode;
+    const handoffAcpRuntime = resolvedAccess.acpRuntime;
     const modeSettings = executionModeSettings(executionMode);
 
     if (
@@ -3559,6 +3578,13 @@ export class ThreadWorkspaceService {
         const started = await this.host().startThread({
           backend,
           executionMode,
+          ...(isAcpBackendId(backend) && executionMode !== "full-access"
+            ? {
+                rejectExecutionModePromotion: true as const,
+                maxExecutionMode: request.args.executionMode ?? callerExecutionMode,
+              }
+            : {}),
+          ...(handoffAcpRuntime ? { acpRuntime: handoffAcpRuntime } : {}),
           cwd: cwdForChild,
           workMode: workspaceMode === "new_worktree" ? "worktree" : "local",
           branchName: request.args.branchName,
@@ -3581,6 +3607,78 @@ export class ThreadWorkspaceService {
         inheritedSettings.codexEnvironmentRuntime = started.codexEnvironmentRuntime;
         codexEnvironmentStartupFailure = started.codexEnvironmentStartupFailure;
         autoPinFailure = started.autoPinFailure;
+        if (isAcpBackendId(backend)) {
+          const cleanupChild = async () => {
+            if (typeof this.host().archiveThread === "function") {
+              await this.host().archiveThread({
+                backend,
+                threadId,
+                preserveWorktrees: false,
+              }).catch((cleanupError) => {
+                backendRegistryLog.warn("failed to clean up handoff child after access mismatch", {
+                  backend,
+                  threadId,
+                  error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+                });
+              });
+            }
+          };
+          const liveSession = typeof this.context.providers.acp?.getSession === "function"
+            ? this.context.providers.acp.getSession(backend, threadId)
+            : undefined;
+          const liveCapabilities = typeof this.context.providers.acp?.getInstalledAgent === "function"
+            ? this.context.providers.acp.getInstalledAgent(backend)?.runtimeCapabilities
+            : undefined;
+          const actualNativeMode = acpRecordedNativeMode({
+            backend,
+            acpRuntime: liveSession?.acpRuntime,
+            runtimeCapabilities: liveCapabilities,
+          });
+          const actualNativeLevel = acpRecordedNativeRequiredExecutionMode({
+            backend,
+            acpRuntime: liveSession?.acpRuntime,
+            runtimeCapabilities: liveCapabilities,
+          });
+          const appliedMode = typeof this.host().resolveHandoffSourceExecutionMode === "function"
+            ? await this.host().resolveHandoffSourceExecutionMode({
+                backend,
+                threadId,
+              })
+            : executionMode;
+          const actualAccessMode = actualNativeLevel
+            && threadExecutionModeExceeds(actualNativeLevel, appliedMode)
+            ? actualNativeLevel
+            : appliedMode;
+          const accessCeiling = request.args.executionMode ?? callerExecutionMode;
+          if (threadExecutionModeExceeds(actualAccessMode, accessCeiling)) {
+            await cleanupChild();
+            const label = destinationSummary?.label ?? backend;
+            const message =
+              `${label} started with "${actualAccessMode}" access, which exceeds the allowed "${accessCeiling}" access ceiling.`;
+            this.failPendingThreadHandoff(handoffId, new Error(message));
+            return threadOrchestrationFailure("forbidden", message);
+          }
+          if (request.args.executionMode !== undefined) {
+            const requestedNativeMode = acpRecordedNativeMode({
+              backend,
+              acpRuntime: handoffAcpRuntime,
+              runtimeCapabilities: destinationSummary?.acp?.runtime ?? liveCapabilities,
+            });
+            const nativeModeMismatch = requestedNativeMode !== undefined
+              && actualNativeMode !== requestedNativeMode;
+            if (appliedMode !== request.args.executionMode || nativeModeMismatch) {
+              await cleanupChild();
+              const label = destinationSummary?.label ?? backend;
+              const actualDescription = nativeModeMismatch
+                ? (actualNativeMode ? `native mode "${actualNativeMode}"` : "no native mode selector")
+                : `"${appliedMode}"`;
+              const message =
+                `${label} could not start with explicit executionMode="${request.args.executionMode}" (the live session started with ${actualDescription}).`;
+              this.failPendingThreadHandoff(handoffId, new Error(message));
+              return threadOrchestrationFailure("invalid_arguments", message);
+            }
+          }
+        }
       }
       await this.host().renameThread({ backend, threadId, name: title }).catch(
         (error) => {
@@ -3602,6 +3700,10 @@ export class ThreadWorkspaceService {
         });
       }
       const baseMessage = error instanceof Error ? error.message : String(error);
+      if (baseMessage === NATIVE_ACCESS_REFUSAL || baseMessage === NATIVE_AUTO_PROMOTION_REFUSAL) {
+        this.failPendingThreadHandoff(handoffId, new Error(baseMessage));
+        return threadOrchestrationFailure("forbidden", baseMessage);
+      }
       const message = workspaceMode === "new_worktree"
         ? baseMessage
           + (!requestedCwd

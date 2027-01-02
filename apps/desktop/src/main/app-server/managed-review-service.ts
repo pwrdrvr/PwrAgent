@@ -18,6 +18,17 @@ import type { TurnEventDelivery, TurnEventObserver } from "./turn-event-observer
 import { errorMessageFromTerminalNotification, turnIdFromTerminalNotification } from "./backend-registry-notifications";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
+import {
+  ACP_PERMISSION_MODE_OPTION_ID,
+  acpNativeAccessMode,
+  acpNativeModeRequiredExecutionMode,
+  findAcpPermissionModeConfigOption,
+} from "@pwragent/shared/acp-permission-mode";
+import { applyProviderAccessAcpOptionToRuntime } from "@pwragent/shared/provider-access-mode";
+import {
+  lowerThreadExecutionMode,
+  threadExecutionModeExceeds,
+} from "@pwragent/shared/thread-execution-mode";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { FactoryReviewRefused } from "../factory/factory-launch-failure";
 import { assertFactoryTurnPin, authorizeFactoryStart, factoryReservation, type FactoryTurnPin } from "./factory-turn-pin";
@@ -49,6 +60,7 @@ import {
   type AppServerThreadMessageOrigin,
   type AppServerThreadReviewEntry,
   type CodexThreadEnvironmentRuntime,
+  type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   START_REVIEW_TOOL_ARG_KEYS,
@@ -258,6 +270,7 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   | "readDelegatedTurnAncestry" | "readThread" | "resolveCodexThreadExecutionModeForActiveTurn"
   | "readTurnCausalMessagingOrigin" | "registeredWorkContext"
   | "resolveModelSettings" | "resolveThreadEnvironmentCwd" | "startAcpSession"
+  | "resolveAgentCallerExecutionMode"
   | "startAcpTurn" | "startTurn" | "submitTurn" | "threadHasActiveTurn"
   | "withArchiveWorkspaceWrite" | "withCodexThreadClient"
   | "prepareTokenMiserRuntime"
@@ -274,6 +287,12 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   readonly threadTurnQueue: ThreadTurnQueue;
   readonly tokenMiserService: TokenMiserService | undefined;
   readonly tokenMiserStore: TokenMiserStore | undefined;
+  resolveHandoffSourceExecutionMode?: (params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    turnId?: string;
+    overlay?: ThreadOverlayState;
+  }) => Promise<ThreadExecutionMode>;
   buildCodexAgentToolsMcpConfigForThread(
     threadId: string, tokenMiserEnabled: boolean, overlay: ThreadOverlayState,
   ): Promise<CodexThreadStartParams["config"]>;
@@ -1209,6 +1228,7 @@ export class ManagedReviewService {
     agentAntigravityAccess?: AgentAntigravityReviewAccess,
     pinnedBranchReview?: PinnedManagedBranchReview,
     launch?: FactoryReviewLaunch,
+    agentCallerExecutionMode?: ThreadExecutionMode,
   ): Promise<StartReviewResponse> {
     this.host().assertThreadOwnership();
     // Previously scheduled reviews can already have a longer instruction.
@@ -1248,7 +1268,16 @@ export class ManagedReviewService {
     try {
       const response = params.runMode === "claude-code-review"
         ? await this.startClaudeCodeReview(params)
-        : await this.startReviewWithTerminalEvidence(params, terminals, trustedSnapshot, turnAttribution, agentAntigravityAccess, pinnedBranchReview, launch);
+        : await this.startReviewWithTerminalEvidence(
+            params,
+            terminals,
+            trustedSnapshot,
+            turnAttribution,
+            agentAntigravityAccess,
+            pinnedBranchReview,
+            launch,
+            agentCallerExecutionMode,
+          );
       autoFix.accepted(response.turnId);
       if (!pinnedBranchReview) {
         this.rebindDeferredReviewStartsForStartedTurn({
@@ -1331,6 +1360,7 @@ export class ManagedReviewService {
     agentAntigravityAccess?: AgentAntigravityReviewAccess,
     pinnedBranchReview?: PinnedManagedBranchReview,
     launch?: FactoryReviewLaunch,
+    agentCallerExecutionMode?: ThreadExecutionMode,
   ): Promise<StartReviewResponse> {
     this.host().assertNotBootstrap("startReview");
     await this.host().assertThreadNotLocked(params.backend, params.threadId);
@@ -1674,6 +1704,7 @@ export class ManagedReviewService {
       result = managedMode
         ? await this.startManagedReviewChild({
             agentAntigravityAccess,
+            agentCallerExecutionMode,
             turnAttribution,
             backend: reviewBackend,
             checkoutRoot,
@@ -1873,6 +1904,7 @@ export class ManagedReviewService {
 
   private async startManagedReviewChild(params: {
     agentAntigravityAccess?: AgentAntigravityReviewAccess;
+    agentCallerExecutionMode?: ThreadExecutionMode;
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>;
     /** Backend that runs the review — the reviewer override when set. */
     backend: AppServerBackendKind;
@@ -1898,20 +1930,95 @@ export class ManagedReviewService {
       const parentSession = inheritsParentSession
         ? this.context.providers.acp.getSession(params.backend, params.parentThreadId)
         : undefined;
-      const acpRuntime = managedReviewAcpRuntime({
+      const runtimeCapabilities = this.context.providers.acp.getInstalledAgent(params.backend)
+        ?.runtimeCapabilities;
+      let acpRuntime = managedReviewAcpRuntime({
         backend: params.backend,
         parentRuntime: parentSession?.acpRuntime,
-        runtimeCapabilities: this.context.providers.acp.getInstalledAgent(params.backend)
-          ?.runtimeCapabilities,
+        runtimeCapabilities,
       });
-      const rawInheritedExecutionMode =
+      let cachedCurrentParentMode: ThreadExecutionMode | undefined;
+      const resolveCurrentParentMode = async (): Promise<ThreadExecutionMode> => {
+        if (cachedCurrentParentMode !== undefined) {
+          return cachedCurrentParentMode;
+        }
+        cachedCurrentParentMode =
+          typeof this.host().resolveAgentCallerExecutionMode === "function"
+            ? await this.host().resolveAgentCallerExecutionMode({
+                backend: params.parentBackend,
+                threadId: params.parentThreadId,
+                overlay: params.overlay,
+              })
+            : this.host().resolveHandoffSourceExecutionMode
+              ? await this.host().resolveHandoffSourceExecutionMode!({
+                  backend: params.parentBackend,
+                  threadId: params.parentThreadId,
+                  overlay: params.overlay,
+                })
+              : parentSession?.executionMode ?? params.overlay?.executionMode ?? "default";
+        return cachedCurrentParentMode;
+      };
+      let rawInheritedExecutionMode =
         (inheritsParentSession
           && params.backend !== "acp:antigravity"
           && params.backend !== "acp:grok"
           ? params.overlay?.executionMode
           : undefined)
         ?? parentSession?.executionMode
+        ?? (!inheritsParentSession && params.backend === "acp:grok"
+          ? await (async () => {
+              const currentParentMode = await resolveCurrentParentMode();
+              const parentMode = params.agentCallerExecutionMode !== undefined
+                ? lowerThreadExecutionMode(currentParentMode, params.agentCallerExecutionMode)
+                : currentParentMode;
+              // Cross-provider managed reviews never escalate to Full Access,
+              // matching Antigravity's rule; Grok inherits Auto when the parent
+              // runs at Auto or Full Access.
+              return parentMode === "auto" || parentMode === "full-access"
+                ? "auto"
+                : "default";
+            })()
+          : undefined)
         ?? "default";
+      let grokMaxExecutionMode: ThreadExecutionMode | undefined;
+      if (
+        params.backend === "acp:grok"
+        && (params.agentCallerExecutionMode !== undefined || !inheritsParentSession)
+      ) {
+        const currentParentMode = await resolveCurrentParentMode();
+        const grokCeiling = params.agentCallerExecutionMode !== undefined
+          ? lowerThreadExecutionMode(currentParentMode, params.agentCallerExecutionMode)
+          : currentParentMode;
+        const maxGrokMode: ThreadExecutionMode = inheritsParentSession
+          ? grokCeiling
+          : grokCeiling === "full-access"
+            ? "auto"
+            : grokCeiling;
+        grokMaxExecutionMode = maxGrokMode;
+        rawInheritedExecutionMode = lowerThreadExecutionMode(
+          rawInheritedExecutionMode,
+          maxGrokMode,
+        );
+        const effectivePermissionMode =
+          acpRuntime?.configValues?.[ACP_PERMISSION_MODE_OPTION_ID]
+          ?? findAcpPermissionModeConfigOption(runtimeCapabilities)?.currentValue;
+        const effectivePermissionLevel = acpNativeModeRequiredExecutionMode(effectivePermissionMode);
+        if (
+          effectivePermissionMode !== undefined
+          && (effectivePermissionLevel === undefined
+            || threadExecutionModeExceeds(effectivePermissionLevel, maxGrokMode))
+        ) {
+          const clampedNative = acpNativeAccessMode(runtimeCapabilities, maxGrokMode);
+          const clampedValue =
+            clampedNative?.runtime.configValues?.[ACP_PERMISSION_MODE_OPTION_ID]
+            ?? (maxGrokMode === "full-access" ? "yolo" : maxGrokMode);
+          acpRuntime = applyProviderAccessAcpOptionToRuntime(acpRuntime, {
+            source: "configOption",
+            optionId: ACP_PERMISSION_MODE_OPTION_ID,
+            value: clampedValue,
+          });
+        }
+      }
       const inheritedExecutionMode =
         rawInheritedExecutionMode === "auto" && params.backend !== "acp:grok"
           ? "default"
@@ -1924,6 +2031,12 @@ export class ManagedReviewService {
         backend: params.backend,
         cwd: params.cwd,
         executionMode,
+        ...(grokMaxExecutionMode !== undefined
+          ? {
+              rejectExecutionModePromotion: true as const,
+              maxExecutionMode: grokMaxExecutionMode,
+            }
+          : {}),
         acpRuntime,
         // The replay re-selects the parent's model, so it carries the parent's
         // level. The review's level belongs to the review's model, and the
@@ -2446,6 +2559,7 @@ export class ManagedReviewService {
   private scheduleReviewStart(params: {
     agentRequestKey?: string;
     agentAntigravityAccess?: AgentAntigravityReviewAccess;
+    agentCallerExecutionMode?: ThreadExecutionMode;
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>;
     invokingTurnId: string;
     awaitingTurnBoundary?: true;
@@ -2465,6 +2579,7 @@ export class ManagedReviewService {
     const pending: PendingReviewStartRecord = {
       ...(params.agentRequestKey ? { agentRequestKey: params.agentRequestKey } : {}),
       ...(params.agentAntigravityAccess ? { agentAntigravityAccess: params.agentAntigravityAccess } : {}),
+      ...(params.agentCallerExecutionMode ? { agentCallerExecutionMode: params.agentCallerExecutionMode } : {}),
       ...(params.turnAttribution ? { turnAttribution: params.turnAttribution } : {}),
       pendingReviewId: `pending-review:${randomUUID()}`,
       backend: params.request.backend,
@@ -2676,6 +2791,9 @@ export class ManagedReviewService {
               true,
               starting.turnAttribution,
               starting.agentAntigravityAccess,
+              undefined,
+              undefined,
+              starting.agentCallerExecutionMode,
             );
           } catch (error) {
             if (error instanceof ThreadAlreadyActiveError) {
@@ -3905,6 +4023,16 @@ export class ManagedReviewService {
       // queued review.
       const caller = backend === "acp:antigravity"
         ? this.context.providers.acp.getSession(backend, threadId) : undefined;
+      let cachedOverlay: ThreadOverlayState | null | undefined;
+      const readThreadOverlay = async (): Promise<ThreadOverlayState | undefined> => {
+        if (cachedOverlay === undefined) {
+          cachedOverlay = (await this.context.stores.threads.getThreadOverlayState({
+            backend,
+            threadId,
+          })) ?? null;
+        }
+        return cachedOverlay ?? undefined;
+      };
       const {
         target,
         cwd,
@@ -4016,7 +4144,7 @@ export class ManagedReviewService {
         || requestedFastMode !== undefined;
       const primaryCwd = cwd && (backend === "codex" || backend === "claude")
         ? await this.host().resolveThreadEnvironmentCwd(
-            backend, threadId, await this.context.stores.threads.getThreadOverlayState({ backend, threadId }),
+            backend, threadId, await readThreadOverlay(),
           )
         : undefined;
       const anotherWorkspace = Boolean(
@@ -4088,6 +4216,16 @@ export class ManagedReviewService {
           `${backend} cannot run reviews, and no other installed provider can run one for this thread.`,
         );
       }
+      const agentCallerExecutionMode =
+        reviewBackend === "acp:grok"
+        && typeof this.host().resolveAgentCallerExecutionMode === "function"
+          ? await this.host().resolveAgentCallerExecutionMode({
+              backend,
+              threadId,
+              turnId: invokingTurnId,
+              overlay: await readThreadOverlay(),
+            })
+          : undefined;
       const reviewBackendDiffers = reviewBackend !== backend;
       if ((reviewBackendDiffers || reviewBackend !== "codex") && runMode === "codex-sub-agent") {
         return threadOrchestrationFailure(
@@ -4318,6 +4456,7 @@ export class ManagedReviewService {
       const pending = this.scheduleReviewStart({
         agentRequestKey: requestKey,
         agentAntigravityAccess,
+        agentCallerExecutionMode,
         invokingTurnId,
         turnAttribution: ancestry,
         idempotencyKey,

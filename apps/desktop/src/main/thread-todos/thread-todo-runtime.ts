@@ -47,7 +47,14 @@ import {
 } from "@pwragent/shared/contracts/thread-todos";
 import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
-import { buildThreadIdentityKey, NAVIGATION_QUERY_MAX_PAGE_ROWS } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, isAcpBackendId, NAVIGATION_QUERY_MAX_PAGE_ROWS } from "@pwragent/shared/contracts/navigation";
+import { acpRecordedNativeRequiredExecutionMode } from "@pwragent/shared/acp-permission-mode";
+import { mergeAcpRuntimeState } from "../app-server/acp-backend-adapter";
+import {
+  exceedsRestrictedAcpLaunchAccess,
+  promotesDefaultAcpLaunchToAuto,
+} from "../app-server/acp-launch-access";
+import { acpRuntimeModeDefaultsFromCapabilities } from "../app-server/thread-model-options";
 import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
 import { normalizePullRequestUrl } from "@pwragent/shared/pull-request-review";
@@ -1342,10 +1349,43 @@ export function createThreadTodoRunners(params: {
       });
       const registered = claimBuilder && project
         ? findExactThreadTodoProject(await listLocalProjects(project.key), project.key) : undefined;
+      const effectiveAccessMode = (() => {
+        if (access.executionMode !== "default" || !isAcpBackendId(chosen.backend)) {
+          return access.executionMode;
+        }
+        const runtimeCapabilities = destination?.acp?.runtime;
+        if (exceedsRestrictedAcpLaunchAccess(
+          { backend: chosen.backend, executionMode: access.executionMode, acpRuntime: access.acpRuntime },
+          runtimeCapabilities,
+        )) {
+          return "full-access" as const;
+        }
+        const effectiveRuntime = mergeAcpRuntimeState(
+          acpRuntimeModeDefaultsFromCapabilities(runtimeCapabilities, 0),
+          access.acpRuntime,
+        );
+        if (promotesDefaultAcpLaunchToAuto({
+          backend: chosen.backend,
+          requestedRuntime: access.acpRuntime,
+          effectiveRuntime,
+          runtimeCapabilities,
+          maxExecutionMode: "default",
+        })) {
+          return "auto" as const;
+        }
+        return acpRecordedNativeRequiredExecutionMode({
+          backend: chosen.backend,
+          acpRuntime: effectiveRuntime,
+          runtimeCapabilities,
+        }) ?? "default";
+      })();
       if (phoneStart) {
-        if (access.executionMode !== "default") throw new ThreadTodoError("conflict", "The phone cannot raise access.");
+        if (effectiveAccessMode !== "default") throw new ThreadTodoError("conflict", "The phone cannot raise access.");
         try { await phoneStart.admit(); }
         catch { throw new ThreadTodoError("conflict", "The phone can no longer start this card."); }
+      }
+      if (claimBuilder && effectiveAccessMode !== "default") {
+        throw new ThreadTodoError("conflict", "A Dreaming repair must start with Default Access.");
       }
       // The one-use builder claim is the first irreversible effect of dispatch.
       claimBuilder?.(registered);
@@ -1355,7 +1395,9 @@ export function createThreadTodoRunners(params: {
         ...settings,
         // A Dreaming repair must keep Default Access even if the provider's
         // session opens with different permissions than its catalog advertised.
-        ...(claimBuilder || phoneStart ? { rejectExecutionModePromotion: true as const } : {}),
+        ...(claimBuilder || phoneStart
+          ? { rejectExecutionModePromotion: true as const, maxExecutionMode: "default" as const }
+          : {}),
         ...(access.acpRuntime ? { acpRuntime: { ...access.acpRuntime, updatedAt: Date.now() } } : {}),
         // The lists draw the card's thread as starting while its worktree
         // and setup run; the thread's own row takes the slot when it lands.

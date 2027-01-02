@@ -4,6 +4,7 @@ import {
   acpNativeAccessMode,
   acpNativeAccessOptions,
   acpNativeAccessRuntime,
+  findAcpPermissionModeConfigOption,
   type AcpNativeAccessMode,
 } from "./acp-permission-mode";
 
@@ -131,8 +132,8 @@ export function resolveThreadTodoStartAccess(input: {
       ? acpNativeAccessOptions(runtime).filter((option) => option.executionMode !== "full-access" && option.id !== "full-access")
         .map((option) => ({ kind: "native" as const, ...option }))
       : [];
-    options.splice(1, 0, ...antigravityModes.filter((option) => option.id !== "default"
-      && !(option.id === "auto" && offers("auto"))));
+    options.splice(1, 0, ...antigravityModes.filter((option) => option.executionMode !== "default"
+      && !(option.executionMode === "auto" && offers("auto"))));
     const savedMode = card.nativeAccessMode?.backend === input.destinationBackend
       ? antigravityModes.find((option) => option.id === card.nativeAccessMode?.id
         && (option.executionMode === undefined || threadExecutionModeRank(option.executionMode) <= threadExecutionModeRank(wanted)))
@@ -144,11 +145,11 @@ export function resolveThreadTodoStartAccess(input: {
       };
     }
     const defaultProcessMode = wanted !== "full-access"
-      ? savedMode ?? (wanted === "auto" ? antigravityModes.find((option) => option.id === "auto") : undefined)
+      ? savedMode ?? (wanted === "auto" ? antigravityModes.find((option) => option.executionMode === "auto") : undefined)
       : undefined;
     if (defaultProcessMode) {
       return {
-        status: "ready", selected: defaultProcessMode.id === "default" ? { kind: "mode", mode: "default" } : defaultProcessMode,
+        status: "ready", selected: defaultProcessMode.executionMode === "default" ? { kind: "mode", mode: "default" } : defaultProcessMode,
         source: named, wanted, executionMode: "default",
         acpRuntime: acpNativeAccessRuntime(runtime, defaultProcessMode.id), options,
       };
@@ -244,4 +245,169 @@ export function sameThreadTodoAccessOption(
   return left.kind === "mode"
     ? right.kind === "mode" && left.mode === right.mode
     : right.kind === "native" && left.id === right.id;
+}
+
+export type HandoffAccessResolution =
+  | {
+      status: "ready";
+      /** Execution mode recorded on the new thread and passed to startThread/startTurn. */
+      executionMode: ThreadExecutionMode;
+      /** Native ACP runtime mode selection when the destination uses native modes or hybrid Antigravity mode. */
+      acpRuntime?: AcpNativeAccessMode["runtime"];
+    }
+  | {
+      status: "refused";
+      message: string;
+    };
+
+/**
+ * Resolves the child thread's access mode and optional ACP native mode for a
+ * cross-provider (or same-provider) handoff.
+ *
+ * When `requestedExecutionMode` is omitted, matches `sourceExecutionMode` on
+ * the destination provider (or falls back to the destination's highest offered
+ * access at or below `sourceExecutionMode`, never escalating). When
+ * `requestedExecutionMode` is explicit, honors it if the destination offers
+ * that level (including Antigravity/ACP native `auto` and native `yolo`), and
+ * refuses cleanly if the destination does not offer it.
+ */
+export function resolveHandoffAccess(input: {
+  requestedExecutionMode?: ThreadExecutionMode;
+  sourceBackend: AppServerBackendKind;
+  sourceExecutionMode: ThreadExecutionMode;
+  destination: ThreadTodoAccessDestination | undefined;
+  destinationBackend: AppServerBackendKind;
+}): HandoffAccessResolution {
+  const { destination, destinationBackend, requestedExecutionMode } = input;
+  const explicit = requestedExecutionMode !== undefined;
+  const wanted = requestedExecutionMode ?? input.sourceExecutionMode;
+
+  if (!destination) {
+    if (
+      destinationBackend.startsWith("acp:")
+      && wanted === "auto"
+      && destinationBackend !== "acp:grok"
+    ) {
+      return explicit
+        ? {
+            status: "refused",
+            message: "Auto access is not offered by this provider.",
+          }
+        : { status: "ready", executionMode: "default" };
+    }
+    return { status: "ready", executionMode: wanted };
+  }
+
+  const runtime = destination.acp?.runtime;
+  const permissionRuntime =
+    destinationBackend === "acp:grok" && !findAcpPermissionModeConfigOption(runtime)
+      ? undefined
+      : runtime;
+  const listed = destination.executionModes ?? [];
+
+  if (listed.length > 0) {
+    // When discovery has not marked any mode available (for example pre-discovery
+    // or mock fixtures), keep the listed mode shapes selectable and let
+    // startThread report a genuinely missing runtime.
+    const effectiveDestination: ThreadTodoAccessDestination = listed.some((entry) => entry.available)
+      ? destination
+      : {
+          ...destination,
+          executionModes: listed.map((entry) => ({ ...entry, available: true })),
+        };
+    let resolved = resolveThreadTodoStartAccess({
+      card: explicit ? { executionMode: wanted } : {},
+      sourceBackend: input.sourceBackend,
+      sourceExecutionMode: input.sourceExecutionMode,
+      destination: effectiveDestination,
+      destinationBackend,
+      sameMachine: false,
+    });
+    // Inherited Full Access on listed-mode providers falls back to Auto (when
+    // offered/available, including Antigravity native Auto) before Default,
+    // matching native-mode providers.
+    if (
+      !explicit
+      && wanted === "full-access"
+      && (resolved.status === "refused" || resolved.source === "lowered")
+    ) {
+      const autoFallback = resolveThreadTodoStartAccess({
+        card: {},
+        sourceBackend: input.sourceBackend,
+        sourceExecutionMode: "auto",
+        destination: effectiveDestination,
+        destinationBackend,
+        sameMachine: false,
+      });
+      if (autoFallback.status === "ready") {
+        resolved = autoFallback;
+      }
+    }
+    if (resolved.status === "refused") {
+      return { status: "refused", message: resolved.message };
+    }
+    if (
+      destinationBackend.startsWith("acp:")
+      && !resolved.acpRuntime
+      && (resolved.executionMode === "default" || resolved.executionMode === "auto")
+    ) {
+      const matchedOption = acpNativeAccessOptions(permissionRuntime).find(
+        (option) => option.executionMode === resolved.executionMode,
+      );
+      if (matchedOption) {
+        // Pin the matching native mode so a cached or saved capability value
+        // (such as Auto, Plan, or Yolo) cannot leak into the handoff.
+        return {
+          status: "ready",
+          executionMode: resolved.executionMode,
+          acpRuntime: acpNativeAccessRuntime(permissionRuntime, matchedOption.id),
+        };
+      }
+    }
+    return {
+      status: "ready",
+      executionMode: resolved.executionMode,
+      ...(resolved.acpRuntime ? { acpRuntime: resolved.acpRuntime } : {}),
+    };
+  }
+
+  const native = acpNativeAccessMode(permissionRuntime, wanted);
+  if (native) {
+    if (explicit && native.executionMode !== wanted) {
+      return {
+        status: "refused",
+        message: `${destination.label} does not offer ${MODE_WORDS[wanted]}. Choose one of its modes.`,
+      };
+    }
+    return {
+      status: "ready",
+      executionMode: recordedNativeMode(native.executionMode),
+      acpRuntime: native.runtime,
+    };
+  }
+
+  const offeredNativeOptions = acpNativeAccessOptions(permissionRuntime);
+  if (offeredNativeOptions.length > 0) {
+    if (explicit) {
+      return {
+        status: "refused",
+        message: `${destination.label} does not offer ${MODE_WORDS[wanted]}. Choose one of its modes.`,
+      };
+    }
+    return { status: "ready", executionMode: "default" };
+  }
+
+  if (
+    destinationBackend.startsWith("acp:")
+    && wanted === "auto"
+    && destinationBackend !== "acp:grok"
+  ) {
+    return explicit
+      ? {
+          status: "refused",
+          message: `${destination.label} does not offer ${MODE_WORDS[wanted]}. Choose one of its modes.`,
+        }
+      : { status: "ready", executionMode: "default" };
+  }
+  return { status: "ready", executionMode: wanted };
 }
