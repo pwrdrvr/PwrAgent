@@ -2767,6 +2767,10 @@ export class DesktopBackendRegistry {
    * historical record.
    */
   private readonly queuedExecutionModes = new Map<string, QueuedExecutionMode>();
+  private readonly inflightExecutionModeFlushes = new Map<
+    string,
+    Pick<QueuedExecutionMode, "mode" | "acpMode">
+  >();
   private readonly queuedExecutionModeFlushes = new Map<string, Promise<void>>();
   /**
    * Active turns that received input or a steer from a messaging contact
@@ -4755,26 +4759,29 @@ export class DesktopBackendRegistry {
       turnId: context.turnId?.trim() || undefined,
       overlay,
     });
-    const queuedEntry = this.queuedExecutionModes.get(
-      buildThreadIdentityKey(context.backend, context.threadId),
-    );
+    const queueKey = executionModeQueueKey(context.backend, context.threadId);
+    const pendingEntries = [
+      this.queuedExecutionModes.get(queueKey),
+      this.inflightExecutionModeFlushes.get(queueKey),
+    ];
     let ceiling = effective;
-    if (queuedEntry) {
-      let queuedMode: ThreadExecutionMode;
+    for (const pendingEntry of pendingEntries) {
+      if (!pendingEntry) continue;
+      let pendingMode: ThreadExecutionMode;
       if (context.backend === "acp:antigravity") {
         const target = normalizeAntigravityAccessTarget({
-          executionMode: queuedEntry.mode,
-          nativeMode: queuedEntry.acpMode?.value,
+          executionMode: pendingEntry.mode,
+          nativeMode: pendingEntry.acpMode?.value,
         });
-        queuedMode = target.executionMode === "full-access"
+        pendingMode = target.executionMode === "full-access"
           ? "full-access"
           : acpNativeAccessLevel(target.nativeMode) === "auto"
             ? "auto"
             : "default";
       } else {
-        queuedMode = queuedEntry.mode;
+        pendingMode = pendingEntry.mode;
       }
-      ceiling = lowerThreadExecutionMode(ceiling, queuedMode);
+      ceiling = lowerThreadExecutionMode(ceiling, pendingMode);
     }
     if (isAcpBackendId(context.backend)) {
       const queuedNative = this.acpSessionRuntimeOptions.getQueuedModeOptionValue(
@@ -20907,10 +20914,15 @@ export class DesktopBackendRegistry {
     if (active) {
       const applying = this.applyThreadExecutionMode(params, { activeTurnId: active.turnId, authorize });
       const settled = applying.then(() => undefined, () => undefined);
+      const inflightTarget = { mode: params.executionMode };
       this.queuedExecutionModeFlushes.set(queueKey, settled);
+      this.inflightExecutionModeFlushes.set(queueKey, inflightTarget);
       try {
         return await applying;
       } finally {
+        if (this.inflightExecutionModeFlushes.get(queueKey) === inflightTarget) {
+          this.inflightExecutionModeFlushes.delete(queueKey);
+        }
         if (this.queuedExecutionModeFlushes.get(queueKey) === settled) this.queuedExecutionModeFlushes.delete(queueKey);
       }
     }
@@ -22755,9 +22767,13 @@ export class DesktopBackendRegistry {
 
     const flush = this.applyClaimedQueuedExecutionMode(threadId, queueKey, queue);
     this.queuedExecutionModeFlushes.set(queueKey, flush);
+    this.inflightExecutionModeFlushes.set(queueKey, queue);
     try {
       await flush;
     } finally {
+      if (this.inflightExecutionModeFlushes.get(queueKey) === queue) {
+        this.inflightExecutionModeFlushes.delete(queueKey);
+      }
       if (this.queuedExecutionModeFlushes.get(queueKey) === flush) {
         this.queuedExecutionModeFlushes.delete(queueKey);
       }

@@ -324,9 +324,11 @@ export function acpRecordedNativeModes(params: {
     }
   }
 
+  const seen = new Set<string>();
   const values: string[] = [];
   const push = (candidate: string | undefined): void => {
-    if (candidate !== undefined && candidate.trim().length > 0 && !values.includes(candidate)) {
+    if (candidate !== undefined && candidate.trim().length > 0 && !seen.has(candidate)) {
+      seen.add(candidate);
       values.push(candidate);
     }
   };

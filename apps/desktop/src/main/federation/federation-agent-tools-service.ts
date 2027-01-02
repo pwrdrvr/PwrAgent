@@ -1019,7 +1019,7 @@ async function createInstanceThread(
   };
   const denied = await validatePlacement(effectiveArgs, messageOrigin);
   if (denied) return denied;
-  const shouldPinCachedAutoDefault =
+  const shouldPinCachedNativeDefault =
     args.executionMode === undefined
     && draft.executionMode === "default"
     && initialEffectiveMode === "auto"
@@ -1028,11 +1028,59 @@ async function createInstanceThread(
       acpRuntime: draft.acpRuntime,
       runtimeCapabilities,
     }) === undefined;
+  if (shouldPinCachedNativeDefault) {
+    // Pin the destination's exact cached native default rather than mapping
+    // through `resolveHandoffAccess({ sourceExecutionMode: "auto" })`, so
+    // intermediate modes like `accept-edits` / `auto_edit` are preserved
+    // without escalating to full native `auto` while still passing downstream
+    // `promotesDefaultAcpLaunchToAuto`.
+    const cachedDefaultRuntime = resolveAcpLaunchRuntime({
+      backend: draft.backend,
+      executionMode: draft.executionMode,
+      runtime: acpRuntimeModeDefaultsFromCapabilities(runtimeCapabilities, 0),
+      runtimeCapabilities,
+    });
+    let nextAcpRuntime = draft.acpRuntime;
+    const selector = acpRuntimeModeSelector(runtimeCapabilities);
+    const selectorIsPermission = selector !== undefined
+      && (draft.backend !== "acp:grok"
+        || (selector.source === "configOption" && selector.optionId === ACP_PERMISSION_MODE_OPTION_ID));
+    const selectorValue = selectorIsPermission
+      ? acpRuntimeModeValue(selector, cachedDefaultRuntime)
+      : undefined;
+    if (
+      selectorIsPermission
+      && selectorValue !== undefined
+      && acpNativeModeRequiredExecutionMode(selectorValue) === "auto"
+    ) {
+      nextAcpRuntime = applyProviderAccessAcpOptionToRuntime(nextAcpRuntime, {
+        source: selector.source,
+        optionId: selector.optionId,
+        value: selectorValue,
+      });
+    } else {
+      for (const [optionId, value] of Object.entries(cachedDefaultRuntime?.configValues ?? {})) {
+        if (acpNativeModeRequiredExecutionMode(value) === "auto") {
+          nextAcpRuntime = applyProviderAccessAcpOptionToRuntime(nextAcpRuntime, {
+            source: "configOption",
+            optionId,
+            value,
+          });
+          break;
+        }
+      }
+    }
+    if (nextAcpRuntime !== draft.acpRuntime) {
+      draft = applyNavigationLaunchpadProviderSettingsPatch(draft, {
+        executionMode: draft.executionMode,
+        acpRuntime: nextAcpRuntime,
+      });
+    }
+  }
   if (
     needsAcpAccessMapping
     && (args.executionMode !== undefined
       || draft.executionMode === "auto"
-      || shouldPinCachedAutoDefault
       || (draft.executionMode === "full-access"
         && destinationSummary !== undefined
         && (destinationSummary.executionModes?.length ?? 0) === 0))
@@ -1040,7 +1088,7 @@ async function createInstanceThread(
     const resolvedAccess = resolveHandoffAccess({
       requestedExecutionMode: args.executionMode,
       sourceBackend: context.backend,
-      sourceExecutionMode: shouldPinCachedAutoDefault ? initialEffectiveMode : draft.executionMode,
+      sourceExecutionMode: draft.executionMode,
       destination: destinationSummary,
       destinationBackend: draft.backend,
     });
