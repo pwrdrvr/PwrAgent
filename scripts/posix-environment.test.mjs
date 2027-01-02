@@ -84,6 +84,7 @@ describe.skipIf(process.platform === "win32")("POSIX environment bootstrap", () 
 
   function createFixture({
     mode = "mise",
+    miseLocation = "path",
     existingMisePnpm = false,
     existingNvmPnpm = false,
     miseInstallFail = false,
@@ -94,6 +95,7 @@ describe.skipIf(process.platform === "win32")("POSIX environment bootstrap", () 
     corepackRaceCreatesPnpm = false,
     readOnlyNodeBin = false,
     externalPnpmOnPath = false,
+    omitSystemPnpm = false,
     nvmSourceFails = false,
     nvmActionFail = false,
     nvmDirStyle = "env",
@@ -142,7 +144,7 @@ exit 99
 echo "external-pnpm $*" >> "$BOOTSTRAP_TRACE"
 exit 0
 `);
-    } else {
+    } else if (!omitSystemPnpm) {
       writeExecutable(path.join(systemBin, "pnpm"), `#!/bin/sh
 echo "system-pnpm $*" >> "$BOOTSTRAP_TRACE"
 exit 98
@@ -192,9 +194,14 @@ exit ${corepackExitCode}
       chmodSync(miseNodeBin, 0o555);
     }
 
+    const miseInstallDir = miseLocation === "home-local-bin"
+      ? path.join(nvmHome, ".local", "bin")
+      : toolBin;
+    mkdirSync(miseInstallDir, { recursive: true });
+
     if (mode === "mise") {
       const whichOut = miseWhichOutput !== undefined ? miseWhichOutput : `${miseNodeBin}/node`;
-      writeExecutable(path.join(toolBin, "mise"), `#!/bin/sh
+      writeExecutable(path.join(miseInstallDir, "mise"), `#!/bin/sh
 echo "mise PREFIX=\${PREFIX-<unset>} IDIOMATIC=\${MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS-<unset>} $*" >> "$BOOTSTRAP_TRACE"
 case "$1" in
   install)
@@ -461,6 +468,36 @@ ${nvmSourceFails ? "return 3" : "return 0"}
     expect(nvmAction.trace).toContain("nvm-pnpm PREFIX=<unset> PROFILE=work INSTALL_FLAG=<unset> dev");
   });
 
+  it("probes $HOME/.local/bin/mise when mise is not on PATH (Factory Verify / non-profile shells)", () => {
+    const setupResult = createFixture({
+      mode: "mise",
+      miseLocation: "home-local-bin",
+    }).runScript(extractPosixSetup());
+    expect(setupResult.stderr).toBe("");
+    expect(setupResult.status).toBe(0);
+    expect(setupResult.trace.trim().split("\n")).toEqual([
+      "mise PREFIX=<unset> IDIOMATIC=node install node",
+      "mise PREFIX=<unset> IDIOMATIC=node which node",
+      "mise PREFIX=<unset> IDIOMATIC=node env -s bash",
+      `mise-corepack PREFIX=<unset> enable --install-directory ${setupResult.miseNodeBin} pnpm`,
+      "mise-pnpm PREFIX=<unset> PROFILE=<unset> INSTALL_FLAG=<unset> install",
+    ]);
+
+    const work = extractPlatformActions("linux").find((action) => action.name === "Work");
+    const actionResult = createFixture({
+      mode: "mise",
+      miseLocation: "home-local-bin",
+      existingMisePnpm: true,
+    }).runScript(work.command);
+    expect(actionResult.stderr).toBe("");
+    expect(actionResult.status).toBe(0);
+    expect(actionResult.trace.trim().split("\n")).toEqual([
+      "mise PREFIX=<unset> IDIOMATIC=node which node",
+      "mise PREFIX=<unset> IDIOMATIC=node env -s bash",
+      "mise-pnpm PREFIX=<unset> PROFILE=work INSTALL_FLAG=<unset> dev",
+    ]);
+  });
+
   // Pinned MBT counterexample: a lingering lazy-nvm `node()` shell function caused
   // `command -v node` -> "node" -> `dirname` "." -> writing `./pnpm` into repo root.
   it("never writes pnpm into the working directory when a node() shell function shadows PATH", () => {
@@ -476,6 +513,22 @@ ${nvmSourceFails ? "return 3" : "return 0"}
     expect(existsSync(path.join(nvmResult.directory, "pnpm"))).toBe(false);
     expect(nvmResult.trace).toContain(`nvm-corepack PREFIX=<unset> enable --install-directory ${nvmResult.nvmNodeBin} pnpm`);
     expect(nvmResult.trace).toContain("nvm-pnpm PREFIX=<unset> PROFILE=<unset> INSTALL_FLAG=<unset> install");
+
+    // Preloaded nvm function does NOT export NVM_BIN, so _pwragent_ensure_pnpm
+    // takes the `command -v node` fallback path and hits its `/*)` guard when
+    // `node()` shadows PATH. Without the guard, `dirname "node"` -> "." would
+    // invoke `corepack enable --install-directory . pnpm` and write `./pnpm`.
+    const preloadedNvmResult = createFixture({
+      mode: "nvm",
+      preloadedNvmFunction: true,
+      nodeShadowFunction: true,
+      omitSystemPnpm: true,
+    }).runScript(". ./scripts/posix-environment.sh");
+    expect(preloadedNvmResult.status, preloadedNvmResult.stderr).toBe(0);
+    expect(existsSync(path.join(preloadedNvmResult.directory, "pnpm"))).toBe(false);
+    expect(existsSync(path.join(preloadedNvmResult.directory, "pnpx"))).toBe(false);
+    expect(preloadedNvmResult.trace).toContain("nvm-preloaded PREFIX=<unset> use --silent");
+    expect(preloadedNvmResult.trace).not.toContain("nvm-corepack");
   });
 
   // Pinned MBT counterexample: empty or relative `mise which node` output must fail

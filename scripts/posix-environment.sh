@@ -78,7 +78,12 @@ _pwragent_posix_env_main() {
   # manager and package manager commands.
   unset PREFIX
 
-  if command -v mise >/dev/null 2>&1; then
+  _pwragent_mise_cmd="$(command -v mise 2>/dev/null || true)"
+  if [ -z "$_pwragent_mise_cmd" ] && [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/mise" ]; then
+    _pwragent_mise_cmd="$HOME/.local/bin/mise"
+  fi
+
+  if [ -n "$_pwragent_mise_cmd" ]; then
     case ",${MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS:-}," in
       *,node,*) _pwragent_mise_idiomatic="$MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS" ;;
       ,,) _pwragent_mise_idiomatic="node" ;;
@@ -86,10 +91,10 @@ _pwragent_posix_env_main() {
     esac
 
     if [ "$_pwragent_install_node" = "1" ]; then
-      MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS="$_pwragent_mise_idiomatic" mise install node || return $?
+      MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS="$_pwragent_mise_idiomatic" "$_pwragent_mise_cmd" install node || return $?
     fi
 
-    _pwragent_mise_node="$(MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS="$_pwragent_mise_idiomatic" mise which node)" || return $?
+    _pwragent_mise_node="$(MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS="$_pwragent_mise_idiomatic" "$_pwragent_mise_cmd" which node)" || return $?
     case "$_pwragent_mise_node" in
       /*) ;;
       *)
@@ -98,7 +103,7 @@ _pwragent_posix_env_main() {
         ;;
     esac
 
-    _pwragent_mise_env="$(MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS="$_pwragent_mise_idiomatic" mise env -s bash)" || return $?
+    _pwragent_mise_env="$(MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS="$_pwragent_mise_idiomatic" "$_pwragent_mise_cmd" env -s bash)" || return $?
     eval "$_pwragent_mise_env" || return $?
 
     # Ensure the mise-selected Node bin directory precedes any system Node/pnpm
@@ -139,7 +144,7 @@ _pwragent_posix_env_main() {
 _pwragent_posix_env_status=0
 _pwragent_posix_env_main "${1:-}" || _pwragent_posix_env_status=$?
 unset -f _pwragent_posix_env_main _pwragent_ensure_pnpm _pwragent_source_nvm 2>/dev/null || true
-unset _pwragent_install_node _pwragent_mise_idiomatic _pwragent_mise_node _pwragent_mise_env _pwragent_mise_node_bin_dir _pwragent_node_path _pwragent_node_bin_dir _pwragent_corepack_rc _pwragent_nvm_dir
+unset _pwragent_install_node _pwragent_mise_cmd _pwragent_mise_idiomatic _pwragent_mise_node _pwragent_mise_env _pwragent_mise_node_bin_dir _pwragent_node_path _pwragent_node_bin_dir _pwragent_corepack_rc _pwragent_nvm_dir
 case "$_pwragent_posix_env_status" in
   0) unset _pwragent_posix_env_status ;;
   *) eval "unset _pwragent_posix_env_status; return $_pwragent_posix_env_status 2>/dev/null || exit $_pwragent_posix_env_status" ;;
