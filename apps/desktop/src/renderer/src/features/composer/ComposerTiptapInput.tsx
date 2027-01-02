@@ -4819,19 +4819,24 @@ export const ComposerTiptapInput = forwardRef<
       editor?.commands.deleteSelection();
     },
     focus: (options) => {
+      if (!editor || editor.isDestroyed) {
+        return;
+      }
       if (
-        editor &&
         getContentSignature(readTiptapContent(editor, readMode)) !== propsSignature
       ) {
         pendingExternalSignatureRef.current = propsSignature;
       }
-      if (editor) placeCaretForFirstFocus(editor);
+      placeCaretForFirstFocus(editor);
       if (options?.synchronous) {
         // A committed-editor handoff must check ownership and apply focus in
         // one turn. Tiptap's command queues focus for the next animation frame.
-        editor?.view.focus();
+        editor.view.focus();
+        if (editor.view.hasFocus()) {
+          editor.commands.scrollIntoView();
+        }
       } else {
-        editor?.commands.focus();
+        editor.commands.focus();
       }
     },
     getEmojiTrigger: () => editor ? readEmojiTrigger(editor) : undefined,

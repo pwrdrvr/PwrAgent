@@ -1,12 +1,21 @@
 import "@testing-library/jest-dom/vitest";
 import fc from "fast-check";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  MoveQueuedTurnResponse,
+  SetQueuedTurnPausedRequest,
+  SetQueuedTurnPausedResponse,
+} from "@pwragent/shared/contracts/agent";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { Composer } from "../Composer";
-import { buildThreadComposerScopeKey, useComposerDraftStore } from "../useComposerDraftStore";
+import {
+  buildThreadComposerScopeKey,
+  useComposerDraftStore,
+  type ComposerQueuedTurnSnapshot,
+} from "../useComposerDraftStore";
 
 // Promise: a keyboard-only user never loses the keyboard. After any
 // keystroke settles, focus is in the Reply input or inside a composer
@@ -359,5 +368,273 @@ describe("composer keyboard focus", () => {
       ),
       { numRuns: 5 },
     );
+  });
+
+  async function withCapturedAnimationFrames(
+    run: (controls: {
+      clear: () => void;
+      flush: () => Promise<void>;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const pendingFrames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      const id = nextFrameId++;
+      pendingFrames.set(id, cb);
+      return id;
+    });
+    const cancelRafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      pendingFrames.delete(id);
+    });
+    const flush = async (): Promise<void> => {
+      for (let pass = 0; pass < 3 && pendingFrames.size > 0; pass++) {
+        const batch = [...pendingFrames.entries()];
+        pendingFrames.clear();
+        await act(async () => {
+          for (const [, cb] of batch) cb(performance.now());
+        });
+      }
+    };
+    try {
+      await run({ clear: () => pendingFrames.clear(), flush });
+    } finally {
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+    }
+  }
+
+  async function flushMicrotasks(): Promise<void> {
+    for (let turn = 0; turn < 5; turn++) {
+      await Promise.resolve();
+    }
+  }
+
+  // Counterexample from outpost-owner-data.spec.ts: clicking Resume on a paused
+  // queued row unmounts Resume once the owner confirms `paused: false`. When
+  // focus retention restores the Tiptap input asynchronously (via rAF), a
+  // newly focused composer control (like the next row's Reorder grip button)
+  // loses focus ~16ms later right before ArrowUp runs.
+  it("does not steal focus from a queued row Reorder button after Resume unmounts", async () => {
+    await withCapturedAnimationFrames(async ({ flush }) => {
+      const scopeKey = buildThreadComposerScopeKey(thread.source, thread.id, { scope: "local" });
+      const queuedRow = (
+        id: string,
+        title: string,
+        extra: Partial<ComposerQueuedTurnSnapshot> = {},
+      ): ComposerQueuedTurnSnapshot => ({
+        id,
+        queueEntryId: id,
+        title,
+        text: title,
+        imageAttachments: [],
+        fileAttachments: [],
+        ...extra,
+      });
+      const setQueuedTurnPaused = vi.fn(
+        async (request: SetQueuedTurnPausedRequest): Promise<SetQueuedTurnPausedResponse> => ({
+          queueEntryId: request.queueEntryId,
+          disposition: "updated",
+          paused: request.paused,
+        }),
+      );
+      const moveQueuedTurn = vi.fn(
+        async (): Promise<MoveQueuedTurnResponse> => ({
+          queueEntryId: "q-2",
+          disposition: "moved",
+          queueEntryIds: ["q-2", "q-1"],
+        }),
+      );
+      const desktopApi = {
+        onAgentEvent: () => () => undefined,
+        setQueuedTurnPaused,
+        moveQueuedTurn,
+      } as unknown as DesktopApi;
+
+      let seeded = false;
+      function Harness() {
+        const draftStore = useComposerDraftStore();
+        if (!seeded) {
+          seeded = true;
+          draftStore.setQueuedTurns(scopeKey, [
+            queuedRow("q-1", "Invented first waiting input", { paused: true }),
+            queuedRow("q-2", "Invented second waiting input"),
+          ]);
+        }
+        return (
+          <Composer
+            backends={[codexBackend]}
+            desktopApi={desktopApi}
+            disabled={false}
+            draftStore={draftStore}
+            skills={[]}
+            thread={thread}
+            threadBusy
+          />
+        );
+      }
+
+      await act(async () => {
+        render(<Harness />);
+        await flushMicrotasks();
+      });
+      await flush();
+
+      const firstRow = screen.getByText("Invented first waiting input")
+        .closest<HTMLElement>(".composer__queued--message")!;
+      const resume = within(firstRow).getByRole("button", { name: "Resume" });
+      act(() => resume.focus());
+      expect(resume).toHaveFocus();
+
+      // Flush the click, owner confirmation, React commit, and MutationObserver
+      // microtask — keeping any queued animation frames pending.
+      await act(async () => {
+        fireEvent.click(resume);
+        await flushMicrotasks();
+      });
+      expect(resume.isConnected).toBe(false);
+      expect(within(firstRow).queryByRole("button", { name: "Resume" })).toBeNull();
+      expect(reply()).toHaveFocus();
+
+      // Focus the second row's Reorder grip before any animation frame fires,
+      // then flush all queued animation frames and press ArrowUp.
+      const reorder = screen.getByRole("button", { name: "Reorder: Invented second waiting input" });
+      act(() => reorder.focus());
+      expect(reorder).toHaveFocus();
+
+      await flush();
+
+      expect(reorder).toHaveFocus();
+      await act(async () => {
+        fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+        await flushMicrotasks();
+      });
+      expect(moveQueuedTurn).toHaveBeenCalledWith({
+        queueEntryId: "q-2",
+        beforeQueueEntryId: "q-1",
+      });
+    });
+  });
+
+  it("never steals focus on a subsequent frame after any unmounting composer control", async () => {
+    type UnmountAction = "toggle-first" | "toggle-second" | "remove-image" | "remove-file";
+    const actionArb = fc.constantFrom<UnmountAction>(
+      "toggle-first",
+      "toggle-second",
+      "remove-image",
+      "remove-file",
+    );
+    await withCapturedAnimationFrames(async ({ clear, flush }) => {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(
+            fc.record({
+              action: actionArb,
+              nextFocusPick: fc.nat({ max: 20 }),
+            }),
+            { minLength: 1, maxLength: 4, size: "max" },
+          ),
+          async (steps) => {
+            clear();
+            cleanup();
+            const scopeKey = buildThreadComposerScopeKey(thread.source, thread.id, { scope: "local" });
+            const desktopApi = {
+              onAgentEvent: () => () => undefined,
+              setQueuedTurnPaused: async (request: SetQueuedTurnPausedRequest): Promise<SetQueuedTurnPausedResponse> => ({
+                queueEntryId: request.queueEntryId,
+                disposition: "updated",
+                paused: request.paused,
+              }),
+            } as unknown as DesktopApi;
+
+            let seeded = false;
+            function Harness() {
+              const draftStore = useComposerDraftStore();
+              if (!seeded) {
+                seeded = true;
+                draftStore.set(scopeKey, {
+                  draft: "",
+                  skillTokens: [],
+                  imageAttachments: [{ id: "image", name: "fixture.png", size: 1, type: "image/png", url: "data:image/png;base64,AA==" }],
+                  fileAttachments: [{ id: "file", label: "fixture.txt", path: "/fixture.txt" }],
+                });
+                draftStore.setQueuedTurns(scopeKey, [
+                  {
+                    id: "q-1",
+                    queueEntryId: "q-1",
+                    title: "Queued one",
+                    text: "Queued one",
+                    imageAttachments: [],
+                    fileAttachments: [],
+                    paused: true,
+                  },
+                  {
+                    id: "q-2",
+                    queueEntryId: "q-2",
+                    title: "Queued two",
+                    text: "Queued two",
+                    imageAttachments: [],
+                    fileAttachments: [],
+                    paused: false,
+                  },
+                ]);
+              }
+              return (
+                <Composer
+                  backends={[codexBackend]}
+                  desktopApi={desktopApi}
+                  disabled={false}
+                  draftStore={draftStore}
+                  skills={[]}
+                  thread={thread}
+                  threadBusy
+                />
+              );
+            }
+
+            await act(async () => {
+              render(<Harness />);
+              await flushMicrotasks();
+            });
+            await flush();
+
+            for (const { action, nextFocusPick } of steps) {
+              let trigger: HTMLButtonElement | null = null;
+              if (action === "toggle-first" || action === "toggle-second") {
+                const title = action === "toggle-first" ? "Queued one" : "Queued two";
+                const row = screen.getByText(title).closest<HTMLElement>(".composer__queued--message")!;
+                trigger = within(row).queryByRole<HTMLButtonElement>("button", { name: /^(?:Pause|Resume)$/ });
+              } else if (action === "remove-image") {
+                trigger = screen.queryByRole<HTMLButtonElement>("button", { name: "Remove fixture.png" });
+              } else {
+                trigger = screen.queryByRole<HTMLButtonElement>("button", { name: "Remove fixture.txt" });
+              }
+              if (!trigger) continue;
+
+              act(() => trigger.focus());
+              await act(async () => {
+                fireEvent.click(trigger);
+                await flushMicrotasks();
+              });
+              // Control unmounted: focus retention must already have moved focus
+              // synchronously back to the input without stranding on <body>.
+              expect(trigger.isConnected).toBe(false);
+              expect(reply()).toHaveFocus();
+
+              const remaining = composerButtons();
+              if (remaining.length === 0) continue;
+              const nextControl = remaining[nextFocusPick % remaining.length]!;
+              act(() => nextControl.focus());
+              expect(nextControl).toHaveFocus();
+
+              // Flushing any queued animation frames must never steal focus
+              // from the newly focused control.
+              await flush();
+              expect(nextControl).toHaveFocus();
+            }
+          },
+        ),
+        { numRuns: 5 },
+      );
+    });
   });
 });

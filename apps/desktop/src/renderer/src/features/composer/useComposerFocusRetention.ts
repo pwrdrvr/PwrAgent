@@ -20,6 +20,10 @@ import { useEffect, useRef } from "react";
  * Focus that the user moved away (a click elsewhere, a dialog, a portal
  * menu) is left alone: the guard acts only on a removal while the composer
  * still held focus.
+ *
+ * `focusInput` must apply focus synchronously so `stranded()` observes focus
+ * ownership in the same turn and never schedules a deferred focus callback
+ * (such as Tiptap's rAF focus command) that could steal focus on a later frame.
  */
 export function useComposerFocusRetention(
   root: HTMLElement | null,
