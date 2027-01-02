@@ -198,7 +198,8 @@ function sanitizeOverlayCut(value: string): string {
 
 export class AcpReplayDiagnostics {
   private readonly salt = randomBytes(32);
-  private readonly ring: Array<AcpReplayDiagnosticEvent | undefined> = new Array(CAPACITY);
+  private readonly ring: Array<{ event: AcpReplayDiagnosticEvent; monotonicMs: number } | undefined> =
+    new Array(CAPACITY);
   private next = 0;
   private recorded = 0;
   private sequence = 0;
@@ -212,7 +213,10 @@ export class AcpReplayDiagnostics {
   private cacheHits = 0;
   private cacheMisses = 0;
 
-  constructor(private readonly now: () => number = Date.now) {}
+  constructor(
+    private readonly now: () => number = Date.now,
+    private readonly monotonicNow: () => number = () => performance.now(),
+  ) {}
 
   sessionTag(backend: AcpBackendId, sessionId: string): string {
     return createHmac("sha256", this.salt)
@@ -285,7 +289,7 @@ export class AcpReplayDiagnostics {
       ...(input.passiveOutcome ? { passiveOutcome: input.passiveOutcome } : {}),
     };
 
-    this.ring[this.next] = event;
+    this.ring[this.next] = { event, monotonicMs: this.monotonicNow() };
     this.next = (this.next + 1) % CAPACITY;
     this.recorded += 1;
     this.byCaller[caller] = (this.byCaller[caller] ?? 0) + 1;
@@ -320,12 +324,17 @@ export class AcpReplayDiagnostics {
 
   snapshot() {
     const capturedAtMs = this.now();
+    const capturedMonotonicMs = this.monotonicNow();
     const events: AcpReplayDiagnosticEvent[] = [];
     const size = Math.min(this.recorded, CAPACITY);
     for (let index = 0; index < size; index += 1) {
-      const event = this.ring[(this.next - size + index + CAPACITY) % CAPACITY];
-      if (event && event.at >= capturedAtMs - RETENTION_MS && event.at <= capturedAtMs) {
-        events.push({ ...event });
+      const slot = this.ring[(this.next - size + index + CAPACITY) % CAPACITY];
+      if (
+        slot
+        && slot.monotonicMs >= capturedMonotonicMs - RETENTION_MS
+        && slot.monotonicMs <= capturedMonotonicMs
+      ) {
+        events.push({ ...slot.event });
       }
     }
     return {

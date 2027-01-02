@@ -42,6 +42,7 @@ import {
   createTestDesktopBackendRegistry,
   MockBackendClient,
 } from "./helpers/backend-registry-fixture";
+import { dstRunCount } from "./helpers/dst-kit";
 
 const ANTIGRAVITY_BACKEND: AcpBackendId = "acp:antigravity";
 
@@ -1179,7 +1180,7 @@ describe("ACP replay attribution, passive routing, and revision-keyed reuse", ()
           }
         }
       }),
-      { numRuns: 15 },
+      { numRuns: dstRunCount(10) },
     );
   });
 
