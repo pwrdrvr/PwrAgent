@@ -901,6 +901,66 @@ describe("FederationTailscaleService", () => {
     expect(commands).toContainEqual(["serve", "--https=8443", `--set-path=${PWRAGENT_TAILSCALE_PATH}`, "off"]);
   });
 
+  it("removes Funnel only from Funnel ports and uses --http for HTTP-only handlers", async () => {
+    const commands: string[][] = [];
+    let removed = false;
+    const service = new FederationTailscaleService({
+      platform: "darwin",
+      discoverCommand: async () => ({ command: "/usr/local/bin/tailscale", version: "1.104.7" }),
+      verifyListener: async () => {},
+      runCommand: async (_cmd, args) => {
+        commands.push(args);
+        if (args[0] === "status") {
+          return commandResult(JSON.stringify({
+            BackendState: "Running",
+            Self: { Online: true, DNSName: "studio.tail1234.ts.net.", TailscaleIPs: ["100.64.1.2"] },
+            CurrentTailnet: { Name: "tail1234.ts.net", MagicDNSSuffix: "tail1234.ts.net", MagicDNSEnabled: true },
+          }));
+        }
+        if (args[0] === "serve" && args[1] === "status") {
+          return commandResult(JSON.stringify(removed ? {} : {
+            TCP: {
+              "443": { HTTPS: true },
+              "9443": { HTTPS: true },
+              "8080": { HTTP: true },
+            },
+            Web: {
+              "studio.tail1234.ts.net:443": {
+                Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: "http://127.0.0.1:47830" } },
+              },
+              "studio.tail1234.ts.net:9443": {
+                Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: "http://127.0.0.1:47830" } },
+              },
+              "studio.tail1234.ts.net:8080": {
+                Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: "http://127.0.0.1:47830" } },
+              },
+            },
+            AllowFunnel: {
+              "studio.tail1234.ts.net:443": true,
+            },
+          }));
+        }
+        if (args[0] === "funnel" && args.includes("--https=9443")) {
+          throw new Error("port 9443 is not allowed for Funnel");
+        }
+        if (args[0] === "serve" && args.includes("--http=8080") && args.includes("off")) {
+          removed = true;
+          return commandResult("");
+        }
+        return commandResult("");
+      },
+    });
+
+    const result = await service.configure({ action: "remove", listenPort: 47_830 });
+    expect(result.status.serve.state).toBe("off");
+    expect(commands).toContainEqual(["funnel", "--https=443", `--set-path=${PWRAGENT_TAILSCALE_PATH}`, "off"]);
+    expect(commands).not.toContainEqual(["funnel", "--https=9443", `--set-path=${PWRAGENT_TAILSCALE_PATH}`, "off"]);
+    expect(commands).not.toContainEqual(["funnel", "--https=8080", `--set-path=${PWRAGENT_TAILSCALE_PATH}`, "off"]);
+    expect(commands).toContainEqual(["serve", "--https=443", `--set-path=${PWRAGENT_TAILSCALE_PATH}`, "off"]);
+    expect(commands).toContainEqual(["serve", "--https=9443", `--set-path=${PWRAGENT_TAILSCALE_PATH}`, "off"]);
+    expect(commands).toContainEqual(["serve", "--http=8080", `--set-path=${PWRAGENT_TAILSCALE_PATH}`, "off"]);
+  });
+
   it("does not expose stale OS interface IPs when daemon is unreachable or CLI fails", async () => {
     for (const errText of ["failed to connect to local Tailscale daemon", "generic error"] as const) {
       const service = new FederationTailscaleService({

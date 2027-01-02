@@ -3328,7 +3328,7 @@ export class DesktopFederationRuntime {
   directListenerInfo() {
     const config = getDesktopSettingsService().readFederationConfig();
     const boundPort = this.boundListenPort();
-    const listenHostMatch = /^ws:\/\/(\[[^\]]+\]|[^/:]+):(\d+)$/i.exec(this.listenUrl ?? "");
+    const listenHostMatch = /^ws:\/\/([^/]+):(\d+)$/i.exec(this.listenUrl ?? "");
     const liveHost = listenHostMatch?.[1];
     return {
       mode: config.mode,

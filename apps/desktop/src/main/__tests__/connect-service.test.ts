@@ -1628,3 +1628,29 @@ it("explains when Tailscale Serve is blocked by a tailnet-IP-only listener", asy
   expect(service.status.state).toBe("failed");
   expect(service.status.detail).toBe("PwrAgent listens on 100.64.10.1 only. Tailscale Serve needs 127.0.0.1 or 0.0.0.0.");
 });
+
+it.each(["::1", "[::1]", "::", "[::]", "localhost", "*", ""])(
+  "fails immediately without a retry loop when Tailscale Serve sees incompatible listenHost %j",
+  async (listenHost) => {
+    await prepare();
+    state.loopbackPort = undefined;
+    state.listener = { mode: "gateway", listenHost, listenPort: 12345, listenerRunning: true };
+    const service = getManagedConnect();
+    await service.run({ action: "connect-tailscale" });
+    expect(service.status.state).toBe("failed");
+    expect(service.status.detail).toContain("Tailscale Serve needs 127.0.0.1 or 0.0.0.0.");
+  },
+);
+
+it.each(["disabled", "client"] as const)(
+  "fails immediately when Tailscale Serve is started with Federation mode %s",
+  async (mode) => {
+    await prepare();
+    state.loopbackPort = undefined;
+    state.listener = { mode, listenHost: "127.0.0.1", listenPort: 12345, listenerRunning: false };
+    const service = getManagedConnect();
+    await service.run({ action: "connect-tailscale" });
+    expect(service.status.state).toBe("failed");
+    expect(service.status.detail).toContain("Set Mode to gateway or dual.");
+  },
+);

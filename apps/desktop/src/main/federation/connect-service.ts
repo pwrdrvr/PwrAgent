@@ -146,8 +146,6 @@ type TailnetValidationResult =
   | { ok: true }
   | { ok: false; transient: boolean; detail: string };
 
-const LOOPBACK_OR_WILDCARD_HOSTS = new Set(["", "127.0.0.1", "::1", "[::1]", "localhost", "0.0.0.0", "::", "[::]", "*"]);
-
 async function tailnetGateway(record: ConnectRegistration | undefined, signal: AbortSignal, claim: () => void) {
   const read = () => getFederationTailscaleService().readStatus();
   const status = await read();
@@ -155,17 +153,12 @@ async function tailnetGateway(record: ConnectRegistration | undefined, signal: A
   const owner = getConnectOwner();
   const expectedListenPort = owner.loopbackListenPort?.();
   const listener = owner.directListenerInfo?.();
-  if (
-    expectedListenPort === undefined
-    && listener?.listenerRunning
-    && listener.listenHost
-    && !LOOPBACK_OR_WILDCARD_HOSTS.has(listener.listenHost.trim().toLowerCase())
-  ) {
-    throw new SetupFailure(`PwrAgent listens on ${listener.listenHost.trim()} only. Tailscale Serve needs 127.0.0.1 or 0.0.0.0.`);
-  }
   const savedPort = record ? (record.port ?? 443) : undefined;
   const resolved = servePhoneAddress({
     status,
+    mode: listener?.mode,
+    listenHost: listener?.listenHost,
+    listenerRunning: listener?.listenerRunning,
     expectedListenPort,
     savedHost: record?.hostname,
     savedPort,
@@ -185,20 +178,11 @@ async function tailnetGateway(record: ConnectRegistration | undefined, signal: A
     const liveOwner = getConnectOwner();
     const liveLoopbackPort = liveOwner.loopbackListenPort?.();
     const liveListener = liveOwner.directListenerInfo?.();
-    if (
-      liveLoopbackPort === undefined
-      && liveListener?.listenerRunning
-      && liveListener.listenHost
-      && !LOOPBACK_OR_WILDCARD_HOSTS.has(liveListener.listenHost.trim().toLowerCase())
-    ) {
-      return {
-        ok: false,
-        transient: false,
-        detail: `PwrAgent listens on ${liveListener.listenHost.trim()} only. Tailscale Serve needs 127.0.0.1 or 0.0.0.0.`,
-      };
-    }
     const check = servePhoneAddress({
       status: next,
+      mode: liveListener?.mode,
+      listenHost: liveListener?.listenHost,
+      listenerRunning: liveListener?.listenerRunning,
       expectedListenPort: liveLoopbackPort ?? resolved.proxyPort,
       savedHost: resolved.hostname,
       savedPort: resolved.port,

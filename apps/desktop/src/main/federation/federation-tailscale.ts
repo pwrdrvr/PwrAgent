@@ -708,10 +708,17 @@ export class FederationTailscaleService {
           targetUrl,
         ]);
       } else if (action === "remove") {
-        const removePorts = activeServePorts.length > 0 ? activeServePorts : [443];
-        if (before.serve.funnel) {
+        const funnelPorts = Array.from(new Set(
+          (before.serve.handlers ?? [])
+            .filter((entry) => entry.funnel && entry.port >= 1 && entry.port <= 65_535)
+            .map((entry) => entry.port),
+        ));
+        const funnelOffPorts = before.serve.funnel
+          ? (funnelPorts.length > 0 ? funnelPorts : [primaryServePort])
+          : [];
+        if (funnelOffPorts.length > 0) {
           activeCommand = "funnel";
-          for (const port of removePorts) {
+          for (const port of funnelOffPorts) {
             await this.runCommand(discovered.command, [
               "funnel",
               `--https=${port}`,
@@ -720,12 +727,24 @@ export class FederationTailscaleService {
             ]);
           }
         }
-        for (const port of removePorts) {
+        const serveTargets: Array<{ port: number; https: boolean }> = [];
+        const seenServeTargets = new Set<string>();
+        for (const entry of before.serve.handlers ?? []) {
+          if (entry.port < 1 || entry.port > 65_535) continue;
+          const key = `${entry.https ? "https" : "http"}:${entry.port}`;
+          if (seenServeTargets.has(key)) continue;
+          seenServeTargets.add(key);
+          serveTargets.push({ port: entry.port, https: entry.https });
+        }
+        if (serveTargets.length === 0) {
+          serveTargets.push({ port: 443, https: true });
+        }
+        for (const target of serveTargets) {
           try {
             activeCommand = "serve";
             await this.runCommand(discovered.command, [
               "serve",
-              `--https=${port}`,
+              `${target.https ? "--https" : "--http"}=${target.port}`,
               `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
               "off",
             ]);
@@ -734,7 +753,8 @@ export class FederationTailscaleService {
             // Turning Funnel off can already remove the path handler on newer CLIs.
             if (
               !(
-                before.serve.funnel
+                target.https
+                && funnelOffPorts.includes(target.port)
                 && /handler does not exist/i.test(`${failure.stdout}\n${failure.stderr}\n${failure.message}`)
               )
             ) {

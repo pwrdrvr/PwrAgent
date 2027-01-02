@@ -501,6 +501,41 @@ it("pairs over Direct over tailnet with MagicDNS or 100.64/10 IPv4, requires por
     expect.objectContaining({ action: "open", host: "100.64.10.5", team: "tailscale-direct", port: "47830" }));
 });
 
+it.each([
+  ["tailscale-direct", "Pair directly over tailnet", "47830", "throw"],
+  ["tailscale-direct", "Pair directly over tailnet", "47830", "not-ready"],
+  ["tailscale", "Pair over Tailscale Serve", "8443", "throw"],
+  ["tailscale", "Pair over Tailscale Serve", "8443", "not-ready"],
+])("keeps retrying %s pairing after initial dial failure (%s) until Tailscale connects", async (access, buttonText, port, failureKind) => {
+  const { detail, detailStatus, tick } = await phone();
+  const basePost = window.webkit.messageHandlers.phone.postMessage.getMockImplementation();
+  let tailnetOpenAttempts = 0;
+  window.webkit.messageHandlers.phone.postMessage.mockImplementation(async message => {
+    if (message.action === "open" && message.team === access) {
+      tailnetOpenAttempts++;
+      if (tailnetOpenAttempts <= 2) {
+        if (failureKind === "throw") throw new Error("no-address");
+        return "";
+      }
+      return "ready";
+    }
+    return basePost(message);
+  });
+  await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+    id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access,
+    host: "studio.example.ts.net", port, expires: String(Date.now() + 60000),
+  }));
+  const pairBtn = [...detail.querySelectorAll("button")].find(button => button.textContent === buttonText);
+  expect(pairBtn).toBeDefined();
+  pairBtn.click();
+  await tick(100);
+  expect(tailnetOpenAttempts).toBe(1);
+  // Must retry automatically rather than stalling permanently on the initial dial failure.
+  await tick(4000);
+  expect(tailnetOpenAttempts).toBeGreaterThanOrEqual(3);
+  expect(detailStatus.textContent).not.toBe("Not connected over Tailscale");
+});
+
 it("explains Direct over tailnet, Tailscale Serve, and Cloudflare routes distinctly in connection facts", async () => {
   const facts = await import("../apps/ios/connection-facts.ts");
   expect(facts.route("tailscale-direct", "Studio")).toEqual({

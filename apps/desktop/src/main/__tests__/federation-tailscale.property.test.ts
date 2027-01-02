@@ -310,4 +310,82 @@ describe("federation-tailscale properties", () => {
       { numRuns: 100 },
     );
   });
+
+  it("remove turns Funnel off only on Funnel ports and uses --http/--https matching each handler", async () => {
+    const handlerArb = fc.record({
+      port: fc.constantFrom(80, 443, 8080, 8443, 9443, 10_000),
+      https: fc.boolean(),
+      funnel: fc.boolean(),
+    }).map((entry) => ({
+      ...entry,
+      // Tailscale Funnel only applies to HTTPS handlers on 443/8443/10000.
+      funnel: entry.https && [443, 8443, 10_000].includes(entry.port) ? entry.funnel : false,
+    }));
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.uniqueArray(handlerArb, { selector: (entry) => entry.port, minLength: 1, maxLength: 4 }),
+        async (entries) => {
+          const commands: string[][] = [];
+          let remaining = new Map(entries.map((entry) => [`${entry.https ? "https" : "http"}:${entry.port}`, entry]));
+          const service = new FederationTailscaleService({
+            platform: "darwin",
+            discoverCommand: async () => ({ command: "/usr/local/bin/tailscale", version: "1.104.7" }),
+            verifyListener: async () => {},
+            runCommand: async (_cmd, args) => {
+              commands.push(args);
+              if (args[0] === "status") {
+                return {
+                  stdout: JSON.stringify({
+                    BackendState: "Running",
+                    Self: { Online: true, DNSName: "studio.tail1234.ts.net.", TailscaleIPs: ["100.64.1.2"] },
+                    CurrentTailnet: { Name: "tail1234.ts.net", MagicDNSSuffix: "tail1234.ts.net", MagicDNSEnabled: true },
+                  }),
+                  stderr: "",
+                };
+              }
+              if (args[0] === "serve" && args[1] === "status") {
+                const tcp: Record<string, { HTTPS?: boolean; HTTP?: boolean }> = {};
+                const web: Record<string, { Handlers: Record<string, { Proxy: string }> }> = {};
+                const allowFunnel: Record<string, boolean> = {};
+                for (const entry of remaining.values()) {
+                  tcp[String(entry.port)] = entry.https ? { HTTPS: true } : { HTTP: true };
+                  const hostPort = `studio.tail1234.ts.net:${entry.port}`;
+                  web[hostPort] = { Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: "http://127.0.0.1:47830" } } };
+                  if (entry.funnel) allowFunnel[hostPort] = true;
+                }
+                return { stdout: JSON.stringify({ TCP: tcp, Web: web, AllowFunnel: allowFunnel }), stderr: "" };
+              }
+              if (args[0] === "serve" && args.includes("off")) {
+                const flag = args[1] ?? "";
+                const httpsMatch = /^--https=(\d+)$/.exec(flag);
+                const httpMatch = /^--http=(\d+)$/.exec(flag);
+                if (httpsMatch) remaining.delete(`https:${httpsMatch[1]}`);
+                if (httpMatch) remaining.delete(`http:${httpMatch[1]}`);
+              }
+              return { stdout: "", stderr: "" };
+            },
+          });
+
+          const res = await service.configure({ action: "remove", listenPort: 47_830 });
+          expect(res.status.serve.state).toBe("off");
+          const expectedFunnelCmds = entries
+            .filter((entry) => entry.funnel)
+            .map((entry) => ["funnel", `--https=${entry.port}`, `--set-path=${PWRAGENT_TAILSCALE_PATH}`, "off"]);
+          const actualFunnelCmds = commands.filter((args) => args[0] === "funnel");
+          expect(actualFunnelCmds).toEqual(expectedFunnelCmds);
+
+          const expectedServeOffCmds = entries.map((entry) => [
+            "serve",
+            `${entry.https ? "--https" : "--http"}=${entry.port}`,
+            `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
+            "off",
+          ]);
+          const actualServeOffCmds = commands.filter((args) => args[0] === "serve" && args.includes("off"));
+          expect(actualServeOffCmds).toEqual(expectedServeOffCmds);
+        },
+      ),
+      { numRuns: 40 },
+    );
+  });
 });

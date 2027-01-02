@@ -91,7 +91,16 @@ export function directHostHeaderMatches(
   return actual === host || actual === `${host}:${expectedPort}`;
 }
 
+export const SERVE_REACHABLE_LISTEN_HOSTS = new Set(["127.0.0.1", "0.0.0.0"]);
+
+export function isServeReachableListenHost(host: string | undefined): boolean {
+  return host !== undefined && SERVE_REACHABLE_LISTEN_HOSTS.has(host.trim().toLowerCase());
+}
+
 export type ServePhoneProblemCode =
+  | "mode-off"
+  | "incompatible-host"
+  | "listener-off"
   | "tailscale-off"
   | "status-unreadable"
   | "no-magic-dns"
@@ -114,12 +123,48 @@ export type ServePhoneAddressResult =
  */
 export function servePhoneAddress(input: {
   status: FederationTailscaleStatus | undefined;
+  mode?: DesktopFederationMode;
+  listenHost?: string;
+  listenerRunning?: boolean;
   expectedListenPort?: number;
   savedHost?: string;
   savedPort?: number;
 }): ServePhoneAddressResult {
-  const { status, expectedListenPort, savedHost, savedPort } = input;
-  if (!status || !status.connected) {
+  const { status, mode, listenHost, listenerRunning, expectedListenPort, savedHost, savedPort } = input;
+  if (mode !== undefined && mode !== "gateway" && mode !== "dual") {
+    return {
+      ok: false,
+      code: "mode-off",
+      transient: false,
+      detail: "Federation isn’t accepting connections. Set Mode to gateway or dual.",
+    };
+  }
+  if (listenHost !== undefined && !isServeReachableListenHost(listenHost)) {
+    const label = listenHost.trim() || "(empty)";
+    return {
+      ok: false,
+      code: "incompatible-host",
+      transient: false,
+      detail: `PwrAgent listens on ${label} only. Tailscale Serve needs 127.0.0.1 or 0.0.0.0.`,
+    };
+  }
+  if (!status) {
+    if (listenerRunning === false) {
+      return {
+        ok: false,
+        code: "listener-off",
+        transient: true,
+        detail: "The Federation listener isn’t running.",
+      };
+    }
+    return {
+      ok: false,
+      code: "tailscale-off",
+      transient: true,
+      detail: "Tailscale isn’t connected on this computer.",
+    };
+  }
+  if (!status.connected) {
     return {
       ok: false,
       code: "tailscale-off",
@@ -188,6 +233,14 @@ export function servePhoneAddress(input: {
       code: "wrong-target",
       transient: false,
       detail: "Serve doesn’t forward straight to PwrAgent on 127.0.0.1. Set up Serve again.",
+    };
+  }
+  if (listenerRunning === false) {
+    return {
+      ok: false,
+      code: "listener-off",
+      transient: true,
+      detail: "The Federation listener isn’t running.",
     };
   }
   const matchingPortHandlers = expectedListenPort !== undefined

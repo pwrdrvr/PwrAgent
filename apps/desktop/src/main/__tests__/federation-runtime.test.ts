@@ -6035,6 +6035,31 @@ describe("Cloudflare listener reachability", () => {
     Object.assign(runtime, { listenUrl: "ws://0.0.0.0:47830", stopping: true });
     expect(runtime.loopbackListenPort()).toBeUndefined();
   });
+
+  it.each([
+    ["::1", "::1"],
+    ["[::1]", "[::1]"],
+    ["::", "::"],
+    ["[::]", "[::]"],
+    ["fd7a:115c:a1e0::1", "fd7a:115c:a1e0::1"],
+    ["127.0.0.1", "127.0.0.1"],
+    ["0.0.0.0", "0.0.0.0"],
+  ])("extracts live bound host %s from listenUrl in directListenerInfo instead of falling back to saved config", (boundHost, expectedHost) => {
+    const settings = vi.spyOn(desktopSettingsSingleton, "getDesktopSettingsService").mockReturnValue({
+      readFederationConfig: () => ({ mode: "gateway", listenHost: "0.0.0.0", listenPort: 47830 }),
+    } as unknown as ReturnType<typeof desktopSettingsSingleton.getDesktopSettingsService>);
+    try {
+      const runtime = Object.assign(Object.create(DesktopFederationRuntime.prototype), {
+        server: {}, listenUrl: `ws://${boundHost}:47830`, stopping: false,
+      }) as DesktopFederationRuntime;
+      const info = runtime.directListenerInfo();
+      expect(info.listenHost).toBe(expectedHost);
+      expect(info.listenPort).toBe(47830);
+      expect(info.listenerRunning).toBe(true);
+    } finally {
+      settings.mockRestore();
+    }
+  });
 });
 
 describe("federation short names", () => {

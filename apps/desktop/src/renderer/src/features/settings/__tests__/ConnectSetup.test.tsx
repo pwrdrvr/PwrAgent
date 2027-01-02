@@ -615,6 +615,71 @@ it("shows three unlinked routes with live prerequisite reasons and pairs Direct 
   expect(screen.getByRole("button", { name: "Keep linked" })).toBeEnabled();
 });
 
+it.each([
+  { label: "Federation mode client", federationMode: "client" as const, listenHost: "127.0.0.1", listenerRunning: false, pattern: /Set Mode to gateway or dual/ },
+  { label: "Federation mode disabled", federationMode: "disabled" as const, listenHost: "127.0.0.1", listenerRunning: false, pattern: /Set Mode to gateway or dual/ },
+  { label: "IPv6 loopback ::1", federationMode: "gateway" as const, listenHost: "::1", listenerRunning: true, pattern: /Tailscale Serve needs 127\.0\.0\.1 or 0\.0\.0\.0/ },
+  { label: "tailnet-only IP 100.64.10.1", federationMode: "gateway" as const, listenHost: "100.64.10.1", listenerRunning: true, pattern: /Tailscale Serve needs 127\.0\.0\.1 or 0\.0\.0\.0/ },
+  { label: "stopped listener", federationMode: "gateway" as const, listenHost: "127.0.0.1", listenerRunning: false, pattern: /The Federation listener isn’t running/ },
+])("blocks Tailscale Serve readiness in unlinked chooser and linked route switcher when $label", async ({ federationMode, listenHost, listenerRunning, pattern }) => {
+  const serveConfigured: FederationTailscaleStatus = {
+    ...readyTailscale,
+    gatewayUrl: "wss://studio.example.ts.net/pwragent-federation",
+    serveConfigured: true,
+    funnelConfigured: false,
+    serve: {
+      state: "on",
+      proxyPort: 47830,
+      funnel: false,
+      handlers: [{ host: "studio.example.ts.net", port: 443, https: true, funnel: false, proxyPort: 47830, loopbackTarget: true }],
+    },
+  };
+  let linked = false;
+  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({
+    connected: false,
+    connectorInstalled: false,
+    connectorRunning: false,
+    clients: [],
+    connect: linked
+      ? { linked: true, state: "online", route: "tailscale-direct", hostname: "studio.example.ts.net", port: 47830, devices: [] }
+      : { linked: false, state: "off" },
+  }));
+
+  const view = render(
+    <ConnectSetup
+      enabled={false}
+      api={{ configureFederationCloudflare: configure } as DesktopApi}
+      tailscaleStatus={serveConfigured}
+      federationMode={federationMode}
+      listenHost={listenHost}
+      listenPort={47830}
+      listenerRunning={listenerRunning}
+    />,
+  );
+  const serveBtn = await screen.findByRole("button", { name: "Pair iPhone with Tailscale Serve" });
+  expect(serveBtn).toBeDisabled();
+  expect(serveBtn).toHaveAccessibleDescription(pattern);
+
+  // Linked on another route: "Use another route" must not claim Serve is "Ready at studio.example.ts.net."
+  linked = true;
+  view.unmount();
+  render(
+    <ConnectSetup
+      enabled={false}
+      api={{ configureFederationCloudflare: configure } as DesktopApi}
+      tailscaleStatus={serveConfigured}
+      federationMode={federationMode}
+      listenHost={listenHost}
+      listenPort={47830}
+      listenerRunning={listenerRunning}
+    />,
+  );
+  const disclosure = await screen.findByText("Use another route");
+  fireEvent.click(disclosure);
+  expect(screen.queryByText(/Ready at studio\.example\.ts\.net\./)).toBeNull();
+  expect(screen.getAllByText(pattern).length).toBeGreaterThanOrEqual(1);
+});
+
 it("keeps Tailscale section iPhone pairing separate and warns before disconnecting paired iPhones", async () => {
   const serveOn: FederationTailscaleStatus = {
     ...readyTailscale,

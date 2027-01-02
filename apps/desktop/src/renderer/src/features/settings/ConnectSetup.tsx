@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, us
 import { QRCodeSVG } from "qrcode.react";
 import type { FederationTailscaleStatus } from "@pwragent/shared/contracts/federation";
 import type { CloudflareSetupRequest, CloudflareSetupStatus, ConnectOmission } from "@pwragent/shared/contracts/federation-cloudflare";
-import { directPhoneAddress, servePhoneAddress } from "@pwragent/shared/contracts/phone-route";
+import { directPhoneAddress, isServeReachableListenHost, servePhoneAddress } from "@pwragent/shared/contracts/phone-route";
 import { phonePermissions, phoneRelayEntry, type PhonePermission } from "@pwragent/shared/contracts/pwf3-phone";
 import type { DesktopFederationMode } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -394,8 +394,17 @@ export function ConnectSetup({
         })
       : undefined
     : undefined;
-  const serveReady = tailscaleStatus !== undefined
-    ? servePhoneAddress({ status: tailscaleStatus, expectedListenPort: listenPort })
+  const serveReady = (federationMode !== undefined && federationMode !== "gateway" && federationMode !== "dual")
+    || (listenHost !== undefined && !isServeReachableListenHost(listenHost))
+    || listenerRunning === false
+    || tailscaleStatus !== undefined
+    ? servePhoneAddress({
+        status: tailscaleStatus,
+        mode: federationMode,
+        listenHost,
+        listenerRunning,
+        expectedListenPort: listenPort,
+      })
     : undefined;
 
   const showRepair = available && ((repair && !repaired) || readiness === "verification-metadata" || expired || !!stopped || repairing);

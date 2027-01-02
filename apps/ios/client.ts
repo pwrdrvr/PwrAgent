@@ -7011,7 +7011,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     drawDetailTodos();
     if (!pairing) detach();
     // Reconnecting recovers an outstanding receipt without submitting again.
-    if (pairing) say("Waiting for approval…");
+    if (pairing) say(isTailnetTeam(host.team) && dials === 0 ? "Not connected over Tailscale — retrying…" : "Waiting for approval…");
     else paintLink("offline");
     if (suspended || shared) return;
     const soon = Date.now() - prompt < 4000;
@@ -7147,6 +7147,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (own.signal.aborted) return;
       if (!ready) {
         socket.close();
+        if (isTailnetTeam(host.team)) {
+          offline();
+          return;
+        }
         signInRequired();
         const wait = pairing || interactive ? undefined : ways.askAgain(host.id);
         if (wait !== undefined) dialIn(wait);
@@ -7204,7 +7208,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       socket.close();
       if (own.signal.aborted) return;
       if (refused) denyRead();
-      else if (interactive && dials === 0) signInRequired();
+      else if (interactive && dials === 0 && !isTailnetTeam(host.team)) signInRequired();
       else offline();
     }
   }
