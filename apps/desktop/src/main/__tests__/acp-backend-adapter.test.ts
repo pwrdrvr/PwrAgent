@@ -7144,6 +7144,104 @@ describe("AcpBackendAdapter", () => {
     ), { numRuns: 20 });
   });
 
+  it.skipIf(process.platform === "win32")("resolves baseEnv during session environment preparation only for bare Antigravity commands that still need updater detection", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "acp-session-base-env-prop-"));
+    vi.stubEnv("PWRAGENT_HOME", root);
+    try {
+      const managedBinDir = path.join(root, "managed-bin");
+      const managedTarget = path.join(root, "agents", "antigravity", "versions", `1.6.7-${"b".repeat(128)}`, "agy");
+      await mkdir(managedBinDir, { recursive: true });
+      await mkdir(path.dirname(managedTarget), { recursive: true });
+      await writeFile(managedTarget, "fixture binary", { mode: 0o700 });
+      await symlink(managedTarget, path.join(managedBinDir, "agy"));
+
+      const cases = (["acp:antigravity", "acp:grok", "acp:gemini"] as const).flatMap((backendId) =>
+        (["bare", "path"] as const).flatMap((commandShape) =>
+          ([undefined, "true", "false"] as const).map((shellUpdaterValue) => ({
+            backendId,
+            commandShape,
+            shellUpdaterValue,
+          })),
+        ),
+      );
+
+      for (const { backendId, commandShape, shellUpdaterValue } of cases) {
+        const registryId = backendId === "acp:antigravity"
+          ? "antigravity"
+          : backendId === "acp:grok"
+            ? "grok"
+            : "gemini";
+        const command = commandShape === "bare"
+          ? (backendId === "acp:antigravity" ? "agy" : registryId)
+          : (backendId === "acp:antigravity" ? managedTarget : path.join(root, registryId));
+        const agent: AcpInstalledAgentRecord = {
+          ...buildInstalledAgent(),
+          backendId,
+          registryId,
+          launchDescriptor: {
+            backendId,
+            registryId,
+            distributionKind: "local",
+            command,
+            args: backendId === "acp:antigravity" ? ["acp"] : [],
+            env: {},
+          },
+        };
+        const session: AcpSessionMetadata = {
+          backendId,
+          sessionId: "session-env-lazy-1",
+          status: "idle",
+          cwd: root,
+          title: "Fixture session",
+          createdAt: 1000,
+          updatedAt: 1000,
+          executionMode: "default",
+        };
+        const resolveBaseEnv = vi.fn(async () => ({ PATH: managedBinDir }));
+        const createAcpClient = vi.fn((_agent: AcpInstalledAgentRecord) => ({
+          initialize: vi.fn(async () => undefined),
+          ensureSession: vi.fn(async () => undefined),
+          closeSessionForTransfer: vi.fn(async () => undefined),
+          dispose: vi.fn(async () => undefined),
+          ownsSession: () => true,
+          supportsSessionLoad: () => true,
+          readReplay: () => new AcpSessionReplayNormalizer().replay(),
+        }));
+        const adapter = createTestAcpBackendAdapter({
+          acpAgentStore: null,
+          acpSessionStore: { listSessions: () => [session], getSession: () => session },
+          captureStores: [],
+          createAcpClient: createAcpClient as never,
+          discoverLocalAcpAgents: async () => [agent],
+          emit: async () => {},
+          handleServerRequest: async () => ({ decision: "accept" }),
+          resolveBaseEnv,
+        });
+        try {
+          await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("startup"));
+          const shellEnvironment = {
+            PROFILE: "fixture",
+            ...(shellUpdaterValue !== undefined ? { AGY_CLI_DISABLE_AUTO_UPDATE: shellUpdaterValue } : {}),
+          };
+          await adapter.prepareSessionEnvironment(backendId, session.sessionId, shellEnvironment);
+          const expectedBaseEnvNeeded = backendId === "acp:antigravity"
+            && commandShape === "bare"
+            && shellUpdaterValue !== "true";
+          expect(resolveBaseEnv).toHaveBeenCalledTimes(expectedBaseEnvNeeded ? 1 : 0);
+          const prepared = createAcpClient.mock.lastCall?.[0].launchDescriptor;
+          if (backendId === "acp:antigravity") {
+            expect(prepared?.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
+          }
+        } finally {
+          await adapter.close();
+        }
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it.each([false, true])("reconciles provider changes for idle environment clients (selection cleared: %s)", async (cleared) => {
     const backendId = "acp:gemini" as AcpBackendId;
     let agent: AcpInstalledAgentRecord = {

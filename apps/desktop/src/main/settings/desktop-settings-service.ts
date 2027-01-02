@@ -945,6 +945,7 @@ export class DesktopSettingsService {
   private hostSpawnEnvKey?: string;
   private hostSpawnEnvHydratedAt?: number;
   private hostSpawnEnvHydrationSucceeded = false;
+  private hasHydratedHostSpawnEnv = false;
   private hostSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
   private managedCodexRuntime?: ManagedCodexRuntime;
   /** The PwrAgent-installed OpenAI Codex, while discovery selects it. */
@@ -5592,7 +5593,12 @@ export class DesktopSettingsService {
       return this.resolveCodexSpawnEnv();
     }
 
+    const canServeStale =
+      this.hasHydratedHostSpawnEnv && this.hostSpawnEnvHydratedAt !== undefined;
     if (this.hostSpawnEnvHydrationPromise) {
+      if (canServeStale) {
+        return this.syncHostSpawnEnvGitRuntime();
+      }
       await this.hostSpawnEnvHydrationPromise;
       return this.syncHostSpawnEnvGitRuntime();
     }
@@ -5638,18 +5644,22 @@ export class DesktopSettingsService {
           this.rawHostSpawnEnvRevision += 1;
           this.hostSpawnEnvHydratedAt = this.now();
           this.hostSpawnEnvHydrationSucceeded = true;
+          this.hasHydratedHostSpawnEnv = true;
           return this.syncHostSpawnEnvGitRuntime();
         }),
       targetEnv,
     );
-    this.hostSpawnEnvHydrationPromise = hydrationPromise;
-    try {
-      return await hydrationPromise;
-    } finally {
-      if (this.hostSpawnEnvHydrationPromise === hydrationPromise) {
+    const trackedHydration = hydrationPromise.finally(() => {
+      if (this.hostSpawnEnvHydrationPromise === trackedHydration) {
         this.hostSpawnEnvHydrationPromise = undefined;
       }
+    });
+    this.hostSpawnEnvHydrationPromise = trackedHydration;
+    if (canServeStale) {
+      void trackedHydration.catch(() => undefined);
+      return targetEnv;
     }
+    return await trackedHydration;
   }
 
   async resolveCodexSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {

@@ -202,10 +202,23 @@ describe("DesktopSettingsService host spawn env model & scaling", () => {
         expect(envBundled.GIT_EXEC_PATH).toBeDefined();
         expect(envBundled.PATH?.split(path.delimiter)).not.toContain(customGitDir);
 
-        // 3. Expire TTL and refresh with a shell env that removed STALE_KEY and OVERRIDE_ME.
+        // 3. Expire TTL: serve the already-hydrated env immediately while refreshing in the background.
         advanceTime(10 * 60_000);
         const refresh = service.resolveHostSpawnEnvAsync();
+        const concurrent = service.resolveTerminalSpawnEnvAsync();
         expect(probes).toHaveLength(2);
+        let immediateResolved = false;
+        const immediate = Promise.all([refresh, concurrent]).then((result) => {
+          immediateResolved = true;
+          return result;
+        });
+        await drain();
+        expect(immediateResolved).toBe(true);
+        const [envImmediate, envConcurrent] = await immediate;
+        expect(envImmediate).toBe(env1);
+        expect(envConcurrent).toBe(env1);
+        expect(envImmediate.STALE_KEY).toBe("old-shell-value");
+
         probes[1]!.callback(
           null,
           formatMarkedEnv({
@@ -215,12 +228,72 @@ describe("DesktopSettingsService host spawn env model & scaling", () => {
           "",
         );
         probes[1]!.child.emit("close", 0, null);
-        const env2 = await refresh;
+        await drain();
+        const env2 = await service.resolveHostSpawnEnvAsync();
         expect(env2).toBe(env1);
         expect(env2.STALE_KEY).toBeUndefined();
         expect(env2.OVERRIDE_ME).toBe("from-parent");
         expect(env2.FRESH_KEY).toBe("new-shell-value");
         expect(env2.PARENT_ONLY).toBe("parent-value");
+      } finally {
+        for (const probe of probes) {
+          probe.callback(null, "", "");
+          probe.child.emit("close", 0, null);
+        }
+        await service.closeCommandDiscovery();
+        configStore.dispose();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "keeps serving the hydrated env non-blockingly when a background TTL refresh returns empty",
+    async () => {
+      const { service, configStore, probes, advanceTime } = createSettingsFixture();
+      try {
+        const first = service.resolveHostSpawnEnvAsync();
+        expect(probes).toHaveLength(1);
+        probes[0]!.callback(
+          null,
+          formatMarkedEnv({
+            PATH: "/opt/homebrew/bin:/usr/bin",
+            HYDRATED_KEY: "from-initial",
+          }),
+          "",
+        );
+        probes[0]!.child.emit("close", 0, null);
+        const env1 = await first;
+        expect(env1.HYDRATED_KEY).toBe("from-initial");
+
+        // Trigger a background refresh whose probe fails/returns empty.
+        advanceTime(10 * 60_000);
+        const staleRead = service.resolveHostSpawnEnvAsync();
+        expect(probes).toHaveLength(2);
+        let staleSettled = false;
+        void staleRead.then(() => { staleSettled = true; });
+        await drain();
+        expect(staleSettled).toBe(true);
+        expect((await staleRead).HYDRATED_KEY).toBe("from-initial");
+
+        // Settle the empty background refresh and any fallback probes.
+        for (let attempt = 0; attempt < 8 && probes.length > 1; attempt += 1) {
+          const probe = probes[1 + attempt];
+          if (!probe) break;
+          probe.callback(null, "", "");
+          probe.child.emit("close", 0, null);
+          await drain();
+        }
+        const probesAfterEmpty = probes.length;
+
+        // After the short retry TTL expires, the next read still serves stale immediately.
+        advanceTime(60_000);
+        const retryRead = service.resolveHostSpawnEnvAsync();
+        expect(probes.length).toBe(probesAfterEmpty + 1);
+        let retrySettled = false;
+        void retryRead.then(() => { retrySettled = true; });
+        await drain();
+        expect(retrySettled).toBe(true);
+        expect((await retryRead).HYDRATED_KEY).toBe("from-initial");
       } finally {
         for (const probe of probes) {
           probe.callback(null, "", "");
@@ -277,7 +350,10 @@ describe("DesktopSettingsService host spawn env model & scaling", () => {
           let closed = false;
           let probesAtClose: number | undefined;
           let gitMode: "bundled" | "custom-a" | "custom-b" = "bundled";
-          const modelState: { lastSucceededShell: "none" | "a" | "b" } = { lastSucceededShell: "none" };
+          const modelState: { lastSucceededShell: "none" | "a" | "b"; hydrated: boolean } = {
+            lastSucceededShell: "none",
+            hydrated: false,
+          };
 
           const completeNextProbe = (mode: "success-a" | "success-b" | "empty" | "error") => {
             if (probeCursor >= probes.length) return;
@@ -305,6 +381,7 @@ describe("DesktopSettingsService host spawn env model & scaling", () => {
                   ELECTRON_RENDERER_URL: "http://bad.invalid",
                 };
             modelState.lastSucceededShell = mode === "success-a" ? "a" : "b";
+            modelState.hydrated = true;
             probe.callback(null, formatMarkedEnv(payload), "");
             probe.child.emit("close", 0, null);
           };
@@ -323,6 +400,7 @@ describe("DesktopSettingsService host spawn env model & scaling", () => {
             for (const step of steps) {
               if (step.kind === "resolveBurst") {
                 const probesBefore = probes.length;
+                const burstPromises: Promise<NodeJS.ProcessEnv>[] = [];
                 for (const caller of step.callers) {
                   if (caller === "snapshot") {
                     const snap = service.readHostSpawnEnvSnapshot();
@@ -330,18 +408,26 @@ describe("DesktopSettingsService host spawn env model & scaling", () => {
                     expect(snap).toBe(envIdentity);
                     expect(snap.ELECTRON_RENDERER_URL).toBeUndefined();
                     expect(snap.CODEX_HOME).toBe(codexHome);
-                  } else if (caller === "host") {
-                    pendingRequests.push(service.resolveHostSpawnEnvAsync());
-                  } else if (caller === "codex") {
-                    pendingRequests.push(service.resolveCodexSpawnEnvAsync());
                   } else {
-                    pendingRequests.push(service.resolveTerminalSpawnEnvAsync());
+                    const request = caller === "host"
+                      ? service.resolveHostSpawnEnvAsync()
+                      : caller === "codex"
+                        ? service.resolveCodexSpawnEnvAsync()
+                        : service.resolveTerminalSpawnEnvAsync();
+                    pendingRequests.push(request);
+                    burstPromises.push(request);
                   }
                 }
                 if (closed) {
                   expect(probes.length).toBe(probesAtClose);
                 } else {
                   expect(probes.length - probesBefore).toBeLessThanOrEqual(1);
+                }
+                if (modelState.hydrated && burstPromises.length > 0) {
+                  let burstSettled = false;
+                  void Promise.all(burstPromises).then(() => { burstSettled = true; });
+                  await drain();
+                  expect(burstSettled).toBe(true);
                 }
               } else if (step.kind === "completeProbe") {
                 completeNextProbe(step.mode);
@@ -416,14 +502,17 @@ describe("DesktopSettingsService host spawn env model & scaling", () => {
   );
 
   it.skipIf(process.platform === "win32")(
-    "scaling: concurrent joiners and warm-cache hits keep gitRuntimeEnvironment work O(1) across n, 2n, 4n",
+    "scaling: concurrent joiners, warm-cache hits, and stale-while-revalidate bursts keep gitRuntimeEnvironment and probe work O(1) across n, 2n, 4n",
     async () => {
       const countsByBurst: number[] = [];
       const countsByWarmHits: number[] = [];
+      const countsByStaleBurst: number[] = [];
+      const probesByStaleBurst: number[] = [];
+      const countsAfterStaleComplete: number[] = [];
 
       for (const n of [10, 20, 40]) {
         vi.clearAllMocks();
-        const { service, configStore, probes } = createSettingsFixture();
+        const { service, configStore, probes, advanceTime } = createSettingsFixture();
         try {
           const burst = Array.from({ length: n }, (_, index) =>
             index % 3 === 0
@@ -443,17 +532,51 @@ describe("DesktopSettingsService host spawn env model & scaling", () => {
             await service.resolveHostSpawnEnvAsync();
           }
           countsByWarmHits.push(vi.mocked(gitRuntime.gitRuntimeEnvironment).mock.calls.length);
+
+          // Expire TTL and send n concurrent callers while the background refresh is still open.
+          advanceTime(10 * 60_000);
+          vi.mocked(gitRuntime.gitRuntimeEnvironment).mockClear();
+          const probesBeforeStale = probes.length;
+          const staleBurst = Array.from({ length: n }, (_, index) =>
+            index % 3 === 0
+              ? service.resolveHostSpawnEnvAsync()
+              : index % 3 === 1
+                ? service.resolveCodexSpawnEnvAsync()
+                : service.resolveTerminalSpawnEnvAsync(),
+          );
+          await Promise.all(staleBurst);
+          countsByStaleBurst.push(vi.mocked(gitRuntime.gitRuntimeEnvironment).mock.calls.length);
+          probesByStaleBurst.push(probes.length - probesBeforeStale);
+
+          probes[1]!.callback(null, formatMarkedEnv({ PATH: "/opt/homebrew/bin:/usr/bin", HYDRATED: "2" }), "");
+          probes[1]!.child.emit("close", 0, null);
+          await drain();
+          countsAfterStaleComplete.push(vi.mocked(gitRuntime.gitRuntimeEnvironment).mock.calls.length);
         } finally {
+          for (const probe of probes) {
+            probe.callback(null, "", "");
+            probe.child.emit("close", 0, null);
+          }
           await service.closeCommandDiscovery();
           configStore.dispose();
         }
       }
 
-      // O(1): concurrent burst calls gitRuntimeEnvironment at most twice (base + post-hydration),
-      // regardless of n = 10, 20, 40; unchanged warm-cache hits perform 0 extra recomputations.
-      expect({ countsByBurst, countsByWarmHits }).toEqual({
+      // O(1): initial burst calls gitRuntimeEnvironment twice (base + post-hydration),
+      // warm hits and non-blocking SWR bursts perform 0 recomputations with 1 background probe,
+      // and completing that single background probe recomputes Git env once.
+      expect({
+        countsByBurst,
+        countsByWarmHits,
+        countsByStaleBurst,
+        probesByStaleBurst,
+        countsAfterStaleComplete,
+      }).toEqual({
         countsByBurst: [2, 2, 2],
         countsByWarmHits: [0, 0, 0],
+        countsByStaleBurst: [0, 0, 0],
+        probesByStaleBurst: [1, 1, 1],
+        countsAfterStaleComplete: [1, 1, 1],
       });
     },
   );

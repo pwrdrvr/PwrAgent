@@ -1149,18 +1149,26 @@ export function describeInstalledAcpBackend(
 async function withAcpSessionEnvironment(
   descriptor: AcpLaunchDescriptor,
   shellEnvironment?: Record<string, string>,
-  baseEnv: NodeJS.ProcessEnv = process.env,
+  resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined,
 ): Promise<AcpLaunchDescriptor> {
   const allowedShellEnvironment = filterAllowedCapturedShellEnvironment(shellEnvironment);
   const env = { ...descriptor.env, ...allowedShellEnvironment };
   // The shell can configure a standalone CLI. PwrAgent owns updates to its
   // verified binaries even when a session supplies a different environment.
-  if (descriptor.backendId === "acp:antigravity"
-    && await isManagedAntigravityCommand(descriptor.command, {
+  if (
+    descriptor.backendId === "acp:antigravity"
+    && Object.entries(MANAGED_ANTIGRAVITY_ENV).some(([key, value]) => env[key] !== value)
+  ) {
+    const needsPathLookup = path.basename(descriptor.command) === descriptor.command;
+    const lookupEnv = needsPathLookup
+      ? { ...((await resolveBaseEnv?.()) ?? await resolveHostSpawnEnv()), ...env }
+      : env;
+    if (await isManagedAntigravityCommand(descriptor.command, {
       cwd: descriptor.cwd,
-      env: { ...baseEnv, ...env },
+      env: lookupEnv,
     })) {
-    Object.assign(env, MANAGED_ANTIGRAVITY_ENV);
+      Object.assign(env, MANAGED_ANTIGRAVITY_ENV);
+    }
   }
   return { ...descriptor, env };
 }
@@ -4039,10 +4047,13 @@ export class AcpBackendAdapter {
     if (!agent.launchDescriptor) {
       throw new Error(`ACP backend ${agent.backendId} has no launch descriptor`);
     }
-    const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
     const configured: AcpInstalledAgentRecord = preserveInstalledAgentLaunchIdentity(agent, {
       ...agent,
-      launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, shellEnvironment, baseEnv),
+      launchDescriptor: await withAcpSessionEnvironment(
+        agent.launchDescriptor,
+        shellEnvironment,
+        this.resolveBaseEnv,
+      ),
     });
     const openCodeMode = openCodeOutpostProcessModes.get(agent);
     if (openCodeMode) {
