@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { AppServerBackendKind, AppServerThreadMessageOrigin, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
-import type { CausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
+import { receivedCausalMessagingContext, type CausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import type { ThreadLockContinuation } from "@pwragent/shared/contracts/navigation";
 import type {
   HandoffInstanceThreadRequest,
@@ -652,7 +652,7 @@ export class ThreadInstanceHandoffService {
         prompt: manifest.continuation.prompt,
         ...(manifest.continuation.requestedBy ? {
           messageOrigin: authenticateMessageOrigin({
-            messageOrigin: { kind: "pwragent", ...manifest.continuation.requestedBy }, sourceInstanceId,
+            messageOrigin: { kind: "pwragent", ...receivedCausalMessagingContext(manifest.continuation.requestedBy) }, sourceInstanceId,
           }),
         } : {}),
         ...(request.automatedInitiator ? { automatedInitiator: true } : {}),

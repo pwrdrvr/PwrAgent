@@ -293,6 +293,10 @@ operator's own wake-up would lose it once a contact did.
 | A turn an ACP provider starts by itself, such as Grok's | The same as a Claude turn that nothing can name. ACP does not report what scheduled the turn. |
 | Codex goal turn | The turn whose agent set the goal, or the operator for a goal set in the app. PwrAgent saves this with the goal, so it holds after a restart. |
 
+A goal turn can open while Codex has yet to answer a message's start. Until it
+answers, the new turn can be either one, so it acts only within the authority
+both share. That can refuse a tool call for a moment.
+
 When the operator resumes a contact's goal, the contact's limits still apply.
 When the operator sets the goal again, the goal becomes the operator's.
 

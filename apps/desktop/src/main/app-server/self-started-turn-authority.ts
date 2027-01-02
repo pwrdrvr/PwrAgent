@@ -10,9 +10,30 @@ type Turn = Thread & { turnId: string };
 const AMBIGUOUS: CausalMessagingContext = { causalMessagingAmbiguous: true };
 const threadKey = ({ backend, threadId }: Thread) => `${backend}:${threadId}`;
 
+type Binding = {
+  turnId: string;
+  scheduled: Promise<CausalMessagingContext>;
+  /** Steers accepted into the turn. */
+  joined: AppServerThreadMessageOrigin[];
+  /** Both of the above, once saved. Each save waits for the one before it. */
+  origin?: Promise<AppServerThreadMessageOrigin>;
+};
+
 /** The context without the undefined fields a merge leaves. */
 const compact = (context: CausalMessagingContext) =>
   downstreamCausalMessagingContext({ kind: "pwragent", ...context });
+
+export const carriesContact = (origin: AppServerThreadMessageOrigin) => Object.keys(downstreamCausalMessagingContext(origin)).length > 0;
+
+/** What a turn acts for once steers have joined it. */
+export function withSteers(
+  context: CausalMessagingContext, steers: readonly AppServerThreadMessageOrigin[], kind: AppServerThreadMessageOrigin["kind"] = "pwragent",
+): AppServerThreadMessageOrigin {
+  // Nothing can verify such a contact after the turn. Its live tool calls
+  // are still checked, so mark the turn messaging and not ambiguous.
+  const unverified = steers.some((steer) => steer.kind === "messaging" && !steer.causalMessagingSource);
+  return { kind: unverified ? "messaging" : kind, ...steers.length ? compact(mergeCausalMessagingContext([context, ...steers])) : context };
+}
 
 /** One goal on a thread. Codex gives a goal no id, and its times are in seconds. */
 const goalRecordId = (goal: ThreadGoalView) =>
@@ -28,10 +49,8 @@ const goalRecordId = (goal: ThreadGoalView) =>
  * the operator wrote, and the operator's own would lose it once a contact did.
  */
 export class SelfStartedTurnAuthority {
-  /** A thread runs one turn at a time, so its newest self-started turn is enough. */
-  private readonly newest = new Map<string, {
-    turnId: string; context: Promise<CausalMessagingContext>; joined: CausalMessagingContext[];
-  }>();
+  /** Each thread's newest self-started turn last, after any whose record is still being saved. */
+  private readonly bindings = new Map<string, Binding[]>();
   /** Everyone each thread has worked for since launch, for a turn nothing can name. */
   private readonly requesters = new Map<string, CausalMessagingContext>();
   private readonly goals = new Map<string, { id: string; context: Promise<CausalMessagingContext> }>();
@@ -70,36 +89,71 @@ export class SelfStartedTurnAuthority {
   /**
    * Binds the turn before it can call a tool: a read waits for the record.
    * A provider can name what scheduled the turn after the turn opened, so a
-   * second call for the same turn replaces the first.
+   * second call for the same turn replaces the first. `joined` is the steers
+   * the turn accepted before anyone knew it was self-started.
    */
-  bind(turn: Turn, resolve: () => Promise<CausalMessagingContext>): Promise<CausalMessagingContext> {
+  bind(turn: Turn, resolve: () => Promise<CausalMessagingContext>, joined: readonly AppServerThreadMessageOrigin[] = []): void {
+    const scheduled = resolve().catch(() => AMBIGUOUS);
+    const current = this.binding(turn);
+    if (current) {
+      current.scheduled = scheduled;
+      this.save(turn, current);
+      return;
+    }
     const key = threadKey(turn);
-    const current = this.newest.get(key);
-    const { context: earlier, joined = [] } = current?.turnId === turn.turnId ? current : {};
-    const context = (async () => {
+    const others = this.bindings.get(key) ?? [];
+    const binding: Binding = { turnId: turn.turnId, scheduled, joined: [...joined] };
+    this.bindings.set(key, [...others, binding]);
+    this.save(turn, binding);
+    // Any older one goes when its own save ends.
+    const newestBefore = others.at(-1);
+    if (newestBefore) this.forgetOnceSaved(key, newestBefore);
+  }
+
+  /**
+   * A steer joined the turn, which then acts within both authorities. Returns
+   * the saved result, or undefined for a turn that is not bound here.
+   */
+  join(turn: Turn, steer: AppServerThreadMessageOrigin): Promise<AppServerThreadMessageOrigin> | undefined {
+    const binding = this.binding(turn);
+    if (!binding) return undefined;
+    binding.joined.push(steer);
+    return this.save(turn, binding);
+  }
+
+  /** The turn's origin once it is recorded, or undefined for a turn somebody requested. */
+  bound(turn: Thread & { turnId?: string }): Promise<AppServerThreadMessageOrigin> | undefined {
+    return this.binding(turn)?.origin;
+  }
+
+  private save(turn: Turn, binding: Binding): Promise<AppServerThreadMessageOrigin> {
+    const earlier = binding.origin;
+    const origin = binding.origin = (async () => {
       const before = await earlier;
-      const scheduled = await resolve().catch(() => AMBIGUOUS);
-      const next = joined.length ? compact(mergeCausalMessagingContext([scheduled, ...joined])) : scheduled;
+      const next = withSteers(await binding.scheduled, binding.joined);
       // The operator's own turns need no record, and so cost no write.
-      if (Object.keys(next).length || Object.keys(before ?? {}).length) {
-        await this.ports.persist(turn, this.ports.turnRecordId(turn.turnId), { kind: "pwragent", ...next });
+      if (carriesContact(next) || (before && carriesContact(before))) {
+        await this.ports.persist(turn, this.ports.turnRecordId(turn.turnId), next);
       }
       return next;
     })();
-    this.newest.set(key, { turnId: turn.turnId, context, joined });
-    return context;
+    this.forgetOnceSaved(threadKey(turn), binding);
+    return origin;
   }
 
-  /** A steer joined the turn. Call it before the steer is saved, so a later `bind` cannot drop it. */
-  join(turn: Turn, context: CausalMessagingContext): void {
-    const newest = this.newest.get(threadKey(turn));
-    if (newest?.turnId === turn.turnId) newest.joined.push(context);
+  /** Once saved, the record answers for a turn that is no longer the newest. */
+  private forgetOnceSaved(key: string, binding: Binding): void {
+    const { origin } = binding;
+    void origin?.finally(() => {
+      const bindings = this.bindings.get(key) ?? [];
+      if (bindings.at(-1) !== binding && binding.origin === origin) {
+        this.bindings.set(key, bindings.filter((other) => other !== binding));
+      }
+    });
   }
 
-  /** The turn's context once it is recorded, or undefined for a turn somebody requested. */
-  bound(turn: Thread & { turnId?: string }): Promise<CausalMessagingContext> | undefined {
-    const newest = this.newest.get(threadKey(turn));
-    return newest && newest.turnId === turn.turnId ? newest.context : undefined;
+  private binding(turn: Thread & { turnId?: string }): Binding | undefined {
+    return this.bindings.get(threadKey(turn))?.find(({ turnId }) => turnId === turn.turnId);
   }
 
   /**

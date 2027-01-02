@@ -119,6 +119,9 @@ describe("continuation handoff", () => {
     ["a contact another machine verifies", { causalMessagingSource: { ownerId: "owner", requestId: "request", instanceId: "pwr_third" } },
       { causalMessagingSource: { ownerId: "owner", requestId: "request", instanceId: "pwr_third" } }],
     ["nobody who can be verified", { causalMessagingAmbiguous: true }, { causalMessagingAmbiguous: true }],
+    ["only the contact in a package that adds other origin fields",
+      { causalMessagingSource: { ownerId: "owner", requestId: "request", connectionId: "c", surfaceSelector: "s", extra: "x" }, kind: "messaging", fullAccessCleared: true },
+      { causalMessagingSource: { ownerId: "owner", requestId: "request", connectionId: "c", surfaceSelector: "s", instanceId: "pwr_sender" } }],
     ["the operator, or an older sender", undefined, undefined],
   ] as const)("starts the moved thread for %s", async (_name, requestedBy, received) => {
     const { sender, senderSide, receiverSide } = await setup();

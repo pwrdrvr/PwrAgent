@@ -271,7 +271,7 @@ import type { StackThreadRef } from "@pwragent/owner-core/stacks/stack-coordinat
 import type { StackThreadActivity } from "../stacks/stack-reader";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
 import { downstreamCausalMessagingContext, mergeCausalMessagingContext } from "./causal-messaging-context";
-import { SelfStartedTurnAuthority } from "./self-started-turn-authority";
+import { carriesContact, SelfStartedTurnAuthority, withSteers } from "./self-started-turn-authority";
 import { isHostNoticeSteer, QUIET_RESTART_STEER_ORIGIN } from "./host-notice-steer-origins";
 import { rememberBoundedMap } from "../bounded-map";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -312,7 +312,7 @@ import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
 import { captureVisualizations, completedVisualization } from "../visualization-snapshots";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { ThreadGoalControl, type ThreadGoalAdmissionGuard, type ThreadGoalGate } from "./thread-goal-control";
-import type { ThreadGoalRequest, ThreadGoalState } from "@pwragent/shared/contracts/thread-goal";
+import type { ThreadGoalRequest, ThreadGoalState, ThreadGoalView } from "@pwragent/shared/contracts/thread-goal";
 import { AcpSessionTransferBusyError, type AcpMcpRegistrationSource, type AcpMcpServerRegistration } from "../acp/acp-client";
 import {
   buildCodexAgentInstructionUpdate,
@@ -1286,6 +1286,9 @@ class CompactionRecoveryRevoked extends Error {
   constructor(readonly status: "busy" | "discarded" = "discarded") { super("Compaction recovery admission was revoked"); }
 }
 
+/** A turn Codex opened while a start was pending, and the steers it accepted meanwhile. */
+type UnclaimedCodexTurn = { previousTurnId?: string; joined: AppServerThreadMessageOrigin[]; claimed?: true };
+
 type IdleSubmission = {
   executionMode?: ThreadExecutionMode;
   approvalPolicy?: AppServerApprovalPolicy;
@@ -2018,28 +2021,56 @@ export class DesktopBackendRegistry {
   bindSelfStartedTurn(
     turn: { backend: AppServerBackendKind; threadId: string; turnId: string }, scheduledBy?: readonly string[],
   ): void {
-    void this.selfStartedTurns.bind(turn, async () => await this.selfStartedTurns.scheduled(turn, scheduledBy));
+    this.selfStartedTurns.bind(turn, async () => await this.selfStartedTurns.scheduled(turn, scheduledBy));
   }
 
   /** Turn starts waiting on Codex. Until one answers, a new turn can be the one it asked for. */
   private readonly codexTurnStarts = new Map<string, {
     pending: number; accepted?: string;
-    /** A turn that opened meanwhile. It is Codex's own unless a start answers with its id. */
-    unclaimed?: { turnId: string; previousTurnId?: string };
+    /** Turns that opened meanwhile. Each is Codex's own unless a start answers with its id. */
+    unclaimed: Map<string, UnclaimedCodexTurn>;
   }>();
 
-  private beginCodexTurnStart(threadId: string): (acceptedTurnId?: string) => void {
-    const starts = this.codexTurnStarts.get(threadId) ?? { pending: 0 };
+  /**
+   * How far a request's start has come, by its starting origin. The turn id is
+   * bound to the origin only later, once a paused goal has resumed, and Codex
+   * can open a goal turn meanwhile. `sent` is false before Codex gets the
+   * request and after it refuses it. Starts that do not report here are absent.
+   */
+  private readonly codexStartProgress = new WeakMap<StartingTurnOrigin, { sent: boolean; turnId?: string }>();
+
+  private reportCodexStart(owner: StartingTurnOrigin | undefined, progress: { sent: boolean; turnId?: string }): void {
+    if (owner) this.codexStartProgress.set(this.context.turnState.startingOrigin(owner), progress);
+  }
+
+  private beginCodexTurnStart(threadId: string, origin: StartingTurnOrigin | undefined): (acceptedTurnId?: string) => void {
+    const starts = this.codexTurnStarts.get(threadId) ?? { pending: 0, unclaimed: new Map<string, UnclaimedCodexTurn>() };
     starts.pending += 1;
     this.codexTurnStarts.set(threadId, starts);
+    this.reportCodexStart(origin, { sent: true });
     return (acceptedTurnId) => {
       starts.pending -= 1;
-      if (acceptedTurnId) starts.accepted = acceptedTurnId;
-      const { unclaimed } = starts;
-      if (unclaimed && unclaimed.turnId === acceptedTurnId) starts.unclaimed = undefined;
-      else if (unclaimed && !starts.pending) {
-        starts.unclaimed = undefined;
-        this.bindCodexGoalTurn(threadId, unclaimed.turnId, unclaimed.previousTurnId);
+      if (acceptedTurnId) {
+        starts.accepted = acceptedTurnId;
+        const claimed = starts.unclaimed.get(acceptedTurnId);
+        if (claimed?.joined.length) {
+          claimed.claimed = true;
+          const turn = { backend: "codex" as const, threadId, turnId: acceptedTurnId };
+          void this.turnCausalContextLocks.run(`codex:${threadId}:${acceptedTurnId}`, async () => {
+            const origin = await this.readTurnCausalMessagingOrigin(turn);
+            if (origin && carriesContact(origin)) {
+              await this.persistThreadMessageOrigin({ ...turn, messageId: buildTurnCausalMessagingContextId(acceptedTurnId), origin });
+            }
+          }).finally(() => starts.unclaimed.delete(acceptedTurnId));
+        } else starts.unclaimed.delete(acceptedTurnId);
+        if (!isPendingTurnId(threadId, acceptedTurnId)) this.reportCodexStart(origin, { sent: true, turnId: acceptedTurnId });
+      // A refused start has no turn, and its origin is dropped only later.
+      } else this.reportCodexStart(origin, { sent: false });
+      if (starts.pending) return;
+      for (const [turnId, opened] of starts.unclaimed) {
+        if (opened.claimed) continue;
+        starts.unclaimed.delete(turnId);
+        this.bindCodexGoalTurn(threadId, turnId, opened);
       }
     };
   }
@@ -2055,21 +2086,43 @@ export class DesktopBackendRegistry {
     if (isPendingTurnId(threadId, turnId) || starts?.accepted === turnId
       || previous?.compacting || previous?.compaction === turnId || previous?.requested === turnId
       || this.context.turnState.retryOperation(threadId)?.kind === "compact") return;
-    if (starts?.pending) starts.unclaimed = { turnId, previousTurnId: previous?.requested };
+    if (starts?.pending) starts.unclaimed.set(turnId, { previousTurnId: previous?.requested, joined: [] });
     else if (this.currentTurnInputSource({ backend: "codex", threadId, turnId }) === "unknown") {
-      this.bindCodexGoalTurn(threadId, turnId, previous?.requested);
+      this.bindCodexGoalTurn(threadId, turnId, { previousTurnId: previous?.requested, joined: [] });
     }
   }
 
-  private bindCodexGoalTurn(threadId: string, turnId: string, previousTurnId: string | undefined): void {
-    const turn = { backend: "codex" as const, threadId, turnId };
-    void this.selfStartedTurns.bind(turn, async () => {
+  private bindCodexGoalTurn(threadId: string, turnId: string, { previousTurnId, joined }: UnclaimedCodexTurn): void {
+    this.selfStartedTurns.bind({ backend: "codex", threadId, turnId }, async () => {
       const goal = this.threadGoals.observedGoal(threadId)
         ?? await this.withActiveCodexThreadClient(threadId, async (client) => await client.readThreadGoal?.({ threadId }));
-      if (!goal || goal.status === "complete") return {};
-      return await this.selfStartedTurns.goalContext(threadId, goal)
-        ?? (previousTurnId ? await this.registeredWorkContext({ ...turn, turnId: previousTurnId }) : {});
-    });
+      return await this.goalTurnContext(threadId, goal, previousTurnId);
+    }, joined);
+  }
+
+  private async goalTurnContext(
+    threadId: string, goal: ThreadGoalView | null | undefined, previousTurnId: string | undefined,
+  ): Promise<CausalMessagingContext> {
+    if (!goal || goal.status === "complete") return {};
+    return await this.selfStartedTurns.goalContext(threadId, goal)
+      ?? (previousTurnId ? await this.registeredWorkContext({ backend: "codex", threadId, turnId: previousTurnId }) : {});
+  }
+
+  /**
+   * While a start is pending, a turn that opened can be the request's or the
+   * goal's, and a tool call cannot wait for an answer that may never come. So
+   * the turn acts within the authority of both, and of whoever steered it.
+   */
+  private async unclaimedTurnOrigin(
+    threadId: string, { previousTurnId, joined, claimed }: UnclaimedCodexTurn, requested: AppServerThreadMessageOrigin | undefined,
+  ): Promise<AppServerThreadMessageOrigin | undefined> {
+    const goal = claimed ? undefined : this.threadGoals.observedGoal(threadId);
+    const either = goal && goal.status !== "complete"
+      ? mergeCausalMessagingContext([requested, await this.goalTurnContext(threadId, goal, previousTurnId)]) : requested;
+    return either === requested && !joined.length ? requested
+      : { ...requested, ...withSteers({
+        causalMessagingSource: either?.causalMessagingSource, causalMessagingAmbiguous: either?.causalMessagingAmbiguous,
+      }, joined, requested?.kind) };
   }
 
   /**
@@ -2114,6 +2167,7 @@ export class DesktopBackendRegistry {
     if (!context.turnId) return undefined;
     const selfStarted = await this.selfStartedTurns.bound(context);
     const starting = this.findStartingTurnOrigin(context);
+    const unclaimed = context.backend === "codex" ? this.codexTurnStarts.get(context.threadId)?.unclaimed.get(context.turnId) : undefined;
     const causalId = buildTurnCausalMessagingContextId(context.turnId);
     const promptId = buildTurnUserMessageOriginId(context.turnId);
     const origins = this.overlayStore.readThreadMessageOrigins
@@ -2121,21 +2175,30 @@ export class DesktopBackendRegistry {
       : {};
     // Before the start call returns, the turn id is unknown. A thread starts
     // one turn at a time, so an unbound origin belongs to the turn calling.
-    return origins[causalId]
-      ?? (starting?.turnId ? starting.origin : undefined)
+    const origin = origins[causalId]
+      ?? (starting && this.startingTurnId(starting) ? starting.origin : undefined)
       ?? origins[promptId]
-      ?? (selfStarted ? { kind: "pwragent", ...selfStarted } : allowUnbound ? starting?.origin : undefined);
+      ?? selfStarted ?? (allowUnbound || unclaimed ? starting?.origin : undefined);
+    return unclaimed ? await this.unclaimedTurnOrigin(context.threadId, unclaimed, origin) : origin;
   }
 
   /** The origin bound to this turn, else the thread's origin still awaiting its turn id. */
   private findStartingTurnOrigin(context: { backend: AppServerBackendKind; threadId: string; turnId?: string }): StartingTurnOrigin | undefined {
+    const opened = context.turnId !== undefined && !isPendingTurnId(context.threadId, context.turnId);
     let unbound: StartingTurnOrigin | undefined;
     for (const entry of this.context.turnState.startingOriginsForThread(context)) {
       if (entry.backend !== context.backend || entry.threadId !== context.threadId) continue;
-      if (entry.turnId === undefined) unbound = entry;
-      else if (entry.turnId === context.turnId) return entry;
+      const turnId = opened ? this.startingTurnId(entry) : entry.turnId;
+      if (turnId !== undefined) {
+        if (turnId === context.turnId) return entry;
+      // A turn that opened before the request was sent is not the request's.
+      } else if (!opened || this.codexStartProgress.get(entry)?.sent !== false) unbound = entry;
     }
     return unbound;
+  }
+
+  private startingTurnId(entry: StartingTurnOrigin): string | undefined {
+    return entry.turnId ?? this.codexStartProgress.get(entry)?.turnId;
   }
 
   readonly currentTurnInputSource = (context: {
@@ -17764,6 +17827,7 @@ export class DesktopBackendRegistry {
       reviewFix: params.reviewFix,
       input: params.input,
     });
+    this.reportCodexStart(startingOrigin, { sent: false });
     let immediateFailure: Extract<AppServerNotification, { method: "turn/failed" }> | undefined;
     const submitted = await this.threadStarts.submitCodex({
       identity: params,
@@ -17898,7 +17962,7 @@ export class DesktopBackendRegistry {
                 () => this.threadTurnQueue.getQueuedEntries(params).length > 0,
               ));
             }
-            const settled = this.beginCodexTurnStart(params.threadId);
+            const settled = this.beginCodexTurnStart(params.threadId, startingOrigin);
             try {
               const turn = await this.submitReportOrTurn(params, start);
               settled(turn.turnId);
@@ -19871,27 +19935,44 @@ export class DesktopBackendRegistry {
     }
     if (result.disposition === "steered" && messageOrigin && !isHostNoticeSteer(messageOrigin)) {
       const turn = { backend: params.backend, threadId: params.threadId, turnId: result.turnId };
-      this.selfStartedTurns.join(turn, downstreamCausalMessagingContext(messageOrigin));
-      // Read-modify-write: overlapping steers must merge, not overwrite.
-      await this.turnCausalContextLocks.run(`${turn.backend}:${turn.threadId}:${turn.turnId}`, async () => {
-        const previous = await this.readTurnCausalMessagingOrigin(turn);
-        if (isCausalMessagingContext(previous) || isCausalMessagingContext(messageOrigin)) {
-          // `user:<turnId>` is also the first prompt's displayed origin, and
-          // the steerer did not write that prompt. Keep routing in its own row.
-          const merged = mergeCausalMessagingContext([previous, messageOrigin]);
-          this.selfStartedTurns.noteRequest(turn, merged);
-          await this.persistThreadMessageOrigin({ backend: turn.backend, threadId: turn.threadId,
-            messageId: buildTurnCausalMessagingContextId(turn.turnId),
-            origin: { kind: messageOrigin.kind, ...merged } });
-        } else if (messageOrigin.kind === "messaging" && previous?.kind !== "messaging") {
-          // Nothing can verify this contact after the turn, so work that
-          // follows it must not read as the operator's alone.
-          this.selfStartedTurns.noteRequest(turn, downstreamCausalMessagingContext(messageOrigin));
-          await this.persistThreadMessageOrigin({ ...turn,
-            messageId: buildTurnCausalMessagingContextId(turn.turnId), origin: { kind: "messaging" } });
-        }
-      });
+      const joined = await this.selfStartedTurns.join(turn, messageOrigin);
+      if (joined) {
+        const context = downstreamCausalMessagingContext(joined);
+        if (isCausalMessagingContext(context)) this.selfStartedTurns.noteRequest(turn, context);
+        return;
+      }
+      const unclaimed = turn.backend === "codex" ? this.codexTurnStarts.get(turn.threadId)?.unclaimed.get(turn.turnId) : undefined;
+      // Saved with the turn's own origin once a start answers and settles whose turn it is.
+      if (unclaimed && !unclaimed.claimed) {
+        unclaimed.joined.push(messageOrigin);
+        const context = downstreamCausalMessagingContext(messageOrigin);
+        if (isCausalMessagingContext(context)) this.selfStartedTurns.noteRequest(turn, context);
+      } else await this.mergeSteerIntoTurn(turn, messageOrigin);
     }
+  }
+
+  private async mergeSteerIntoTurn(
+    turn: { backend: AppServerBackendKind; threadId: string; turnId: string }, messageOrigin: AppServerThreadMessageOrigin,
+  ): Promise<void> {
+    // Read-modify-write: overlapping steers must merge, not overwrite.
+    await this.turnCausalContextLocks.run(`${turn.backend}:${turn.threadId}:${turn.turnId}`, async () => {
+      const previous = await this.readTurnCausalMessagingOrigin(turn);
+      if (isCausalMessagingContext(previous) || isCausalMessagingContext(messageOrigin)) {
+        // `user:<turnId>` is also the first prompt's displayed origin, and
+        // the steerer did not write that prompt. Keep routing in its own row.
+        const merged = mergeCausalMessagingContext([previous, messageOrigin]);
+        this.selfStartedTurns.noteRequest(turn, merged);
+        await this.persistThreadMessageOrigin({ backend: turn.backend, threadId: turn.threadId,
+          messageId: buildTurnCausalMessagingContextId(turn.turnId),
+          origin: { kind: messageOrigin.kind, ...merged } });
+      } else if (messageOrigin.kind === "messaging" && previous?.kind !== "messaging") {
+        // Nothing can verify this contact after the turn, so work that
+        // follows it must not read as the operator's alone.
+        this.selfStartedTurns.noteRequest(turn, downstreamCausalMessagingContext(messageOrigin));
+        await this.persistThreadMessageOrigin({ ...turn,
+          messageId: buildTurnCausalMessagingContextId(turn.turnId), origin: { kind: "messaging" } });
+      }
+    });
   }
 
   /**

@@ -671,6 +671,51 @@ it("keeps a contact's goal theirs when the operator resumes it, and not when the
   await expectAuthority(await started(setter.threadId, "goal-turn"), "operator");
 });
 
+it("asks Codex for a goal it has not reported since the launch", async () => {
+  const setter = await request("contact");
+  const goal = { createdAt: ++sequence };
+  await goalReport(setter.threadId, setter.turnId, goal);
+  await end(setter);
+  savedGoal = {
+    threadId: setter.threadId, objective: "Ship it", status: "active", tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0,
+    updatedAt: ++sequence, ...goal,
+  };
+  await registry.close();
+  launch();
+  await expectAuthority(await started(setter.threadId, "goal-turn"), "contact");
+  // A finished goal starts no turns, so the next turn Codex opens is not the contact's.
+  await end({ ...setter, turnId: "goal-turn" });
+  savedGoal = { ...savedGoal, status: "complete" };
+  await expectAuthority(await started(setter.threadId, "unrelated-turn"), "operator");
+});
+
+it("does not take a request that is still starting for the turn a continuation carries on", async () => {
+  const turn = await request("operator");
+  await end(turn);
+  registry["beginStartingTurnOrigin"]({ backend: "codex", threadId: turn.threadId, origin: origins.contact() });
+  expect(await registry.continuationMessageOrigin({ kind: "pwragent" }, turn)).toEqual({ kind: "pwragent" });
+  // A turn that is calling a tool now is the one starting.
+  expect(await registry.readCausalMessagingContext({ ...turn, turnId: "calling" })).toEqual({ causalMessagingSource: origins.contact()!.causalMessagingSource });
+});
+
+it("marks work from a live contact ambiguous when the turn has no origin of its own", async () => {
+  const thread = { backend: "codex" as const, threadId: `thread-${++sequence}` };
+  const starting = registry["beginStartingTurnOrigin"]({ ...thread, turnInputSource: "messaging" });
+  registry["bindStartingTurnOrigin"](starting, { threadId: thread.threadId, turnId: "live" });
+  expect(await registry.registeredWorkContext({ ...thread, turnId: "live" })).toEqual({ causalMessagingAmbiguous: true });
+});
+
+it.each(["contact", "unretained"] as const)("counts a %s who only steered among those an unnamed turn can act for", async (actor) => {
+  const thread = { backend: "acp:grok" as const, threadId: "grok-thread" };
+  const starting = registry["beginStartingTurnOrigin"]({ ...thread, origin: undefined });
+  registry["dropStartingTurnOrigin"](starting);
+  await registry["completeSteerTurn"](
+    { ...thread, expectedTurnId: "turn", requestId: "steer", input: text("Also this") }, { ...thread, turnId: "turn", disposition: "steered" }, origins[actor](),
+  );
+  registry["acpBackend"]["options"].onFollowUpTurnStarted!({ ...thread, turnId: "woken" });
+  expect(await registry.readCausalMessagingContext({ ...thread, turnId: "woken" })).toEqual({ causalMessagingAmbiguous: true });
+});
+
 it("reads who set a goal from the saved record when the operator resumes it after a restart", async () => {
   const setter = await request("contact");
   const goal = { createdAt: ++sequence };
