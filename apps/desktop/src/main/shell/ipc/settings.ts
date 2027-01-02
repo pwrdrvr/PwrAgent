@@ -1225,7 +1225,7 @@ async function listInstalledAndLocalAcpAgents(
 export function keepConcurrentAcpDiscovery(
   store: Pick<AcpAgentService, "getInstalledAgent">,
   { record, update, actionRequired }: AcpProbeOutcome,
-  started?: Pick<AcpInstalledAgentRecord, "lastDiscoveredAt">,
+  started?: Pick<AcpInstalledAgentRecord, "lastDiscoveredAt" | "runtimeCapabilities">,
 ): AcpInstalledAgentRecord {
   const { registryId } = record;
   const recordActionRequired = acpDiscoveryActionRequiredMessage(
@@ -1250,16 +1250,23 @@ export function keepConcurrentAcpDiscovery(
   // A live session or concurrent startup probe can learn an actionable
   // restriction while this probe runs.
   if (acpDiscoveryActionRequiredMessage(registryId, current.lastDiscoveryError)) {
-    return { ...record, lastDiscoveryError: current.lastDiscoveryError, runtimeCapabilities: undefined };
+    return {
+      ...record,
+      lastDiscoveryError: current.lastDiscoveryError,
+      runtimeCapabilities: undefined,
+      lastDiscoveredAt: undefined,
+    };
   }
   // A late failure or cancellation must not erase a newer successful Grok
   // discovery completed concurrently for the same runtime.
   if (
     registryId === "grok"
     && current.lastDiscoveredAt !== undefined
-    && current.lastDiscoveredAt !== (started?.lastDiscoveredAt ?? record.lastDiscoveredAt)
+    && current.lastDiscoveryError === undefined
     && current.runtimeCapabilities?.status === "discovered"
     && hasSupportedCachedGrokCapabilities(current)
+    && (current.lastDiscoveredAt !== (started?.lastDiscoveredAt ?? record.lastDiscoveredAt)
+      || (started?.runtimeCapabilities === undefined && record.runtimeCapabilities === undefined))
   ) {
     return current;
   }

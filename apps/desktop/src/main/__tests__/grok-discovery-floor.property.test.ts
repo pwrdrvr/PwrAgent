@@ -44,6 +44,11 @@ import {
   createAcpAgentStoreMock,
   createAcpSessionStoreMock,
 } from "./helpers/backend-registry-fixture";
+import {
+  createSimulatedClock,
+  drainSchedulerUntil,
+  dstRunCount,
+} from "./helpers/dst-kit";
 
 const FLOOR_TUPLE = [1, 0, 70] as const;
 
@@ -1632,6 +1637,315 @@ describe("Grok CLI version floor and permission_mode discovery", () => {
       );
     } finally {
       await adapter.close();
+    }
+  });
+
+  it("DST: preserves Grok discovery invariants across arbitrary startup vs Settings probe interleavings", async () => {
+    type InitialSeed = "obsolete-with-stale-stamp" | "prior-restriction" | "planning-cache" | "unprobed";
+    type ProbeOutcome = "succeed" | "timeout" | "restriction";
+    type SettingsOutcome = "succeed" | "timeout" | "cancel" | "restriction";
+
+    const obsoleteError =
+      "Grok CLI v1.0.122 did not advertise the ACP permission_mode config option. Update Grok CLI to 1.0.70 or later with ACP permission_mode support, then click Check again in Setup.";
+    const restrictionError = formatGrokMissingPermissionModeError("1.0.122");
+    const validCapabilities = {
+      schemaVersion: 1 as const,
+      status: "discovered" as const,
+      discoveredAt: 1_700_000_001_000,
+      agentInfo: { name: "grok", version: "1.0.122" },
+      models: {
+        currentModelId: "grok-4.20",
+        availableModels: [{ id: "grok-4.20", label: "Grok 4.20" }],
+      },
+    };
+    const planningCapabilities = {
+      schemaVersion: 1 as const,
+      status: "discovered" as const,
+      discoveredAt: 1_700_000_000_500,
+      modes: {
+        currentModeId: "build",
+        availableModes: [
+          { id: "build", label: "Build" },
+          { id: "plan", label: "Plan" },
+        ],
+      },
+    };
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.constantFrom<InitialSeed>(
+          "obsolete-with-stale-stamp",
+          "prior-restriction",
+          "planning-cache",
+          "unprobed",
+        ),
+        fc.constantFrom<ProbeOutcome>("succeed", "timeout", "restriction"),
+        fc.constantFrom<SettingsOutcome>("succeed", "timeout", "cancel", "restriction"),
+        fc.integer({ min: 0, max: 50 }),
+        async (scheduler, seed, startupOutcome, settingsOutcome, clockDeltaMs) => {
+          const clock = createSimulatedClock(1_700_000_000_000);
+          const base = buildGrokAgent("1.0.122");
+          const initialRecord: AcpInstalledAgentRecord =
+            seed === "obsolete-with-stale-stamp"
+              ? {
+                  ...base,
+                  runtimeCapabilities: undefined,
+                  lastDiscoveredAt: clock.now(),
+                  providerEnvRevision: "rev-old",
+                  lastDiscoveryError: obsoleteError,
+                }
+              : seed === "prior-restriction"
+                ? {
+                    ...base,
+                    runtimeCapabilities: undefined,
+                    lastDiscoveredAt: undefined,
+                    lastDiscoveryError: restrictionError,
+                  }
+                : seed === "planning-cache"
+                  ? {
+                      ...base,
+                      runtimeCapabilities: planningCapabilities,
+                      lastDiscoveredAt: clock.now(),
+                      lastDiscoveryError: undefined,
+                    }
+                  : {
+                      ...base,
+                      installStatus: "unavailable",
+                      launchDescriptor: undefined,
+                    };
+
+          const store = createAcpAgentStoreMock([initialRecord]);
+          let startupProbesRun = 0;
+          let startupSettled = false;
+          let settingsSettled = false;
+          const authoritative: {
+            lastEvent: "succeed" | "restriction" | undefined;
+          } = {
+            lastEvent: seed === "prior-restriction" ? "restriction" : undefined,
+          };
+
+          const adapter = new AcpBackendAdapter({
+            acpAgentStore: store,
+            acpRolloutStore: null,
+            acpSessionStore: null,
+            captureStores: [],
+            checkGrokCliUpdate: null,
+            discoverLocalAcpAgents: async () => [buildGrokAgent("1.0.122")],
+            probeAcpRuntimeCapabilities: async (agent, canPersist) => {
+              startupProbesRun += 1;
+              return await scheduler.schedule(
+                Promise.resolve().then(() => {
+                  clock.advance(clockDeltaMs);
+                  const now = clock.now();
+                  if (!canPersist()) {
+                    startupSettled = true;
+                    return agent;
+                  }
+                  if (startupOutcome === "succeed") {
+                    if (
+                      acpDiscoveryActionRequiredMessage(
+                        "grok",
+                        store.getInstalledAgent("acp:grok")?.lastDiscoveryError,
+                      ) === undefined
+                    ) {
+                      authoritative.lastEvent = "succeed";
+                    }
+                    startupSettled = true;
+                    return {
+                      ...agent,
+                      runtimeCapabilities: { ...validCapabilities, discoveredAt: now },
+                      lastDiscoveredAt: now,
+                      lastDiscoveryError: undefined,
+                      updatedAt: now,
+                    };
+                  }
+                  if (startupOutcome === "restriction") {
+                    authoritative.lastEvent = "restriction";
+                    startupSettled = true;
+                    return {
+                      ...agent,
+                      runtimeCapabilities: undefined,
+                      lastDiscoveredAt: undefined,
+                      lastDiscoveryError: restrictionError,
+                      updatedAt: now,
+                    };
+                  }
+                  startupSettled = true;
+                  return {
+                    ...agent,
+                    lastDiscoveryError: "ACP request timed out",
+                    updatedAt: now,
+                  };
+                }),
+                `startup-probe:${startupOutcome}`,
+              );
+            },
+            emit: async () => undefined,
+            handleServerRequest: async () => ({ decision: "accept" }),
+          });
+
+          try {
+            const startedForSettings = store.getInstalledAgent("acp:grok")!;
+            const settingsTask = scheduler.schedule(
+              Promise.resolve().then(() => {
+                clock.advance(clockDeltaMs);
+                const now = clock.now();
+                const started =
+                  startedForSettings.installStatus === "installed"
+                    ? startedForSettings
+                    : buildGrokAgent("1.0.122");
+                if (settingsOutcome === "succeed") {
+                  authoritative.lastEvent = "succeed";
+                  const next = keepConcurrentAcpDiscovery(
+                    store,
+                    {
+                      record: {
+                        ...started,
+                        runtimeCapabilities: { ...validCapabilities, discoveredAt: now },
+                        lastDiscoveredAt: now,
+                        lastDiscoveryError: undefined,
+                        updatedAt: now,
+                      },
+                      update: { status: "succeeded" },
+                    },
+                    started,
+                  );
+                  store.upsertInstalledAgent(next);
+                } else if (settingsOutcome === "restriction") {
+                  authoritative.lastEvent = "restriction";
+                  const next = keepConcurrentAcpDiscovery(
+                    store,
+                    {
+                      record: {
+                        ...started,
+                        runtimeCapabilities: undefined,
+                        lastDiscoveredAt: undefined,
+                        lastDiscoveryError: restrictionError,
+                        updatedAt: now,
+                      },
+                      update: { status: "failed", error: restrictionError },
+                      actionRequired: true,
+                    },
+                    started,
+                  );
+                  store.upsertInstalledAgent(next);
+                } else if (settingsOutcome === "timeout") {
+                  const next = keepConcurrentAcpDiscovery(
+                    store,
+                    {
+                      record: {
+                        ...started,
+                        lastDiscoveryError:
+                          acpDiscoveryActionRequiredMessage("grok", started.lastDiscoveryError) !== undefined
+                            ? started.lastDiscoveryError
+                            : "ACP request timed out",
+                        updatedAt: now,
+                      },
+                      update: { status: "failed", error: "ACP request timed out" },
+                    },
+                    started,
+                  );
+                  store.upsertInstalledAgent(next);
+                } else {
+                  const next = keepConcurrentAcpDiscovery(
+                    store,
+                    {
+                      record: started,
+                      update: { status: "cancelled" },
+                    },
+                    started,
+                  );
+                  store.upsertInstalledAgent(next);
+                }
+                settingsSettled = true;
+              }),
+              `settings-probe:${settingsOutcome}`,
+            );
+
+            await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("startup"));
+            await drainSchedulerUntil(
+              scheduler,
+              () =>
+                settingsSettled
+                && scheduler.count() === 0
+                && (startupProbesRun === 0 || startupSettled),
+            );
+            await settingsTask;
+
+            // Scaling bound: startup discovery spawns at most one probe per run.
+            expect(startupProbesRun).toBeLessThanOrEqual(1);
+            if (
+              seed === "obsolete-with-stale-stamp"
+              && settingsOutcome !== "succeed"
+              && settingsOutcome !== "restriction"
+              && settingsOutcome !== "timeout"
+            ) {
+              expect(startupProbesRun).toBe(1);
+            }
+
+            const finalRecord = store.getInstalledAgent("acp:grok")!;
+            const described = describeInstalledAcpBackend(finalRecord);
+            const settingsEntry = installedAcpAgentSettingsEntry(finalRecord);
+
+            // Invariant 1: never expose an unsupported cached catalog or obsolete error.
+            expect(hasSupportedCachedGrokCapabilities(finalRecord)).toBe(true);
+            expect(described.unavailableReason ?? "").not.toMatch(/did not advertise the ACP permission_mode/);
+            expect(settingsEntry.lastDiscoveryError ?? "").not.toMatch(/did not advertise the ACP permission_mode/);
+
+            // Invariant 2: a concurrent success is never clobbered by a late timeout or cancellation.
+            if (authoritative.lastEvent === "succeed") {
+              expect(finalRecord.runtimeCapabilities?.status).toBe("discovered");
+              expect(finalRecord.lastDiscoveredAt).toBeDefined();
+              expect(finalRecord.lastDiscoveryError).toBeUndefined();
+              expect(described.available).toBe(true);
+            }
+
+            // Invariant 3: an authoritative restriction without a later success blocks launch and clears capabilities & stamp.
+            if (authoritative.lastEvent === "restriction") {
+              expect(finalRecord.runtimeCapabilities).toBeUndefined();
+              expect(finalRecord.lastDiscoveredAt).toBeUndefined();
+              expect(acpDiscoveryActionRequiredMessage("grok", finalRecord.lastDiscoveryError)).toBeDefined();
+              expect(described.available).toBe(false);
+            }
+          } finally {
+            await adapter.close();
+            clock.restore();
+          }
+        },
+      ),
+      { numRuns: dstRunCount(25) },
+    );
+  });
+
+  it("scales linearly without quadratic backtracking or double-spawning across candidates and long inputs", async () => {
+    // 1. Scaling probe: `compareGrokCliVersionToMinimum` stays linear on long invalid prerelease identifiers.
+    const longInvalid = `1.0.70-${"a".repeat(25_000)}!`;
+    expect(compareGrokCliVersionToMinimum(longInvalid)).toBeUndefined();
+
+    // 2. Scaling probe: multi-candidate Grok discovery invokes `--version` once per candidate (1*n, never 2*n).
+    for (const candidateCount of [1, 2, 4]) {
+      const candidates = Array.from({ length: candidateCount }, (_, index) => `/fixture/grok-${index}`);
+      const candidateSet = new Set(candidates);
+      let versionProbeCalls = 0;
+      const [record] = await discoverLocalAcpAgentRecords({
+        enabledRegistryIds: ["grok"],
+        fallbackRootDir: "/fixture/empty",
+        listExecutables: (command) => (command === "grok" ? candidates : []),
+        probe: async (command, args) => {
+          if (!candidateSet.has(command)) {
+            throw new Error("ENOENT");
+          }
+          if (args.includes("--version")) {
+            versionProbeCalls += 1;
+            return { stdout: "Grok Build CLI 1.0.122\n" };
+          }
+          return { stdout: "Run the agent over stdio\n" };
+        },
+      });
+      expect(record?.installStatus).toBe("installed");
+      expect(record?.instances).toHaveLength(candidateCount);
+      expect(versionProbeCalls).toBe(candidateCount);
     }
   });
 });

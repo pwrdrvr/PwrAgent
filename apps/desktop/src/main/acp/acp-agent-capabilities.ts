@@ -101,12 +101,16 @@ export const MINIMUM_GROK_CLI_VERSION = "1.0.70";
 
 const GROK_CLI_MIN_VERSION = [1n, 0n, 70n] as const;
 const SEMVER_NUMERIC_ID = /^(?:0|[1-9]\d*)$/;
-const SEMVER_PRERELEASE_ALNUM_ID = /^[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*$/;
+const SEMVER_PRERELEASE_ALNUM_CHARS = /^[0-9A-Za-z-]+$/;
+const SEMVER_PRERELEASE_HAS_NON_DIGIT = /[A-Za-z-]/;
 const SEMVER_BUILD_ID = /^[0-9A-Za-z-]+$/;
 
 function isValidSemverPrerelease(value: string): boolean {
   return value.split(".").every(
-    (part) => SEMVER_NUMERIC_ID.test(part) || SEMVER_PRERELEASE_ALNUM_ID.test(part),
+    (part) =>
+      SEMVER_NUMERIC_ID.test(part)
+      || (SEMVER_PRERELEASE_ALNUM_CHARS.test(part)
+        && SEMVER_PRERELEASE_HAS_NON_DIGIT.test(part)),
   );
 }
 
