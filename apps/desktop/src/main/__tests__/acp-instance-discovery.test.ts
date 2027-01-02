@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import type { AcpAgentInstance, AcpRejectedAgentInstance } from "@pwragent/shared/contracts/backend";
 import { discoverLocalAcpAgentInstances, type LocalAcpDiscoveryOptions } from "@pwrdrvr/agent-acp/discovery";
@@ -350,6 +350,38 @@ describe("discoverLocalAcpAgentRecords", () => {
       activeCommand: current,
       launchDescriptor: { command: current, args: ["acp", "--process-per-session"] },
       rejectedInstances: [{ command: older, reason: "acp-help-mismatch" }],
+    });
+  });
+
+  it.skipIf(process.platform !== "win32").each(["path", "fallback"] as const)("uses the Antigravity PowerShell install for Settings and launch via %s", async (source) => {
+    const command = path.join(
+      process.env.LOCALAPPDATA || path.join(homedir(), "AppData", "Local"),
+      "agy", "bin", source === "path" ? "agy.EXE" : "agy.exe",
+    );
+    const options: Parameters<typeof discoverLocalAcpAgentRecords>[0] = {
+      enabledRegistryIds: ["antigravity"],
+      env: { Path: "" },
+      listExecutables: () => source === "path" ? [command] : [],
+      discover: (options) => discoverLocalAcpAgentInstances({
+        ...options,
+        probe: async (candidate, args) => {
+          if (candidate !== command) throw new Error("CLI unavailable");
+          return args[0] === "--version"
+            ? { stdout: "1.6.7" }
+            : { stderr: `Usage: ${path.basename(candidate)} acp [flags]\n\nStart the Agent Client Protocol (ACP) stdio server` };
+        },
+      }),
+    };
+    const [settings, [record]] = await Promise.all([
+      discoverAcpAgentInstances(options),
+      discoverLocalAcpAgentRecords(options),
+    ]);
+    expect(settings.get("antigravity")?.instances).toEqual([{ command, source, version: "1.6.7" }]);
+    expect(settings.get("antigravity")?.activeCommand).toBe(command);
+    expect(record).toMatchObject({
+      backendId: "acp:antigravity",
+      installStatus: "installed",
+      launchDescriptor: { command, args: ["acp", "--process-per-session"] },
     });
   });
 

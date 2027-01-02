@@ -38,7 +38,7 @@ The same boundary applies to every backend PwrAgent integrates:
 
 - No token extraction from keyrings, credential files, or environment variables a harness set up for itself.
 - No direct quota, account, model-list, or billing calls made with the harness's credential.
-- No scraping a harness's local session database, rollout files, or logs as a substitute for a protocol field. Local session stores are not a side door for quota or account data.
+- No scraping a harness's local session database, rollout files, or logs as a substitute for a protocol field. Local session stores are not a side door for quota or account data. One narrow, defensive exception applies to Antigravity sub-agent inspection: ACP `session/load` remains the primary path, and when ACP cannot serve a worker transcript (for example while the parent or worker is active or ACP omitted a child link), `apps/desktop/src/main/acp/antigravity-subagent-brain-transcript.ts` may read Antigravity's documented `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` read-only with strict parent/launch authorization, symlink-escape guards, and silent fallback to the original ACP error if unavailable or unrecognized.
 
 This document adds to the [Codex data boundary](../apps/desktop/docs/codex-data-boundary.md) and does not weaken it. PwrAgent still never reads Codex-owned session JSONL, rollout files, or SQLite databases, and `pnpm lint:codex-storage` still enforces that.
 

@@ -23,7 +23,7 @@ function buildAgent(backendId: AcpBackendId): AcpInstalledAgentRecord {
     backendId,
     registryId,
     name: `${registryId} agent`,
-    version: "1.0.0",
+    version: "1.0.70",
     distributionKind: "local",
     distributionSource: registryId,
     installStatus: "installed",

@@ -934,7 +934,7 @@ describe("sqlite write metrics", () => {
       backendId,
       registryId,
       name: registryId,
-      version: "1.0.0",
+      version: "1.0.70",
       installStatus: "installed",
       authStatus: "authenticated",
       distributionKind: "local",

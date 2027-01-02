@@ -13273,7 +13273,7 @@ command = "pnpm dev"
       ...createKimiAgentRecord(backend),
       registryId: "grok",
       name: "Grok Build",
-      version: "1.0.50-pwragent.1",
+      version: "1.0.70",
     };
     const { registry, steerSession } = createKimiAcpRegistry({
       acpBackendId: backend,
@@ -13332,7 +13332,7 @@ command = "pnpm dev"
       ...createKimiAgentRecord(backend),
       registryId: "grok",
       name: "Grok Build",
-      version: "1.0.50-pwragent.1",
+      version: "1.0.70",
     };
     const { registry, steerSession } = createKimiAcpRegistry({
       acpBackendId: backend,
@@ -13696,7 +13696,7 @@ command = "pnpm dev"
       ...createKimiAgentRecord(backend),
       registryId: "grok",
       name: "Grok Build",
-      version: "1.0.50-pwragent.1",
+      version: "1.0.70",
     };
     const { registry, steerSession } = createKimiAcpRegistry({
       acpBackendId: backend,
@@ -13751,7 +13751,7 @@ command = "pnpm dev"
       ...createKimiAgentRecord(backend),
       registryId: "grok",
       name: "Grok Build",
-      version: "1.0.50-pwragent.1",
+      version: "1.0.70",
     };
     const { registry } = createKimiAcpRegistry({
       acpBackendId: backend,
