@@ -576,7 +576,9 @@ export function scheduledRow(action: ScheduledThreadAction, contacts = false, ne
   const { id, kind, status, scheduledFor, displayText, review, turn } = action;
   const { messageOrigin, ...settings } = turn ?? {};
   // Released viewers reject a review with a field they do not know.
-  const { cyberAccessProgram: _access, continuation, recoverOnCancel: _recover, continuationTooLong: _large, ...sharedReview } = review ?? {};
+  const {
+    cyberAccessProgram: _access, requestedBy: _requestedBy, continuation, recoverOnCancel: _recover, continuationTooLong: _large, ...sharedReview
+  } = review ?? {};
   const step = !nextSteps || continuation === undefined ? {}
     : reviewStepTooLong(continuation) ? { continuationTooLong: true as const } : { continuation };
   const target = review?.target;

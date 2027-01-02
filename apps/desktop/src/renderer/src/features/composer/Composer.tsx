@@ -16659,13 +16659,16 @@ function useComposerController(props: ComposerProps) {
           ?? (remembered?.model === ownerModel.id ? remembered.reasoningEffort : undefined)
           ?? configuredDefaults?.reasoningEffortsByModel[ownerModel.id]
         : undefined;
+      const effectiveProviderDefaults = filesystemFederationTarget?.scope === "remote"
+        ? nextSummary?.modelProviderDefaults
+        : props.providerModelDefaults ?? nextSummary?.modelProviderDefaults;
       return {
         backend: nextBackend,
         ...(nextBackend === "codex" ? {
           codexModelProviderId: picked.codexModelProviderId,
           executionMode: remembered?.executionMode
             ?? configuredDefaults?.executionMode
-            ?? resolveDefaultLaunchpadExecutionMode(value),
+            ?? resolveDefaultLaunchpadExecutionMode(value, effectiveProviderDefaults),
         } : {}),
         // A Codex or OpenCode choice names its provider through the model
         // id, so moving between entries sets the model. The remembered effort,
@@ -17605,6 +17608,7 @@ function useComposerController(props: ComposerProps) {
                     ? !props.onSetAcpRuntimeOption
                     : !props.onSetExecutionMode))
               }
+              midTurnActive={Boolean(props.thread && activeTurnId)}
               needsConfirmation={(option) =>
                 option.requiresFullAccessConfirmation
                 && requiresExecutionModeConfirmation(option.executionMode)}

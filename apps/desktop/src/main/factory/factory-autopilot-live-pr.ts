@@ -24,6 +24,10 @@ const GITHUB_PR_LIVE_SNAPSHOT_QUERY = `query($owner: String!, $name: String!, $n
     pullRequest(number: $number) {
       state
       isDraft
+      isCrossRepository
+      headRepository { id }
+      headRefName
+      baseRefName
       headRefOid
       commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
       mergeCommit { oid }
@@ -86,6 +90,12 @@ export interface GithubPrLiveSnapshot {
   repositoryId?: string;
   lifecycle: "open" | "closed" | "merged";
   draft: boolean;
+  /** True when the PR head comes from a fork repository. */
+  isCrossRepository?: boolean;
+  /** True when the PR head lives in the base repository itself. */
+  firstParty?: boolean;
+  headRefName?: string;
+  baseRefName?: string;
   headOid?: string;
   baseOid?: string;
   checksPassedAtHead: boolean;
@@ -231,6 +241,15 @@ export async function fetchGithubPrLiveSnapshot(params: {
       ? "closed"
       : "open";
   const draft = pr.isDraft === true;
+  const repoId = typeof data?.repository?.id === "string" ? data.repository.id : undefined;
+  const isCrossRepository = typeof pr.isCrossRepository === "boolean"
+    ? pr.isCrossRepository
+    : (repoId !== undefined && pr.headRepository !== undefined
+      ? (pr.headRepository as { id?: unknown } | null)?.id !== repoId
+      : undefined);
+  const firstParty = isCrossRepository === undefined ? undefined : !isCrossRepository;
+  const headRefName = typeof pr.headRefName === "string" && pr.headRefName.trim() ? pr.headRefName.trim() : undefined;
+  const baseRefName = typeof pr.baseRefName === "string" && pr.baseRefName.trim() ? pr.baseRefName.trim() : undefined;
   const headOid = typeof pr.headRefOid === "string" && pr.headRefOid ? pr.headRefOid : undefined;
   const commits = (pr.commits as { nodes?: Array<{ commit?: { oid?: string; statusCheckRollup?: { state?: string } } }> } | null)?.nodes;
   const commit = commits?.length === 1 ? commits[0]?.commit : undefined;
@@ -332,9 +351,13 @@ export async function fetchGithubPrLiveSnapshot(params: {
   }
 
   return {
-    ...(typeof data?.repository?.id === "string" ? { repositoryId: data.repository.id } : {}),
+    ...(repoId ? { repositoryId: repoId } : {}),
     lifecycle,
     draft,
+    ...(isCrossRepository !== undefined ? { isCrossRepository } : {}),
+    ...(firstParty !== undefined ? { firstParty } : {}),
+    ...(headRefName ? { headRefName } : {}),
+    ...(baseRefName ? { baseRefName } : {}),
     headOid,
     baseOid,
     checksPassedAtHead,

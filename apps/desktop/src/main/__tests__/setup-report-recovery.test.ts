@@ -62,7 +62,7 @@ for (const cut of ["terminal", "queued", "dispatch", "lost-ack", "accepted"] as 
         await service.operator.list();
         if (stage === "lost-ack") expect(store.reports({ machineId, instanceId: "local" })[0]?.dispatch).toBeTruthy();
         for (const [target, id] of wake.mock.calls) {
-          expect(target).toMatchObject({ backend: caller.backend, threadId: caller.threadId });
+          expect(target).toMatchObject({ backend: caller.backend, threadId: caller.threadId, registeredIn: { turnId: caller.turnId } });
           attempts.push(id);
         }
         if (stage === "queued") expect(registry.hasQueuedTurn({ ...caller, queueEntryId: operation })).toBe(true);

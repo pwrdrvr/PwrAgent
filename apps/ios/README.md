@@ -59,7 +59,23 @@ The app then has the notices of about 90 libraries in `DirectLinkLicenses.txt`. 
 Zlib, which is not on this repository's [licence list](../../docs/third-party-license-notices.md#changing-the-allowlist).
 PwrDrvr LLC has to approve it before such a build goes to anyone else.
 
-## Pair a phone
+## Pair a phone over Tailscale Serve
+
+1. Connect the computer and iPhone to the same tailnet. Use a signed-in
+   iPhone with a user identity. In desktop Settings → Federation, enable
+   the listener and Tailscale Serve for its port. Leave Funnel off.
+2. In PwrAgent Connect choose **Pair iPhone over Tailscale**. Scan with
+   Camera, check the computer’s MagicDNS address and tap **Pair over Tailscale**.
+   The desktop federation QR is for other computers.
+3. Compare the eight characters on both devices before granting access.
+   Choose **Allow reading** or **Allow reading and sending**. Revoke a
+   phone from the same panel. Keep Tailscale connected when using the app.
+
+This route uses the existing HTTPS Serve mount at `/pwragent-federation`.
+It does not use Cloudflare or the Connect relay. Each desktop profile has
+one phone gateway. Unlinking it removes existing phone approvals.
+
+## Pair a phone through Cloudflare
 
 1. Open [PwrAgent.xcodeproj](PwrAgent.xcodeproj) in Xcode. Select the PwrAgent
    scheme and an iPhone running iOS 18 or newer. Run the app.

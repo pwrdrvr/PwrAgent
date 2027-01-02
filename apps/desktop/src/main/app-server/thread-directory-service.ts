@@ -523,7 +523,8 @@ export class ThreadDirectoryService {
     };
     if (existing) {
       const registeredAt = existing.registeredAt ?? request.registeredAt;
-      const existingLaunchpad = projectNavigationLaunchpadProviderSettings(existing);
+      const providerModelDefaults = isPeerDraft ? undefined : this.host().resolveProviderModelDefaultsFn();
+      const existingLaunchpad = projectNavigationLaunchpadProviderSettings(existing, providerModelDefaults);
       let normalizedExisting: NavigationLaunchpadDraft;
       if (isPeerDraft) {
         // The owner validates and resolves its own providers, models, and
@@ -582,7 +583,7 @@ export class ThreadDirectoryService {
           serviceTier: defaults.serviceTier,
           fastMode: defaults.fastMode,
           acpRuntime: defaults.acpRuntime,
-          providerSettings: defaults.providerSettings,
+          providerSettings: defaults.providerSettings ?? {},
           prAutoDispatchEnabled: this.host().resolveDefaultPrAutoDispatchEnabledFn(),
           workMode: defaultLaunchpadWorkMode(request, defaults),
           branchName: existing.branchName ?? request.currentBranch,
@@ -778,7 +779,13 @@ export class ThreadDirectoryService {
       || isRemoteLaunchpadStorageKey(request.directoryKey);
     const ownerProviderSettings = options?.ownerProviderSettings;
     const draft = ownerProviderSettings ? { ...current, providerSettings: ownerProviderSettings } : current;
-    const patched = applyLaunchpadDraftSettingsPatch(draft, patch, isPeerDraft && request.explicitModelSelection);
+    const providerModelDefaults = isPeerDraft ? undefined : this.host().resolveProviderModelDefaultsFn();
+    const patched = applyLaunchpadDraftSettingsPatch(
+      draft,
+      patch,
+      isPeerDraft && request.explicitModelSelection,
+      providerModelDefaults,
+    );
     const provider = navigationLaunchpadProviderKey(patched);
     const patchedLaunchpad: NavigationLaunchpadDraft = {
       ...patched,
@@ -807,7 +814,7 @@ export class ThreadDirectoryService {
       )
     ) {
       const projectedLaunchpad =
-        projectNavigationLaunchpadProviderSettings(patchedLaunchpad);
+        projectNavigationLaunchpadProviderSettings(patchedLaunchpad, providerModelDefaults);
       const backend = await this.resolveLaunchpadBackend(projectedLaunchpad.backend);
       const modelSettings = await this.resolveLaunchpadModelSettings(
         backend,
@@ -827,6 +834,7 @@ export class ThreadDirectoryService {
             ),
           },
           modelSettings,
+          providerModelDefaults,
         ),
         directoryKey: request.directoryKey,
         settingsTouchedAt: options?.clearSettingsTouched
@@ -1559,7 +1567,10 @@ export class ThreadDirectoryService {
       const draft = stored && options?.sourceInstanceId && !request.launchpad ? projectFederatedLaunchpad(stored) : stored;
       if (draft?.backend === "codex") {
         assertOwnerCodexModelSelection(policy, { backend: draft.backend, model: request.launchpad?.model, collaborationMode: request.collaborationMode });
-        const projected = projectNavigationLaunchpadProviderSettings(draft);
+        const projected = projectNavigationLaunchpadProviderSettings(
+          draft,
+          this.host().resolveProviderModelDefaultsFn(),
+        );
         if (request.launchpad) assertOwnerCodexModelSelection(policy, projected);
         proxyDraft = projected;
         // Keep the original draft for reset and rollback. Only the execution
@@ -1682,14 +1693,22 @@ export class ThreadDirectoryService {
     if (collaborationModel && providerPickerValue("codex", collaborationModel) !== provider) {
       throw new Error(`Choose a collaboration model from ${provider}, the provider selected for this launch.`);
     }
-    return applyNavigationLaunchpadProviderSettingsPatch(selected, settings);
+    return applyNavigationLaunchpadProviderSettingsPatch(
+      selected,
+      settings,
+      this.host().resolveProviderModelDefaultsFn(),
+    );
   }
 
   private async resolveLaunchpadProviderModel(draft: NavigationLaunchpadDraft): Promise<NavigationLaunchpadDraft> {
     if (draft.backend !== "codex" || !draft.codexModelProviderId) return draft;
     if (!draft.model) {
       const settings = await this.host().resolveModelSettings("codex", draft, "launchpad-defaults");
-      draft = applyNavigationLaunchpadProviderSettingsPatch(draft, settings);
+      draft = applyNavigationLaunchpadProviderSettingsPatch(
+        draft,
+        settings,
+        this.host().resolveProviderModelDefaultsFn(),
+      );
     }
     if (!draft.model || providerPickerValue("codex", draft.model) !== navigationLaunchpadProviderKey(draft)) {
       throw new Error(`No model is available for ${draft.codexModelProviderId}. Choose a model for this provider before starting a thread.`);
@@ -1709,7 +1728,10 @@ export class ThreadDirectoryService {
       throw new Error(`No launchpad found for ${request.directoryKey}`);
     }
     const draft = sourceInstanceId && !request.launchpad ? projectFederatedLaunchpad(stored) : stored;
-    const projectedDraft = await this.resolveLaunchpadProviderModel(projectNavigationLaunchpadProviderSettings(draft));
+    const providerModelDefaults = this.host().resolveProviderModelDefaultsFn();
+    const projectedDraft = await this.resolveLaunchpadProviderModel(
+      projectNavigationLaunchpadProviderSettings(draft, providerModelDefaults),
+    );
     // A plain checkout reaches startThread without creating a workspace or
     // running setup. That boundary admits the model; side-effecting starts
     // also check before preparation, and peers check before owner defaults.
@@ -2711,25 +2733,25 @@ export class ThreadDirectoryService {
     preferredBackend?: AppServerBackendKind,
     options?: { persistPreferredBackend?: boolean },
   ): Promise<NavigationLaunchpadDefaults> {
+    const providerModelDefaults = this.host().resolveProviderModelDefaultsFn();
     const projectedDefaults =
-      projectNavigationLaunchpadProviderSettings(storedDefaults);
+      projectNavigationLaunchpadProviderSettings(storedDefaults, providerModelDefaults);
     const backend = await this.resolveLaunchpadBackend(
       preferredBackend ?? projectedDefaults.backend,
     );
-    const providerModelDefaults = this.host().resolveProviderModelDefaultsFn();
     // Access saved for this provider wins; otherwise the provider's default
-    // from Settings (Auto for Codex and Claude unless changed).
+    // from Settings (Full Access for supported providers unless changed).
     const providerKey = backend.kind === projectedDefaults.backend
       ? navigationLaunchpadProviderKey(projectedDefaults)
       : backend.kind;
     const storedExecutionMode =
       projectedDefaults.providerSettings?.[providerKey]?.executionMode
-      ?? (backend.kind === storedDefaults.backend
+      ?? (storedDefaults.providerSettings === undefined && backend.kind === storedDefaults.backend
         ? storedDefaults.executionMode
         : undefined);
     const backendDefaults =
       backend.kind === projectedDefaults.backend
-        ? projectedDefaults
+        ? projectNavigationLaunchpadProviderSettings(projectedDefaults, providerModelDefaults)
         : projectNavigationLaunchpadProviderSettings({
             ...projectedDefaults,
             backend: backend.kind,
@@ -2741,7 +2763,7 @@ export class ThreadDirectoryService {
             fastMode: undefined,
             cyberAccessProgram: undefined,
             acpRuntime: undefined,
-          });
+          }, providerModelDefaults);
     // A policy fallback is a launch choice. Keep the saved OpenAI preset
     // available if the operator enables OpenAI again.
     if (backend.codexOpenAiProviderEnabled === false && navigationLaunchpadProviderKey(backendDefaults) === "codex") return backendDefaults;
@@ -2840,7 +2862,14 @@ export class ThreadDirectoryService {
       return resolvedDefaults;
     }
 
-    return await this.context.stores.launchpads.setLaunchpadDefaults(resolvedDefaults);
+    const patchToPersist: Partial<NavigationLaunchpadDefaults> = { ...resolvedDefaults };
+    if (storedExecutionMode === undefined) {
+      delete patchToPersist.executionMode;
+    }
+    const persisted = await this.context.stores.launchpads.setLaunchpadDefaults(patchToPersist);
+    return storedExecutionMode === undefined
+      ? { ...persisted, executionMode: resolvedDefaults.executionMode }
+      : persisted;
   }
 
   /**

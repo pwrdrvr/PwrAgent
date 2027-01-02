@@ -114,6 +114,24 @@ in `host-notice-steer-origins.ts`, recognized by object and never by metadata.
 Every other steer without the turn's contact still makes the turn ambiguous,
 and it stays refused until a fresh turn.
 
+A turn PwrAgent starts by itself to carry on an earlier turn's work takes that
+turn's source, through `continuationMessageOrigin`. This covers a recovery, an
+auto-compaction and its continuation, a quiet-restart continuation, a workspace
+move, a Continue After notice to a prerequisite thread, and a handoff summary.
+The source comes from the exact earlier turn, never from the thread's latest
+message. Any new automatic turn start must do the same or name the source
+captured when its work was registered: a turn without a source reads as the
+local operator's and is unrestricted.
+
+Work registered for later uses `registeredWorkContext`, or passes the
+registering turn to `deliverOwnerWakeup` as `registeredIn`. A review carries it
+as `StartReviewRequest.requestedBy`, which never crosses Federation. A turn the
+provider starts by itself is bound by `SelfStartedTurnAuthority` in
+`self-started-turn-authority.ts`, to the turns that scheduled it. A tool call
+waits for that record. [Source retention across
+wakes](messaging-rbac.md#source-retention-across-wakes) says who each one acts
+for.
+
 `list_messaging_surfaces` returns authorized candidates ordered by descending
 human interaction time, with a separate causal recommendation, stable selectors,
 revision, route, conversation hierarchy and operation capabilities. Newer traffic

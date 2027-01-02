@@ -37,7 +37,7 @@ export function setupReportDelivery(
     const pending = delivering.get(operation);
     if (pending) return pending;
     if (registry.hasQueuedTurn({ ...origin, queueEntryId: operation })) return Promise.resolve();
-    const wake = registry.deliverOwnerWakeup({ ...origin, text: text(report) }, operation, "Setup proposal updated", report.id)
+    const wake = registry.deliverOwnerWakeup({ ...origin, text: text(report), registeredIn: { turnId: report.turnId } }, operation, "Setup proposal updated", report.id)
       .catch(() => {
         // A racing claim/ack supersedes this unclaimed failure. A lost owner
         // leaves unclaimed work for its successor.

@@ -1073,6 +1073,12 @@ export class MessagingCallbackHandlers {
         const directory = nextSession.selectedProject
           ? directoryForProjectSelection(navigation, nextSession.selectedProject)
           : undefined;
+        const inheritedCeiling = summary && !acpBackendUsesExecutionModePermissions(summary)
+          ? await this.context.host().inheritedExecutionCeiling(
+              event,
+              nextSession.selectedProject?.federationTarget?.scope === "remote",
+            )
+          : "auto";
         const runtimeChoices = summary
           && !acpBackendUsesExecutionModePermissions(summary)
           ? buildMessagingAcpRuntimeModeSummary({
@@ -1083,6 +1089,7 @@ export class MessagingCallbackHandlers {
                 directory,
                 this.context.host().streamingResponsesDefault,
                 summary,
+                inheritedCeiling,
               ).acpRuntime,
             }).choices
           : [];
@@ -1139,12 +1146,17 @@ export class MessagingCallbackHandlers {
       const directory = nextSession.selectedProject
         ? directoryForProjectSelection(navigation, nextSession.selectedProject)
         : undefined;
+      const inheritedCeiling = await this.context.host().inheritedExecutionCeiling(
+        event,
+        nextSession.selectedProject?.federationTarget?.scope === "remote",
+      );
       const options = newThreadOptionsForSession(
         nextSession,
         navigation,
         directory,
         this.context.host().streamingResponsesDefault,
         backend,
+        inheritedCeiling,
       );
       const models = backend.launchpadOptions?.models ?? [];
       const model = findModelOption(models, options.model);

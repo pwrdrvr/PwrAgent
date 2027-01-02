@@ -4,7 +4,25 @@ import fc from "fast-check";
 import type { AppServerReviewTarget } from "@pwragent/shared/contracts/normalized-app-server";
 import { messagingReviewHarness } from "./fixtures/messaging-review-harness";
 
+/** These providers cannot verify the contact once their request has ended. */
+const unretained = { causalMessagingAmbiguous: true };
+
 describe("observable messaging review protocol", () => {
+  it("names the contact the Auto-fix turn acts for, and nobody for a review that waits", async () => {
+    const real = await messagingReviewHarness();
+    try {
+      real.controllerOptions.adapter.retainedSourceConnectionId = () => "fixture-connection";
+      real.controllerOptions.adapter.authorizeRetainedSource = async () => true;
+      const ref = { ownerId: "owner", requestId: "request" };
+      real.controllerOptions.requestStore = { remember: () => ({ ref }) } as never;
+      await real.command(["main"]);
+      expect(real.requests[0]!.requestedBy).toEqual({ causalMessagingSource: ref });
+      real.controls.autoFix = false;
+      await real.command(["release"]);
+      expect(real.requests[1]).not.toHaveProperty("requestedBy");
+    } finally { await real.close(); }
+  });
+
   it("models target, mode and Auto-fix choices through accepted, failed and cancelled sessions", async () => {
     type Model = { open: boolean; target: AppServerReviewTarget; managed: boolean; autoFix: boolean; submitted: number };
     type Real = Awaited<ReturnType<typeof messagingReviewHarness>>;
@@ -73,7 +91,7 @@ describe("observable messaging review protocol", () => {
           expect(real.requests).toHaveLength(model.submitted);
           expect(real.requests.at(-1)).toEqual({ backend: "codex", threadId: "fixture-thread", target: model.target,
             delivery: "inline", cwd: "/fixture/project-0", runMode: model.managed ? "pwragent-sub-agent" : "codex-sub-agent",
-            afterReview: model.autoFix ? "auto-fix" : "wait", model: "inherited-model", reasoningEffort: "high", serviceTier: "priority", fastMode: true });
+            ...(model.autoFix ? { afterReview: "auto-fix", requestedBy: unretained } : { afterReview: "wait" }), model: "inherited-model", reasoningEffort: "high", serviceTier: "priority", fastMode: true });
           expect(real.trace).toEqual(outcome === "refuse" ? ["submit:issued", "deliver:error"]
             : ["submit:issued", "submit:accepted", "pending:delete", "deliver:confirmation"]);
           model.open = outcome === "refuse";
@@ -142,7 +160,7 @@ describe("observable messaging review protocol", () => {
         await real.click("review:summary:start");
         const provider = switchBack ? "codex" : "claude";
         expect(real.requests).toEqual([{ backend: "codex", threadId: "fixture-thread", delivery: "inline", cwd: "/fixture/project-0",
-          target: { type: "baseBranch", branch: "main" }, runMode: "pwragent-sub-agent", afterReview: "auto-fix",
+          target: { type: "baseBranch", branch: "main" }, runMode: "pwragent-sub-agent", afterReview: "auto-fix", requestedBy: unretained,
           reviewBackend: provider, model: `${provider}-model`, reasoningEffort: "low" }]);
       } finally { await real.close(); }
     }), { numRuns: 25 });
@@ -167,7 +185,7 @@ describe("observable messaging review protocol", () => {
         } else {
           expect(real.requests).toEqual([{ backend: "codex", threadId: "fixture-thread", delivery: "inline", cwd: "/fixture/project-0",
             target: { type: "baseBranch", branch: "main" }, ...(modes ? { runMode: "codex-sub-agent" } : {}),
-            ...(autoFix ? { afterReview: "auto-fix" } : {}), model: "inherited-model", reasoningEffort: "high", serviceTier: "priority", fastMode: true }]);
+            ...(autoFix ? { afterReview: "auto-fix", requestedBy: unretained } : {}), model: "inherited-model", reasoningEffort: "high", serviceTier: "priority", fastMode: true }]);
         }
       } finally { await real.close(); }
     }), { numRuns: 25 });
@@ -201,7 +219,7 @@ describe("observable messaging review protocol", () => {
       try {
         await real.command([branch]);
         expect(real.requests).toEqual([{ backend: "codex", threadId: "fixture-thread", delivery: "inline",
-          target: { type: "baseBranch", branch }, afterReview: "auto-fix", model: "inherited-model", reasoningEffort: "high", serviceTier: "priority", fastMode: true }]);
+          target: { type: "baseBranch", branch }, afterReview: "auto-fix", requestedBy: unretained, model: "inherited-model", reasoningEffort: "high", serviceTier: "priority", fastMode: true }]);
       } finally { await real.close(); }
     }), { numRuns: 25 });
   });

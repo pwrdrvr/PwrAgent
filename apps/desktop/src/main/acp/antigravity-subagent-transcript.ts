@@ -6,6 +6,14 @@ import { ACP_CHILD_CONVERSATION_ID } from "./acp-subagents";
 
 export type ConfirmAntigravityLink = (conversationId: string, role: string, parentTitle: string) => Promise<boolean>;
 
+/**
+ * Raised when the disposable ACP `session/load` path cannot serve a worker
+ * transcript (for example, while the parent or worker is active, when ACP
+ * omitted a conversation link, or when the snapshot reader limit is reached).
+ * Operator refusals and separate-thread guards use plain `Error` instead.
+ */
+export class AntigravityTranscriptFallbackError extends Error {}
+
 // Hold one snapshot only as long as its local window. Paging must not
 // respawn Antigravity or splice pages from different points in time.
 export class AntigravityTranscriptView {
@@ -102,7 +110,10 @@ export async function readAntigravityWorker(params: {
     id = await params.ownerLink(role);
   }
   id = id?.toLowerCase();
-  if (!id || !ACP_CHILD_CONVERSATION_ID.test(id) || id === parent.toLowerCase() || params.registered(id)) {
+  if (!id || !ACP_CHILD_CONVERSATION_ID.test(id)) {
+    throw new AntigravityTranscriptFallbackError("Antigravity didn’t identify a unique conversation for this sub-agent.");
+  }
+  if (id === parent.toLowerCase() || params.registered(id)) {
     throw new Error("Antigravity didn’t identify a unique conversation for this sub-agent.");
   }
   if (!params.conversationId) {
@@ -115,7 +126,9 @@ export async function readAntigravityWorker(params: {
   // the time of a refresh as the time of the worker's actions.
   await load(sessionId, update => normalizer.apply({ sessionId, update, receivedAt: 0 }));
   const replay = normalizer.replay();
-  if (!replay.entries.length) throw new Error("Antigravity returned no transcript for this sub-agent.");
+  if (!replay.entries.length) {
+    throw new AntigravityTranscriptFallbackError("Antigravity returned no transcript for this sub-agent.");
+  }
   for (const entry of replay.entries) {
     if (entry.type === "reasoning") {
       if (entry.createdAt === 0 || entry.completedAt === 0) delete entry.durationMs;

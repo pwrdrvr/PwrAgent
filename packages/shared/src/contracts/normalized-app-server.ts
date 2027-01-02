@@ -2552,6 +2552,18 @@ export type AppServerListSkillsResponse = {
   }>;
 };
 
+/**
+ * Owner-local structured risk signals attached by PwrAgent's ACP/Claude
+ * adapters before classification. Stripped from untrusted inputs and never
+ * serialized over Federation.
+ */
+export type PendingRequestApprovalSignals = {
+  commandSource?: "structured" | "title";
+  matchedAskRule?: boolean;
+  destructiveHint?: boolean;
+  readOnlyHint?: boolean;
+};
+
 export type AppServerPendingRequestNotification = {
   /** Local-only, non-enumerable acknowledgement. Never put on the wire. */
   responseFlushed?: Promise<void>;
@@ -2569,6 +2581,10 @@ export type AppServerPendingRequestNotification = {
     securityWarning?: string;
     /** Explicit reason or justification separate from a generic lead-in prompt. */
     justification?: string;
+    /** Owner-local structured risk signals for mid-turn approval classification. */
+    approvalSignals?: PendingRequestApprovalSignals;
+    /** One-line reason why a prompt still paused during mid-turn Full Access. */
+    midTurnHoldReason?: string;
     /** Display name of an MCP tool approval target. Display metadata only, never a grant key. */
     acpMcpToolName?: string;
     /** Redacted, bounded invocation detail (such as formatted arguments) for an MCP tool approval. */
@@ -3538,7 +3554,7 @@ export type AppServerNotification =
         configPath?: string;
       };
     }
-  | { method: "thread/goal/updated"; params: { threadId: string; goal: ThreadGoalView } }
+  | { method: "thread/goal/updated"; params: { threadId: string; turnId?: string; goal: ThreadGoalView } }
   | { method: "thread/goal/cleared"; params: { threadId: string } }
   | { method: "thread/goal/controlChanged"; params: { threadId: string; state: ThreadGoalState } }
   | {

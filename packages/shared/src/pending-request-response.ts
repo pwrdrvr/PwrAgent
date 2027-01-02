@@ -332,6 +332,13 @@ export function extractPendingRequestApprovalWarnings(
   ) {
     rawWarnings.push(SANDBOX_BYPASS_APPROVAL_WARNING);
   }
+  const midTurnHoldReason = readString(params.midTurnHoldReason);
+  if (midTurnHoldReason) {
+    const line = `Still asking: ${midTurnHoldReason}`;
+    if (!rawWarnings.includes(line)) {
+      rawWarnings.push(line);
+    }
+  }
   return rawWarnings;
 }
 

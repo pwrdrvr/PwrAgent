@@ -439,16 +439,22 @@ final class Access {
     guard action == "open", sockets[id] == nil, !opening.contains(id), sockets.count + opening.count < 4,
       let host = input["host"], let team = input["team"],
       host.utf8.count <= 253, host.range(of: #"^(?:[a-z0-9-]+\.)+[a-z]{2,63}$"#, options: .regularExpression) != nil,
-      team.range(of: #"^[a-z0-9-]+\.cloudflareaccess\.com$"#, options: .regularExpression) != nil
+      (team == "tailscale"
+        ? host.range(of: #"^[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.ts\.net$"#, options: .regularExpression) != nil
+        : team.range(of: #"^[a-z0-9-]+\.cloudflareaccess\.com$"#, options: .regularExpression) != nil)
     else { throw AccessError.invalid }
     opening.insert(id)
     defer { opening.remove(id) }
     let version = generation
-    let grant = try await authorize(slot: slot, host: host, team: team, interactive: input["interactive"] == "yes", window: window, version: version)
+    let tailscale = team == "tailscale"
+    let grant = tailscale ? nil : try await authorize(slot: slot, host: host, team: team, interactive: input["interactive"] == "yes", window: window, version: version)
     guard generation == version, opening.remove(id) != nil else { throw AccessError.cancelled }
-    guard let grant else { return "sign-in" }
-    var request = URLRequest(url: URL(string: "wss://" + host + "/v3/fed/ws")!)
-    request.setValue("Bearer " + grant.access, forHTTPHeaderField: "Authorization")
+    let path = tailscale ? "/pwragent-federation/v3/fed/ws" : "/v3/fed/ws"
+    var request = URLRequest(url: URL(string: "wss://" + host + path)!)
+    if !tailscale {
+      guard let grant else { return "sign-in" }
+      request.setValue("Bearer " + grant.access, forHTTPHeaderField: "Authorization")
+    }
     request.setValue("1", forHTTPHeaderField: "X-PwrAgent-Device")
     request.setValue("pwragent-fed.v3", forHTTPHeaderField: "Sec-WebSocket-Protocol")
     let task = transport.webSocketTask(with: request)
@@ -459,6 +465,7 @@ final class Access {
     } catch AccessError.signIn {
       sockets.removeValue(forKey: id)?.cancel()
       guard generation == version else { throw AccessError.cancelled }
+      guard let grant else { throw AccessError.invalid }
       // Another connection can have renewed it meanwhile. Only the refused one goes.
       let name = "access." + slot
       if let saved = try Vault.read(name), (try? JSONDecoder().decode(Grant.self, from: saved))?.access == grant.access { try Vault.delete(name) }

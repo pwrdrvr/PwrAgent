@@ -398,6 +398,27 @@ it.each([
   expect(main.textContent).toContain("Pair a computer");
 });
 
+it.each(["studio.example.ts.net", "studio.example.com", "studio.example.ts.net.evil.com"])(
+  "restricts Tailscale invitations to MagicDNS hosts (%s)", async host => {
+    const { detail, tick } = await phone();
+    await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+      id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access: "tailscale",
+      host, expires: String(Date.now() + 60000),
+    }));
+    const pair = [...detail.querySelectorAll("button")].find(button => button.textContent === "Pair over Tailscale");
+    if (host !== "studio.example.ts.net") {
+      expect(pair).toBeUndefined();
+      expect(document.getElementById("status").textContent).toContain("Scan a new code");
+      return;
+    }
+    expect(detail.textContent).not.toContain("Cloudflare");
+    pair.click();
+    await tick();
+    expect(window.webkit.messageHandlers.phone.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "open", host, team: "tailscale" }));
+  },
+);
+
 it.each([false, true])("checks a queued pairing link after recovery and keeps the result visible (expired %s)", async expired => {
   const gate = Promise.withResolvers();
   const readHosts = vi.fn(JSON.stringify).mockReturnValueOnce(gate.promise);

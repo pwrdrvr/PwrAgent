@@ -222,7 +222,7 @@ local calls. Remote scope checks still apply.
 | Operation | At the tool call | When work runs later |
 | --- | --- | --- |
 | `watch_thread_pull_request` | `tools.thread_inspection` covers list, watch (the default, including auto-attaching a primary-repo PR), and cancel. `attach_thread_pull_request` and `detach_thread_pull_request` use the same grant. Watch and cancel change a durable wake even without `thread.control.schedule`. | The wake carries the registering source. Revocation can deny its tool calls. It does not remove the watch. |
-| `start_review` with a separate Auto-fix turn | `tools.thread_orchestration` covers the review and arming the repair. Every retry passes through the gateway again. | The owner dispatches a repair for open findings as automation. It carries review metadata without the initiating actor. Revoking orchestration after admission does not cancel that repair. |
+| `start_review` with a separate Auto-fix turn | `tools.thread_orchestration` covers the review and arming the repair. Every retry passes through the gateway again. | The owner dispatches a repair for open findings as automation. The repair turn, and any next step after it, carry the registering source. Revocation can deny their tool calls. It does not cancel the repair. |
 | Claude Code review with Auto-fix | The same orchestration grant covers the agent request. | Claude receives `/code-review --fix` in the attributed review turn. There is no second repair turn. |
 
 For ordinary retained tool calls the messaging owner checks the saved request,
@@ -251,8 +251,11 @@ not set an execution ceiling for the later turn.
 ### Source retention across wakes
 
 A turn PwrAgent starts later on the agent's behalf (a follow-up, a Continue
-After wait, a PR watch, a Claude Code review, or a Job Monitor) keeps the contact whose turn
-registered it, so its tool calls are checked against that contact's role.
+After wait, a PR watch, a review's Auto-fix turn and next step, a notice that
+a scheduled review could not start, a finished decision batch, a Setup Proposal
+report, or a Job Monitor) keeps the contact whose turn registered it, so its
+tool calls are checked against that contact's role. A review that a contact
+starts with `/review` keeps them for its Auto-fix turn in the same way.
 The contact comes from the registering turn's stored origin, never from tool
 arguments. When one wake answers several requests (an identical Continue
 After wait registered again, or a second watch on the same PR and head), it
@@ -265,6 +268,43 @@ is refused the registration instead of running it unattributed. A Claude Code
 review from messaging keeps the contact through its queue and uses a dedicated
 Federation route. The review is refused when the connection or peer cannot
 preserve the contact.
+
+A turn PwrAgent starts to carry on an earlier turn (a recovery, an
+auto-compaction, a quiet restart, a workspace move, a Continue After notice or
+a handoff summary) keeps whoever that turn acted for. An ambiguous turn's
+continuation is ambiguous too. So is the continuation when the earlier turn
+cannot be named, or when its contact came through a provider that cannot verify
+a saved request (every provider except Telegram and Slack). A new message from
+the contact restores their tools. When the operator retries a failed turn, the
+retry approves running that request again and grants it nothing new: the
+contact's limits still apply. To continue with the operator's own authority,
+the operator sends a message in the thread.
+
+A provider can also start a turn by itself. That turn acts for whoever
+scheduled its work, not for whoever wrote last. Otherwise a contact's wake-up
+would gain the operator's authority once the operator sent a message, and the
+operator's own wake-up would lose it once a contact did.
+
+| Turn | Acts for |
+| --- | --- |
+| Claude `/loop` wake-up or session cron | The turn that scheduled it. |
+| Claude's answer to a finished background task | The turn that started the task. |
+| Claude turn that nothing can name, such as a durable cron job's | Everyone the thread has worked for since PwrAgent started. Two different requesters make it ambiguous. |
+| A turn an ACP provider starts by itself, such as Grok's | The same as a Claude turn that nothing can name. ACP does not report what scheduled the turn. |
+| Codex goal turn | The turn whose agent set the goal, or the operator for a goal set in the app. PwrAgent saves this with the goal, so it holds after a restart. |
+
+A goal turn can open while Codex has yet to answer a message's start. Until it
+answers, the new turn can be either one, so it acts only within the authority
+both share. That can refuse a tool call for a moment.
+
+When the operator resumes a contact's goal, the contact's limits still apply.
+When the operator sets the goal again, the goal becomes the operator's.
+
+A thread moved to another machine starts there for whoever its last turn acted
+for. An older sender does not say, and its thread starts as the operator's. An
+older receiver ignores the contact. A local child thread, like one on a peer,
+is ambiguous when its contact came through a provider that cannot verify a
+saved request.
 
 Render-time filtering shares the same command/action → permission lookup
 tables from the shared contract, so what a user *sees* and what the

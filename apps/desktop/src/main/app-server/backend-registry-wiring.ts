@@ -1607,7 +1607,11 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       workerPath: resolveMainEntryPath("claude-session-reader-worker.js", __dirname),
     }),
     emit: async (event) => { await ports.emit(event); },
-    onFollowUpTurnStarted: (turn) => { context.turnState.rememberTurnInputSource({ ...turn, backend: "claude" }, "agent"); },
+    onFollowUpTurnStarted: ({ scheduledBy, ...started }) => {
+      const turn = { ...started, backend: "claude" as const };
+      context.turnState.rememberTurnInputSource(turn, "agent");
+      ports.bindSelfStartedTurn(turn, scheduledBy);
+    },
     onOwnSessionGone: async (event) => { await ports.archiveOrphanedClaudeThread(event); },
     request: async (request, signal) => await ports.handleServerRequest("claude", request, signal),
     cancelRequest: async (threadId, turnId, requestId) => {
@@ -1632,9 +1636,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     }),
     suggestMonitorJob: async (request) => await ports.suggestClaudeMonitorJob(request),
     readJobMonitorCreationPreference: (threadId) => ports.isJobMonitorCreationEnabled({ backend: "claude", threadId }),
-    holdSelfStartedTurn: async ({ threadId, prompt, source }) => await ports.holdBackendSelfStartedTurn({
-      backend: "claude", threadId, prompt, source,
-    }),
+    holdSelfStartedTurn: async (params) => await ports.holdBackendSelfStartedTurn({ ...params, backend: "claude" }),
     recordSubAgents: async (params) => await ports.recordClaudeSubAgents(params),
     ...(automaticCommandTokenMiser
       ? {
@@ -1730,6 +1732,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       // still making its way through this session's notification queue.
       context.turnState.registerTurn(turn);
       context.turnState.rememberTurnInputSource(turn, "agent");
+      // ACP does not say which turn left the work running.
+      ports.bindSelfStartedTurn(turn);
     },
     onTurnTerminalIngress: (turn) => managedReviewCandidateLedger.retireToolTurn(turn),
     readJobMonitorCreationPreference: (backend, threadId) => ports.isJobMonitorCreationEnabled({ backend, threadId }),

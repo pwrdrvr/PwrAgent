@@ -18,7 +18,7 @@ import { FACTORY_PR_PRESET } from "../openai-decisions/factory-pr-assessment.js"
 export const PWRAGENT_OPENAI_DECISIONS_UNAVAILABLE_MESSAGE =
   "OpenAI Decisions tools are not available in this PwrAgent runtime.";
 
-type DecisionCaller = { backend: string; threadId: string };
+type DecisionCaller = { backend: string; threadId: string; turnId?: string };
 
 /**
  * One handler for every decisions tool. The calling thread comes from the
@@ -100,7 +100,7 @@ async function dispatch(
   switch (name) {
     case "decisions_register": return handler.register(caller, args);
     case "decisions_list": return handler.list(caller, args);
-    case "decisions_invoke": return await handler.invoke(caller, args, context.signal, context.reportProgress);
+    case "decisions_invoke": return await handler.invoke({ ...caller, turnId: context.turnId }, args, context.signal, context.reportProgress);
     case "decisions_update": return handler.update(caller, args);
     case "decisions_delete": return handler.delete(caller, args);
     case "decisions_batch_results": return await handler.batchResults(caller, args);

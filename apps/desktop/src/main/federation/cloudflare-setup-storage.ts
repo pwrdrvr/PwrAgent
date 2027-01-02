@@ -24,6 +24,7 @@ export interface ConnectRegistration {
   host: string;
   hostname: string;
   // Absent on early direct-tunnel registrations. Never reconnect those.
+  tailscale?: true;
   gateway?: { applicationId: string; audience: string; team: string };
   devices: ConnectDevice[];
   /** Phones removed here, the last ones. They get nothing, but are told so when they come back. */
@@ -41,7 +42,7 @@ export async function loadConnectRegistration(): Promise<ConnectRegistration | u
   // so it has no phone route of its own. Drop that mode's other options too.
   if (saved.viaOnly) return undefined;
   const { host, hostname, gateway, privateKeyPem } = saved;
-  return { host, hostname, ...(gateway && { gateway }), privateKeyPem,
+  return { host, hostname, ...(saved.tailscale === true && { tailscale: true as const }), ...(gateway && { gateway }), privateKeyPem,
     devices: saved.devices.map(pairedDevice), ...(saved.removed && { removed: saved.removed }) };
 }
 

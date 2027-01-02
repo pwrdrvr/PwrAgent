@@ -30,6 +30,7 @@ import {
   preferredModelId,
 } from "@pwragent/shared/model-defaults";
 import { parseProviderPickerValue } from "@pwragent/shared/provider-picker";
+import { highestExecutionModeAtOrBelow } from "@pwragent/shared/thread-execution-mode";
 import type { AcpRuntimeClient } from "./acp-backend-adapter";
 import { formatRateLimitWindowName } from "../codex-app-server/desktop-client";
 import { resolveCodexProtocolCompatibility } from "../codex-app-server/protocol-compatibility";
@@ -1060,10 +1061,13 @@ export function getAvailableExecutionMode(
   backend: BackendSummary,
   preferred: ThreadExecutionMode,
 ): ThreadExecutionMode {
+  const availableModes = backend.executionModes
+    .filter((mode) => mode.available)
+    .map((mode) => mode.mode);
   return (
-    backend.executionModes.find((mode) => mode.available && mode.mode === preferred)?.mode ??
+    highestExecutionModeAtOrBelow(availableModes, preferred) ??
     backend.executionModes.find((mode) => mode.available && mode.isDefault)?.mode ??
-    backend.executionModes.find((mode) => mode.available)?.mode ??
+    availableModes[0] ??
     preferred
   );
 }

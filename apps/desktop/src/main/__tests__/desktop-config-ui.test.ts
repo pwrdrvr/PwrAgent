@@ -143,7 +143,7 @@ describe("desktop config provider model defaults", () => {
     });
   });
 
-  it("reads an unknown access value as unset", () => {
+  it("fails closed to default on an unknown access value so typos never escalate to Full Access", () => {
     const parsed = parseDesktopSettingsToml([
       "[[models.provider_defaults]]",
       'provider = "claude"',
@@ -153,7 +153,40 @@ describe("desktop config provider model defaults", () => {
     ].join("\n"), "test.toml");
 
     expect(parsed.models?.providerDefaults).toEqual({
-      claude: { model: "opus", reasoningEffortsByModel: {} },
+      claude: { model: "opus", reasoningEffortsByModel: {}, executionMode: "default" },
+    });
+  });
+
+  it("preserves explicit default, auto, and full-access choices while keeping absent unset", () => {
+    const parsed = parseDesktopSettingsToml([
+      "[[models.model_provider_defaults]]",
+      'provider = "codex"',
+      'execution_mode = "default"',
+      "",
+      "[[models.model_provider_defaults]]",
+      'provider = "claude"',
+      'execution_mode = "auto"',
+      "",
+      "[[models.model_provider_defaults]]",
+      'provider = "acp:antigravity"',
+      'execution_mode = "full-access"',
+      "",
+      "[[models.model_provider_defaults]]",
+      'provider = "acp:grok"',
+      'model = "grok-code"',
+      "",
+      "[[models.model_provider_defaults]]",
+      'provider = "codex-provider:mathos"',
+      'execution_mode = "defautl"',
+      "",
+    ].join("\n"), "test.toml");
+
+    expect(parsed.models?.providerDefaults).toEqual({
+      codex: { reasoningEffortsByModel: {}, executionMode: "default" },
+      claude: { reasoningEffortsByModel: {}, executionMode: "auto" },
+      "acp:antigravity": { reasoningEffortsByModel: {}, executionMode: "full-access" },
+      "acp:grok": { model: "grok-code", reasoningEffortsByModel: {} },
+      "codex-provider:mathos": { reasoningEffortsByModel: {}, executionMode: "default" },
     });
   });
 

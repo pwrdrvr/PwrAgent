@@ -34,6 +34,10 @@ export async function handleOutpostCommand(services: Services, method: string, p
       if (!services.factoryBranchReview) throw new Error("Factory review requires an active owner profile.");
       return services.factoryBranchReview.command(params);
     }
+    case "factory-private-pr-review": {
+      if (!services.factoryPrivatePrReview) throw new Error("Factory private PR review requires an active owner profile.");
+      return services.factoryPrivatePrReview.command(params);
+    }
     case "factory-scaling": {
       if (!services.factoryScaling) throw new Error("Factory requires an active owner profile.");
       return services.factoryScaling(params);

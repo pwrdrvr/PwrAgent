@@ -27,6 +27,8 @@ import type {
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
+  FactoryLaunchUxActionRequestPayload,
+  FactoryLaunchUxActionResultPayload,
   FactoryProjectSetupRequest,
   FactoryProjectSetupSnapshot,
   FactoryListProjectSkillsRequestPayload,
@@ -67,6 +69,7 @@ import {
   FACTORY_UI_COMMAND_RESULT_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL,
   FACTORY_ADVANCE_LOCAL_STEP_CHANNEL,
+  FACTORY_LAUNCH_UX_ACTION_CHANNEL,
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
@@ -122,6 +125,7 @@ const channels = [
   FACTORY_UI_COMMAND_RESULT_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL,
   FACTORY_ADVANCE_LOCAL_STEP_CHANNEL,
+  FACTORY_LAUNCH_UX_ACTION_CHANNEL,
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
@@ -183,6 +187,7 @@ export function registerFactoryIpcHandlers(
     readFactoryLocalItems?(request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]>;
     advanceFactoryLocalStep?(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload>;
     approveFactoryLaunch?(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload>;
+    runFactoryLaunchUxAction?(request: FactoryLaunchUxActionRequestPayload): Promise<FactoryLaunchUxActionResultPayload>;
     openFactoryLocalPullRequest?(request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload>;
     controlFactoryThreadContinuation?(request: FactoryControlThreadContinuationRequest): Promise<FactoryControlThreadContinuationResult>;
     listFactoryProjectSkills?(request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse>;
@@ -347,6 +352,15 @@ export function registerFactoryIpcHandlers(
       return owner[method](request);
     });
   }
+  ipcMain.handle(FACTORY_LAUNCH_UX_ACTION_CHANNEL, (event, request: FactoryLaunchUxActionRequestPayload) => {
+    if (!isLocalFactoryOperator(event)) {
+      throw new Error("Factory UX actions require the local operator window.");
+    }
+    if (request?.instanceId || !owner.runFactoryLaunchUxAction) {
+      throw new Error("Approve Factory UX actions on the owning machine.");
+    }
+    return owner.runFactoryLaunchUxAction(request);
+  });
   ipcMain.handle(FACTORY_READ_PORTFOLIOS_CHANNEL, (event) => {
     if (!isLocalFactoryOperator(event)) throw new Error("Factory actions require the local operator window.");
     if (!owner.readFactoryPortfolios) throw new Error("Factory requires an active owner profile.");

@@ -122,6 +122,64 @@ test.describe("Factory decision surfaces at 650px", () => {
     await expectNoAxeViolations(page, "local-drawer");
   });
 
+  test("every UX action keeps its copy readable and its decision pinned", async ({ page }) => {
+    for (const state of ["restart", "design", "review", "stalled", "blocked"]) {
+      for (const width of [WIDTH, 440]) {
+        await open(page, `&local=1&ux=${state}`);
+        await page.setViewportSize({ width, height: HEIGHT });
+        // Axe must measure the settled hover color, not a frame of the button's fade.
+        await page.addStyleTag({ content: "* { transition: none !important; }" });
+        await selectRailRow(page, "Stream checksum validation");
+        const surface = `ux-${state}-${width}`;
+        const sheet = {
+          root: "[data-testid='factory-local-drawer']",
+          scroller: "[data-testid='factory-local-drawer'] .factory-drawer-v3__scroll",
+        };
+        const bar = page.getByTestId("factory-action-bar");
+        await expectSheet(page, { ...sheet, surface, primary: "[data-testid='factory-local-drawer'] .button--primary" });
+        await expect(page.getByTestId("factory-local-drawer").locator(".button--primary")).toHaveCount(1);
+        // The UX decision comes before the thread's own actions, for the eye and for Tab.
+        await expect(bar.locator("> *").first()).toHaveAttribute("data-testid", "factory-ux-actions");
+        if (state === "blocked") await expect(bar.getByRole("button").first()).toBeDisabled();
+        if (state !== "stalled" && state !== "blocked") {
+          await bar.getByRole("button").first().click();
+          await settle(page);
+          const confirmation = page.getByTestId("factory-ux-confirm");
+          await expect(confirmation).toBeFocused();
+          await expect(confirmation).toBeInViewport({ ratio: 1 });
+          await expect(bar.locator("> *").first()).toHaveAttribute("data-testid", "factory-ux-actions");
+          if (state === "restart") {
+            await expect(page.getByTestId("factory-ux-confirm-restart")).toBeDisabled();
+            await page.getByRole("checkbox").click();
+          }
+          await expectSheet(page, { ...sheet, surface: `${surface}-confirm`, primary: "[data-testid='factory-ux-actions'] button" });
+          await expect(page.locator("[data-testid='factory-ux-actions'] button").first()).toBeEnabled();
+        }
+        if (width === WIDTH) await expectNoAxeViolations(page, surface);
+      }
+    }
+  });
+
+  test("a double-click or a held Enter never approves a paid UX turn", async ({ page }) => {
+    await open(page, "&local=1&ux=design");
+    await selectRailRow(page, "Stream checksum validation");
+    const request = page.getByTestId("factory-ux-prepare-design");
+    const confirmation = page.getByTestId("factory-ux-confirm");
+    await request.dblclick();
+    await settle(page);
+    await expect(confirmation).toBeVisible();
+    await page.getByTestId("factory-ux-decline").click();
+    await expect(request).toBeFocused();
+    await page.keyboard.down("Enter");
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    await settle(page);
+    await expect(confirmation).toBeVisible();
+    // One deliberate click still approves.
+    await page.getByTestId("factory-ux-confirm-design").click({ delay: 20 });
+    await expect(confirmation).toBeHidden();
+  });
+
   test("stall recovery is one column with its recovery action in reach", async ({ page }) => {
     await open(page, "&local=1&stall=1");
     const back = page.getByTestId("factory-narrow-back");

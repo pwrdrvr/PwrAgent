@@ -18,6 +18,7 @@ import type {
   CodexThreadEnvironmentRuntime,
   ThreadIdentifier,
 } from "./normalized-app-server";
+import type { CausalMessagingContext } from "../messaging-causal-context";
 import type {
   BackendAcpRuntimeOptionSource,
   BackendAcpSessionRuntimeState,
@@ -508,6 +509,12 @@ export type ReviewAfterAction = "auto-fix" | "wait";
 export type StartReviewRequest = {
   /** Owner-generated messaging provenance for a Claude Code review turn. */
   messagingSource?: MessagingCausalSourceRef;
+  /**
+   * Owner-only: the contact who asked for the review, or the mark that none
+   * can be verified. Turns that follow the review act for them. Absent for
+   * the local operator. Never part of a peer's request.
+   */
+  requestedBy?: CausalMessagingContext;
   /**
    * Omitted means `wait`, so an owner never starts fixing for a viewer that
    * did not ask. Viewers send it only to an owner whose backend advertises

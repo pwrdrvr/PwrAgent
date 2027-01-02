@@ -4614,6 +4614,8 @@ describe("sqlite write metrics", () => {
     vi.useFakeTimers({
       toFake: ["Date", "clearTimeout", "setTimeout"],
     });
+    // Ten windows that cross into a new hour also write that hour's usage row.
+    vi.setSystemTime(new Date().setUTCMinutes(30, 0, 0));
     const batchWrite = vi.spyOn(store, "upsertThreadUsageLines");
     const registry = createDesktopBackendRegistry({
       codexClient: createStubBackendClient(),

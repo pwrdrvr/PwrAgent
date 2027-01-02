@@ -9,7 +9,7 @@ import type {
 type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
-import { deriveLocalPrePrPlan, disposeLocalThread, resolveEffectiveProjectWorkflow, resolveFactoryProjectAutomation, type FactoryLocalItem, type FactoryPlannedStep } from "@pwragent/shared/factory-workflow";
+import { deriveLocalPrePrPlan, disposeLocalThread, resolveEffectiveProjectWorkflow, resolveFactoryProjectAutomation, type FactoryLaunchUxActionState, type FactoryLocalItem, type FactoryPlannedStep } from "@pwragent/shared/factory-workflow";
 import { NAVIGATION_QUERY_PROTOCOL_VERSION } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
@@ -68,6 +68,8 @@ const atlassianFixture = params.get("atlassian") === "1";
 const selectedAtlassianScope = new Map<string, { site: string | null; project: string | null }>();
 const errorBanner = params.get("errorBanner") === "1";
 const withLocalItem = params.get("local") === "1";
+/** A PR Late UX action on the local item: restart, design, review, stalled or blocked. */
+const uxFixture = params.get("ux");
 const withSpecRun = params.get("spec") === "1";
 // The local item's agent is running but has not reported for a long time: a Stuck problem.
 const stalledLocalItem = params.get("stall") === "1";
@@ -634,6 +636,49 @@ if (params.has("late-failure")) {
   item.disposition = disposeLocalThread({ ...item, autopilotMode: "semi_auto", now: NOW });
 }
 
+if (uxFixture) {
+  const local = localItems[0]!;
+  const baseOid = HEAD_OID(70);
+  const childThreadRef = "pwragent://thread/ux-design?backend=claude";
+  const binding = { policy: "auto" as const, headOid: local.headOid!, baseOid, policyKey: "fixture-policy" };
+  const uxAction: FactoryLaunchUxActionState = uxFixture === "design"
+    ? {
+        ...binding, kind: "start_design",
+        preservedRef: "refs/pwragent/ux-preserved/feat-snapshot-upload-checksum-validation-0123456789ab-89abcdef",
+        preservedHeadOid: HEAD_OID(76),
+        explanation: "This branch is back at its clean baseline. Approve a UX design before implementation starts again.",
+      }
+    : uxFixture === "review"
+      ? {
+          ...binding, kind: "review_implementation", childThreadId: "ux-design", childThreadRef,
+          designHeadOid: baseOid, designTurnId: "design",
+          refusal: "The last UX turn did not clear this branch. Read its findings in the UX thread and commit any fixes before you approve another review.",
+          explanation: `${binding.headOid.slice(0, 10)} needs a UX review. The Claude thread that wrote the design checks the implementation against it.`,
+        }
+      : uxFixture === "stalled"
+        ? {
+            ...binding, kind: "pending", stalled: true, childThreadId: "ux-design", childThreadRef,
+            explanation: "The UX design turn stopped without a result. Open the UX thread and send a message to finish it.",
+          }
+        : {
+            ...binding, kind: "restart_design", restartBaselineOid: baseOid, preservedCommitCount: 3,
+            explanation: "This branch changed UI or workflow files before it had a UX design (3 commits). A clean restart is necessary because the design must come first, and Factory never backdates one.",
+          };
+  localItems[0] = {
+    ...local,
+    detached: false,
+    branch: "feat/snapshot-upload-checksum-validation-for-resumable-transfers",
+    worktreePath: "/fixture/worktree",
+    policyKey: binding.policyKey,
+    git: { ...local.git, baseTipCommit: baseOid, dirtyFiles: uxFixture === "blocked" ? 2 : 0 },
+    workflowId: "pr-late",
+    workflowName: "PR Late",
+    prMode: "late",
+    uxAction,
+    disposition: { ...local.disposition, pill: "UX design", reasonLine: uxAction.explanation },
+  };
+}
+
 const api: Partial<DesktopApi> = {
   readFactoryWorkflowLibrary: budgetOnly ? async () => ({
     workflows: [], snippets: [],
@@ -710,6 +755,7 @@ const api: Partial<DesktopApi> = {
   ...(withLocalItem
     ? {
       readFactoryLocalItems: async (req) => localItems.filter((item) => req.projectKeys.includes(item.projectKey)),
+      runFactoryLaunchUxAction: uxFixture ? () => new Promise<never>(() => undefined) : undefined,
     } satisfies Partial<DesktopApi>
     : {}),
   mergeFactoryPullRequest: async (req) => ({

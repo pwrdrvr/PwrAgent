@@ -76,11 +76,14 @@ export type ThreadAutoCompactionHost = {
     turnId: string;
     requestId: string;
   }): Promise<"steered" | "deferred">;
+  /** `afterTurnId` is the turn the compaction follows, when it was named. */
   startCompact(params: {
     backend: AppServerBackendKind;
     threadId: string;
+    afterTurnId?: string;
   }): Promise<CompactStartResult>;
-  startContinuation(params: { backend: AppServerBackendKind; threadId: string }): Promise<void>;
+  /** `afterTurnId` is the steered turn whose work the new turn carries on. */
+  startContinuation(params: { backend: AppServerBackendKind; threadId: string; afterTurnId?: string }): Promise<void>;
   publish(event: AgentEvent): Promise<void>;
   log: {
     info(message: string, fields?: Record<string, unknown>): void;
@@ -110,6 +113,8 @@ type ThreadEntry = {
   lastFill?: ContextFill;
   /** Most recent turnId whose `turn-ended` event was applied on `entry.chain`. */
   lastEndedTurnId?: string;
+  /** The turn the latest `/compact` was steered into, which a continuation carries on. */
+  steeredTurnId?: string;
   /** Monotonic count of `turn-ended` events applied on `entry.chain`, disambiguating unnamed turn-ends. */
   turnEndedSeq: number;
   published?: string;
@@ -678,6 +683,7 @@ export class ThreadAutoCompactionMonitor {
         this.host.log.info("auto-compaction steering /compact", {
           ...identity, turnId: command.turnId, usedTokens: command.usedTokens, triggerTokens: command.triggerTokens,
         });
+        entry.steeredTurnId = command.turnId;
         let result: Awaited<ReturnType<ThreadAutoCompactionHost["steerCompact"]>> | undefined;
         try {
           result = await this.host.steerCompact({
@@ -714,7 +720,8 @@ export class ThreadAutoCompactionMonitor {
         });
         let result: CompactStartResult | undefined;
         try {
-          result = await this.host.startCompact(identity);
+          const afterTurnId = entry.lastEndedTurnId === "*" ? undefined : entry.lastEndedTurnId;
+          result = await this.host.startCompact({ ...identity, ...(afterTurnId ? { afterTurnId } : {}) });
         } catch (error) {
           this.host.log.warn("auto-compaction start refused", {
             ...identity, error: error instanceof Error ? error.message : String(error),
@@ -742,7 +749,9 @@ export class ThreadAutoCompactionMonitor {
       }
       case "start-continuation":
         try {
-          await this.host.startContinuation(identity);
+          await this.host.startContinuation({
+            ...identity, ...(entry.steeredTurnId ? { afterTurnId: entry.steeredTurnId } : {}),
+          });
         } catch (error) {
           // One attempt. The operator sees the compaction in the transcript.
           this.host.log.warn("auto-compaction continuation failed", {
@@ -976,6 +985,10 @@ export type AutoCompactionRegistry = {
     origin?: "automation";
     messageOrigin?: AppServerThreadMessageOrigin;
   }): Promise<{ status: string }>;
+  continuationMessageOrigin(
+    notice: AppServerThreadMessageOrigin,
+    earlier: { backend: AppServerBackendKind; threadId: string; turnId?: string },
+  ): Promise<AppServerThreadMessageOrigin>;
   publishLocalEvent(event: AgentEvent): Promise<void>;
 };
 
@@ -1008,14 +1021,17 @@ export function createRegistryAutoCompactionMonitor(params: {
         : await registry.steerTurn({ ...request, input: [{ type: "text", text: "/compact" }] }, AUTO_COMPACTION_ORIGIN);
       return result.disposition === "steered" ? "steered" : "deferred";
     },
-    startCompact: (identity) => {
+    startCompact: async ({ afterTurnId, ...identity }) => {
       assertDesktopProviderAutomationAllowed({
         provider: identity.backend,
         callerOrigin: "automation",
       });
-      return registry.startAutoCompaction({ ...identity, messageOrigin: AUTO_COMPACTION_ORIGIN });
+      return await registry.startAutoCompaction({
+        ...identity,
+        messageOrigin: await registry.continuationMessageOrigin(AUTO_COMPACTION_ORIGIN, { ...identity, turnId: afterTurnId }),
+      });
     },
-    startContinuation: async (identity) => {
+    startContinuation: async ({ afterTurnId, ...identity }) => {
       assertDesktopProviderAutomationAllowed({
         provider: identity.backend,
         callerOrigin: "automation",
@@ -1024,7 +1040,7 @@ export function createRegistryAutoCompactionMonitor(params: {
         ...identity,
         input: [{ type: "text", text: AUTO_COMPACTION_CONTINUATION_TEXT }],
         origin: "automation",
-        messageOrigin: AUTO_COMPACTION_ORIGIN,
+        messageOrigin: await registry.continuationMessageOrigin(AUTO_COMPACTION_ORIGIN, { ...identity, turnId: afterTurnId }),
       });
       if (result.status !== "started") throw new Error("The thread was busy; its next turn carries the work on.");
     },

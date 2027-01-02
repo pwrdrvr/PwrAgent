@@ -119,7 +119,7 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
 
 type Access = {
   hostname: string;
-  verify: (request: IncomingMessage, token: string) => Promise<boolean>;
+  verify: (request: IncomingMessage) => Promise<boolean>;
 };
 
 // Only the isolated workerd fixture uses the dedicated loopback server.
@@ -173,9 +173,7 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
     const pairing = !!options.local?.pairing();
     const authorize = async () => {
       if (access) {
-        const jwt = request.headers["cf-access-jwt-assertion"];
-        if (request.headers.host !== access.hostname || typeof jwt !== "string" || !jwt
-          || !await access.verify(request, jwt)) {
+        if (request.headers.host !== access.hostname || !await access.verify(request)) {
           socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", () => socket.destroy());
           return;
         }
@@ -186,7 +184,7 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       if (stopped || signal.aborted || !expected || sessions.size >= 16 || socket.destroyed) return socket.destroy();
       socket.setTimeout(0);
       sockets.handleUpgrade(request, socket, head, ws => {
-        // Set this only after Access verification.
+        // Set this only after ingress verification.
         const session = bindSocket(ws, phoneOptions(options, pins, !!access));
         sessions.add(session);
         ws.once("close", () => {

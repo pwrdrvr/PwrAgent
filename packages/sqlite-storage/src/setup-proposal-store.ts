@@ -4,7 +4,8 @@ import type { SetupProposal, SetupThread } from "@pwragent/shared/setup-proposal
 import type { StateDb } from "./state-db";
 
 type Owner = { machineId: string; instanceId: string };
-type Report = Pick<SetupProposal, "id" | "version" | "status" | "origin">;
+/** `turnId` is the turn whose agent asked for the setup. */
+type Report = Pick<SetupProposal, "id" | "version" | "status" | "origin"> & { turnId?: string };
 type PendingReport = Report & { operation: string; dispatch: string | null };
 
 export const SETUP_PROPOSAL_SCHEMA = `
@@ -94,7 +95,7 @@ export class SetupProposalStore implements SetupStore {
       if (!this.save(record)) return false;
       this.db.raw.prepare("INSERT INTO setup_reports(operation, machine, instance, payload) VALUES (?, ?, ?, ?)")
         .run("setup:" + id + ":" + version, record.machineId, plan.instanceId,
-          JSON.stringify({ id, version, origin, status } satisfies Report));
+          JSON.stringify({ id, version, origin, status, turnId: record.turnId } satisfies Report));
       return true;
     }).immediate();
   }

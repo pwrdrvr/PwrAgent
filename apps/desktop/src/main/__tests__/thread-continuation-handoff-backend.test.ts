@@ -1,5 +1,6 @@
+import type { CausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import { describe, expect, it, vi } from "vitest";
-import type { AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadMessage, AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   THREAD_HANDOFF_SUMMARY_PROMPT,
   THREAD_HANDOFF_WRAP_UP_STEER_TEXT,
@@ -57,6 +58,8 @@ function harness(options: { running?: boolean; respond?: string | undefined; ste
       return "ended" as const;
     }),
     isThreadTurnOccupied: vi.fn(() => occupied),
+    continuationMessageOrigin: vi.fn(async (notice: AppServerThreadMessageOrigin) => notice),
+    registeredWorkContext: vi.fn(async (): Promise<CausalMessagingContext> => ({})),
     listBackends: vi.fn(async () => ({ backends: [{ kind: "codex", available: true }, { kind: "claude", available: false }] })),
     startThread: vi.fn(async () => ({ backend: "claude", threadId: "new-thread", executionMode: "default" })),
     renameThread: vi.fn(async () => ({})),
@@ -85,6 +88,17 @@ const summarize = (backend: ReturnType<typeof harness>["backend"], params: Parti
 };
 
 describe("continuation handoff backend", () => {
+  it("reports whoever the thread last acted for, and starts the moved thread for them", async () => {
+    const { backend, registry } = harness();
+    expect(await backend.readHandoffSource("codex", "t")).not.toHaveProperty("requestedBy");
+    const requestedBy = { causalMessagingSource: { ownerId: "owner", requestId: "request" } };
+    registry.registeredWorkContext.mockResolvedValue(requestedBy);
+    expect(await backend.readHandoffSource("codex", "t")).toMatchObject({ requestedBy });
+    const messageOrigin = { kind: "pwragent" as const, ...requestedBy };
+    await backend.startContinuation({ handoffId: "h", backend: "codex", cwd: "/repo", prompt: "Continue", messageOrigin });
+    expect(registry.startTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ messageOrigin }));
+  });
+
   it("waits past two minutes for an operator's Wait, until Stop Now sends a digest", async () => {
     const { backend, registry } = harness({ running: true });
     const stopNow = new EventTarget();

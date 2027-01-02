@@ -281,9 +281,10 @@ export class DesktopConfigStore {
     returnDomains: readonly K[],
     guard?: DesktopConfigWriteGuard,
     connectedMessagingProviders?: ReadonlySet<string>,
+    options?: { skipProviderDefaultLaunchpadSync?: boolean },
   ): Promise<ConfigUpdateResult<K>> {
     const antigravityPath = patch.acpAgents?.antigravity?.cliPath;
-    const write = () => this.writePatch(patch, returnDomains, guard, connectedMessagingProviders);
+    const write = () => this.writePatch(patch, returnDomains, guard, connectedMessagingProviders, options);
     return antigravityPath === undefined ? write() : await writeAntigravitySelection(this.options.configPath, antigravityPath, write);
   }
 
@@ -292,6 +293,7 @@ export class DesktopConfigStore {
     returnDomains: readonly K[],
     guard?: DesktopConfigWriteGuard,
     connectedMessagingProviders?: ReadonlySet<string>,
+    options?: { skipProviderDefaultLaunchpadSync?: boolean },
   ): ConfigUpdateResult<K> {
     const previous = this.snapshot;
     let written: ReturnType<typeof writeRawConfigPatch>;
@@ -358,7 +360,10 @@ export class DesktopConfigStore {
     }
     // Finish the launchpad migration in the same synchronous save, before
     // discovery or a renderer reply can yield to owner shutdown.
-    if (patch.models?.providerDefaults !== undefined) {
+    if (
+      patch.models?.providerDefaults !== undefined
+      && !options?.skipProviderDefaultLaunchpadSync
+    ) {
       this.options.applyProviderModelDefaults?.(
         previous.domains.models.providerDefaults ?? {},
         next.domains.models.providerDefaults ?? {},

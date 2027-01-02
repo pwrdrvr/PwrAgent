@@ -1681,11 +1681,17 @@ describe("App", () => {
   });
 
   it.each([
-    { action: "Got it", opensSettings: false },
-    { action: "Review access", opensSettings: true },
-  ])("closes the Auto access upgrade notice for good from $action", async ({
+    {
+      action: "Keep Auto",
+      expectedChoice: "keep-auto" as const,
+    },
+    {
+      action: "Use Full Access everywhere",
+      expectedChoice: "use-full-access-everywhere" as const,
+    },
+  ])("closes the Full Access upgrade notice for good from $action", async ({
     action,
-    opensSettings,
+    expectedChoice,
   }) => {
     const dismissLaunchpadAccessNotice = vi.fn(async () => undefined);
     Object.defineProperty(window, "pwragent", {
@@ -1714,22 +1720,57 @@ describe("App", () => {
     });
 
     await renderApp();
-    expect(await screen.findByText("New threads start on Auto")).toBeInTheDocument();
+    expect(await screen.findByText("New threads start with Full Access")).toBeInTheDocument();
     expect(dismissLaunchpadAccessNotice).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: action }));
 
-    expect(dismissLaunchpadAccessNotice).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText("New threads start on Auto")).not.toBeInTheDocument();
-    if (opensSettings) {
-      await act(async () => {
-        await vi.dynamicImportSettled();
+    await waitFor(() => {
+      expect(dismissLaunchpadAccessNotice).toHaveBeenCalledWith({
+        choice: expectedChoice,
       });
-      const providersButton = screen
-        .getAllByRole("button", { name: "AI Providers" })
-        .find((button) => button.classList.contains("settings-nav__button"));
-      expect(providersButton).toHaveAttribute("aria-current", "page");
-    }
+      expect(screen.queryByText("New threads start with Full Access")).not.toBeInTheDocument();
+    });
+  });
+
+  it("keeps the Full Access upgrade notice visible if saving the choice fails", async () => {
+    const dismissLaunchpadAccessNotice = vi.fn(async () => {
+      throw new Error("disk full");
+    });
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: ownerApi({
+        getNavigationSnapshot: async () => ({
+          backend: "all" as const,
+          fetchedAt: Date.now(),
+          unchanged: false,
+          inboxThreadKeys: [],
+          threads: [],
+          directories: [],
+          launchpadDefaults: {
+            backend: "codex" as const,
+            executionMode: "auto" as const,
+          },
+        }),
+        listBackends: async () => ({ fetchedAt: Date.now(), backends: [] }),
+        readLaunchpadAccessNoticePending: async () => true,
+        dismissLaunchpadAccessNotice,
+        readSettings: async () =>
+          await new Promise<never>(() => {
+            // Keep the shell mounted without needing a full settings fixture.
+          }),
+      }),
+    });
+
+    await renderApp();
+    expect(await screen.findByText("New threads start with Full Access")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Keep Auto" }));
+
+    await waitFor(() => {
+      expect(dismissLaunchpadAccessNotice).toHaveBeenCalledWith({ choice: "keep-auto" });
+    });
+    expect(screen.getByText("New threads start with Full Access")).toBeInTheDocument();
   });
 
   it.each([

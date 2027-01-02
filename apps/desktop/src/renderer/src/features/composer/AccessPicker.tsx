@@ -48,6 +48,8 @@ export type AccessPickerProps = {
   needsConfirmation: (option: ProviderAccessModeOption) => boolean;
   /** `confirmed` is true when the operator clicked Allow Full Access. */
   onCommit: (option: ProviderAccessModeOption, confirmed: boolean) => void;
+  /** True when a turn is active on this thread, so Full Access confirmation notes mid-turn approval behavior. */
+  midTurnActive?: boolean;
   /** The sentence under the bar; `describeAccessOption` by default. */
   describe?: (option: ProviderAccessModeOption) => string | undefined;
   /** Names the level when the value is not a stop, or while a pick saves. */
@@ -386,6 +388,9 @@ export function AccessPicker(props: AccessPickerProps) {
             <>
               <p className="access-picker__risk">
                 It can reach the network and almost every file on this machine.
+                {props.midTurnActive
+                  ? " Routine prompts in this turn are approved now. Risky ones still ask."
+                  : null}
               </p>
               <div className="access-picker__confirm">
                 <button

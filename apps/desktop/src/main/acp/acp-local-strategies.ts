@@ -17,12 +17,18 @@ export const ANTIGRAVITY_ACP_STRATEGY: AcpAgentStrategy = {
     helpArgs: ["acp", "--help"],
     // Earlier versions and unrelated executables can exit successfully after
     // printing global help. Require the ACP subcommand's own usage line.
-    helpMatches: /^Usage: (?:agy|antigravity)(?:\.exe)? acp \[flags\]$/m,
-    fallbackCommands: [
-      path.join(os.homedir(), ".local", "bin", "agy"),
-      "/opt/homebrew/bin/agy",
-      "/usr/local/bin/agy",
-    ],
+    // Windows PATH discovery can pass agy.EXE, which the CLI echoes verbatim.
+    helpMatches: /^Usage: (?:agy|antigravity)(?:\.exe)? acp \[flags\]$/im,
+    fallbackCommands: process.platform === "win32"
+      ? [path.join(
+          process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
+          "agy", "bin", "agy.exe",
+        )]
+      : [
+          path.join(os.homedir(), ".local", "bin", "agy"),
+          "/opt/homebrew/bin/agy",
+          "/usr/local/bin/agy",
+        ],
   },
   spawn: {
     command: "agy",

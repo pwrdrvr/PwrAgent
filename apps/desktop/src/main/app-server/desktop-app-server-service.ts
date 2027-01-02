@@ -127,6 +127,7 @@ import {
 } from "../factory/factory-evidence-collector";
 import {
   collectFactoryLocalPrStates,
+  createBatchedPrivatePrReviewReader,
   createFactoryActivitySnapshot,
   projectPersistedRemotePinForFactory,
   type FactoryLiveReviewRef,
@@ -145,6 +146,7 @@ import {
 import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
 import {
   createFactoryAutopilotStorage,
+  createFactoryPrivatePrReviewStorage,
   createFactoryQueueSnoozeStorage,
   createFactoryReviewCoverageStorage,
   createFactoryThreadContinuationStorage,
@@ -248,6 +250,8 @@ import {
   resolveEffectiveProjectWorkflow,
   resolveFactoryProjectAutomation,
   type FactoryAdvanceLocalStepResultPayload,
+  type FactoryLaunchUxActionRequestPayload,
+  type FactoryLaunchUxActionResultPayload,
   type FactoryProjectSetupRequest,
   type FactoryProjectSetupSnapshot,
   type FactoryListProjectSkillsRequestPayload,
@@ -720,6 +724,7 @@ import {
 } from "@pwragent/shared/contracts/thread-snooze";
 import { archiveLocalThreadUnlessBusy } from "./thread-archive-refusal";
 import { withIsolatedThreadsLifecycleMutations } from "./batch-thread-lifecycle-mutation";
+import { latestRequestedTurnId } from "./causal-messaging-context";
 import { afterLocalThreadParentChanged, setLocalThreadSettled, setLocalThreadsSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
 import { setLocalThreadSnooze } from "./thread-snooze-service";
 import { undoLocalThreadPlacement } from "./thread-placement-undo";
@@ -1748,6 +1753,7 @@ class DesktopAppServerService {
     projectKey: string;
     prKey: string;
     prNumber: number;
+    allowWithoutRuntime?: boolean;
   }>();
   private factoryReviewCoverageNotifyQueued = false;
   private readonly pendingWakesCache = new ThreadPendingWakesCache(async (thread, options) =>
@@ -5560,6 +5566,12 @@ class DesktopAppServerService {
         },
         hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
         stoppedTurn: (identity) => this.factoryStoppedTurns.waiting(buildThreadIdentityKey(identity.backend, identity.threadId)),
+        hasUxState: !options?.launch && this.factoryLaunchOwner?.uxHasState
+          ? (workspace) => this.factoryLaunchOwner!.uxHasState!(workspace)
+          : undefined,
+        inspectUx: !options?.launch && this.factoryLaunchOwner?.uxInspect
+          ? (item) => this.factoryLaunchOwner!.uxInspect!(item)
+          : undefined,
         isLiveReviewRunning: (identity) => {
           if (!registry) return false;
           for (const live of registry.reviewsInProgress()) {
@@ -5661,11 +5673,13 @@ class DesktopAppServerService {
           .filter(item => item.repositoryKey && request.repositoryKeys.includes(item.repositoryKey) && !item.peer)
       : await this.readLocalOnlyFactoryItems([...matched.keys()], { repoKeyByProjectKey: matched });
     const truncated = allItems.length > FACTORY_PEER_LOCAL_ITEMS_LIMIT;
-    // Only this machine can start the step. Peers get the reason in the row's text.
+    // Only this machine can start steps or UX actions. Peers get the reason in the row's text.
     const items = (truncated ? allItems.slice(0, FACTORY_PEER_LOCAL_ITEMS_LIMIT) : allItems).map((item) => {
-      if (!item.disposition.stoppedTurn) return item;
+      if (!item.disposition.stoppedTurn && !item.uxAction) return item;
+      const { uxAction: _ownerOnlyUx, ...withoutUx } = item;
+      if (!item.disposition.stoppedTurn) return withoutUx;
       const { stoppedTurn: _ownerOnly, ...disposition } = item.disposition;
-      return { ...item, disposition };
+      return { ...withoutUx, disposition };
     });
     return {
       items,
@@ -6547,6 +6561,30 @@ class DesktopAppServerService {
   async approveFactoryLaunch(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> {
     if (!this.factoryLaunchScheduler) throw new Error("Wait for the local Factory owner to finish starting.");
     return await this.factoryLaunchScheduler.approve(request);
+  }
+
+  async runFactoryLaunchUxAction(
+    request: FactoryLaunchUxActionRequestPayload,
+  ): Promise<FactoryLaunchUxActionResultPayload> {
+    if (request.instanceId) {
+      throw new Error("Approve Factory UX actions on the owning machine.");
+    }
+    if (!this.factoryLaunchOwner?.runUxAction || !this.factoryLaunchLeaseHeld()) {
+      throw new Error("Wait for the local Factory owner to finish starting.");
+    }
+    const items = await this.readLocalOnlyFactoryItems([request.projectKey]);
+    const item = items.find((candidate) => (
+      !candidate.peer
+      && candidate.projectKey === request.projectKey
+      && candidate.backend === request.backend
+      && candidate.threadId === request.threadId
+    ));
+    if (!item) {
+      throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
+    }
+    const result = await this.factoryLaunchOwner.runUxAction(item, request);
+    this.factoryLaunchScheduler?.request();
+    return result;
   }
 
   private scheduleAutomaticFactorySteps(items: readonly FactoryLocalItem[]) {
@@ -7496,6 +7534,10 @@ class DesktopAppServerService {
     } catch {
       registry = undefined;
     }
+    const readPrivatePrReviews = createBatchedPrivatePrReviewReader(
+      () => createFactoryPrivatePrReviewStorage(),
+      params.pullRequests.map((pr) => pr.number),
+    );
     return collectFactoryLocalPrStates(params.repository, params.pullRequests, params.now, {
       linkedThreadKeys: (prKey) =>
         this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)),
@@ -7540,6 +7582,7 @@ class DesktopAppServerService {
           return [];
         }
       },
+      readPrivatePrReviews,
       ...(params.includeFederatedThreads
         ? { federatedThreads: () => (params.readFederatedThreads ? params.readFederatedThreads() : this.readFactoryFederatedThreads()) }
         : {}),
@@ -7762,21 +7805,59 @@ class DesktopAppServerService {
     return this.factoryReviewCoverageRuntime;
   }
 
-  private notifyFactoryReviewCoverageUpdated(params: {
-    projectKey: string;
-    prKey: string;
-    prNumber: number;
-  }): void {
-    if (!this.factoryReviewCoverageRuntime) return;
+  async hasFactoryOwningThreadForPr(prKey: string): Promise<boolean> {
+    const canonical = this.prRepositoryAliases.canonicalizeKey(prKey);
+    const hasLocalOwner = (): boolean => {
+      let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+      try {
+        registry = getDesktopBackendRegistry();
+      } catch {
+        registry = undefined;
+      }
+      for (const threadKey of this.primaryPrThreadsByKey.get(canonical) ?? []) {
+        const identity = parseThreadIdentityKey(threadKey);
+        if (!identity) continue;
+        if (registry?.getThreadInfo(identity)?.archived === true) continue;
+        return true;
+      }
+      return false;
+    };
+    if (hasLocalOwner()) return true;
+    const federated = await this.readFactoryFederatedThreads().catch(() => []);
+    for (const thread of federated) {
+      if (thread.archivedAt !== undefined || thread.settledAt !== undefined || !thread.prs?.length) continue;
+      if (thread.prs.some((pr) => this.prRepositoryAliases.canonicalizeKey(buildPullRequestStatusKey(pr)) === canonical)) {
+        return true;
+      }
+    }
+    // Recheck local ownership after awaiting federated lookup so a thread that
+    // attached this PR while remote pins were being read cannot be missed.
+    return hasLocalOwner();
+  }
+
+  notifyFactoryReviewCoverageUpdated(
+    params: {
+      projectKey: string;
+      prKey: string;
+      prNumber: number;
+    },
+    options?: { allowWithoutRuntime?: boolean },
+  ): void {
+    const allowWithoutRuntime = options?.allowWithoutRuntime === true;
+    if (!allowWithoutRuntime && !this.factoryReviewCoverageRuntime) return;
     const key = `${params.projectKey}\0${params.prKey}`;
-    this.pendingFactoryReviewCoverageNotifications.set(key, params);
+    const existing = this.pendingFactoryReviewCoverageNotifications.get(key);
+    this.pendingFactoryReviewCoverageNotifications.set(key, {
+      ...params,
+      ...(allowWithoutRuntime || existing?.allowWithoutRuntime ? { allowWithoutRuntime: true } : {}),
+    });
     if (this.factoryReviewCoverageNotifyQueued) return;
     this.factoryReviewCoverageNotifyQueued = true;
     queueMicrotask(() => {
       this.factoryReviewCoverageNotifyQueued = false;
       const batch = [...this.pendingFactoryReviewCoverageNotifications.values()];
       this.pendingFactoryReviewCoverageNotifications.clear();
-      if (batch.length === 0 || !this.factoryReviewCoverageRuntime) return;
+      if (batch.length === 0) return;
       let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
       try {
         registry = getDesktopBackendRegistry();
@@ -7784,11 +7865,16 @@ class DesktopAppServerService {
         return;
       }
       for (const entry of batch) {
+        if (!entry.allowWithoutRuntime && !this.factoryReviewCoverageRuntime) continue;
         void registry.publishLocalEvent({
           backend: "codex",
           notification: {
             method: "factory/reviewCoverage/updated",
-            params: entry,
+            params: {
+              projectKey: entry.projectKey,
+              prKey: entry.prKey,
+              prNumber: entry.prNumber,
+            },
           },
         }).catch((error: unknown) => {
           appServerLog.debug("failed to publish factory review coverage update", {
@@ -18106,7 +18192,7 @@ class DesktopAppServerService {
    * registry and the provider's own latest page of the thread.
    */
   private async readDependencyPrerequisiteActivity(target: { backend: AppServerBackendKind; threadId: string }):
-    Promise<(ThreadDependencyPrerequisiteActivity & { latestTurnId?: string; latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
+    Promise<(ThreadDependencyPrerequisiteActivity & { requestedTurnId?: string; latestTurnId?: string; latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
     const registry = getDesktopBackendRegistry();
     const response = await registry.readThread({
       ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
@@ -18119,8 +18205,10 @@ class DesktopAppServerService {
     const latest = [...turns.values()].at(-1);
     const working = Boolean(registry.getActiveTurnForThread(target)) || latest?.status === "in_progress";
     const ended = [...turns.values()].reverse().find((turn) => turn.status !== "in_progress" && turn.completedAt !== undefined);
+    const requestedTurnId = latestRequestedTurnId(response.replay.entries);
     return {
       working,
+      ...requestedTurnId ? { requestedTurnId } : {},
       ...ended?.completedAt !== undefined ? { lastTurnEndedAt: ended.completedAt } : {},
       ...latest?.status ? { latestTurnId: latest.id, latestStatus: latest.status } : {},
     };
@@ -18164,7 +18252,11 @@ class DesktopAppServerService {
       ...target,
       input: [{ type: "text" as const, text }],
       origin: "automation" as const,
-      messageOrigin: { kind: "pwragent" as const, systemReason: "dependency-notice" as const },
+      // The notice asks the thread about its own work, so it acts for whoever that work was for.
+      messageOrigin: await registry.continuationMessageOrigin(
+        { kind: "pwragent", systemReason: "dependency-notice" },
+        { ...target, turnId: activity?.requestedTurnId },
+      ),
     };
     const project = this.resolveThreadForgeProject(target);
     if (!project?.automation.paused) {

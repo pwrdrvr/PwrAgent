@@ -12,7 +12,7 @@ import type {
   NavigationSelectedDetailResponse,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
-import type { TrustCodexProjectRequest } from "@pwragent/shared/contracts/agent";
+import type { StartReviewRequest, TrustCodexProjectRequest } from "@pwragent/shared/contracts/agent";
 import {
   HANDOFF_TO_NEW_WORKTREE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -1004,6 +1004,12 @@ describe("federation backend bridge", () => {
     expect(startReview).not.toHaveBeenCalled();
     await request();
     expect(startReview).toHaveBeenCalledExactlyOnceWith({ ...review, messagingSource: { ...review.messagingSource, instanceId: "viewer" } });
+    // Only this owner says who its reviews act for.
+    const { messagingSource: _source, ...plain } = review;
+    for (const [params, method] of [[review, FEDERATION_BACKEND_METHODS.startMessagingClaudeReview], [plain, FEDERATION_BACKEND_METHODS.startReview]] as const) {
+      await request({ ...params, requestedBy: { causalMessagingAmbiguous: true } } as unknown as typeof review, method);
+      expect((startReview.mock.lastCall as unknown as [StartReviewRequest])[0].requestedBy).toBeUndefined();
+    }
   });
 
   it("refuses an older owner without falling back to a Claude review that drops the contact", async () => {

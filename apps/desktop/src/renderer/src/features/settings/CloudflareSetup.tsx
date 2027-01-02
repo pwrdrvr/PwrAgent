@@ -692,9 +692,9 @@ export function CloudflareSetup(props: Props) {
     </AutomationStage>
   </div>;
 
-  return <SettingsSection sectionId="connect" eyebrow="Remote access · Cloudflare" title="PwrAgent Connect"
-    searchKeywords={["Choose your Cloudflare domain", "Gateway hostname", "Connect address", "Pair a computer", "Connect to a gateway"]}
-    description="Reach this computer from your iPhone and other computers through Cloudflare on your own domain." chip={chip} chipKind={chipKind}>
+  return <SettingsSection sectionId="connect" eyebrow="Remote access" title="PwrAgent Connect"
+    searchKeywords={["Pair iPhone over Tailscale", "Choose your Cloudflare domain", "Gateway hostname", "Connect address", "Pair a computer", "Connect to a gateway"]}
+    description="Pair an iPhone over Tailscale Serve or set up Cloudflare for phones and computers." chip={chip} chipKind={chipKind}>
     <div className="cloudflare-setup">
       {guideHost && status && api?.configureFederationCloudflare && <ConnectGatewaySetup host={guideHost}
         status={status} configure={api.configureFederationCloudflare} run={run} busy={busy} error={error}

@@ -1,4 +1,7 @@
-import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type {
+  AppServerBackendKind,
+  ThreadExecutionMode,
+} from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { MessagingToolUpdateMode } from "@pwragent/shared/contracts/messaging";
@@ -15,6 +18,7 @@ export interface MessagingNewThreadHost {
   readonly resolveShowStreamingOption: () => Promise<boolean>;
   readonly requireRemoteScope: (event: MessagingInboundEvent, target: FederationTarget | undefined, auditAction: string, opts?: { notify?: boolean }) => Promise<boolean>;
   readonly resolveFullAccessControls: () => MessagingFullAccessControls | Promise<MessagingFullAccessControls>;
+  readonly inheritedExecutionCeiling: (event: MessagingInboundEvent, remote: boolean) => Promise<ThreadExecutionMode>;
   readonly ensureFullAccessEscalationAllowed: (context: FullAccessEscalationContext, event: MessagingInboundEvent) => Promise<boolean>;
   readonly ensureAcpRuntimeModeAllowed: (context: AcpRuntimeRiskWarningContext, event: MessagingInboundEvent) => Promise<boolean>;
   readonly deliver: (intent: MessagingSurfaceIntent, binding?: MessagingBindingRecord, event?: MessagingInboundEvent, guard?: MessagingDeliveryGuard) => Promise<MessagingDeliveryResult>;

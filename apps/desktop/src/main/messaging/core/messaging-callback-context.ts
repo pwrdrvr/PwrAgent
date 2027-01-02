@@ -8,6 +8,7 @@ import type { QueueNoticeState, QueueNoticeEvent } from "@pwragent/owner-core/qu
 import type {
   AppServerTurnInputItem,
   AppServerBackendKind,
+  ThreadExecutionMode,
   ThreadIdentifier,
   AppServerThreadMessageOrigin,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -90,6 +91,7 @@ export interface MessagingCallbackHost {
   readonly notifyBindingChanged: (reason: string) => void;
   readonly presentDefaultAgentStatus: (event: MessagingInboundEvent, options?: { notice?: string; }) => Promise<void>;
   readonly ensureFullAccessEscalationAllowed: (context: FullAccessEscalationContext, event: MessagingInboundEvent) => Promise<boolean>;
+  readonly inheritedExecutionCeiling: (event: MessagingInboundEvent, remote: boolean) => Promise<ThreadExecutionMode>;
   readonly updateBindingPreferences: (binding: MessagingBindingRecord, patch: Partial<NonNullable<MessagingBindingRecord["preferences"]>>) => Promise<MessagingBindingRecord>;
   readonly stopMonitoringForChannel: (event: MessagingInboundEvent) => Promise<MessagingMonitorSubscriptionRecord | undefined>;
   readonly enableAndRenderChannelMonitor: (event: MessagingInboundEvent, action?: MonitorCommandAction) => Promise<MessagingMonitorSubscriptionRecord>;

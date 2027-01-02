@@ -556,6 +556,7 @@ describe("PWR-270 runtime integration & review-finding regressions", () => {
         steerAutoCompaction: (p) => registry.steerAutoCompaction(p),
         steerTurn: vi.fn(async () => ({ disposition: "steered" as const })),
         submitTurnIfIdle: submitTurnIfIdleSpy,
+        continuationMessageOrigin: async (notice) => notice,
         publishLocalEvent: async () => {},
       },
       resolveSavedRules: () => [],

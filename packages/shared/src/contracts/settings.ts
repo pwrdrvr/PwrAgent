@@ -960,7 +960,9 @@ export type DesktopProviderModelDefaults = {
   reasoningEffortsByModel: Record<string, string>;
   /**
    * Access for new threads when a launchpad has none saved for this provider.
-   * Absent means the built-in default (`resolveDefaultLaunchpadExecutionMode`).
+   * Absent means the built-in default (`resolveDefaultLaunchpadExecutionMode`:
+   * Full Access for Codex, Claude, Antigravity, and Grok; Default Access for
+   * other providers).
    */
   executionMode?: ThreadExecutionMode;
 };

@@ -186,7 +186,7 @@ import {
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
   SCRIPT_WORKBENCH_CHANNEL,
   WORKFLOW_CHANNEL, DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL, AUTOMATION_SAVINGS_CHANNEL, FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
-  FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
+  FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_LAUNCH_UX_ACTION_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL, FACTORY_PROJECT_SETUP_CHANNEL, FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READ_PORTFOLIOS_CHANNEL,
@@ -204,6 +204,8 @@ import type {
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
+  FactoryLaunchUxActionRequestPayload,
+  FactoryLaunchUxActionResultPayload,
   FactoryProjectSetupRequest,
   FactoryProjectSetupSnapshot,
   FactoryListProjectSkillsRequestPayload,
@@ -2639,8 +2641,10 @@ const desktopApi = Object.freeze({
   },
   readLaunchpadAccessNoticePending: async (): Promise<boolean> =>
     await ipcRenderer.invoke(LAUNCHPAD_ACCESS_NOTICE_READ_CHANNEL),
-  dismissLaunchpadAccessNotice: async (): Promise<void> => {
-    await ipcRenderer.invoke(LAUNCHPAD_ACCESS_NOTICE_DISMISS_CHANNEL);
+  dismissLaunchpadAccessNotice: async (request?: {
+    choice?: "keep-auto" | "use-full-access-everywhere";
+  }): Promise<void> => {
+    await ipcRenderer.invoke(LAUNCHPAD_ACCESS_NOTICE_DISMISS_CHANNEL, request);
   },
   ...(isDevelopment
     ? {
@@ -3362,6 +3366,8 @@ const desktopApi = Object.freeze({
     ipcRenderer.invoke(FACTORY_READ_LOCAL_ITEMS_CHANNEL, request),
   advanceFactoryLocalStep: (request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> =>
     ipcRenderer.invoke(FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, request),
+  runFactoryLaunchUxAction: (request: FactoryLaunchUxActionRequestPayload): Promise<FactoryLaunchUxActionResultPayload> =>
+    ipcRenderer.invoke(FACTORY_LAUNCH_UX_ACTION_CHANNEL, request),
   openFactoryLocalPullRequest: (request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload> =>
     ipcRenderer.invoke(FACTORY_OPEN_LOCAL_PR_CHANNEL, request),
   controlFactoryThreadContinuation: (

@@ -72,6 +72,7 @@ export type CloudflareSetupRequest =
   | { action: "connect-permission"; key: string; permission: import("./pwf3-phone").PhonePermission; allow: boolean }
   | { action: "connect-status" | "connect-unlink" | "connect-retry" | "connect-pair" | "connect-dismiss" }
   | { action: "connect-gateway" }
+  | { action: "connect-tailscale" }
   /**
    * One click from Unavailable to Connect online for a sign-in gateway missing
    * its Access values: sign in if needed, read the values back, then check
@@ -220,6 +221,7 @@ export type ConnectOmission = "protocol" | "relayed" | "update" | "access" | "re
 
 export type CloudflareSetupStatus = {
   connect?: {
+    tailscale?: boolean;
     linked: boolean;
     state: "off" | "starting" | "online" | "reconnecting" | "failed";
     detail?: string;

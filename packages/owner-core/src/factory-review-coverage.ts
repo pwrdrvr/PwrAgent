@@ -1,4 +1,5 @@
 import { sensitiveKind, type SensitiveKind } from "@pwragent/shared/factory-landing-risk";
+import type { FactoryReviewEvidenceKind } from "@pwragent/shared/factory-private-pr-review";
 import {
   clampFactoryReviewCoverageReason,
   classifyReviewCoveragePath,
@@ -14,6 +15,27 @@ import {
 } from "@pwragent/shared/factory-review-coverage";
 
 export { classifyReviewCoveragePath, createReviewCoveragePolicyMatcher, type ReviewCoveragePathClass };
+
+/**
+ * Distinguishes genuine managed/native review evidence from ad hoc opinions
+ * (for example explicit `record_review` entries) and partial or failed
+ * review artifacts whose overall verdict is inconclusive.
+ */
+export function classifyReviewEvidence(review: {
+  origin?: "automatic" | "explicit";
+  title?: string;
+  couldNotRun?: unknown;
+}): FactoryReviewEvidenceKind {
+  if (review.origin === "explicit") return "ad_hoc_opinion";
+  if (
+    review.couldNotRun
+    || review.title === "Review failed"
+    || Boolean(review.title?.startsWith("Partial review · "))
+  ) {
+    return "partial_or_invalid";
+  }
+  return "managed_review";
+}
 
 /**
  * Pure rules for whether a settled review still covers a pull request head.

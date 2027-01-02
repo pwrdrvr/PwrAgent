@@ -31,6 +31,7 @@ export type OpenAIDecisionVersionRecord = {
 export type OpenAIDecisionCaller = {
   backend: string;
   threadId: string;
+  turnId?: string;
   /** Research run IDs visible to this caller, ordered newest/most-relevant first. */
   researchRunIds?: readonly string[];
 };

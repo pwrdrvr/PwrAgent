@@ -405,6 +405,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
         { backend: "codex", threadId: "thread-1" },
         "auto-fix",
         "Make a PR",
+        undefined,
       );
       // One-off review settings must not overwrite the parent thread's own model/effort.
       expect(setModelSpy).not.toHaveBeenCalled();
