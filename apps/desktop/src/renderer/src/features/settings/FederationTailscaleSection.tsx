@@ -1512,10 +1512,10 @@ export function FederationTailscaleSection(
                           handshake. Peers without an invite are refused, and
                           every session still uses PwrAgent’s encryption.{" "}
                           {serve.active
-                            ? "Direct and Serve keep working."
-                            : "Direct keeps working."}
+                            ? "Direct and Serve keep working for computers."
+                            : "Direct keeps working for computers."}
                           {phoneRoute === "tailscale-serve"
-                            ? " iPhones paired over Tailscale Serve will disconnect."
+                            ? " iPhones paired with Tailscale Serve can’t connect while Funnel is on."
                             : ""}
                         </p>
                         <div className="settings-button-row">

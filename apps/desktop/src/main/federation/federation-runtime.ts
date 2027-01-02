@@ -2472,6 +2472,7 @@ export class DesktopFederationRuntime {
   >();
   private readonly peerStatusListeners = new Set<(instanceId: FederationInstanceId, status: FederationConnectionState) => void>();
   private readonly peerLabelListeners = new Set<() => void>();
+  private readonly listenerStartedListeners = new Set<() => void>();
   private readonly desiredEventSubscriptions = new Map<
     string,
     Map<FederationInstanceId, DesiredEventSubscription>
@@ -2861,6 +2862,13 @@ export class DesktopFederationRuntime {
     this.peerLabelListeners.add(listener);
     return () => {
       this.peerLabelListeners.delete(listener);
+    };
+  }
+
+  onListenerStarted(listener: () => void): () => void {
+    this.listenerStartedListeners.add(listener);
+    return () => {
+      this.listenerStartedListeners.delete(listener);
     };
   }
 
@@ -7765,6 +7773,13 @@ export class DesktopFederationRuntime {
           return;
         }
         this.listenUrl = started.url;
+        for (const listener of this.listenerStartedListeners) {
+          try {
+            listener();
+          } catch {
+            // Listener notifications must never abort gateway startup.
+          }
+        }
         answersConnect = pwf3 !== undefined;
         if (pwf3 && this.productionCarrier) {
           const advertised = buildFederationAdvertisedEndpoints({

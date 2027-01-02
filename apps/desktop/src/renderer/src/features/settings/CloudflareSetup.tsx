@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from "react";
 import type {
   CloudflareClientConnection,
   CloudflareFederationGate,
@@ -161,6 +161,7 @@ export function CloudflareSetup(props: Props) {
   // The address a listener write is saving, so only its button shows pending.
   const [listenerBusy, setListenerBusy] = useState<string>();
   const [listenerMessage, setListenerMessage] = useState<string>();
+  const directDisconnectWarnId = useId();
   // The answer to a sign-in help button, for as long as that sign-in waits.
   const [signInNote, setSignInNote] = useState<string>();
   const [tab, setTab] = useState<"gateway" | "client">("gateway");
@@ -616,9 +617,9 @@ export function CloudflareSetup(props: Props) {
     }).catch((err: unknown) => setError({ message: errorText(err, "The listener address could not be saved."), stage: "endpoint" }))
       .finally(() => setListenerBusy(undefined));
   };
-  const listenButton = (host: string, name: string) => <>
+  const listenButton = (host: string, name: string, describedBy?: string) => <>
     <button type="button" className="button button--secondary" disabled={disabled} onClick={() => listen(host)}
-      aria-busy={listenerBusy === host || undefined}>{name}</button>
+      aria-busy={listenerBusy === host || undefined} aria-describedby={describedBy}>{name}</button>
     <SettingsPendingIndicator pending={listenerBusy === host} label="Saving listener address…" />
   </>;
   // Step 4 names the listener Create keeps, so the listener's caveats sit
@@ -635,10 +636,10 @@ export function CloudflareSetup(props: Props) {
       </>}
       <div className="settings-button-row">
         {listenerReachable ? null : listenButton("0.0.0.0", "Listen on 0.0.0.0")}
-        {listenButton("127.0.0.1", "Listen on 127.0.0.1 only")}
+        {listenButton("127.0.0.1", "Listen on 127.0.0.1 only", props.phoneRoute === "tailscale-direct" ? directDisconnectWarnId : undefined)}
       </div>
       {props.phoneRoute === "tailscale-direct"
-        ? <p>iPhones paired over Direct over tailnet will disconnect.</p>
+        ? <p id={directDisconnectWarnId}>iPhones paired with Direct over tailnet will disconnect.</p>
         : null}
     </div>}
     {listenerMessage ? <p role="status">{listenerMessage}</p> : null}
@@ -700,7 +701,7 @@ export function CloudflareSetup(props: Props) {
 
   return <SettingsSection sectionId="connect" eyebrow="Remote access" title="PwrAgent Connect"
     searchKeywords={["Pair iPhone directly over tailnet", "Pair iPhone with Tailscale Serve", "Pair iPhone with Cloudflare Access", "Direct over tailnet", "Choose your Cloudflare domain", "Gateway hostname", "Connect address", "Pair a computer", "Connect to a gateway"]}
-    description="Pair an iPhone over Direct over tailnet, Tailscale Serve, or Cloudflare Access, or connect computers through Cloudflare." chip={chip} chipKind={chipKind}>
+    description="Pair an iPhone directly over tailnet, with Tailscale Serve or with Cloudflare Access. Connect computers through Cloudflare." chip={chip} chipKind={chipKind}>
     <div className="cloudflare-setup">
       {guideHost && status && api?.configureFederationCloudflare && <ConnectGatewaySetup host={guideHost}
         status={status} configure={api.configureFederationCloudflare} run={run} busy={busy} error={error}

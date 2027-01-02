@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
@@ -662,13 +662,13 @@ it("keeps Tailscale section iPhone pairing separate and warns before disconnecti
   expect(screen.getByText(/iPhones paired over Tailscale Serve will disconnect\./)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
-  // Funnel Make public confirmation warns that Serve-paired iPhones will disconnect.
+  // Funnel Make public confirmation warns that Serve-paired iPhones cannot connect while Funnel is on.
   fireEvent.click(screen.getByRole("button", { name: /Public internet access/ }));
   fireEvent.click(screen.getByRole("button", { name: "Make public…" }));
-  expect(screen.getByText(/iPhones paired over Tailscale Serve will disconnect\./)).toBeVisible();
+  expect(screen.getByText(/Direct and Serve keep working for computers\. iPhones paired with Tailscale Serve can’t connect while Funnel is on\./)).toBeVisible();
   unmount();
 
-  // CloudflareSetup warns beside "Listen on 127.0.0.1 only" when Direct iPhones are linked.
+  // CloudflareSetup warns beside "Listen on 127.0.0.1 only" with aria-describedby when Direct iPhones are linked.
   const cfApi = {
     configureFederationCloudflare: vi.fn(async (): Promise<CloudflareSetupStatus> => ({
       connected: true,
@@ -697,5 +697,41 @@ it("keeps Tailscale section iPhone pairing separate and warns before disconnecti
   );
   await screen.findByText("Gateway setup saved");
   fireEvent.click(screen.getByText(/Advanced · authorization/));
-  expect(await screen.findByText("iPhones paired over Direct over tailnet will disconnect.")).toBeVisible();
+  expect(await screen.findByText("iPhones paired with Direct over tailnet will disconnect.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Listen on 127.0.0.1 only" }))
+    .toHaveAccessibleDescription("iPhones paired with Direct over tailnet will disconnect.");
+});
+
+// Review Findings 4, 14, 15: pending view during startup restore, Retry connection while reconnecting, focus summary on pairRef.
+it("hides route buttons during startup restore, shows Retry connection during tailnet reconnect, and focuses Use another route summary", async () => {
+  const startingConfigure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({
+    ...off,
+    connect: { linked: false, state: "starting" },
+  }));
+  const { unmount } = render(<ConnectSetup api={{ configureFederationCloudflare: startingConfigure } as DesktopApi} repair />);
+  expect(await screen.findByText("Checking Connect…")).toBeVisible();
+  expect(screen.queryByRole("button")).toBeNull();
+  unmount();
+
+  const pairRef = { current: null as (() => void) | null };
+  const reconnectingConfigure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({
+    ...off,
+    connect: {
+      linked: true,
+      state: "reconnecting",
+      route: "tailscale-direct",
+      hostname: "studio.example.ts.net",
+      port: 47830,
+      detail: "Tailscale isn’t connected on this computer.",
+    },
+  }));
+  render(<ConnectSetup api={{ configureFederationCloudflare: reconnectingConfigure } as DesktopApi} pairRef={pairRef} />);
+  expect(await screen.findByRole("button", { name: "Retry connection" })).toBeEnabled();
+  const summary = screen.getByText("Use another route");
+  expect(summary.closest("details")).not.toHaveAttribute("open");
+  act(() => {
+    pairRef.current?.();
+  });
+  await waitFor(() => expect(summary.closest("details")).toHaveAttribute("open"));
+  await waitFor(() => expect(summary).toHaveFocus());
 });

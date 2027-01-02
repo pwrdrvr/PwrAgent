@@ -63,6 +63,8 @@ const state = vi.hoisted(() => ({
   ingress: undefined as PhoneIngress | undefined, lease: true,
   version: 1, offline: false, subscribe: vi.fn<(listener: (change: object) => void) => () => void>(() => () => {}),
   listener: { mode: "gateway" as "disabled" | "client" | "gateway" | "dual", listenHost: "0.0.0.0", listenPort: 12345, listenerRunning: true },
+  loopbackPort: 12345 as number | undefined,
+  failSave: false,
 }));
 let gateway: FederationGatewayWebSocketServer;
 let endpoint = "";
@@ -72,7 +74,7 @@ vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime
   connectGateway: () => (state.offline ? undefined : gateway),
   directConnectGateway: () => (state.offline || !state.listener.listenerRunning ? undefined : gateway),
   directListenerInfo: () => state.listener,
-  loopbackListenPort: () => (state.offline ? undefined : 12345),
+  loopbackListenPort: () => (state.offline ? undefined : state.loopbackPort),
   localFederationDisplayName: () => state.name,
   localFederationInstanceId: () => state.localId,
   connectedPeerTargets: () => state.peers,
@@ -99,7 +101,10 @@ vi.mock("../federation/cloudflare-setup-storage", async importOriginal => {
     getCloudflareSetupStorageVersion: () => state.version,
     hasConnectRegistration: async () => Boolean(state.saved),
     loadConnectRegistration: async () => state.saved,
-    saveConnectRegistration: async (registration?: ConnectRegistration) => { state.saved = registration; },
+    saveConnectRegistration: async (registration?: ConnectRegistration) => {
+      if (state.failSave) throw new Error("storage locked");
+      state.saved = registration;
+    },
   };
 });
 async function prepare(verify: (token: string) => boolean | Promise<boolean> = token => token === "valid") {
@@ -141,6 +146,8 @@ afterEach(async () => {
   state.name = "Studio";
   state.ingress = undefined;
   state.listener = { mode: "gateway", listenHost: "0.0.0.0", listenPort: 12345, listenerRunning: true };
+  state.loopbackPort = 12345;
+  state.failSave = false;
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -1501,4 +1508,123 @@ it("falls back to tailnet IPv4 for Direct over tailnet when Tailscale CLI is blo
       serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] },
     }));
   }
+});
+
+// Review Finding 1: never issue a QR or stay Online when Serve Funnel turns on or Direct loses Tailscale.
+it("drops Online state and refuses to issue a QR when Serve Funnel turns on or Direct loses Tailscale", async () => {
+  await prepare();
+  let currentServe: Awaited<ReturnType<typeof serve>> = {
+    connected: true,
+    deviceState: "running",
+    dnsName: "studio.example.ts.net",
+    magicDnsEnabled: true,
+    tailnetIPv4: "100.64.10.1",
+    tailnetIPv6: "fd7a:115c:a1e0::1",
+    serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] },
+  };
+  serve.mockImplementation(async () => currentServe);
+  try {
+    const service = getManagedConnect();
+    await service.run({ action: "connect-tailscale" });
+    expect(service.status.state).toBe("online");
+
+    // Funnel turns on while Serve is online: connect-pair must validate, drop route, and issue NO QR.
+    currentServe = {
+      ...currentServe,
+      serve: { state: "on", proxyPort: 12345, funnel: true, handlers: [{ ...defaultServeHandler, funnel: true }] },
+    };
+    await service.run({ action: "connect-pair" });
+    expect(service.status.state).toBe("failed");
+    expect(service.status.invite).toBeUndefined();
+    expect(service.status.detail).toContain("Funnel");
+
+    // Turn Funnel back off, bring Serve back online, then turn Funnel on and trigger recheck().
+    currentServe = {
+      ...currentServe,
+      serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] },
+    };
+    await service.run({ action: "connect-retry" });
+    expect(service.status.state).toBe("online");
+    currentServe = {
+      ...currentServe,
+      serve: { state: "on", proxyPort: 12345, funnel: true, handlers: [{ ...defaultServeHandler, funnel: true }] },
+    };
+    service.recheck();
+    await vi.waitFor(() => expect(service.status.state).toBe("failed"));
+    expect(service.status.detail).toContain("Funnel");
+
+    // Same for Direct over tailnet when Tailscale disconnects while online.
+    await service.run({ action: "connect-unlink" });
+    currentServe = {
+      ...currentServe,
+      serve: { state: "off", funnel: false, handlers: [] },
+    };
+    await service.run({ action: "connect-tailscale-direct" });
+    expect(service.status.state).toBe("online");
+    currentServe = {
+      ...currentServe,
+      connected: false,
+      deviceState: "stopped",
+    };
+    await service.run({ action: "connect-pair" });
+    expect(service.status.state).toBe("reconnecting");
+    expect(service.status.invite).toBeUndefined();
+    expect(service.status.detail).toContain("Tailscale isn’t connected");
+  } finally {
+    serve.mockImplementation(async () => ({
+      connected: true, dnsName: "studio.example.ts.net", deviceState: "running",
+      tailnetIPv4: "100.64.10.1", tailnetIPv6: "fd7a:115c:a1e0::1", magicDnsEnabled: true,
+      serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] },
+    }));
+  }
+});
+
+// Review Finding 3: a failed unlink keeps saved phones, route, and Revoke buttons visible.
+it("preserves saved route and phones when unlink fails to delete storage", async () => {
+  await prepare();
+  serve.mockImplementation(async () => ({
+    connected: true,
+    deviceState: "running",
+    dnsName: "studio.example.ts.net",
+    magicDnsEnabled: true,
+    tailnetIPv4: "100.64.10.1",
+    tailnetIPv6: "fd7a:115c:a1e0::1",
+    serve: { state: "off", funnel: false, handlers: [] },
+  }));
+  try {
+    const service = getManagedConnect();
+    await service.run({ action: "connect-tailscale-direct" });
+    state.saved = { ...state.saved!, devices: [{ key: phoneA, send: true }] };
+    await service.run({ action: "connect-retry" });
+    expect(service.status.devices).toEqual([{ key: phoneA, send: true }]);
+
+    state.failSave = true;
+    await service.run({ action: "connect-unlink" });
+    expect(service.status).toMatchObject({
+      linked: true,
+      state: "failed",
+      route: "tailscale-direct",
+      hostname: "studio.example.ts.net",
+      port: 12345,
+      devices: [{ key: phoneA, send: true }],
+      detail: "Couldn’t unlink. These iPhones are still saved. Try again.",
+    });
+  } finally {
+    serve.mockImplementation(async () => ({
+      connected: true, dnsName: "studio.example.ts.net", deviceState: "running",
+      tailnetIPv4: "100.64.10.1", tailnetIPv6: "fd7a:115c:a1e0::1", magicDnsEnabled: true,
+      serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] },
+    }));
+  }
+});
+
+// Review Finding 7: Serve explains tailnet-only listener instead of saying the listener isn't running.
+it("explains when Tailscale Serve is blocked by a tailnet-IP-only listener", async () => {
+  await prepare();
+  state.loopbackPort = undefined;
+  state.listener = { mode: "gateway", listenHost: "100.64.10.1", listenPort: 12345, listenerRunning: true };
+  const service = getManagedConnect();
+  await service.run({ action: "connect-tailscale" });
+  expect(service.status.state).toBe("failed");
+  expect(service.status.detail).toBe("PwrAgent listens on 100.64.10.1 only. Tailscale Serve needs 127.0.0.1 or 0.0.0.0.");
 });

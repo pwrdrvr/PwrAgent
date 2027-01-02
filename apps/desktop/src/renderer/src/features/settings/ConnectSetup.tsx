@@ -340,7 +340,10 @@ export function ConnectSetup({
   useImperativeHandle(pairRef, () => () => {
     if (status?.linked && tailscale) {
       setSwitchRouteOpen(true);
-      requestAnimationFrame(() => switchRouteRef.current?.scrollIntoView?.({ block: "nearest" }));
+      requestAnimationFrame(() => {
+        switchRouteRef.current?.scrollIntoView?.({ block: "nearest" });
+        switchRouteRef.current?.querySelector<HTMLElement>("summary")?.focus({ preventScroll: true });
+      });
       return;
     }
     if (gatewayEnabled) void run({ action: repair || expired ? "connect-repair" : "connect-gateway" }, true);
@@ -371,7 +374,7 @@ export function ConnectSetup({
     node.scrollIntoView?.({ block: "center", inline: "nearest" });
   }, [qrNonce]);
   const repairing = busy === "connect-repair";
-  if (!status && configure) {
+  if ((!status || (status.state === "starting" && !status.linked && !busy)) && configure) {
     return <div className="cloudflare-setup">
       <strong>iPhones</strong>
       <SettingsPendingIndicator pending label="Checking Connect…" />
@@ -624,7 +627,7 @@ export function ConnectSetup({
           </div>
         </>}
         <div className="settings-button-row">
-          {status.state === "failed" && (!showRepair || (renewing && !repairing)) && button(tailscale ? "Retry connection" : "Retry Connect", { action: "connect-retry" }, !showRepair)}
+          {(status.state === "failed" || (tailscale && status.state === "reconnecting")) && (!showRepair || (renewing && !repairing)) && button(tailscale ? "Retry connection" : "Retry Connect", { action: "connect-retry" }, !showRepair)}
           {enabled && !showRepair && status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
           {status.invite && button("Cancel pairing", { action: "connect-dismiss" })}
           {!confirmUnlink && <button type="button" className="button button--secondary"

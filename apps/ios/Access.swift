@@ -653,6 +653,7 @@ final class Access {
       defer { opening.remove(id) }
       let version = generation
       let socket = TailnetSocket(url: url)
+      opening.remove(id)
       sockets[id] = socket
       do {
         try await socket.open()

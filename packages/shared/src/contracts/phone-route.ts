@@ -244,6 +244,7 @@ export type DirectPhoneProblemCode =
   | "other-host"
   | "tailscale-off"
   | "no-address"
+  | "magic-dns-off"
   | "saved-name-changed"
   | "saved-port-changed";
 
@@ -326,7 +327,8 @@ export function directPhoneAddress(input: {
     };
   }
   const dnsName = status.magicDnsEnabled !== false ? normalizeMagicDnsHost(status.dnsName) : undefined;
-  if (!dnsName && !tailnetIpv4) {
+  const normalizedSavedHost = savedHost?.trim().replace(/\.$/, "").toLowerCase();
+  if (tailnetIps.length === 0 || (!normalizedSavedHost && !dnsName && !tailnetIpv4)) {
     return {
       ok: false,
       code: "no-address",
@@ -342,19 +344,56 @@ export function directPhoneAddress(input: {
       detail: `iPhones were paired with port ${savedPort}, but PwrAgent listens on ${listenPort}. Change Listen port back, or unlink and pair again.`,
     };
   }
-  const normalizedSavedHost = savedHost?.trim().replace(/\.$/, "").toLowerCase();
   if (normalizedSavedHost) {
-    const allowedHosts = new Set([dnsName, tailnetIpv4].filter((value): value is string => Boolean(value)));
-    if (!allowedHosts.has(normalizedSavedHost)) {
-      const current = dnsName ?? tailnetIpv4!;
+    if (tailnetMagicDnsHost(normalizedSavedHost)) {
+      if (status.magicDnsEnabled === false) {
+        return {
+          ok: false,
+          code: "magic-dns-off",
+          transient: false,
+          detail: `MagicDNS is off, so iPhones can’t find ${normalizedSavedHost}. Turn it on in your tailnet’s DNS settings.`,
+        };
+      }
+      if (dnsName) {
+        if (dnsName !== normalizedSavedHost) {
+          return {
+            ok: false,
+            code: "saved-name-changed",
+            transient: false,
+            detail: `iPhones were paired with ${normalizedSavedHost}, but this computer is now ${dnsName}. Restore the old name, or unlink and pair again.`,
+          };
+        }
+        return { ok: true, hostname: normalizedSavedHost, port: listenPort, tailnetIps };
+      }
+      // Tailscale CLI is blocked, so the DNS name cannot be read; trust the saved name
+      // and enforce the local-address check against the live tailnet interface IPs.
+      if (status.deviceState === "cli-blocked") {
+        return { ok: true, hostname: normalizedSavedHost, port: listenPort, tailnetIps };
+      }
+      return {
+        ok: false,
+        code: "magic-dns-off",
+        transient: false,
+        detail: `MagicDNS is off, so iPhones can’t find ${normalizedSavedHost}. Turn it on in your tailnet’s DNS settings.`,
+      };
+    }
+    if (tailnetIpv4 && tailnetIpv4 === normalizedSavedHost) {
+      return { ok: true, hostname: normalizedSavedHost, port: listenPort, tailnetIps };
+    }
+    if (tailnetIpv4) {
       return {
         ok: false,
         code: "saved-name-changed",
         transient: false,
-        detail: `iPhones were paired with ${normalizedSavedHost}, but this computer is now ${current}. Restore the old name, or unlink and pair again.`,
+        detail: `iPhones were paired with ${normalizedSavedHost}, but this computer is now ${tailnetIpv4}. Restore the old name, or unlink and pair again.`,
       };
     }
-    return { ok: true, hostname: normalizedSavedHost, port: listenPort, tailnetIps };
+    return {
+      ok: false,
+      code: "no-address",
+      transient: false,
+      detail: "This computer has no tailnet IPv4 address.",
+    };
   }
   return {
     ok: true,

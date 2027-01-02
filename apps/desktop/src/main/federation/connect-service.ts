@@ -142,12 +142,27 @@ async function protectedGateway(saved: Awaited<ReturnType<typeof savedGateway>>,
   return { gateway, active, hostname, version, policy };
 }
 
+type TailnetValidationResult =
+  | { ok: true }
+  | { ok: false; transient: boolean; detail: string };
+
+const LOOPBACK_OR_WILDCARD_HOSTS = new Set(["", "127.0.0.1", "::1", "[::1]", "localhost", "0.0.0.0", "::", "[::]", "*"]);
+
 async function tailnetGateway(record: ConnectRegistration | undefined, signal: AbortSignal, claim: () => void) {
   const read = () => getFederationTailscaleService().readStatus();
   const status = await read();
   signal.throwIfAborted();
   const owner = getConnectOwner();
   const expectedListenPort = owner.loopbackListenPort?.();
+  const listener = owner.directListenerInfo?.();
+  if (
+    expectedListenPort === undefined
+    && listener?.listenerRunning
+    && listener.listenHost
+    && !LOOPBACK_OR_WILDCARD_HOSTS.has(listener.listenHost.trim().toLowerCase())
+  ) {
+    throw new SetupFailure(`PwrAgent listens on ${listener.listenHost.trim()} only. Tailscale Serve needs 127.0.0.1 or 0.0.0.0.`);
+  }
   const savedPort = record ? (record.port ?? 443) : undefined;
   const resolved = servePhoneAddress({
     status,
@@ -164,19 +179,39 @@ async function tailnetGateway(record: ConnectRegistration | undefined, signal: A
   if (!gateway) throw new TailnetPending("The Federation listener isn’t running.");
   claim();
   const active = () => !signal.aborted && current() === gateway;
-  const tailnetReady = async () => {
-    if (!active()) return false;
+  const validate = async (): Promise<TailnetValidationResult> => {
+    if (!active()) return { ok: false, transient: true, detail: "The Federation listener isn’t running." };
     const next = await read();
+    const liveOwner = getConnectOwner();
+    const liveLoopbackPort = liveOwner.loopbackListenPort?.();
+    const liveListener = liveOwner.directListenerInfo?.();
+    if (
+      liveLoopbackPort === undefined
+      && liveListener?.listenerRunning
+      && liveListener.listenHost
+      && !LOOPBACK_OR_WILDCARD_HOSTS.has(liveListener.listenHost.trim().toLowerCase())
+    ) {
+      return {
+        ok: false,
+        transient: false,
+        detail: `PwrAgent listens on ${liveListener.listenHost.trim()} only. Tailscale Serve needs 127.0.0.1 or 0.0.0.0.`,
+      };
+    }
     const check = servePhoneAddress({
       status: next,
-      expectedListenPort: getConnectOwner().loopbackListenPort?.() ?? resolved.proxyPort,
+      expectedListenPort: liveLoopbackPort ?? resolved.proxyPort,
       savedHost: resolved.hostname,
       savedPort: resolved.port,
     });
-    return active() && check.ok && check.hostname === resolved.hostname
-      && check.port === resolved.port && check.proxyPort === resolved.proxyPort;
+    if (!active()) return { ok: false, transient: true, detail: "The Federation listener isn’t running." };
+    if (!check.ok) return { ok: false, transient: check.transient, detail: check.detail };
+    if (check.hostname !== resolved.hostname || check.port !== resolved.port || check.proxyPort !== resolved.proxyPort) {
+      return { ok: false, transient: false, detail: "Tailscale Serve settings changed. Retry connection or unlink and pair again." };
+    }
+    return { ok: true };
   };
-  return { kind: "tailscale-serve" as const, hostname: resolved.hostname, port: resolved.port, gateway, active, tailnetReady };
+  const tailnetReady = async () => (await validate()).ok;
+  return { kind: "tailscale-serve" as const, hostname: resolved.hostname, port: resolved.port, gateway, active, validate, tailnetReady };
 }
 
 async function directTailnetGateway(record: ConnectRegistration | undefined, signal: AbortSignal, claim: () => void) {
@@ -203,8 +238,8 @@ async function directTailnetGateway(record: ConnectRegistration | undefined, sig
   if (!gateway) throw new TailnetPending("The Federation listener isn’t running.");
   claim();
   const active = () => !signal.aborted && current() === gateway;
-  const directReady = async () => {
-    if (!active()) return { ok: false, localTailnetIps: [] as readonly string[] };
+  const checkDirect = async (): Promise<(TailnetValidationResult & { tailnetIps?: readonly string[] })> => {
+    if (!active()) return { ok: false, transient: true, detail: "The Federation listener isn’t running." };
     const next = await read();
     const live = getConnectOwner().directListenerInfo();
     const check = directPhoneAddress({
@@ -216,12 +251,22 @@ async function directTailnetGateway(record: ConnectRegistration | undefined, sig
       savedHost: resolved.hostname,
       savedPort: resolved.port,
     });
-    if (!active() || !check.ok || check.hostname !== resolved.hostname || check.port !== resolved.port) {
-      return { ok: false, localTailnetIps: [] as readonly string[] };
+    if (!active()) return { ok: false, transient: true, detail: "The Federation listener isn’t running." };
+    if (!check.ok) return { ok: false, transient: check.transient, detail: check.detail };
+    if (check.hostname !== resolved.hostname || check.port !== resolved.port) {
+      return { ok: false, transient: false, detail: "The Direct over tailnet address changed. Retry connection or unlink and pair again." };
     }
-    return { ok: true, localTailnetIps: check.tailnetIps };
+    return { ok: true, tailnetIps: check.tailnetIps };
   };
-  return { kind: "tailscale-direct" as const, hostname: resolved.hostname, port: resolved.port, gateway, active, directReady };
+  const validate = async (): Promise<TailnetValidationResult> => {
+    const res = await checkDirect();
+    return res.ok ? { ok: true } : res;
+  };
+  const directReady = async () => {
+    const res = await checkDirect();
+    return res.ok ? { ok: true, localTailnetIps: res.tailnetIps ?? [] } : { ok: false, localTailnetIps: [] as readonly string[] };
+  };
+  return { kind: "tailscale-direct" as const, hostname: resolved.hostname, port: resolved.port, gateway, active, validate, directReady };
 }
 
 /** How many removed phones a gateway remembers, so that each can still learn of it. */
@@ -264,6 +309,7 @@ class ManagedConnect {
   private unlinking = 0;
   private controller?: AbortController;
   private active?: () => boolean;
+  private validate?: () => Promise<TailnetValidationResult>;
   private work = Promise.resolve();
   private retry?: NodeJS.Timeout;
   private failures = 0;
@@ -408,7 +454,6 @@ class ManagedConnect {
     if (request.action === "connect-unlink") {
       this.cancel();
       this.withdraw();
-      this.saved = undefined;
       this.unlinking++;
       return this.enqueue(request, false).finally(() => { this.unlinking--; });
     }
@@ -482,10 +527,32 @@ class ManagedConnect {
     this.cancel();
     this.pairing.cancel();
     this.active = undefined;
+    this.validate = undefined;
     this.publicKey = undefined;
     if (this.held) getRuntimeLeaseManager().release("federation", "connect");
     this.held = false;
     if (!this.service) this.setRegistration(undefined);
+  }
+
+  private failTailnetValidation(check: { transient: boolean; detail: string }) {
+    this.stop();
+    const reason = check.transient ? "tailnet-pending" : "setup";
+    if (this.logged !== reason) {
+      this.logged = reason;
+      log.warn("Connect phone route unavailable", { reason, retrying: check.transient });
+    }
+    if (check.transient) {
+      const quiet = this.failures < QUIET_RETRIES;
+      this.recheckIn(Math.min(MAX_RETRY_MS, 2000 * 2 ** Math.min(this.failures, QUIET_RETRIES)));
+      this.failures++;
+      if (quiet) {
+        this.state = { linked: true, state: "reconnecting", detail: check.detail };
+        return;
+      }
+    } else {
+      this.recheckIn(REPAIR_CHECK_MS);
+    }
+    this.state = { linked: true, state: "failed", detail: check.detail };
   }
 
   /** The approvals no longer stand. Ends every phone session. */
@@ -548,6 +615,15 @@ class ManagedConnect {
       if (!record || !online || !getRuntimeLeaseManager().snapshot("federation").leaseHeld) throw new Error("Connect is offline.");
       if (action === "connect-pair") {
         if (this.state.state !== "online" || record.devices.length >= 16) throw new Error("Cannot add a phone.");
+        if (this.validate) {
+          const validate = this.validate;
+          const check = await validate();
+          if (this.stopped || this.unlinking || this.validate !== validate || !this.active?.() || this.controller?.signal.aborted) return;
+          if (!check.ok) {
+            this.failTailnetValidation(check);
+            return;
+          }
+        }
         this.pairing.begin();
         return;
       }
@@ -567,8 +643,16 @@ class ManagedConnect {
     }
     if (action === "connect-status") return;
     if (this.unlinking && action !== "connect-unlink") return;
-    // A check queued behind the one that opened the route has nothing to do.
-    if (automatic && this.state.state === "online" && this.active?.()) return;
+    // A check queued behind the one that opened the route has nothing to do,
+    // except tailnet routes whose external Tailscale/listener state can drift while online.
+    if (automatic && this.state.state === "online" && this.active?.()) {
+      if (!this.validate) return;
+      const validate = this.validate;
+      const check = await validate();
+      if (this.stopped || this.unlinking || this.validate !== validate || !this.active?.() || this.controller?.signal.aborted) return;
+      if (!check.ok) this.failTailnetValidation(check);
+      return;
+    }
     // Reject a wrong-route request before touching a live route.
     const existing = this.registration ?? this.saved;
     const existingRoute = phoneRegistrationRoute(existing);
@@ -604,7 +688,11 @@ class ManagedConnect {
         signal.throwIfAborted();
         const oldRoute = phoneRegistrationRoute(existingRecord);
         this.claim();
-        await saveConnectRegistration(undefined);
+        try {
+          await saveConnectRegistration(undefined);
+        } catch {
+          throw new SetupFailure("Couldn’t unlink. These iPhones are still saved. Try again.");
+        }
         this.stop();
         this.withdraw();
         this.saved = undefined;
@@ -679,6 +767,8 @@ class ManagedConnect {
         this.start(record, target, signal);
         this.state = { linked: true, state: "online" };
         this.failures = 0;
+        if (this.logged) log.info("Connect phone route restored", { after: this.logged });
+        this.logged = undefined;
         return;
       }
       if (recordRoute === "tailscale-serve" || (!record && action === "connect-tailscale")) {
@@ -702,6 +792,8 @@ class ManagedConnect {
         this.start(record, target, signal);
         this.state = { linked: true, state: "online" };
         this.failures = 0;
+        if (this.logged) log.info("Connect phone route restored", { after: this.logged });
+        this.logged = undefined;
         return;
       }
       if (record && !recordRoute) {
@@ -864,6 +956,7 @@ class ManagedConnect {
     const active = () => !signal.aborted && getRuntimeLeaseManager().snapshot("federation").leaseHeld
       && target.active() && !!attached?.();
     this.active = active;
+    this.validate = "validate" in target ? target.validate : undefined;
     let attached: (() => boolean) | undefined;
     attached = target.gateway.attachPhone(target.hostname, {
       ...options(), signal,

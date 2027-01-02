@@ -679,12 +679,9 @@ export class FederationGatewayWebSocketServer {
   attachPhone(
     hostname: string,
     options: ConnectHostOptions,
-    policy?: PhoneIngressPolicy | (() => Promise<boolean>),
+    policy: PhoneIngressPolicy,
   ) {
-    const resolved: PhoneIngressPolicy =
-      typeof policy === "function"
-        ? { kind: "tailscale-serve", port: 443, ready: policy }
-        : policy ?? { kind: "cloudflare" };
+    const resolved = policy;
     const verify = this.options.verifyCloudflareAccessAssertion;
     if (
       !this.httpServer

@@ -2903,7 +2903,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     }
     return runtime;
   })() : undefined;
-  if (bootMode === "active-profile") void getManagedConnect().run({ action: "restore" });
+  if (bootMode === "active-profile") {
+    ownerSubscriptions.add(federationRuntime.onListenerStarted(() => {
+      getManagedConnect().recheck();
+    }));
+    void getManagedConnect().run({ action: "restore" });
+  }
   const outpost: OutpostOwner = federationRuntime;
   return {
     isRunning, registry, service, config, settings, embeddings, knowledge, managedEmbeddings, federationRuntime: outpost, messagingRuntime,

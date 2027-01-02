@@ -1,6 +1,9 @@
 import http from "node:http";
+import net from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
 import { generateFederationIdentityKeyPair } from "../federation-identity";
+import { subprotocol } from "../pwf3-transport/ws-carrier";
 import {
   FederationGatewayWebSocketServer,
   verifyDirectTailnetPhoneUpgrade,
@@ -186,6 +189,54 @@ describe("directPhoneAddress", () => {
       savedHost: "studio.example.ts.net",
       savedPort: 47830,
     })).toMatchObject({ ok: false, code: "saved-port-changed", transient: false });
+
+    // Review Finding 2: saved MagicDNS name survives cli-blocked without telling user to unlink.
+    expect(directPhoneAddress({
+      mode: "gateway",
+      listenHost: "0.0.0.0",
+      listenPort: 47830,
+      listenerRunning: true,
+      status: {
+        ...runningTailscale,
+        deviceState: "cli-blocked",
+        connected: false,
+        dnsName: undefined,
+      },
+      savedHost: "studio.example.ts.net",
+      savedPort: 47830,
+    })).toEqual({
+      ok: true,
+      hostname: "studio.example.ts.net",
+      port: 47830,
+      tailnetIps: ["100.64.10.1", "fd7a:115c:a1e0::1"],
+    });
+
+    // Review Finding 2: MagicDNS off explains MagicDNS instead of claiming a rename.
+    expect(directPhoneAddress({
+      mode: "gateway",
+      listenHost: "0.0.0.0",
+      listenPort: 47830,
+      listenerRunning: true,
+      status: { ...runningTailscale, magicDnsEnabled: false },
+      savedHost: "studio.example.ts.net",
+      savedPort: 47830,
+    })).toEqual({
+      ok: false,
+      code: "magic-dns-off",
+      transient: false,
+      detail: "MagicDNS is off, so iPhones can’t find studio.example.ts.net. Turn it on in your tailnet’s DNS settings.",
+    });
+
+    // Genuine MagicDNS rename still reports saved-name-changed.
+    expect(directPhoneAddress({
+      mode: "gateway",
+      listenHost: "0.0.0.0",
+      listenPort: 47830,
+      listenerRunning: true,
+      status: { ...runningTailscale, dnsName: "renamed.example.ts.net" },
+      savedHost: "studio.example.ts.net",
+      savedPort: 47830,
+    })).toMatchObject({ ok: false, code: "saved-name-changed", transient: false });
   });
 });
 
@@ -258,5 +309,102 @@ describe("FederationGatewayWebSocketServer.closeCloudflareConnections isolation"
     server.closeCloudflareConnections();
     expect(cfAttached()).toBe(false);
     cfController.abort();
+  });
+
+  // Review Finding 9: real server upgrade admission and rejection for Direct over tailnet.
+  it("admits a valid Direct over tailnet upgrade with 101 and rejects LAN, loopback, and wrong local address with 403", async () => {
+    const keys = generateFederationIdentityKeyPair();
+    server = new FederationGatewayWebSocketServer({
+      gatewayInstanceId: "gateway_direct_upgrade",
+      host: "127.0.0.1",
+      port: 0,
+      gatewayPrivateKeyPem: keys.privateKeyPem,
+      gatewayPublicKeyPem: keys.publicKeyPem,
+      store: {
+        upsertPeer: vi.fn(),
+        getPeer: vi.fn(),
+        createEnrollment: vi.fn(),
+        findMatchingPendingEnrollment: vi.fn(),
+        markEnrollmentUsed: vi.fn(),
+        appendAudit: vi.fn(),
+      },
+    });
+    const started = await server.start();
+    const controller = new AbortController();
+    const rawHttpServer = (server as unknown as { httpServer: http.Server }).httpServer;
+    let fakeRemote = "100.64.10.2";
+    let fakeLocal = "100.64.10.1";
+    rawHttpServer.prependListener("connection", (socket: net.Socket) => {
+      Object.defineProperty(socket, "remoteAddress", { value: fakeRemote, configurable: true });
+      Object.defineProperty(socket, "localAddress", { value: fakeLocal, configurable: true });
+    });
+
+    server.attachPhone("studio.example.ts.net", {
+      signal: controller.signal,
+      origin: "null",
+      identity: {
+        id: "host_direct",
+        key: Buffer.alloc(32, 1),
+        sign: () => Buffer.alloc(64, 3),
+      },
+      local: {
+        pairing: () => true,
+        observe: () => {},
+        pins: () => [],
+        subscribe: () => () => {},
+      },
+      services: new Map(),
+      handle: async () => new Uint8Array(),
+      closed: () => {},
+    } as never, {
+      kind: "tailscale-direct",
+      port: started.port,
+      ready: async () => ({ ok: true, localTailnetIps: ["100.64.10.1"] }),
+    });
+
+    const dial = (hostHeader: string) => new Promise<{ statusCode: number }>((resolve) => {
+      const ws = new WebSocket(`${started.url}/v3/fed/ws`, subprotocol, {
+        headers: {
+          host: hostHeader,
+          "x-pwragent-device": "1",
+        },
+      });
+      ws.once("open", () => {
+        ws.terminate();
+        resolve({ statusCode: 101 });
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        res.resume();
+        resolve({ statusCode: res.statusCode ?? 0 });
+      });
+      ws.once("error", () => {
+        // Handled by unexpected-response for HTTP 403 rejections.
+      });
+    });
+
+    try {
+      // Valid tailnet peer with bare Host (NWConnection) and host:port Host both get 101.
+      fakeRemote = "100.64.10.2";
+      fakeLocal = "100.64.10.1";
+      expect(await dial("studio.example.ts.net")).toEqual({ statusCode: 101 });
+      expect(await dial(`studio.example.ts.net:${started.port}`)).toEqual({ statusCode: 101 });
+
+      // LAN peer gets 403.
+      fakeRemote = "192.168.1.50";
+      fakeLocal = "100.64.10.1";
+      expect(await dial("studio.example.ts.net")).toEqual({ statusCode: 403 });
+
+      // Loopback peer gets 403.
+      fakeRemote = "127.0.0.1";
+      fakeLocal = "100.64.10.1";
+      expect(await dial("studio.example.ts.net")).toEqual({ statusCode: 403 });
+
+      // Wrong local address gets 403.
+      fakeRemote = "100.64.10.2";
+      fakeLocal = "192.168.1.10";
+      expect(await dial("studio.example.ts.net")).toEqual({ statusCode: 403 });
+    } finally {
+      controller.abort();
+    }
   });
 });
