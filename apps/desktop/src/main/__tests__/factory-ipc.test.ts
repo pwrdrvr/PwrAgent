@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import type { BrowserWindow } from "electron";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  FACTORY_MERGE_PR_CHANNEL, FACTORY_READY_PR_CHANNEL, FACTORY_PROJECTS_BATCH_CHANNEL,
+  FACTORY_MERGE_PR_CHANNEL, FACTORY_READY_PR_CHANNEL, FACTORY_PROJECTS_BATCH_CHANNEL, FACTORY_LAUNCH_UX_ACTION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL,
   FACTORY_FLEET_CHANNEL, FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
   FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
@@ -432,4 +432,33 @@ it("Director voice's Voice settings opens AI Providers → Codex from Factory an
   expect(() => invoke(FACTORY_OPEN_SETTINGS_CHANNEL, main, { destination: "director-voice" })).toThrow();
   expect(() => invoke(FACTORY_OPEN_SETTINGS_CHANNEL, factory, { destination: "billing" })).toThrow();
   expect(mocks.openSettings).toHaveBeenCalledTimes(2);
+});
+
+it("limits Factory UX evidence actions to local operator top frames and rejects remote instanceId", () => {
+  const runUx = vi.fn(async () => ({ ok: true as const, action: "ux_design_started" as const, headOid: "a".repeat(40) }));
+  registerFactoryIpcHandlers({
+    readFactoryProject: read,
+    listFactoryProjects: list,
+    runFactoryLaunchUxAction: runUx,
+  });
+  const local = windowFrame(WINDOW_KIND_MAIN);
+  const factory = windowFrame(WINDOW_KIND_FACTORY);
+  const remoteMain = windowFrame(WINDOW_KIND_MAIN, true);
+  const remoteFactory = windowFrame(WINDOW_KIND_FACTORY, true);
+  const request = {
+    action: "start_design" as const,
+    projectKey: "directory:/repo",
+    backend: "codex" as const,
+    threadId: "t1",
+    approval: { headOid: "a".repeat(40), baseOid: "b".repeat(40), policyKey: "p1" },
+  };
+  for (const denied of [remoteMain, remoteFactory, { ...local, senderFrame: {} }, { ...factory, senderFrame: {} }]) {
+    expect(() => invoke(FACTORY_LAUNCH_UX_ACTION_CHANNEL, denied, request)).toThrow("local operator");
+  }
+  expect(() => invoke(FACTORY_LAUNCH_UX_ACTION_CHANNEL, factory, { ...request, instanceId: "peer-1" })).toThrow("owning machine");
+  expect(runUx).not.toHaveBeenCalled();
+
+  invoke(FACTORY_LAUNCH_UX_ACTION_CHANNEL, local, request);
+  invoke(FACTORY_LAUNCH_UX_ACTION_CHANNEL, factory, request);
+  expect(runUx).toHaveBeenCalledTimes(2);
 });

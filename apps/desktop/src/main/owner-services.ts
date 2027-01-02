@@ -1921,6 +1921,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       if (!factoryConditionalMergeRef) throw new Error("The pull request is published. Factory cannot observe its merge yet.");
       return factoryConditionalMergeRef.observePublication(publication);
     },
+    onUxUpdated: () => {
+      void service.requestFactoryLaunch().catch(() => undefined);
+    },
   });
   ownerSubscriptions.add(service.installFactoryLaunchRecovery({
     readAutomation: launchAuthority.readAutomation,

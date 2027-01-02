@@ -248,6 +248,8 @@ import {
   resolveEffectiveProjectWorkflow,
   resolveFactoryProjectAutomation,
   type FactoryAdvanceLocalStepResultPayload,
+  type FactoryLaunchUxActionRequestPayload,
+  type FactoryLaunchUxActionResultPayload,
   type FactoryProjectSetupRequest,
   type FactoryProjectSetupSnapshot,
   type FactoryListProjectSkillsRequestPayload,
@@ -5560,6 +5562,12 @@ class DesktopAppServerService {
         },
         hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
         stoppedTurn: (identity) => this.factoryStoppedTurns.waiting(buildThreadIdentityKey(identity.backend, identity.threadId)),
+        hasUxState: !options?.launch && this.factoryLaunchOwner?.uxHasState
+          ? (workspace) => this.factoryLaunchOwner!.uxHasState!(workspace)
+          : undefined,
+        inspectUx: !options?.launch && this.factoryLaunchOwner?.uxInspect
+          ? (item) => this.factoryLaunchOwner!.uxInspect!(item)
+          : undefined,
         isLiveReviewRunning: (identity) => {
           if (!registry) return false;
           for (const live of registry.reviewsInProgress()) {
@@ -5661,11 +5669,13 @@ class DesktopAppServerService {
           .filter(item => item.repositoryKey && request.repositoryKeys.includes(item.repositoryKey) && !item.peer)
       : await this.readLocalOnlyFactoryItems([...matched.keys()], { repoKeyByProjectKey: matched });
     const truncated = allItems.length > FACTORY_PEER_LOCAL_ITEMS_LIMIT;
-    // Only this machine can start the step. Peers get the reason in the row's text.
+    // Only this machine can start steps or UX actions. Peers get the reason in the row's text.
     const items = (truncated ? allItems.slice(0, FACTORY_PEER_LOCAL_ITEMS_LIMIT) : allItems).map((item) => {
-      if (!item.disposition.stoppedTurn) return item;
+      if (!item.disposition.stoppedTurn && !item.uxAction) return item;
+      const { uxAction: _ownerOnlyUx, ...withoutUx } = item;
+      if (!item.disposition.stoppedTurn) return withoutUx;
       const { stoppedTurn: _ownerOnly, ...disposition } = item.disposition;
-      return { ...item, disposition };
+      return { ...withoutUx, disposition };
     });
     return {
       items,
@@ -6547,6 +6557,30 @@ class DesktopAppServerService {
   async approveFactoryLaunch(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> {
     if (!this.factoryLaunchScheduler) throw new Error("Wait for the local Factory owner to finish starting.");
     return await this.factoryLaunchScheduler.approve(request);
+  }
+
+  async runFactoryLaunchUxAction(
+    request: FactoryLaunchUxActionRequestPayload,
+  ): Promise<FactoryLaunchUxActionResultPayload> {
+    if (request.instanceId) {
+      throw new Error("Approve Factory UX actions on the owning machine.");
+    }
+    if (!this.factoryLaunchOwner?.runUxAction || !this.factoryLaunchLeaseHeld()) {
+      throw new Error("Wait for the local Factory owner to finish starting.");
+    }
+    const items = await this.readLocalOnlyFactoryItems([request.projectKey]);
+    const item = items.find((candidate) => (
+      !candidate.peer
+      && candidate.projectKey === request.projectKey
+      && candidate.backend === request.backend
+      && candidate.threadId === request.threadId
+    ));
+    if (!item) {
+      throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
+    }
+    const result = await this.factoryLaunchOwner.runUxAction(item, request);
+    this.factoryLaunchScheduler?.request();
+    return result;
   }
 
   private scheduleAutomaticFactorySteps(items: readonly FactoryLocalItem[]) {
