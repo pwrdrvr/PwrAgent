@@ -14814,7 +14814,17 @@ export class CodexAppServerClient {
           now: this.now(),
         });
       }
-      return { threadId, turnId };
+      const reportedModel = extractStringProperty(turn, "model")
+      ?? extractStringProperty(result, "model");
+    const reportedReasoningEffort = extractStringProperty(turn, "reasoningEffort", "reasoning_effort", "effort")
+      ?? extractStringProperty(result, "reasoningEffort", "reasoning_effort", "effort");
+
+    return {
+      threadId,
+      turnId,
+      ...(reportedModel ? { model: reportedModel } : {}),
+      ...(reportedReasoningEffort ? { reasoningEffort: reportedReasoningEffort } : {}),
+    };
     });
   }
 
@@ -14917,12 +14927,19 @@ export class CodexAppServerClient {
   }): Promise<{
     threadId: string;
     turnId: string;
+    model?: string;
+    reasoningEffort?: string;
   }> {
     if (this.startingTurns.has(params.threadId)) throw new Error("This Codex thread already has a turn starting.");
     return await this.withTurnStart(params.threadId, () => this.startOrdinaryTurn(params));
   }
 
-  private async startOrdinaryTurn(params: Parameters<CodexAppServerClient["startTurn"]>[0]): Promise<{ threadId: string; turnId: string }> {
+  private async startOrdinaryTurn(params: Parameters<CodexAppServerClient["startTurn"]>[0]): Promise<{
+    threadId: string;
+    turnId: string;
+    model?: string;
+    reasoningEffort?: string;
+  }> {
     params = this.withAgentEnvironmentPolicy(params);
     await this.ensureInitialized();
     const restoreFactoryConfig = this.factoryConfiguredThreads.has(params.threadId);
@@ -15152,7 +15169,17 @@ export class CodexAppServerClient {
       input: params.input,
     });
 
-    return { threadId, turnId };
+    const reportedModel = extractStringProperty(turn, "model")
+      ?? extractStringProperty(result, "model");
+    const reportedReasoningEffort = extractStringProperty(turn, "reasoningEffort", "reasoning_effort", "effort")
+      ?? extractStringProperty(result, "reasoningEffort", "reasoning_effort", "effort");
+
+    return {
+      threadId,
+      turnId,
+      ...(reportedModel ? { model: reportedModel } : {}),
+      ...(reportedReasoningEffort ? { reasoningEffort: reportedReasoningEffort } : {}),
+    };
   }
 
   async generateTitle(params: ThreadTitleAdapterParams): Promise<ThreadTitleAdapterResult> {
@@ -15849,6 +15876,29 @@ export class CodexAppServerClient {
     await this.connection.request("thread/unsubscribe", { threadId: params.threadId },
       this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
     return true;
+  }
+
+  /**
+   * Release an ephemeral thread that failed before its first turn was started.
+   * Clears local first-turn tracking so client restart is never blocked, and
+   * unsubscribes on a best-effort basis.
+   */
+  async discardUnusedThread(params: { threadId: string }): Promise<void> {
+    this.threadsAwaitingFirstTurn.delete(params.threadId);
+    this.freshNativeVoiceThreads.delete(params.threadId);
+    this.admittedNativeVoiceThreads.delete(params.threadId);
+    this.pendingFirstTurnThreadResults.delete(params.threadId);
+    this.pendingFirstTurnShellEnvironments.delete(params.threadId);
+    try {
+      await this.ensureInitialized();
+      await this.connection.request(
+        "thread/unsubscribe",
+        { threadId: params.threadId },
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      );
+    } catch {
+      // Ephemeral threads with no started turn may already be closed or absent.
+    }
   }
 
   async deleteThread(params: { threadId: string }): Promise<{ threadId: string }> {

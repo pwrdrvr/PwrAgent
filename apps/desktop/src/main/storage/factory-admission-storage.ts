@@ -11,6 +11,7 @@ import { SqliteFactoryWorkItemDagStore } from "@pwragent/sqlite-storage/factory-
 import { SqliteFactoryStandingStore } from "@pwragent/sqlite-storage/factory-standing-store";
 import { SqliteFactoryLandingStore } from "@pwragent/sqlite-storage/factory-landing-store";
 import { SqliteFactoryBranchReviewStore } from "@pwragent/sqlite-storage/factory-branch-review-store";
+import { SqliteFactoryPrivatePrReviewStore } from "@pwragent/sqlite-storage/factory-private-pr-review-store";
 import { SqliteFactoryAdmissionStore } from "@pwragent/sqlite-storage/factory-admission-store";
 import { SqliteFactoryLaunchSpendStore } from "@pwragent/sqlite-storage/factory-launch-spend-store";
 import { SqliteFactoryPublicationStore } from "@pwragent/sqlite-storage/factory-publication-store";
@@ -31,6 +32,10 @@ export function createFactoryLaunchSpendStorage(): SqliteFactoryLaunchSpendStore
 
 export function createFactoryBranchReviewStorage(): SqliteFactoryBranchReviewStore {
   return new SqliteFactoryBranchReviewStore(getAppStateDb());
+}
+
+export function createFactoryPrivatePrReviewStorage(): SqliteFactoryPrivatePrReviewStore {
+  return new SqliteFactoryPrivatePrReviewStore(getAppStateDb());
 }
 
 export function createFactoryPublicationStorage(): SqliteFactoryPublicationStore {

@@ -15,8 +15,14 @@ import {
   type FactoryLinkedThreadSummary,
   type FactoryLocalPullRequestState,
 } from "@pwragent/shared/factory-projection";
+import type { FactoryPrivatePrReviewRecord } from "@pwragent/shared/factory-private-pr-review";
 import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
-import { evaluateReviewCoverageDeterministic, toReviewCoverageSummary } from "@pwragent/owner-core/factory-review-coverage";
+import { evaluatePrivatePrReviewCoverage } from "@pwragent/owner-core/factory-private-pr-review";
+import {
+  classifyReviewEvidence,
+  evaluateReviewCoverageDeterministic,
+  toReviewCoverageSummary,
+} from "@pwragent/owner-core/factory-review-coverage";
 import { openFindingCount } from "../pr-status/pr-review-offer-coordinator";
 import {
   selectReviewCoverageAnchor,
@@ -27,6 +33,33 @@ import {
 const MAX_THREADS_PER_PR = 8;
 const MAX_SCANNED_THREADS_PER_PR = 64;
 const MAX_REVIEWS_PER_THREAD = 20;
+
+/**
+ * Production board-page batching cache for private PR reviews: issues at most
+ * one scoped SQLite query per board page across all requested PR numbers.
+ */
+export function createBatchedPrivatePrReviewReader(
+  readStore: () => {
+    listForPrs(
+      repository: string,
+      prNumbers: readonly number[],
+      perPrLimit?: number,
+    ): Map<number, FactoryPrivatePrReviewRecord[]>;
+  },
+  prNumbers: readonly number[],
+): (repository: { owner: string; name: string }, prNumber: number) => FactoryPrivatePrReviewRecord[] {
+  let cached: Map<number, FactoryPrivatePrReviewRecord[]> | undefined;
+  return (repository, prNumber) => {
+    if (!cached) {
+      try {
+        cached = readStore().listForPrs(`${repository.owner}/${repository.name}`, prNumbers);
+      } catch {
+        cached = new Map();
+      }
+    }
+    return cached.get(prNumber) ?? [];
+  };
+}
 /** PRs whose review coverage is evaluated at once; each may run a few Git reads. */
 const COVERAGE_CONCURRENCY = 6;
 
@@ -63,6 +96,8 @@ export interface FactoryLocalPrStatePorts {
   liveReviews: () => Iterable<FactoryLiveReviewRef>;
   /** Bounded recent reviews for one thread, newest first. */
   iterateThreadReviews: (identity: { backend: AppServerBackendKind; threadId: string }) => Iterable<ThreadReview>;
+  /** Operator-requested private review-only records for ownerless PRs. */
+  readPrivatePrReviews?: (repository: FactoryLocalRepository, prNumber: number) => readonly FactoryPrivatePrReviewRecord[];
   /** Synchronized federated navigation threads from connected/pinned peers (zero extra RPCs). */
   federatedThreads?: () => Iterable<NavigationThreadSummary> | Promise<Iterable<NavigationThreadSummary>>;
   /**
@@ -282,7 +317,7 @@ export function summarizeFactoryLocalPrState(input: {
 }): FactoryLocalPullRequestState | undefined {
   const sortedAll = [...input.threads].sort(compareThreadSummaries);
   const managedReview = input.liveReviewRunning ? "running" : input.managedReview;
-  if (sortedAll.length === 0 && !managedReview) return undefined;
+  if (sortedAll.length === 0 && !managedReview && !input.reviewCoverage) return undefined;
 
   const agentRunning = sortedAll.some((thread) => thread.running) || managedReview === "running";
   const settled = sortedAll.length > 0 && !agentRunning && sortedAll.every((thread) => thread.settled);
@@ -558,14 +593,19 @@ export async function collectFactoryLocalPrStates(
       : combinedSummaries;
 
     const reviewState = async (): Promise<LocalReviewState> => {
-      if (liveReviewRunning || !pr.headOid || pairedSummaries.length === 0) return {};
+      if (liveReviewRunning || !pr.headOid) return {};
       const head = pr.headOid.toLowerCase();
+      const privateReviews = ports.readPrivatePrReviews?.(repository, pr.number) ?? [];
+      const privateCoverage = evaluatePrivatePrReviewCoverage(privateReviews, head);
+      if (pairedSummaries.length === 0 && !privateCoverage.coverage) return {};
+
       const seenReviewIds = new Set<string>();
       const matching: ThreadReview[] = [];
       for (const { identity } of pairedSummaries.slice(0, MAX_THREADS_PER_PR)) {
         for (const review of getThreadReviews(identity)) {
           if (seenReviewIds.has(review.id)) continue;
           if (!reviewMatchesRepoPr(review, repository, pr.number)) continue;
+          if (classifyReviewEvidence(review) === "ad_hoc_opinion") continue;
           seenReviewIds.add(review.id);
           matching.push(review);
         }
@@ -573,17 +613,33 @@ export async function collectFactoryLocalPrStates(
       const covering = matching.filter((review) => !review.couldNotRun && reviewCoversHead(review, head));
       const openCount = covering.reduce((total, review) => total + openFindingCount(review), 0);
       if (openCount > 0) return { managedReview: "open_findings", openReviewFindings: openCount };
-      // A handled review of this exact head decides, as it always has.
-      // Otherwise the newest review of the PR is the anchor.
+      if (privateCoverage.openFindings > 0) {
+        return {
+          managedReview: "open_findings",
+          openReviewFindings: privateCoverage.openFindings,
+          ...(privateCoverage.coverage ? { reviewCoverage: privateCoverage.coverage } : {}),
+        };
+      }
+      // A handled managed review of this exact head decides, as it always has.
+      // Partial reviews never anchor settled coverage even if marked handled.
       let exactHandled: ThreadReview | undefined;
       for (const review of covering) {
-        if (review.status === "handled" && (!exactHandled || review.createdAt > exactHandled.createdAt)) {
+        if (
+          review.status === "handled"
+          && classifyReviewEvidence(review) === "managed_review"
+          && (!exactHandled || review.createdAt > exactHandled.createdAt)
+        ) {
           exactHandled = review;
         }
       }
       const anchor = (exactHandled ? selectReviewCoverageAnchor([exactHandled]) : undefined)
         ?? selectReviewCoverageAnchor(matching);
-      if (!anchor) return {};
+      if (!anchor) {
+        if (privateCoverage.coversExactHead && privateCoverage.coverage) {
+          return { managedReview: "settled", reviewCoverage: privateCoverage.coverage };
+        }
+        return privateCoverage.coverage ? { reviewCoverage: privateCoverage.coverage } : {};
+      }
       const coverage = ports.evaluateReviewCoverage
         ? await ports.evaluateReviewCoverage({
           prKey: buildPullRequestStatusKey({
@@ -610,10 +666,14 @@ export async function collectFactoryLocalPrStates(
           ...(coverage ? { reviewCoverage: coverage } : {}),
         };
       }
-      if (!coverage) return {};
-      return coverage.verdict === "covered"
-        ? { managedReview: "settled", reviewCoverage: coverage }
-        : { reviewCoverage: coverage };
+      if (coverage?.verdict === "covered") {
+        return { managedReview: "settled", reviewCoverage: coverage };
+      }
+      if (privateCoverage.coversExactHead && privateCoverage.coverage) {
+        return { managedReview: "settled", reviewCoverage: privateCoverage.coverage };
+      }
+      if (!coverage) return privateCoverage.coverage ? { reviewCoverage: privateCoverage.coverage } : {};
+      return { reviewCoverage: coverage };
     };
 
     pending.push({ pr, summaries, liveReviewRunning, reviewState });
