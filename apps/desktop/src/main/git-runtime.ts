@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import {
   bundledGitDirectory,
   bundledGitEnvironment,
+  bundledGitExecutable,
   isInsideDirectory,
   isPwrAgentGitPath,
   operatorSystemConfig,
@@ -12,6 +13,7 @@ import {
 } from "./bundled-git";
 import { buildPwrAgentChildProcessEnv } from "./child-process-env";
 import { getConfiguredGitCommand, getSelectedManagedGit } from "./git-command";
+import { gitShellLauncherRoot } from "./git-shell-environment";
 import { managedGitRoot } from "./managed-git-paths";
 import { resolveManagedGitRuntime } from "./managed-git-runtime";
 
@@ -42,6 +44,7 @@ function customGitPath(inheritedPath: string, command: string, bundledRoot: stri
 
   const entries = new Set<string>();
   if (commandDirectory) entries.add(commandDirectory);
+  const launchers = gitShellLauncherRoot();
   let cacheable = true;
   for (const entry of inheritedPath.split(path.delimiter)) {
     if (!entry) continue;
@@ -49,7 +52,9 @@ function customGitPath(inheritedPath: string, command: string, bundledRoot: stri
     // without a drive can depend on it, so only reuse drive-absolute entries.
     cacheable &&= process.platform === "win32" ? /^[a-z]:[\\/]/i.test(entry) : path.isAbsolute(entry);
     const resolved = path.resolve(entry);
-    if (!isInsideDirectory(bundledRoot, resolved) && !isInsideDirectory(managedRoot, resolved)) {
+    if (!isInsideDirectory(bundledRoot, resolved)
+      && !isInsideDirectory(managedRoot, resolved)
+      && !isInsideDirectory(launchers, resolved)) {
       entries.add(entry);
     }
   }
@@ -98,7 +103,14 @@ export function gitRuntimeEnvironment(
   preference = gitCommandPreference(source),
   options?: GitRuntimeOptions,
 ): NodeJS.ProcessEnv {
-  if (preference) return customGitEnvironment(source, preference);
+  if (preference) {
+    if (preference !== bundledGitExecutable()) return customGitEnvironment(source, preference);
+    // An explicit path still opts out of automatic worktree tuning, but
+    // pointing at our executable must not detach it from its own helpers.
+    const env = bundledGitEnvironment(source);
+    if (source[GIT_COMMAND_ENV]) env[GIT_COMMAND_ENV] = source[GIT_COMMAND_ENV];
+    return env;
+  }
   const managed = getSelectedManagedGit();
   if (!managed) return bundledGitEnvironment(source, options);
   try {

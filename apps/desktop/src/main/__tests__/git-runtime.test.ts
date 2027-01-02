@@ -10,6 +10,7 @@ import {
   bundledGitExecutable,
 } from "../bundled-git";
 import { customGitEnvironment, gitRuntimeEnvironment } from "../git-runtime";
+import { gitShellEnvironment } from "../git-shell-environment";
 import { resolveGitExecutable, runGitCommand, streamGitCommand } from "../app-server/git-executable";
 import { addManagedWorktree } from "../app-server/managed-worktree";
 
@@ -69,6 +70,22 @@ describe("explicit Git runtime selection", () => {
     const own = path.join(os.tmpdir(), "operator-gitconfig");
     expect(customGitEnvironment({ GIT_CONFIG_SYSTEM: own }, process.execPath).GIT_CONFIG_SYSTEM)
       .toBe(own);
+  });
+
+  it("pairs an explicit bundled executable and isolates its helpers from a restored shell PATH", () => {
+    const host = gitRuntimeEnvironment({ PWRAGENT_GIT_PATH: bundledGitExecutable() });
+    expect(host.GIT_EXEC_PATH).toContain(bundledGitDirectory());
+    const installed = path.join(os.tmpdir(), "other", "git");
+    const captured = { PATH: [path.dirname(installed), host.PATH].join(path.delimiter) };
+    const shell = gitShellEnvironment(captured, host);
+    expect(Object.keys(shell)).toEqual(["PATH"]);
+    expect(shell.PATH?.split(path.delimiter)[0]).toBe(path.dirname(installed));
+    const custom = customGitEnvironment(shell, installed);
+    expect(custom.PATH?.split(path.delimiter)[0]).toBe(path.dirname(installed));
+    expect(custom.PATH).not.toContain(bundledGitConfigDirectory());
+    expect(custom.PATH).not.toContain(bundledGitDirectory());
+    expect(gitShellEnvironment(shell, custom).PATH).toBe(custom.PATH);
+    expect(gitShellEnvironment({ GIT_EXEC_PATH: host.GIT_EXEC_PATH })).toEqual({});
   });
 });
 

@@ -7,6 +7,7 @@ import {
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { prependBundledToolsToPath } from "../bundled-tools";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import { gitShellEnvironment } from "../git-shell-environment";
 import { CODEX_SIGN_IN_REQUIRED, codexAuthState } from "../codex-auth-state";
 import { getMainLogger } from "../log";
 import { enrichThreadDirectory } from "../app-server/thread-directory-enricher";
@@ -89,7 +90,7 @@ export class CodexAppServerClient extends OwnerCodexAppServerClient {
       authState: codexAuthState,
       signInRequiredMessage: CODEX_SIGN_IN_REQUIRED,
       buildShellEnvironment: (env, directory) => prependBundledToolsToPath(
-        buildPwrAgentChildProcessEnv(env), directory ? { directory } : {},
+        gitShellEnvironment(buildPwrAgentChildProcessEnv(env), spawnEnv), directory ? { directory } : {},
       ),
       enrichThreadDirectory,
       sampleAppServerProcessTree: async (process, options) => {

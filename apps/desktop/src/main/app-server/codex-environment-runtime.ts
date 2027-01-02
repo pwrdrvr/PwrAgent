@@ -24,6 +24,7 @@ import {
 } from "@pwragent/shared/codex-environment-action-runs";
 import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { getMainLogger } from "../log";
+import { gitShellEnvironment } from "../git-shell-environment";
 import {
   buildPwrAgentChildProcessEnv,
   stripParentPwrAgentDevAndElectronEnv,
@@ -1421,7 +1422,7 @@ function runShellCommand(
 export function sanitizeLocalEnvironmentCommandEnv(
   env: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
-  const sanitized = stripParentPwrAgentDevAndElectronEnv(env);
+  const sanitized = gitShellEnvironment(stripParentPwrAgentDevAndElectronEnv(env));
   for (const key of Object.keys(sanitized)) {
     if (CAPTURED_COMMAND_TERMINAL_ENV_KEYS.has(key.toUpperCase())) {
       delete sanitized[key];

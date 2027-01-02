@@ -713,7 +713,7 @@ export class ThreadMigrationService {
         resolveCommand,
       }) ??
       new CodexAppServerClient({
-        args: buildCodexClientArgs(env, [], [], getOwnerHostServices().runtimePolicy),
+        resolveArgs: (launchEnv) => buildCodexClientArgs(launchEnv, [], [], getOwnerHostServices().runtimePolicy),
         command,
         env,
         resolveCommand,

@@ -1,9 +1,12 @@
 import { codexAuthState } from "../codex-auth-state";
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   chmodSync,
+  mkdirSync,
   mkdtempSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -11,6 +14,8 @@ import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { compareCodexCliVersions } from "@pwrdrvr/codex-discovery";
+import { bundledGitDirectory, bundledGitExecutable, configureBundledGit } from "../bundled-git";
+import { gitRuntimeEnvironment } from "../git-runtime";
 import { StdioJsonRpcTransport } from "../codex-app-server/stdio-transport";
 import * as processTree from "../process-tree";
 
@@ -409,6 +414,80 @@ describe("StdioJsonRpcTransport", () => {
       rmSync(bundledToolsDirectory, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === "win32").each(["packaged", "custom", "reordered"])(
+    "keeps Git helpers with the executable when a Codex shell changes PATH (%s selection)",
+    async (selection) => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "codex git's runtime-"));
+      const custom = path.join(root, "installed");
+      const base = {
+        PATH: "/usr/bin:/bin", HOME: root, GIT_ALLOW_PROTOCOL: "file",
+        GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+        GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+      };
+      let transport: StdioJsonRpcTransport | undefined;
+      try {
+        vi.stubEnv("PWRAGENT_HOME", path.join(root, "home"));
+        symlinkSync(bundledGitDirectory(), path.join(root, "git"));
+        configureBundledGit(root);
+        mkdirSync(custom);
+        const installed = path.join(custom, "git");
+        symlinkSync("/usr/bin/git", installed);
+        const systemConfig = path.join(root, "operator.gitconfig");
+        writeFileSync(systemConfig, "");
+        const packaged = gitRuntimeEnvironment({ ...base, GIT_CONFIG_SYSTEM: systemConfig }, "");
+        const host = selection === "custom" ? gitRuntimeEnvironment(packaged, installed) : packaged;
+        transport = new StdioJsonRpcTransport({
+          command: "codex",
+          resolveEnv: async () => host,
+          resolveArgs: (env) => ["-c", `shell_environment_policy.set.PATH=${JSON.stringify(env.PATH)}`],
+        });
+        spawnMock.mockReturnValue(new MockCodexChildProcess());
+        await transport.connect();
+        const [, args, { env }] = spawnMock.mock.calls[0]!;
+        expect(args).toContain(`shell_environment_policy.set.PATH=${JSON.stringify(env.PATH)}`);
+        // A login profile can put an installed Git first *after* app-server starts.
+        if (selection === "reordered") env.PATH = `${custom}:${env.PATH}`;
+        expect(env.GIT_CONFIG_SYSTEM).toBe(systemConfig);
+        for (const key of ["GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "LOCAL_GIT_DIRECTORY"]) {
+          expect(env[key]).toBeUndefined();
+        }
+        const git = (cwd: string, ...argv: string[]) =>
+          execFileSync("git", argv, { cwd, env, encoding: "utf8" }).trim();
+        if (selection === "packaged") {
+          expect(git(root, "--exec-path")).toBe(packaged.GIT_EXEC_PATH);
+          expect(git(root, "-c", "alias.runtime=!echo \"$LOCAL_GIT_DIRECTORY|$GIT_TEMPLATE_DIR|$GIT_CONFIG_SYSTEM\"", "runtime"))
+            .toBe([bundledGitDirectory(), packaged.GIT_TEMPLATE_DIR, packaged.GIT_CONFIG_SYSTEM].join("|"));
+          expect(host.GIT_EXEC_PATH).toBeDefined();
+        } else {
+          expect(env.PATH.split(":")).toContain(custom);
+          if (selection === "custom") expect(env.PATH).not.toContain(path.dirname(bundledGitExecutable()));
+          const installedHelpers = execFileSync(installed, ["--exec-path"], { cwd: root, env: base, encoding: "utf8" }).trim();
+          expect(git(root, "--exec-path")).toBe(installedHelpers);
+        }
+        const server = path.join(root, "server");
+        const clone = path.join(root, "clone");
+        git(root, "init", "-q", "-b", "main", server);
+        const commit = (text: string) => {
+          writeFileSync(path.join(server, "file"), text);
+          git(server, "add", "file");
+          git(server, "commit", "-qm", text.trim());
+        };
+        commit("first\n");
+        commit("first\nsecond\n");
+        git(root, "clone", "-q", server, clone);
+        commit("first\nsecond\nextra\n");
+        git(server, "revert", "--no-edit", "HEAD");
+        git(clone, "fetch", "-q", "origin");
+        expect(git(clone, "rev-parse", "origin/main")).toBe(git(server, "rev-parse", "HEAD"));
+      } finally {
+        await transport?.close();
+        configureBundledGit();
+        vi.unstubAllEnvs();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("does not pass PwrAgent's renderer URL to the Codex app server", async () => {
     const child = new MockCodexChildProcess();
