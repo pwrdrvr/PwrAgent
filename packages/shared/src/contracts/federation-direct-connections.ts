@@ -22,13 +22,23 @@ export interface PwrDrvrConnectComputer {
   paired: boolean;
 }
 
+/** What the account's plan or limits stop. The sign-in and the device key stay. */
+export interface PwrDrvrConnectLimit {
+  kind: "subscription_required" | "limit_reached" | "relay_used_up" | "relay_off";
+  /** The service's billing page, when it named one. Always on the service's own address. */
+  upgradeUrl?: string;
+}
+
 export interface PwrDrvrConnectStatus {
   origin: string;
   account: "signed_out" | "signing_in" | "signed_in";
-  /** The service's label for the account. It has no email address to show. */
-  workspace?: string;
+  /** The name of a shared team. Absent for a personal account, for which the service sends no name. */
+  team?: string;
+  /** Where the person sees and removes their computers. Absent when the service address is not a URL. */
+  manageUrl?: string;
   presence: PwrDrvrConnectPresence;
   notice?: PwrDrvrConnectNotice;
+  limit?: PwrDrvrConnectLimit;
   computers: PwrDrvrConnectComputer[];
 }
 

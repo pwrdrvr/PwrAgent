@@ -2,6 +2,7 @@ import type {
   FederationDirectConnectionsAction,
   FederationDirectConnectionsStatus,
   PwrDrvrConnectComputer,
+  PwrDrvrConnectLimit,
   PwrDrvrConnectNotice,
   PwrDrvrConnectStatus,
 } from "@pwragent/shared/contracts/federation-direct-connections";
@@ -28,6 +29,7 @@ interface Notice {
   tone: "warn" | "err";
   title: string;
   body: string;
+  upgradeUrl?: string;
 }
 
 const ACCOUNT_NOTICES: Record<PwrDrvrConnectNotice, Notice> = {
@@ -68,10 +70,45 @@ const PRESENCE_NOTICES: Partial<Record<PwrDrvrConnectStatus["presence"], Notice>
   },
 };
 
+const LIMIT_NOTICES: Record<PwrDrvrConnectLimit["kind"], Notice> = {
+  subscription_required: {
+    tone: "warn", title: "PwrDrvr Connect needs a subscription",
+    body: "You're still signed in, and connections that don't need it keep working. "
+      + "PwrAgent reconnects by itself a few minutes after you subscribe.",
+  },
+  limit_reached: {
+    tone: "warn", title: "Your Connect account is at its limit",
+    body: "It has too many computers or open connections. Remove computers you no longer use, or wait a few minutes. "
+      + "Connections that don't need it keep working.",
+  },
+  relay_used_up: {
+    tone: "warn", title: "This month's Connect relay allowance is used up",
+    body: "PwrAgent can't start new connections through PwrDrvr Connect until next month. "
+      + "Your computers' other routes keep working.",
+  },
+  relay_off: {
+    tone: "warn", title: "Your Connect plan doesn't include the relay",
+    body: "PwrAgent needs the relay to start a connection through PwrDrvr Connect. "
+      + "Your computers' other routes keep working.",
+  },
+};
+const SIGN_IN_LIMIT_BODY = "Sign-in didn't finish. Your Federation pairings are unchanged, "
+  + "and connections that don't need PwrDrvr Connect keep working.";
+
+/** A refusal is why the device is not online, so it is shown instead of "Can't reach". */
+function refusedByPlan({ limit, presence }: PwrDrvrConnectStatus) {
+  return (limit?.kind === "subscription_required" || limit?.kind === "limit_reached")
+    && presence !== "failed" && presence !== "replaced";
+}
+
 function accountNotice(connect: PwrDrvrConnectStatus): Notice | undefined {
-  if (connect.account === "signing_in") return undefined;
-  if (connect.account === "signed_in") return PRESENCE_NOTICES[connect.presence];
-  return connect.notice && ACCOUNT_NOTICES[connect.notice];
+  const { account, limit, notice, presence } = connect;
+  if (account === "signing_in") return undefined;
+  const limitNotice = limit && { ...LIMIT_NOTICES[limit.kind], upgradeUrl: limit.upgradeUrl };
+  if (account === "signed_in") {
+    return refusedByPlan(connect) ? limitNotice : PRESENCE_NOTICES[presence] ?? limitNotice;
+  }
+  return limitNotice ? { ...limitNotice, body: SIGN_IN_LIMIT_BODY } : notice && ACCOUNT_NOTICES[notice];
 }
 
 function headerChip(
@@ -81,6 +118,9 @@ function headerChip(
   if (connect.account === "signing_in") return { label: "Signing in", tone: "warn" };
   if (dormer.state === "outdated") return { label: "Update Dormer", tone: "warn" };
   if (!enabled) return { label: "Off", tone: "default" };
+  if (refusedByPlan(connect) && connect.presence !== "online") {
+    return { label: connect.limit?.kind === "subscription_required" ? "Subscription needed" : "Limit reached", tone: "warn" };
+  }
   if (connect.account === "signed_out") {
     if (!connect.notice) return { label: "On", tone: "ok" };
     return connect.notice === "signed_out"
@@ -195,7 +235,7 @@ export function DirectConnectionsSettings(props: {
     </button>
   );
 
-  const accountControl = ownedElsewhere ? null : account === "signing_in" ? (
+  const accountButton = ownedElsewhere ? null : account === "signing_in" ? (
     <div className="settings-control-row">
       {signInUrl ? (
         <button
@@ -225,9 +265,17 @@ export function DirectConnectionsSettings(props: {
       type="button"
       onClick={() => { void act(signedIn ? "sign-out" : "sign-in"); }}
     >
-      {signedIn ? "Sign out" : connect.notice ? "Sign in again" : "Sign in"}
+      {signedIn ? "Sign out" : connect.notice || connect.limit ? "Sign in again" : "Sign in"}
     </button>
   );
+  const accountControl = connect.manageUrl && (signedIn || connect.limit) ? (
+    <div className="settings-control-row">
+      <a className="button button--secondary" href={connect.manageUrl} target="_blank" rel="noreferrer">
+        Manage Connect account
+      </a>
+      {accountButton}
+    </div>
+  ) : accountButton;
 
   return (
     <SettingsSection
@@ -264,7 +312,15 @@ export function DirectConnectionsSettings(props: {
             </button>
           </NoticeCard>
         ) : null}
-        {notice ? <NoticeCard {...notice} /> : null}
+        {notice ? (
+          <NoticeCard {...notice}>
+            {notice.upgradeUrl ? (
+              <a className="button button--secondary" href={notice.upgradeUrl} target="_blank" rel="noreferrer">
+                View plans
+              </a>
+            ) : null}
+          </NoticeCard>
+        ) : null}
       </div>
       <div className="settings-fields">
         <SettingsField
@@ -358,7 +414,7 @@ export function DirectConnectionsSettings(props: {
             layout="trailing"
             label="PwrDrvr Connect"
             sub={account === "signing_in" ? "Finish signing in in your browser."
-              : signedIn ? <>Signed in to {connect.workspace} on <code>{host}</code>.</>
+              : signedIn ? <>Signed in{connect.team ? ` to ${connect.team}` : ""} on <code>{host}</code>.</>
                 : "Reach paired computers without Tailscale, Cloudflare, or an open port."}
             help={ownedElsewhere
               ? "Another PwrAgent runs Federation for this profile. Sign in or out there."

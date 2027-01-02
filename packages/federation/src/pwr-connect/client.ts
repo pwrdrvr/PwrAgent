@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
 import WebSocket from "ws";
 import {
-  CONTRACT, SERVICE, type Device, type DeviceInput, type Join, type Session,
+  CONTRACT, SERVICE, type Device, type DeviceInput, type Join, type Session, type Usage,
 } from "./contract";
 import { ConnectError } from "./errors";
 import { deviceName, identityOf, type DeviceKey } from "./key";
+import { readUsage, servicePage } from "./usage";
 
 const clientId = "pwragent-desktop";
 const timeoutMs = 15_000;
@@ -14,6 +15,10 @@ const messageLimit = 256 << 10;
 const earlyMs = 60_000;
 // The service names a wait with 429. Without one, wait this long.
 const quietMs = 60_000;
+// Nobody subscribes within seconds, and every unpaid device asks this often.
+const unpaidMs = 300_000;
+// Longer than the longest wait between two tries of the same request.
+const refusedMs = 900_000;
 
 /** What a signed-in install keeps, beside its device key. */
 export interface ConnectLogin {
@@ -21,6 +26,12 @@ export interface ConnectLogin {
   deviceId: string;
   workspace: { id: string; name: string };
   refreshToken: string;
+}
+
+/** What the account's plan or limits refused. It says nothing about the login. */
+export interface PlanRefusal {
+  code: "subscription_required" | "limit_reached";
+  upgradeUrl?: string;
 }
 
 export interface ClientOptions {
@@ -62,7 +73,18 @@ function segment(id: string) {
   return id;
 }
 
-function refusal(status: number, retryAfter: string | null | undefined, body: string) {
+/** One kind of request, whichever session it is about. */
+const operation = (method: string, path: string) =>
+  method + " " + path.replace(/^(\/v1\/sessions\/)[^/]+/, "$1*");
+
+export function planRefusal(error: unknown): PlanRefusal | undefined {
+  if (!(error instanceof ConnectError)) return undefined;
+  const { status, upgradeUrl } = error.detail;
+  if (status === 402) return { code: "subscription_required", ...(upgradeUrl ? { upgradeUrl } : {}) };
+  return status === 429 && error.code === "limit_reached" ? { code: "limit_reached" } : undefined;
+}
+
+function refusal(origin: string, status: number, retryAfter: string | null | undefined, body: string) {
   let answer: unknown;
   try {
     answer = JSON.parse(body);
@@ -73,10 +95,12 @@ function refusal(status: number, retryAfter: string | null | undefined, body: st
   // Codes are shown and logged, so only the expected shape passes.
   const code = isText(fields.error) && /^[a-z_]{1,64}$/.test(fields.error) ? fields.error : "http_error";
   const seconds = Number(retryAfter || NaN);
+  const wait = status === 402 ? unpaidMs : status === 429 ? quietMs : undefined;
   return new ConnectError(code, {
     status,
-    retryAfterMs: Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : status === 429 ? quietMs : undefined,
+    retryAfterMs: Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : wait,
     serverTime: typeof fields.serverTime === "number" ? fields.serverTime : undefined,
+    upgradeUrl: status === 402 ? servicePage(origin, fields.upgradeUrl) : undefined,
   });
 }
 
@@ -111,6 +135,8 @@ export class ConnectClient {
   private offset = 0;
   /** In `elapsed` time: a corrected clock must not turn one minute into an hour. */
   private quietUntil = -Infinity;
+  /** By operation, oldest first. An operation that works again removes its own. */
+  private readonly refusals = new Map<string, { refusal: PlanRefusal; until: number }>();
   private readonly fetcher: typeof fetch;
   private readonly now: () => number;
   private readonly elapsed: () => number;
@@ -128,6 +154,12 @@ export class ConnectClient {
 
   get login() {
     return this.current;
+  }
+
+  /** The newest refusal by the plan that still stands. */
+  get refusal() {
+    const now = this.elapsed();
+    return [...this.refusals.values()].filter(({ until }) => now < until).at(-1)?.refusal;
   }
 
   /** A service timestamp on this computer's clock. */
@@ -155,6 +187,7 @@ export class ConnectClient {
       await this.form("/oauth/revoke", { token: login.refreshToken }).catch(() => undefined);
       throw new ConnectError("cancelled");
     }
+    this.refusals.clear();
     this.keep(login);
     this.access = access;
     return login;
@@ -211,6 +244,7 @@ export class ConnectClient {
   }
 
   private keep(login: ConnectLogin | undefined, access?: { token: string; until: number }) {
+    if (!login) this.refusals.clear();
     this.options.changed?.(login);
     this.current = login;
     this.access = access;
@@ -233,6 +267,10 @@ export class ConnectClient {
     if (!isObject(answer) || !Array.isArray(answer.devices)) throw new ConnectError("protocol");
     return answer.devices.filter((device): device is Device => isObject(device) && isText(device.deviceId)
       && isText(device.publicKey) && isText(device.name) && Array.isArray(device.roles));
+  }
+
+  async usage(): Promise<Usage> {
+    return readUsage(await this.call("GET", "/v1/usage"), this.origin);
   }
 
   async offer(targetDeviceId: string, capabilities: string[]) {
@@ -285,6 +323,7 @@ export class ConnectClient {
       socket.once("open", () => settle(() => {
         // The first message can come with the upgrade, before anyone listens.
         socket.pause();
+        this.refusals.delete(operation("GET", path));
         resolve(socket);
       }));
       // Stays: an error without a listener would end the process.
@@ -297,7 +336,7 @@ export class ConnectClient {
         });
         const done = () => settle(() => {
           const retryAfter = response.headers["retry-after"];
-          reject(this.noted(refusal(response.statusCode ?? 0, retryAfter, body)));
+          reject(this.noted(refusal(this.origin, response.statusCode ?? 0, retryAfter, body), operation("GET", path)));
           socket.terminate();
         });
         response.once("end", done);
@@ -360,8 +399,15 @@ export class ConnectClient {
     return true;
   }
 
-  private noted(error: ConnectError) {
-    if (error.detail.status === 429 && error.retryAfterMs) this.quietUntil = this.elapsed() + error.retryAfterMs;
+  private noted(error: ConnectError, operation: string) {
+    const refused = planRefusal(error);
+    if (refused) {
+      // Last again, because the newest is shown.
+      this.refusals.delete(operation);
+      this.refusals.set(operation, { refusal: refused, until: this.elapsed() + refusedMs });
+    }
+    // A full account is no reason to hold back other requests: ending a session makes room.
+    else if (error.detail.status === 429 && error.retryAfterMs) this.quietUntil = this.elapsed() + error.retryAfterMs;
     return error;
   }
 
@@ -381,7 +427,10 @@ export class ConnectClient {
       if (error instanceof ConnectError) throw error;
       throw new ConnectError(error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network");
     }
-    if (!response.ok) throw this.noted(refusal(response.status, response.headers.get("retry-after"), text));
+    if (!response.ok) {
+      throw this.noted(refusal(this.origin, response.status, response.headers.get("retry-after"), text), operation(method, path));
+    }
+    this.refusals.delete(operation(method, path));
     if (!text) return undefined;
     try {
       return JSON.parse(text);

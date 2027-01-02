@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ConnectClient, connectOrigin, type ConnectLogin } from "../client";
 import { ConnectError } from "../errors";
 import { DeviceKey } from "../key";
@@ -160,6 +160,82 @@ describe("Connect client", () => {
       elapsed += 1;
       await expect(client.token()).resolves.toBe("access-1");
     }), { numRuns: 20 });
+  });
+
+  it("shows a refusal by the plan until the same request works, and never drops the login for it", async () => {
+    const answers = {
+      ok: () => json({ devices: [], id: "s", peer: {}, expiresAt: 1 }),
+      unpaid: () => json({ error: "subscription_required", upgradeUrl: origin + "/billing" }, 402),
+      full: () => json({ error: "limit_reached" }, 429),
+      away: () => json({ error: "unavailable" }, 503),
+    };
+    const step = fc.record({
+      request: fc.constantFrom("devices" as const, "session" as const, "decline" as const, "token" as const),
+      answer: fc.constantFrom(...Object.keys(answers) as (keyof typeof answers)[]),
+      id: fc.constantFrom("one", "two"), ms: fc.integer({ min: 0, max: 600_000 }),
+    });
+    await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 15 }), async steps => {
+      let now = 0;
+      let answer: keyof typeof answers = "ok";
+      let sent = 0;
+      let refreshing = false;
+      const changed = vi.fn();
+      const client = new ConnectClient({
+        origin, key, login: login("refresh-1"), changed, now: () => now, elapsed: () => now,
+        fetch: async url => {
+          sent++;
+          const path = new URL(String(url)).pathname;
+          // Only a "token" step decides how a refresh is answered.
+          return path === "/oauth/token" && (answer === "ok" || !refreshing) ? json(tokens(1)) : answers[answer]();
+        },
+      });
+      /** The model: when each kind of request was refused, in order. */
+      let refused: { request: string; code: string; at: number }[] = [];
+      for (const { request, id, ms, ...next } of steps) {
+        now += ms;
+        // A held access token would hide the answer to a refresh.
+        refreshing = request === "token";
+        if (refreshing) now += 900_000;
+        else {
+          const before = sent;
+          await client.token();
+          if (sent > before) refused = refused.filter(other => other.request !== "token");
+        }
+        answer = next.answer;
+        const before = sent;
+        const result = await (request === "devices" ? client.devices() : request === "session" ? client.session(id)
+          : request === "decline" ? client.decline(id) : client.token()).then(() => undefined, (error: unknown) => error);
+        // No refusal by the plan holds the next request back.
+        expect(sent).toBe(before + 1);
+        expect(result === undefined).toBe(answer === "ok");
+        if (answer !== "away") refused = refused.filter(other => other.request !== request);
+        if (answer === "unpaid") refused.push({ request, code: "subscription_required", at: now });
+        if (answer === "full") refused.push({ request, code: "limit_reached", at: now });
+        const shown = refused.filter(({ at }) => now < at + 900_000).at(-1);
+        expect(client.refusal).toEqual(shown && {
+          code: shown.code, ...(shown.code === "subscription_required" ? { upgradeUrl: origin + "/billing" } : {}),
+        });
+        expect(client.login?.refreshToken).toBe("refresh-1");
+      }
+      expect(changed).not.toHaveBeenCalled();
+    }), { numRuns: 60 });
+  });
+
+  it("tells the service about a sign-out while the account is full", async () => {
+    // `limit_reached` used to hold every request back for a minute, also this one.
+    const calls: string[] = [];
+    const client = new ConnectClient({
+      origin, key, login: login("refresh-1"),
+      fetch: async url => {
+        const path = new URL(String(url)).pathname;
+        calls.push(path);
+        return path === "/v1/sessions" ? json({ error: "limit_reached" }, 429) : json(tokens(1));
+      },
+    });
+    await expect(client.offer("target", [])).rejects.toMatchObject({ code: "limit_reached" });
+    await client.signOut();
+    expect(calls.at(-1)).toBe("/oauth/revoke");
+    expect(client.refusal).toBeUndefined();
   });
 
   it("does not repeat what a refusal says unless it is a contract code", async () => {

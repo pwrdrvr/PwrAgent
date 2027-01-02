@@ -6,7 +6,7 @@ import { acceptPipe, RecordPipe, type PipeOutcome } from "../pwf3-quic/record-pi
 import { acceptUpgrades, dialUpgrade, offersUpgrade, type QuicOptions, type Upgraded } from "../pwf3-quic/upgrade";
 import { Session, type Options } from "./session";
 
-// PWF3 over the PwrApps Connect session relay, contract version 1. The service
+// PWF3 over the PwrDrvr Connect session relay, contract version 1. The service
 // pairs two signed-in devices and forwards binary frames. It is not trusted:
 // the PWF3 handshake authenticates the peer against its local pin and encrypts
 // every record, exactly as over a direct WebSocket. Being admitted by the

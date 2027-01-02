@@ -1,4 +1,5 @@
 import { sign } from "node:crypto";
+import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { ConnectClient } from "@pwragent/federation/pwr-connect/client";
@@ -8,7 +9,7 @@ import { phoneGatewayTag, phoneOffer } from "@pwragent/federation/pwr-connect/ph
 import { openViewer } from "../../../../../packages/federation/relay/viewer";
 import type { PwrDrvrConnectAccount } from "../federation/cloudflare-setup-storage";
 import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
-import { PwrDrvrConnect, type PhoneIngress, type PwrDrvrConnectHost } from "../federation/pwrdrvr-connect";
+import { PwrDrvrConnect, teamName, type PhoneIngress, type PwrDrvrConnectHost } from "../federation/pwrdrvr-connect";
 import { fakePwrDrvrConnect } from "./fake-pwrdrvr-connect";
 import { computerId, keyPair, phoneGateway } from "./helpers/phone-gateway";
 
@@ -51,7 +52,7 @@ it("signs in, goes online, and is still signed in after a restart", async () => 
   await connect.signIn();
   await online();
   await vi.waitFor(async () => expect(await connect.status()).toMatchObject({
-    account: "signed_in", workspace: "Home", computers: [{ name: "Studio", self: true, online: true, paired: false }],
+    account: "signed_in", team: "Example Robotics", manageUrl: service.origin + "/dashboard", computers: [{ name: "Studio", self: true, online: true, paired: false }],
   }), { timeout: 4000 });
   expect(connect.iceServers).toHaveLength(1);
   connect.detach();
@@ -145,6 +146,23 @@ it("never sends a login to another service", async () => {
   expect(await connect.status()).toMatchObject({ account: "signed_out", origin: other.origin });
   expect(other.requests).toEqual([]);
 }, 15000);
+
+it("shows the name a team chose, and never a label the service made up", () => {
+  const id = "0123456789abcdef0123456789abcdef";
+  const hex = (length: number) => fc.string({ unit: fc.constantFrom(..."0123456789abcdef"), minLength: length, maxLength: 32 });
+  const space = fc.constantFrom("", " ", "\n");
+  const made = fc.oneof(
+    fc.constantFrom("", id, "Personal workspace", "personal space", "Personal", "Unnamed workspace"),
+    fc.uuid(), hex(16), hex(16).map(text => "a-" + text),
+  );
+  fc.assert(fc.property(made, space, space, (name, before, after) => {
+    expect(teamName({ id, name: before + name + after })).toBeUndefined();
+  }));
+  // Names people type, among them ones that only resemble a generated label.
+  for (const name of ["Example Robotics", "Personal Robotics Ltd", "Cafe", "a-team", "decade", "Workspace 9"]) {
+    expect(teamName({ id, name: ` ${name} ` })).toBe(name);
+  }
+});
 
 /** An iPhone's steps, with the shipped page client on the relay. */
 async function phoneClient(origin: string) {
