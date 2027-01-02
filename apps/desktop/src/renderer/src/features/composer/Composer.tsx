@@ -3975,8 +3975,11 @@ function useComposerController(props: ComposerProps) {
     recentFileAuthorityKeyRef.current = filesystemAuthorityKey;
     const inputRef = useRef<ComposerInputHandle>(null);
     // A queued thumbnail's lightbox can close after its row has gone (the
-    // message was sent); focus then comes back to the input.
-    const focusComposerInput = (): void => inputRef.current?.focus();
+    // message was sent); focus then comes back to the input. Focus
+    // synchronously so focus retention and fallback handoffs settle in the
+    // same turn instead of queuing a next-frame focus that can steal focus
+    // after the user or another control has already moved it elsewhere.
+    const focusComposerInput = (): void => inputRef.current?.focus({ synchronous: true });
     // A control that removes itself while focused (a review target that
     // starts the review, Start review, Remove on an attachment) hands the
     // keyboard back to the input instead of dropping it on <body>.

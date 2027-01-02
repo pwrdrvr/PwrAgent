@@ -23,7 +23,7 @@ import { useEffect, useRef } from "react";
  */
 export function useComposerFocusRetention(
   root: HTMLElement | null,
-  focusInput: () => void,
+  focusInput: (canRestore: () => boolean) => void,
 ): void {
   const focusInputRef = useRef(focusInput);
   focusInputRef.current = focusInput;
@@ -37,13 +37,21 @@ export function useComposerFocusRetention(
     // the input can be read-only while a send is prepared, or mount after
     // the panel that replaced it. The next change in the composer retries.
     let pending = false;
+    // Incremented whenever focus settles elsewhere, a new restore begins,
+    // or the hook cleans up, so a deferred focusInput callback can confirm
+    // its restore is still current before taking focus.
+    let restoreGeneration = 0;
+    let disposed = false;
 
     const stranded = (): boolean =>
       !doc.activeElement || doc.activeElement === doc.body;
     const lost = (element: Element): boolean =>
       !element.isConnected || element.matches(":disabled");
     const focusHome = (): void => {
-      focusInputRef.current();
+      const generation = ++restoreGeneration;
+      const canRestore = (): boolean =>
+        !disposed && restoreGeneration === generation && stranded();
+      focusInputRef.current(canRestore);
       if (!stranded()) return;
       root.querySelector<HTMLElement>("[data-composer-focus-home]")?.focus();
     };
@@ -67,6 +75,8 @@ export function useComposerFocusRetention(
       retry();
     };
     const onFocusIn = (event: FocusEvent): void => {
+      pending = false;
+      restoreGeneration += 1;
       focused = event.target instanceof Element ? event.target : undefined;
     };
     const onFocusOut = (event: FocusEvent): void => {
@@ -75,7 +85,7 @@ export function useComposerFocusRetention(
       // control, and some engines do for a removal; tell those apart from
       // the user moving focus once the change has settled.
       queueMicrotask(() => {
-        if (focused !== target) return;
+        if (disposed || focused !== target) return;
         if (target instanceof Element && !lost(target)) {
           focused = undefined;
         } else {
@@ -85,18 +95,23 @@ export function useComposerFocusRetention(
     };
     // Any focus or pointer press the user makes elsewhere settles where
     // focus belongs; never pull it back afterwards.
-    const onDocumentFocusIn = (): void => {
+    const onDocumentFocusIn = (event: FocusEvent): void => {
       pending = false;
+      restoreGeneration += 1;
+      if (!(event.target instanceof Node) || !root.contains(event.target)) {
+        focused = undefined;
+      }
     };
     const onDocumentPointerDown = (event: PointerEvent): void => {
       if (!(event.target instanceof Node) || !root.contains(event.target)) {
         pending = false;
+        restoreGeneration += 1;
         focused = undefined;
       }
     };
     root.addEventListener("focusin", onFocusIn);
     root.addEventListener("focusout", onFocusOut);
-    doc.addEventListener("focusin", onDocumentFocusIn);
+    doc.addEventListener("focusin", onDocumentFocusIn, true);
     doc.addEventListener("pointerdown", onDocumentPointerDown, true);
     if (doc.activeElement && root.contains(doc.activeElement)) {
       focused = doc.activeElement;
@@ -112,9 +127,11 @@ export function useComposerFocusRetention(
       attributeFilter: ["contenteditable", "disabled", "aria-disabled"],
     });
     return () => {
+      disposed = true;
+      restoreGeneration += 1;
       root.removeEventListener("focusin", onFocusIn);
       root.removeEventListener("focusout", onFocusOut);
-      doc.removeEventListener("focusin", onDocumentFocusIn);
+      doc.removeEventListener("focusin", onDocumentFocusIn, true);
       doc.removeEventListener("pointerdown", onDocumentPointerDown, true);
       observer.disconnect();
     };

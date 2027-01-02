@@ -115,16 +115,19 @@ function mountComposer(options: { busy: boolean; admission: Admission; attachmen
       });
     }
     return (
-      <Composer
-        activeTurnId={options.busy ? "active-turn" : undefined}
-        backends={[codexBackend]}
-        desktopApi={desktopApi}
-        disabled={false}
-        draftStore={store}
-        skills={[]}
-        thread={thread}
-        threadBusy={options.busy}
-      />
+      <>
+        <Composer
+          activeTurnId={options.busy ? "active-turn" : undefined}
+          backends={[codexBackend]}
+          desktopApi={desktopApi}
+          disabled={false}
+          draftStore={store}
+          skills={[]}
+          thread={thread}
+          threadBusy={options.busy}
+        />
+        <button type="button">Outside</button>
+      </>
     );
   }
   render(<Harness />);
@@ -207,6 +210,11 @@ type Command =
   | { kind: "button"; pick: number }
   // The same, by accessible name, for the pinned counterexamples.
   | { kind: "button"; name: string }
+  // Activate one composer button and immediately move focus to another
+  // button before animation frames flush. Deferred focus restoration must
+  // never steal focus away from the second button.
+  | { kind: "button-then-focus"; pick: number; nextPick: number }
+  | { kind: "button-then-focus"; name: string; nextName: string }
   | { kind: "click-away" }
   | { kind: "focus-reply" };
 
@@ -221,6 +229,14 @@ const command: fc.Arbitrary<Command> = fc.oneof(
     }),
   },
   { weight: 3, arbitrary: fc.record({ kind: fc.constant("button" as const), pick: fc.nat({ max: 40 }) }) },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      kind: fc.constant("button-then-focus" as const),
+      pick: fc.nat({ max: 40 }),
+      nextPick: fc.nat({ max: 40 }),
+    }),
+  },
   { weight: 1, arbitrary: fc.constant({ kind: "click-away" as const }) },
   { weight: 1, arbitrary: fc.constant({ kind: "focus-reply" as const }) },
 );
@@ -257,6 +273,34 @@ async function replay([busy, admission, attachments, commands]: Scenario): Promi
         fireEvent.click(button);
       });
       await settle();
+    } else if (cmd.kind === "button-then-focus") {
+      const buttons = composerButtons();
+      const button = "name" in cmd
+        ? buttons.find((candidate) => (candidate.getAttribute("aria-label") ?? candidate.textContent?.trim()) === cmd.name)
+        : buttons[cmd.pick % (buttons.length || 1)];
+      if (!button) {
+        if ("name" in cmd) throw new Error(`No composer button named ${cmd.name}`);
+        continue;
+      }
+      act(() => button.focus());
+      userMovedAway = false;
+      await act(async () => {
+        fireEvent.click(button);
+      });
+      // Immediately move focus to another button before animation frames run.
+      const nextButtons = [...composerButtons(), screen.getByRole<HTMLButtonElement>("button", { name: "Outside" })];
+      const nextButton = "nextName" in cmd
+        ? nextButtons.find((candidate) => (candidate.getAttribute("aria-label") ?? candidate.textContent?.trim()) === cmd.nextName)
+        : nextButtons[cmd.nextPick % (nextButtons.length || 1)];
+      if (!nextButton) {
+        if ("nextName" in cmd) throw new Error(`No next button named ${cmd.nextName}`);
+        await settle();
+      } else {
+        act(() => nextButton.focus());
+        await nextFrame();
+        await nextFrame();
+        expect(nextButton).toHaveFocus();
+      }
     } else if (cmd.kind === "click-away") {
       // A click on something that cannot take focus (transcript text)
       // leaves focus on <body>.
@@ -343,6 +387,16 @@ describe("composer keyboard focus", () => {
       { kind: "key", key: "Enter" },
       { kind: "button", name: "Remove fixture.txt" },
       { kind: "key", key: "Enter" },
+    ]]],
+    // Removing a focused composer button and immediately focusing another
+    // composer button (mirroring Resume unmounting right before Reorder gets
+    // focus): focus restoration must run synchronously and never steal focus
+    // back to Reply on the next animation frame.
+    ["focusing another composer button immediately after a focused button unmounts", [false, "accept", true, [
+      { kind: "button-then-focus", name: "Remove fixture.png", nextName: "Remove fixture.txt" },
+    ]]],
+    ["focusing an external button immediately after a focused composer button unmounts", [false, "accept", true, [
+      { kind: "button-then-focus", name: "Remove fixture.png", nextName: "Outside" },
     ]]],
   ])("keeps keyboard focus when %s", (_label, scenario) => replay(scenario));
 
