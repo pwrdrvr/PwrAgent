@@ -476,6 +476,7 @@ export class AcpRolloutStore {
       overlayCut: this.formatOverlayCut(stat, combinedOverlays.length, pendingOverlays.length),
       overlays: combinedOverlays,
       hasProviderOnlyHistory: hasProviderOnlyHistory || pending.some(isAntigravityProviderHistoryRecord),
+      records: () => (pending.length > 0 ? [...records.slice(0, length), ...pending] : records.slice(0, length)),
       replay: () => {
         signal.throwIfAborted();
         if (records.length !== length || pending.length > 1) {

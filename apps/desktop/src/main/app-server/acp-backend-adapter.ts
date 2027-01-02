@@ -43,6 +43,7 @@ import {
   type AppServerThreadReplay,
   type AppServerThreadStatus,
   type AppServerThreadSummary,
+  type AppServerThreadTurnMetadata,
   type AppServerTurnInputItem,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -145,6 +146,11 @@ import {
   readAcpUsageEnvelope,
   type AcpTokenUsage,
 } from "../acp/acp-usage.js";
+import {
+  AntigravityBrainTranscriptReader,
+  analyzeAntigravityRolloutRecords,
+  isCompleteLegacyAntigravityRollout,
+} from "../acp/antigravity-brain-transcript";
 import {
   AcpRolloutStore,
   type AcpRolloutOverlayCut,
@@ -758,6 +764,8 @@ export type AcpBackendAdapterOptions = {
   };
   readAntigravityUsage?: typeof readAntigravityUsage;
   antigravityUsageRoot?: string;
+  /** Override the home directory searched for `~/.gemini/antigravity-cli/brain` (used in tests). */
+  antigravityBrainHomeDir?: string;
   resolveAntigravityUsageAccountKey?: () => string | undefined;
   resolveQuotaAccountKey?: (backend: AcpBackendId) => string | undefined;
   quotaHoldStorage?: AcpQuotaHoldStorage;
@@ -2009,6 +2017,7 @@ export class AcpBackendAdapter {
   private readonly clientOwnerIds = new WeakMap<AcpRuntimeClient, number>();
   private nextClientOwnerId = 0;
   private readonly projectedReplayCache = new Map<string, CachedProjectedReplay>();
+  private readonly antigravityBrainReader = new AntigravityBrainTranscriptReader();
   private readonly ephemeralRuns = new Set<AcpEphemeralRun>();
   private readonly environmentClients = new Map<string, AcpEnvironmentClient>();
   // Antigravity and Grok sessions whose launch (access, command and setup
@@ -3062,7 +3071,7 @@ export class AcpBackendAdapter {
     }
     const replay = await withAcpReplayReadScope(
       { caller: "internal-archive", resource: "replay" },
-      () => this.readReplay(session.backendId, session.sessionId),
+      () => this.readReplay(session.backendId, session.sessionId, { requireProviderReplay: true }),
       { overrideCaller: true },
     );
     const replies = new Set(replay.entries.flatMap((entry) =>
@@ -3482,10 +3491,37 @@ export class AcpBackendAdapter {
     if (after) return finish(after);
     // Antigravity strips provider-owned assistant messages from rollout.jsonl.
     // When a passive read falls back to rollout instead of warm memory or an
-    // archive snapshot, refuse the window so callers fall back to thread.history
-    // instead of displaying an assistant-less transcript.
+    // archive snapshot, prefer a complete legacy rollout or Antigravity's own
+    // `transcript_full.jsonl` merged with local overlays before refusing the window.
     if (backend === "acp:antigravity" && tail.usedRollout
       && (acpSessionHasConversationHistory(session) || source?.hasProviderOnlyHistory)) {
+      const localRecords = source?.records?.();
+      const localOverlay = localRecords
+        ? analyzeAntigravityRolloutRecords(localRecords, workspaceAgentSessionId)
+        : undefined;
+      if (
+        localOverlay
+        && isCompleteLegacyAntigravityRollout(localOverlay)
+        && replay.entries.length > 0
+        && replay.threadStatus === "idle"
+      ) {
+        return finish(
+          replay.pagination.hasPreviousPage
+            ? { kind: "unavailable", reason: "unsupported" }
+            : replayTail(request, replay.entries),
+        );
+      }
+      const brainTail = await this.tryReadColdAntigravityTail(
+        session,
+        request,
+        source,
+        observation,
+      );
+      const afterBrain = check();
+      if (afterBrain) return finish(afterBrain);
+      if (brainTail) {
+        return finish(brainTail);
+      }
       observation.wakeDisposition = "passive-rollout-refused";
       return finish({ kind: "unavailable", reason: "unsupported" }, "unavailable-unsupported");
     }
@@ -3499,7 +3535,14 @@ export class AcpBackendAdapter {
   async readReplay(
     backend: AcpBackendId,
     sessionId: string,
-    options?: { allowProviderWake?: boolean; includeTurns?: boolean },
+    options?: {
+      allowProviderWake?: boolean;
+      includeTurns?: boolean;
+      limit?: number;
+      before?: string;
+      requireProviderReplay?: boolean;
+      onFollowingTurn?: (turn: AppServerThreadTurnMetadata | undefined) => void;
+    },
   ): Promise<AppServerThreadReplay> {
     const includeTurns = options?.includeTurns !== false;
     const allowProviderWake = options?.allowProviderWake !== false && includeTurns;
@@ -3526,6 +3569,7 @@ export class AcpBackendAdapter {
         allowProviderWake,
         includeTurns,
         observation,
+        options,
       );
     } finally {
       this.recordReplayDiagnostic(backend, sessionId, observation);
@@ -3545,6 +3589,201 @@ export class AcpBackendAdapter {
     }
   }
 
+  private async tryReadColdAntigravityReplay(params: {
+    session: AcpSessionMetadata;
+    allowProviderWake: boolean;
+    limit?: number;
+    before?: string;
+    onFollowingTurn?: (turn: AppServerThreadTurnMetadata | undefined) => void;
+    observation?: AcpReplayReadObservation;
+  }): Promise<AppServerThreadReplay | undefined> {
+    const { session, allowProviderWake, limit, before, onFollowingTurn, observation } = params;
+    if (session.hidden) {
+      return undefined;
+    }
+    const ownerEntry = this.findSessionOwner("acp:antigravity", session.sessionId)
+      ?? this.acpClients.get("acp:antigravity");
+    const warmClient =
+      ownerEntry?.initialized && !ownerEntry.disposalStarted
+        ? ownerEntry.client
+        : undefined;
+    if (warmClient) {
+      if (warmClient.isSessionLoading?.(session.sessionId) === true) {
+        // An explicit wake waits for the in-flight load to settle into memory;
+        // passive reads continue to disk without stalling behind `session/load`.
+        if (allowProviderWake) return undefined;
+      } else if (warmClient.readReplay(session.sessionId).entries.length > 0) {
+        return undefined;
+      }
+    }
+
+    const projectionStartedAt = performance.now();
+    this.replayKit ??= await loadAcpReplayKit();
+    const workspaceAgentSessionId = antigravityWorkspaceAgentSessionId(session);
+    const records = await (
+      this.acpRolloutStore?.readUpdatesAsync?.(session)
+      ?? this.acpRolloutStore?.readUpdates(session)
+      ?? []
+    );
+    const overlayCutResult = this.acpRolloutStore?.readOverlayCut?.({
+      backendId: session.backendId,
+      sessionId: session.sessionId,
+    });
+    const overlayCut = overlayCutResult?.cut ?? `rollout:${records.length}`;
+    const overlay = analyzeAntigravityRolloutRecords(records, workspaceAgentSessionId);
+
+    // Pre-#4894 full local rollouts already hold every provider frame on disk.
+    if (isCompleteLegacyAntigravityRollout(overlay)) {
+      const legacyReplay = this.acpRolloutStore?.readReplay({
+        backendId: session.backendId,
+        sessionId: session.sessionId,
+        cwd: session.cwd,
+        workspaceAgentSessionId,
+        replayKit: this.replayKit,
+      });
+      if (legacyReplay && legacyReplay.entries.length > 0 && legacyReplay.threadStatus === "idle") {
+        const result: AppServerThreadReplay = {
+          ...legacyReplay,
+          threadStatus: acpSessionThreadStatus(session.status),
+        };
+        if (observation) {
+          observation.wakeDisposition = "passive-no-wake-rollout";
+          observation.source = "rollout-antigravity-legacy-complete";
+          observation.overlayCut = overlayCut;
+          observation.overlayCount = overlay.syntheticRecords.length + (overlay.previousWorkspace ? 1 : 0);
+          observation.projectionMode = "rollout";
+          observation.projectionReused = false;
+          observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+          observation.projectionVisits = result.entries.length;
+          observation.entries = result.entries.length;
+          observation.messages = result.messages.length;
+        }
+        this.logSessionReplaySource({
+          backend: "acp:antigravity",
+          entries: result.entries.length,
+          messages: result.messages.length,
+          sessionId: session.sessionId,
+          source: "rollout-antigravity-legacy-complete",
+          observation,
+        });
+        return result;
+      }
+    }
+
+    const protocolSessionId = session.agentSessionId ?? session.sessionId;
+    const brainPage = await this.antigravityBrainReader.readPage({
+      sessionId: session.sessionId,
+      protocolSessionId,
+      rolloutRecords: records,
+      overlayCut,
+      cwd: session.cwd,
+      workspaceAgentSessionId,
+      threadStatus: acpSessionThreadStatus(session.status),
+      launchDescriptor: this.getInstalledAgent("acp:antigravity")?.launchDescriptor,
+      homeDir: this.options.antigravityBrainHomeDir,
+      replayKit: this.replayKit,
+      limit,
+      before,
+    });
+    if (brainPage) {
+      onFollowingTurn?.(brainPage.followingTurn);
+      if (observation) {
+        observation.wakeDisposition = "brain-transcript";
+        observation.source = "brain-transcript";
+        observation.overlayCut = overlayCut;
+        observation.overlayCount = overlay.syntheticRecords.length + (overlay.previousWorkspace ? 1 : 0);
+        observation.projectionMode = "brain-transcript";
+        observation.projectionReused = brainPage.stats.cacheHit;
+        observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+        observation.projectionVisits = brainPage.stats.stepsParsed;
+        observation.entries = brainPage.replay.entries.length;
+        observation.messages = brainPage.replay.messages.length;
+      }
+      this.logSessionReplaySource({
+        backend: "acp:antigravity",
+        entries: brainPage.replay.entries.length,
+        messages: brainPage.replay.messages.length,
+        sessionId: session.sessionId,
+        source: "brain-transcript",
+        observation,
+      });
+      return brainPage.replay;
+    }
+
+    // A workspace-rebound session before its first destination prompt already
+    // carries its full prior transcript in `rollout.jsonl` and has no brain file
+    // for the new `agentSessionId` yet.
+    if (
+      overlay.previousWorkspace
+      && !overlay.hasProviderOnlyTurns
+      && overlay.replayPrompts.length === 0
+    ) {
+      return this.readRolloutReplay(
+        session,
+        "rollout-antigravity-workspace-unstarted",
+        undefined,
+        observation,
+        "passive-no-wake-rollout",
+      );
+    }
+
+    return undefined;
+  }
+
+  private async tryReadColdAntigravityTail(
+    session: AcpSessionMetadata,
+    request: TailRequest,
+    source: PassiveTail["source"],
+    observation: AcpReplayReadObservation,
+  ): Promise<TailResult | undefined> {
+    if (session.hidden) {
+      return undefined;
+    }
+    const projectionStartedAt = performance.now();
+    const workspaceAgentSessionId = antigravityWorkspaceAgentSessionId(session);
+    const records = source?.records?.() ?? await (
+      this.acpRolloutStore?.readUpdatesAsync?.(session)
+      ?? this.acpRolloutStore?.readUpdates(session)
+      ?? []
+    );
+    const overlayCut = source?.overlayCut
+      ?? this.acpRolloutStore?.readOverlayCut?.({
+        backendId: session.backendId,
+        sessionId: session.sessionId,
+      })?.cut
+      ?? `rollout:${records.length}`;
+    const protocolSessionId = session.agentSessionId ?? session.sessionId;
+    const brainTail = await this.antigravityBrainReader.readHistoryTail({
+      sessionId: session.sessionId,
+      protocolSessionId,
+      rolloutRecords: records,
+      overlayCut,
+      cwd: session.cwd,
+      workspaceAgentSessionId,
+      threadStatus: acpSessionThreadStatus(session.status),
+      launchDescriptor: this.getInstalledAgent("acp:antigravity")?.launchDescriptor,
+      homeDir: this.options.antigravityBrainHomeDir,
+      replayKit: this.replayKit,
+      request,
+    });
+    if (!brainTail) {
+      return undefined;
+    }
+    observation.wakeDisposition = "brain-transcript";
+    observation.source = "brain-transcript";
+    observation.overlayCut = overlayCut;
+    observation.overlayCount = source?.overlays.length ?? 0;
+    observation.projectionMode = "brain-transcript";
+    observation.projectionReused = brainTail.stats.cacheHit;
+    observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+    observation.projectionVisits = brainTail.stats.stepsParsed;
+    if (brainTail.result.kind === "page") {
+      observation.entries = brainTail.result.entries.length;
+      observation.messages = brainTail.result.entries.filter((row) => row.type === "message").length;
+    }
+    return brainTail.result;
+  }
+
   private async readReplayTimed(
     backend: AcpBackendId,
     sessionId: string,
@@ -3552,13 +3791,35 @@ export class AcpBackendAdapter {
     allowProviderWake = true,
     includeTurns = true,
     observation?: AcpReplayReadObservation,
+    readOptions?: {
+      limit?: number;
+      before?: string;
+      requireProviderReplay?: boolean;
+      onFollowingTurn?: (turn: AppServerThreadTurnMetadata | undefined) => void;
+    },
   ): Promise<AppServerThreadReplay> {
+    if (backend === "acp:antigravity" && includeTurns && !readOptions?.requireProviderReplay) {
+      const session = this.getSession(backend, sessionId);
+      if (session && !session.archivedAt) {
+        const coldReplay = await this.tryReadColdAntigravityReplay({
+          session,
+          allowProviderWake,
+          limit: readOptions?.limit,
+          before: readOptions?.before,
+          onFollowingTurn: readOptions?.onFollowingTurn,
+          observation,
+        });
+        if (coldReplay) {
+          return coldReplay;
+        }
+      }
+    }
     if (!allowProviderWake) {
       if (includeTurns) {
         this.replayKit ??= await loadAcpReplayKit();
       }
       return await this.readReplayFromClient(backend, sessionId, {
-        timing, allowProviderWake, includeTurns, observation,
+        timing, allowProviderWake, includeTurns, observation, readOptions,
       });
     }
     this.replayKit ??= await loadAcpReplayKit();
@@ -3569,7 +3830,7 @@ export class AcpBackendAdapter {
         const session = this.getSession(backend, sessionId);
         if (!session || session.archivedAt) {
           return await this.readReplayFromClient(backend, sessionId, {
-            timing, allowProviderWake, includeTurns, observation,
+            timing, allowProviderWake, includeTurns, observation, readOptions,
           });
         }
         try {
@@ -3579,7 +3840,7 @@ export class AcpBackendAdapter {
           const { client } = lease;
           timing.clientMs = Math.round(performance.now() - clientStartedAt);
           return await this.readReplayFromClient(backend, sessionId, {
-            selectedClient: client, cold: owner?.client !== client, timing, allowProviderWake, includeTurns, observation,
+            selectedClient: client, cold: owner?.client !== client, timing, allowProviderWake, includeTurns, observation, readOptions,
           });
         } catch (error) {
           return this.loadFailureReplayOrRolloutFallback({ backend, error, session, observation });
@@ -3587,7 +3848,7 @@ export class AcpBackendAdapter {
       });
     }
     return await this.readReplayFromClient(backend, sessionId, {
-      timing, allowProviderWake, includeTurns, observation,
+      timing, allowProviderWake, includeTurns, observation, readOptions,
     });
   }
 
@@ -3602,9 +3863,15 @@ export class AcpBackendAdapter {
       includeTurns?: boolean;
       tail?: PassiveTail;
       observation?: AcpReplayReadObservation;
+      readOptions?: {
+        limit?: number;
+        before?: string;
+        requireProviderReplay?: boolean;
+        onFollowingTurn?: (turn: AppServerThreadTurnMetadata | undefined) => void;
+      };
     },
   ): Promise<AppServerThreadReplay> {
-    const { selectedClient, cold, timing, allowProviderWake, includeTurns = true, tail, observation } = options;
+    const { selectedClient, cold, timing, allowProviderWake, includeTurns = true, tail, observation, readOptions } = options;
     const session = this.getSession(backend, sessionId);
     if (!includeTurns) {
       const ownerEntry = this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend);
@@ -3714,6 +3981,19 @@ export class AcpBackendAdapter {
           observation.source = "memory";
         }
         return this.mergeReplayWithSyntheticHistory(session, replay, tail, cachedClient, observation);
+      }
+      if (backend === "acp:antigravity" && !tail && !readOptions?.requireProviderReplay) {
+        const archivedBrain = await this.tryReadColdAntigravityReplay({
+          session,
+          allowProviderWake,
+          limit: readOptions?.limit,
+          before: readOptions?.before,
+          onFollowingTurn: readOptions?.onFollowingTurn,
+          observation,
+        });
+        if (archivedBrain) {
+          return archivedBrain;
+        }
       }
       return this.readRolloutReplay(session, "archived-rollout", tail, observation, "archive-snapshot");
     }

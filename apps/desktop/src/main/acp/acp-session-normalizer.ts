@@ -148,6 +148,59 @@ export function acpReplayPromptTextDigest(text: string): string {
   return createHash("sha256").update(normalizeAcpReplayPromptText(text)).digest("hex");
 }
 
+export function readAcpReplayPromptIdentity(record: {
+  receivedAt: number;
+  update: Record<string, unknown>;
+}): AcpReplayPromptIdentity | undefined {
+  const { update, receivedAt } = record;
+  const turnId = typeof update.turnId === "string" ? update.turnId : undefined;
+  if (!turnId) return undefined;
+  const kind =
+    typeof update.sessionUpdate === "string"
+      ? update.sessionUpdate
+      : typeof update.session_update === "string"
+        ? update.session_update
+        : typeof update.kind === "string"
+          ? update.kind
+          : typeof update.type === "string"
+            ? update.type
+            : undefined;
+  const steerMessageId = typeof update.messageId === "string" ? update.messageId : undefined;
+  if (
+    (kind === "pwragent_antigravity_prompt_identity" || kind === "pwragent_prompt_attachments")
+    && typeof update.textDigest === "string"
+  ) {
+    const attachmentParts = readAcpMessageParts(update, "attachmentParts")?.filter(
+      (part) => part.type !== "text",
+    );
+    return {
+      turnId,
+      receivedAt,
+      ...(steerMessageId ? { steerMessageId } : {}),
+      textDigest: update.textDigest,
+      ...(attachmentParts?.length ? { attachmentParts } : {}),
+    };
+  }
+  if (
+    (kind === "pwragent_user_prompt" || kind === "pwragent_steered_user_prompt")
+    && typeof update.prompt === "string"
+  ) {
+    const recordedParts = kind === "pwragent_user_prompt"
+      ? readRecordedAcpPrompt(update).parts
+      : readAcpMessageParts(update, "parts");
+    const attachmentParts = recordedParts?.filter((part) => part.type !== "text");
+    return {
+      turnId,
+      receivedAt,
+      ...(steerMessageId ? { steerMessageId } : {}),
+      textDigest: acpReplayPromptTextDigest(update.prompt),
+      ...(recordedParts?.length ? { recordedParts } : {}),
+      ...(attachmentParts?.length ? { attachmentParts } : {}),
+    };
+  }
+  return undefined;
+}
+
 export type AcpSessionReplayNormalizerOptions = ReadAcpFileEditOptions & {
   grok?: boolean;
   replayKit?: AcpReplayKit;

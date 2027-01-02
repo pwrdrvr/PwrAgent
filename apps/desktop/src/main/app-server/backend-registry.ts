@@ -352,6 +352,7 @@ import {
   type AppServerRenamedTitleSource,
   type AppServerThreadStatus,
   type AppServerThreadSummary,
+  type AppServerThreadTurnMetadata,
   type AppServerTurnInputItem,
   type AppServerAvailableCommandSummary,
   type AppServerBackendScope,
@@ -9057,12 +9058,23 @@ export class DesktopBackendRegistry {
 
     const includeTurns = request.includeTurns !== false;
     const allowProviderWake = request.allowProviderWake !== false && includeTurns;
+    let followingTurnFromBackend: AppServerThreadTurnMetadata | undefined;
     const providerReplay = await this.acpBackend.readReplay(
       backend,
       request.threadId,
-      { allowProviderWake, includeTurns },
+      {
+        allowProviderWake,
+        includeTurns,
+        limit: request.limit,
+        before: request.before,
+        onFollowingTurn: (turn) => {
+          followingTurnFromBackend = turn;
+        },
+      },
     );
-    const replay = pageNormalizedReplay(providerReplay, { ...request, backend });
+    const replay = providerReplay.pagination.supportsPagination
+      ? providerReplay
+      : pageNormalizedReplay(providerReplay, { ...request, backend });
     const overlay = await this.overlayStore.getThreadOverlayState({
       backend,
       threadId: request.threadId,
@@ -9187,7 +9199,7 @@ export class DesktopBackendRegistry {
       // A cold older page needs the next turn to bound inter-turn sends, even
       // when the caller requests only transcript content.
       const following = request.before !== undefined && transcript.entries.length
-        ? nextThreadReplayTurn(providerReplay, request.before)
+        ? (followingTurnFromBackend ?? nextThreadReplayTurn(providerReplay, request.before))
         : undefined;
       const turnIds = new Set(transcript.entries.flatMap((entry) => entry.turn ? [entry.turn.id] : []));
       if (following) turnIds.add(following.id);

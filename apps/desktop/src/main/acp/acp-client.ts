@@ -55,8 +55,7 @@ import {
   isAcpUserBoilerplateMessage,
   MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
   readAcpContentText,
-  readAcpMessageParts,
-  readRecordedAcpPrompt,
+  readAcpReplayPromptIdentity,
   readAcpToolCallId,
   readAcpTopicTitle,
   readAcpUpdateTimestamp,
@@ -6212,7 +6211,7 @@ export class AcpAgentClient {
       if (kind === "pwragent_antigravity_prompt_identity" || kind === "pwragent_prompt_attachments") {
         hasMetadataOnlyPromptRecords = true;
       }
-      const identity = readReplayPromptIdentity(record);
+      const identity = readAcpReplayPromptIdentity(record);
       if (identity) replayPrompts.push(identity);
       if (isTranscriptReplayUpdate(record.update)) {
         hasTranscriptHistory = true;
@@ -7402,7 +7401,7 @@ export class AcpAgentClient {
     } else if (verifiedReplay?.lastTimestampedTranscriptAt !== undefined) {
       // Other ACP builds stop duplicating native history after this exact
       // session has replayed timestamped history successfully.
-      const identity = readReplayPromptIdentity({ type: "update", receivedAt, update });
+      const identity = readAcpReplayPromptIdentity({ receivedAt, update });
       if (!identity) return;
       const lightweightAttachments = persistableAttachmentParts(identity.attachmentParts);
       if (this.options.backendId === "acp:antigravity") {
@@ -8355,51 +8354,6 @@ function isAntigravityPromptEndTurn(result: unknown): boolean {
   const record = asRecord(result);
   return record?.stopReason === "end_turn"
     || record?.stop_reason === "end_turn";
-}
-
-function readReplayPromptIdentity(record: AcpRolloutRecord): AcpReplayPromptIdentity | undefined {
-  const { update, receivedAt } = record;
-  const turnId = typeof update.turnId === "string" ? update.turnId : undefined;
-  if (!turnId) return undefined;
-  const kind = readUpdateKind(update);
-  const steerMessageId = typeof update.messageId === "string" ? update.messageId : undefined;
-  if (
-    (kind === "pwragent_antigravity_prompt_identity" || kind === "pwragent_prompt_attachments")
-    && typeof update.textDigest === "string"
-  ) {
-    const attachmentParts = readNonTextAttachmentParts(update, "attachmentParts");
-    return {
-      turnId,
-      receivedAt,
-      ...(steerMessageId ? { steerMessageId } : {}),
-      textDigest: update.textDigest,
-      ...(attachmentParts?.length ? { attachmentParts } : {}),
-    };
-  }
-  if ((kind === "pwragent_user_prompt" || kind === "pwragent_steered_user_prompt")
-    && typeof update.prompt === "string") {
-    const recordedParts = kind === "pwragent_user_prompt"
-      ? readRecordedAcpPrompt(update).parts
-      : readAcpMessageParts(update, "parts");
-    const attachmentParts = recordedParts?.filter((part) => part.type !== "text");
-    return {
-      turnId,
-      receivedAt,
-      ...(steerMessageId ? { steerMessageId } : {}),
-      textDigest: acpReplayPromptTextDigest(update.prompt),
-      ...(recordedParts?.length ? { recordedParts } : {}),
-      ...(attachmentParts?.length ? { attachmentParts } : {}),
-    };
-  }
-  return undefined;
-}
-
-function readNonTextAttachmentParts(
-  update: Record<string, unknown>,
-  key: string,
-): AppServerThreadMessagePart[] | undefined {
-  const parts = readAcpMessageParts(update, key)?.filter((part) => part.type !== "text");
-  return parts?.length ? parts : undefined;
 }
 
 function persistableAttachmentParts(
