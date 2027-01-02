@@ -240,7 +240,7 @@ export function launchApproval(item: FactoryLocalItem) {
 
 /** The UX action this window can offer. A peer's UX action belongs to the owning machine. */
 export function launchUxActionState(item: FactoryLocalItem) {
-  if (item.peer || !isPublicationWorkflow(item) || item.prMode !== "late") return undefined;
+  if (item.peer || !isPublicationWorkflow(item) || item.prMode !== "late" || activeFactoryHandback(item)) return undefined;
   const ux = item.uxAction;
   if (!ux || (ux.policy === "auto" && item.backend === "claude")) return undefined;
   return ux;

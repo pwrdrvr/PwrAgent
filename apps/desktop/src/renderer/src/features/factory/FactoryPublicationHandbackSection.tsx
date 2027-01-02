@@ -40,9 +40,11 @@ export function FactoryHandbackReceiptCard(props: {
       projectKey: item.ownerProjectKey ?? item.projectKey,
       worktreePath: item.worktreePath,
       branch: item.branch,
+      detached: item.detached,
       headOid: item.headOid,
       baseBranch: item.baseBranch,
       policyKey: item.policyKey,
+      requireCheckout: true,
     })
     : undefined;
 

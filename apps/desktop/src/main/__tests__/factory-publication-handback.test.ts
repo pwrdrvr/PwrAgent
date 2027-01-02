@@ -20,6 +20,8 @@ import {
   disposeDesktopAppServerService,
   resetAppServerServiceForTests,
 } from "../app-server/desktop-app-server-service";
+import * as factoryLocalThreads from "../factory/factory-local-threads";
+import * as settingsSingleton from "../settings/desktop-settings-singleton";
 import * as admissionStorage from "../storage/factory-admission-storage";
 import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
 import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr } from "../factory-launch-ingress";
@@ -1195,6 +1197,288 @@ describe("PR Late blocking reasons & deliberate scoped publication handback", ()
         action: "return",
         handback: { state: "ended", endReason: "the operator returned it" },
       });
+    } finally {
+      disposeDesktopAppServerService();
+      if (previousHome === undefined) delete process.env.PWRAGENT_HOME;
+      else process.env.PWRAGENT_HOME = previousHome;
+    }
+  });
+
+  it("rejects preview and confirm while publishing, in-flight, or holding a pending create receipt", async () => {
+    const f = handbackPortsFixture({ backend: "acp:antigravity" });
+    f.setDispatchHold({
+      stepId: "investigate",
+      stepLabel: "Investigate",
+      reason: "Implementing session is pinned to its provider.",
+      at: 100,
+    });
+    const preview = await handleFactoryPublicationHandbackAction(f.ports, {
+      action: "preview", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId,
+    });
+    if (!preview.ok || preview.action !== "preview") throw new Error("Expected preview");
+    const confirmed = await handleFactoryPublicationHandbackAction(f.ports, {
+      action: "confirm", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId, digest: preview.digest,
+    });
+    if (!confirmed.ok || confirmed.action !== "confirm") throw new Error("Expected confirm");
+
+    // 1. In-process in-flight publish blocks both preview and confirm before pending/create files exist.
+    const release = acquireHandbackPublishInFlight(f.backend, f.threadId)!;
+    expect(release).toBeTruthy();
+    try {
+      await expect(handleFactoryPublicationHandbackAction(f.ports, {
+        action: "preview", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId,
+      })).resolves.toMatchObject({ ok: false, refusal: expect.stringContaining("already opening this PR") });
+      await expect(handleFactoryPublicationHandbackAction(f.ports, {
+        action: "confirm", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId, digest: preview.digest,
+      })).rejects.toThrow("already opening this PR");
+    } finally {
+      release();
+    }
+
+    // 2. Pending .create receipt on disk blocks confirm even when checkGithub is false and no pending file exists.
+    const pubDir = join(f.evidenceDir, "publication");
+    mkdirSync(pubDir, { recursive: true });
+    const branchKey = createHash("sha256")
+      .update(JSON.stringify(["github.com", "sample", "project", f.buildItem().branch]))
+      .digest("hex");
+    const createReceiptPath = join(pubDir, `${branchKey}.create`);
+    writeFileSync(createReceiptPath, JSON.stringify({ headOid: f.buildItem().headOid }));
+    await expect(handleFactoryPublicationHandbackAction(f.ports, {
+      action: "confirm", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId, digest: preview.digest,
+    })).rejects.toThrow("Check GitHub first");
+
+    // 3. A publishing handback cannot be overwritten by confirm with the original preview digest.
+    const moved = transitionHandbackToPublishing(f.store, f.backend, f.threadId, confirmed.handback.id, 150, "attempt-1");
+    expect(moved?.handback?.state).toBe("publishing");
+    rmSync(createReceiptPath);
+    await expect(handleFactoryPublicationHandbackAction(f.ports, {
+      action: "preview", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId,
+    })).resolves.toMatchObject({ ok: false, refusal: expect.stringContaining("Check GitHub first") });
+    await expect(handleFactoryPublicationHandbackAction(f.ports, {
+      action: "confirm", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId, digest: preview.digest,
+    })).rejects.toThrow("Check GitHub first");
+    const stillPublishing = f.store.get(f.backend, f.threadId)?.handback;
+    expect(stillPublishing?.state).toBe("publishing");
+    expect(stillPublishing?.id).toBe(confirmed.handback.id);
+    expect(stillPublishing?.attemptToken).toBe("attempt-1");
+  });
+
+  it("gates reconcileFactoryPublicationHandbacks on factoryLaunchLeaseHeld", async () => {
+    const previousHome = process.env.PWRAGENT_HOME;
+    const tempHome = makeTempDir("factory-handback-lease-gate-");
+    process.env.PWRAGENT_HOME = tempHome;
+    resetAppServerServiceForTests();
+    try {
+      const f = handbackPortsFixture({ backend: "acp:antigravity" });
+      f.setDispatchHold({
+        stepId: "investigate",
+        stepLabel: "Investigate",
+        reason: "Implementing session is pinned to its provider.",
+        at: 100,
+      });
+      const preview = await handleFactoryPublicationHandbackAction(f.ports, {
+        action: "preview", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId,
+      });
+      if (!preview.ok || preview.action !== "preview") throw new Error("Expected preview");
+      const confirmed = await handleFactoryPublicationHandbackAction(f.ports, {
+        action: "confirm", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId, digest: preview.digest,
+      });
+      if (!confirmed.ok || confirmed.action !== "confirm") throw new Error("Expected confirm");
+      transitionHandbackToPublishing(f.store, f.backend, f.threadId, confirmed.handback.id, 150, "live-owner-attempt");
+
+      vi.spyOn(settingsSingleton, "getExistingDesktopConfigStore").mockReturnValue({
+        read: () => f.readConfig(),
+      } as never);
+      vi.spyOn(admissionStorage, "createFactoryWorkflowRunStorage").mockReturnValue({
+        ...f.store,
+        listWithHandback: () => {
+          const r = f.store.get(f.backend, f.threadId);
+          return r?.handback ? [r] : [];
+        },
+      } as never);
+      let leaseHeld = false;
+      Object.assign(appServerService, {
+        factoryLaunchLeaseHeld: () => leaseHeld,
+        resolveFactoryProject: async () => ({ origin: f.origin }),
+      });
+
+      const reconcile = () => (appServerService as unknown as {
+        reconcileFactoryPublicationHandbacks: (opts?: { checkWorktrees?: boolean }) => Promise<void>;
+      }).reconcileFactoryPublicationHandbacks({ checkWorktrees: true });
+
+      // Without the factory lease, reconciliation must be a no-op and leave publishing untouched.
+      await reconcile();
+      expect(f.store.get(f.backend, f.threadId)?.handback?.state).toBe("publishing");
+      expect(f.store.get(f.backend, f.threadId)?.handback?.attemptToken).toBe("live-owner-attempt");
+
+      // With the lease held (and no create receipt or in-flight publish), recovery runs normally.
+      leaseHeld = true;
+      await reconcile();
+      expect(f.store.get(f.backend, f.threadId)?.handback?.state).toBe("active");
+    } finally {
+      disposeDesktopAppServerService();
+      if (previousHome === undefined) delete process.env.PWRAGENT_HOME;
+      else process.env.PWRAGENT_HOME = previousHome;
+    }
+  });
+
+  it("treats detached HEAD or missing branch/checkout fields as handback mismatch and ends it on reconcile", async () => {
+    const f = handbackPortsFixture({ backend: "acp:antigravity" });
+    f.setDispatchHold({
+      stepId: "investigate",
+      stepLabel: "Investigate",
+      reason: "Implementing session is pinned to its provider.",
+      at: 100,
+    });
+    const preview = await handleFactoryPublicationHandbackAction(f.ports, {
+      action: "preview", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId,
+    });
+    if (!preview.ok || preview.action !== "preview") throw new Error("Expected preview");
+    const confirmed = await handleFactoryPublicationHandbackAction(f.ports, {
+      action: "confirm", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId, digest: preview.digest,
+    });
+    if (!confirmed.ok || confirmed.action !== "confirm") throw new Error("Expected confirm");
+
+    const handedItem = f.buildItem();
+    expect(activeFactoryHandback(handedItem)?.id).toBe(confirmed.handback.id);
+
+    // Detached HEAD at the exact same commit must NOT treat the handback as active.
+    const detachedItem: FactoryLocalItem = { ...handedItem, detached: true, branch: undefined };
+    expect(activeFactoryHandback(detachedItem)).toBeUndefined();
+    const detachedDisp = disposeLocalThread({
+      plan: detachedItem.plan,
+      autopilotMode: "semi_auto",
+      headOid: detachedItem.headOid,
+      agentRunning: false,
+      run: detachedItem.run,
+      workflowId: detachedItem.workflowId,
+      worktreePath: detachedItem.worktreePath,
+      branch: detachedItem.branch,
+      detached: detachedItem.detached,
+      baseBranch: detachedItem.baseBranch,
+      policyKey: detachedItem.policyKey,
+    });
+    expect(detachedDisp.pill).not.toContain("Handed to thread");
+
+    // Reconcile ends the handback when readCheckout observes detached HEAD (branch: undefined).
+    const endedCount = await reconcileActivePublicationHandbacks({
+      store: {
+        ...f.store,
+        listWithHandback: () => {
+          const r = f.store.get(f.backend, f.threadId);
+          return r?.handback ? [r] : [];
+        },
+      },
+      readConfig: f.readConfig,
+      readCheckout: async () => ({
+        worktreePath: handedItem.worktreePath,
+        branch: undefined,
+        detached: true,
+        headOid: handedItem.headOid,
+        baseBranch: handedItem.baseBranch,
+        policyKey: handedItem.policyKey,
+      }),
+    });
+    expect(endedCount).toBe(1);
+    expect(f.store.get(f.backend, f.threadId)?.handback).toMatchObject({
+      state: "ended",
+      endReason: "The thread changed branch or worktree",
+    });
+  });
+
+  it("fences runFactoryLaunchUxAction while a publication handback is active", async () => {
+    resetAppServerServiceForTests();
+    try {
+      const f = handbackPortsFixture({ backend: "acp:antigravity" });
+      f.setDispatchHold({
+        stepId: "investigate",
+        stepLabel: "Investigate",
+        reason: "Implementing session is pinned to its provider.",
+        at: 100,
+      });
+      const preview = await handleFactoryPublicationHandbackAction(f.ports, {
+        action: "preview", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId,
+      });
+      if (!preview.ok || preview.action !== "preview") throw new Error("Expected preview");
+      const confirmed = await handleFactoryPublicationHandbackAction(f.ports, {
+        action: "confirm", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId, digest: preview.digest,
+      });
+      if (!confirmed.ok || confirmed.action !== "confirm") throw new Error("Expected confirm");
+
+      const handedItem = f.buildItem();
+      const runUxSpy = vi.fn(async () => ({ ok: true as const, action: "ux_design_started" as const, headOid: handedItem.headOid! }));
+      Object.assign(appServerService, {
+        factoryLaunchOwner: { runUxAction: runUxSpy },
+        factoryLaunchLeaseHeld: () => true,
+        readLocalOnlyFactoryItems: async () => [handedItem],
+      });
+
+      await expect(appServerService.runFactoryLaunchUxAction({
+        action: "start_design",
+        projectKey: f.projectKey,
+        backend: f.backend,
+        threadId: f.threadId,
+        approval: {
+          headOid: handedItem.headOid!,
+          baseOid: handedItem.git.baseTipCommit!,
+          policyKey: handedItem.policyKey!,
+        },
+      })).rejects.toThrow("Publication is handed to the thread. Return it to PR Late first.");
+      expect(runUxSpy).not.toHaveBeenCalled();
+    } finally {
+      disposeDesktopAppServerService();
+    }
+  });
+
+  it("preserves uxAction and idleSinceAt when readLocalOnlyFactoryItems recomputes disposition for dispatchHold", async () => {
+    const previousHome = process.env.PWRAGENT_HOME;
+    const tempHome = makeTempDir("factory-handback-ux-disposition-");
+    process.env.PWRAGENT_HOME = tempHome;
+    resetAppServerServiceForTests();
+    try {
+      const f = handbackPortsFixture({ backend: "acp:antigravity" });
+      const baseItem = f.buildItem();
+      const uxPendingItem: FactoryLocalItem = {
+        ...baseItem,
+        idleSinceAt: 1_000,
+        lastActivityAt: Date.now() + 60_000,
+        uxAction: {
+          kind: "pending",
+          policy: "auto",
+          headOid: baseItem.headOid!,
+          baseOid: baseItem.git.baseTipCommit!,
+          policyKey: baseItem.policyKey!,
+          explanation: "Waiting for Claude UX design child to finish.",
+          childThreadId: "ux-child-1",
+          stalled: false,
+        },
+      };
+      vi.spyOn(factoryLocalThreads, "collectFactoryLocalItems").mockResolvedValue([uxPendingItem]);
+      vi.spyOn(settingsSingleton, "getExistingDesktopConfigStore").mockReturnValue({
+        read: () => ({
+          ...f.readConfig(),
+          projectPolicies: { [f.projectKey]: { autopilotMode: "semi_auto" } },
+        }),
+      } as never);
+      vi.spyOn(admissionStorage, "createFactoryWorkflowRunStorage").mockReturnValue(f.store as never);
+      Object.assign(appServerService, {
+        factoryLaunchScheduler: {
+          lastDispatchHold: () => ({
+            stepId: "investigate",
+            stepLabel: "Investigate",
+            reason: "Implementing session is pinned to its provider.",
+            at: 200,
+          }),
+        },
+      });
+
+      const items = await (appServerService as unknown as {
+        readLocalOnlyFactoryItems: (projectKeys: string[]) => Promise<FactoryLocalItem[]>;
+      }).readLocalOnlyFactoryItems([f.projectKey]);
+      expect(items).toHaveLength(1);
+      expect(items[0]!.dispatchHold?.reason).toBe("Implementing session is pinned to its provider.");
+      expect(items[0]!.disposition.pill).toBe("UX design");
+      expect(items[0]!.disposition.reasonLine).toBe("Waiting for Claude UX design child to finish.");
     } finally {
       disposeDesktopAppServerService();
       if (previousHome === undefined) delete process.env.PWRAGENT_HOME;

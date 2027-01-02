@@ -394,6 +394,9 @@ async function evaluateHandback(
   if (ports.isOpeningPullRequest(backend, threadId)) {
     return { ok: false, refusal: "Factory is already opening a pull request for this thread." };
   }
+  if (isHandbackPublishInFlight(backend, threadId)) {
+    return { ok: false, refusal: "The thread is already opening this PR." };
+  }
   if (await operatorPublicationPending(ports.evidenceDir, item)) {
     return { ok: false, refusal: "A PR request may already have reached GitHub. Check GitHub first." };
   }
@@ -402,6 +405,9 @@ async function evaluateHandback(
   }
 
   const run = ports.store.get(backend, threadId);
+  if (run?.handback?.state === "publishing") {
+    return { ok: false, refusal: "A PR request may already have reached GitHub. Check GitHub first." };
+  }
   if (run?.handback?.state === "published" && run.handback.headOid === item.headOid) {
     const label = run.handback.prNumber ? `PR #${run.handback.prNumber}` : "A pull request";
     return { ok: false, refusal: `${label} was already opened for this commit.` };
@@ -429,6 +435,9 @@ async function evaluateHandback(
   const origin = await ports.resolveOrigin(projectKey);
   if (!origin || origin.host !== "github.com") {
     return { ok: false, refusal: "This project has no confirmed GitHub origin." };
+  }
+  if (await hasPendingCreateReceiptForBranch(ports.evidenceDir, origin, item.branch)) {
+    return { ok: false, refusal: "A PR request may already have reached GitHub. Check GitHub first." };
   }
   if (!ports.isForgeEnabled("github")) {
     return { ok: false, refusal: "Agent forge tools doesn't let this thread open pull requests." };
@@ -707,6 +716,7 @@ export async function reconcileActivePublicationHandbacks(ports: {
   readCheckout?: (backend: FactoryWorkflowRun["backend"], threadId: string) => Promise<{
     worktreePath?: string;
     branch?: string;
+    detached?: boolean;
     headOid?: string;
     baseBranch?: string;
     policyKey?: string;
@@ -744,7 +754,7 @@ export async function reconcileActivePublicationHandbacks(ports: {
     const mismatch = factoryHandbackMismatchReason(handback, {
       enrolled,
       enrollment,
-      ...(checkout ?? {}),
+      ...(checkout ? { ...checkout, requireCheckout: true } : {}),
     });
     if (!mismatch) continue;
     if (endFactoryPublicationHandback(ports.store, run, mismatch, now)) {

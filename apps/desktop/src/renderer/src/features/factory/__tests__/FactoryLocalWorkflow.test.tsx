@@ -16,6 +16,7 @@ import { localItemToFactoryRow, type FactoryRow } from "../factory-board";
 import { FactoryDecisionDrawer } from "../FactoryDecisionDrawer";
 import { FactoryKanbanView } from "../FactoryKanbanView";
 import { FactoryLocalDrawer } from "../FactoryLocalDrawer";
+import { launchUxActionState } from "../factory-launch-policy";
 import {
   buildFactoryQueueItem,
   partitionFactoryQueue,
@@ -1085,6 +1086,22 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     expect(screen.getByText("A turn is running. PR Late stays paused while publication is handed to this thread.")).toBeVisible();
     expect(screen.getByText(/Waiting · investigate/i)).toBeVisible();
     expect(screen.queryByRole("button", { name: /Retry|Approve ready PR/ })).toBeNull();
+
+    // Active handback fences PR Late UX actions in the renderer (launchUxActionState returns undefined).
+    const handedWithUx: FactoryLocalItem = {
+      ...handedItem,
+      uxAction: {
+        kind: "start_design",
+        policy: "auto",
+        headOid: head,
+        baseOid: base,
+        policyKey,
+        explanation: "Missing upfront UX design.",
+      },
+    };
+    expect(launchUxActionState(handedWithUx)).toBeUndefined();
+    view.rerender(renderDrawer(handedWithUx));
+    expect(screen.queryByRole("button", { name: /UX design/i })).toBeNull();
 
     // Return to PR Late -> inline confirmation -> async refresh renders ended receipt -> focus moves to ended heading!
     fireEvent.click(screen.getByTestId("factory-handback-return"));

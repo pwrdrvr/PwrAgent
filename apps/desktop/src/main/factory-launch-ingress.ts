@@ -16,7 +16,7 @@ type CanonicalKey = (project: string) => Promise<string | undefined>;
 type LocalItems = (projects: string[]) => Promise<FactoryLocalItem[]>;
 type LocalPrTarget = Pick<FactoryLocalItem, "ownerProjectKey" | "projectKey" | "threadRef"> & Partial<Pick<
   FactoryLocalItem,
-  "run" | "worktreePath" | "branch" | "headOid" | "baseBranch" | "policyKey"
+  "run" | "worktreePath" | "branch" | "detached" | "headOid" | "baseBranch" | "policyKey"
 >>;
 
 function enrolled(config: Config | undefined, key: string) {
@@ -73,9 +73,11 @@ export function guardFactoryLaunchLocalPr(config: Config | undefined, item: Loca
       ownerProjectKey: item.ownerProjectKey,
       worktreePath: item.worktreePath,
       branch: item.branch,
+      detached: item.detached,
       headOid: item.headOid,
       baseBranch: item.baseBranch,
       policyKey: item.policyKey,
+      requireCheckout: true,
     });
     if (!mismatch) {
       throw new ForgeReadError("forbidden", "Publication is handed to the thread. Return it to PR Late first.");
@@ -227,10 +229,12 @@ export async function guardFactoryLaunchCreatePullRequest(
         projectKey: selfProject,
         worktreePath: self.worktreePath,
         branch: self.branch,
+        detached: self.detached,
         headOid: self.headOid,
         baseBranch: self.baseBranch,
         policyKey: self.policyKey,
         enrollment,
+        requireCheckout: true,
       });
       if (mismatch) {
         throw new ForgeReadError(

@@ -2079,11 +2079,13 @@ export function factoryHandbackMismatchReason(
     ownerProjectKey?: string;
     worktreePath?: string;
     branch?: string;
+    detached?: boolean;
     headOid?: string;
     baseBranch?: string;
     policyKey?: string;
     enrollment?: string;
     enrolled?: boolean;
+    requireCheckout?: boolean;
   },
 ): string | undefined {
   if (current.enrolled === false) return "This thread left PR Late";
@@ -2091,6 +2093,15 @@ export function factoryHandbackMismatchReason(
   if (projectKey && projectKey !== handback.projectKey) return "This thread left PR Late";
   if (current.enrollment !== undefined && current.enrollment !== handback.enrollment) {
     return "PR Late settings changed";
+  }
+  if (current.detached) return "The thread changed branch or worktree";
+  if (current.requireCheckout) {
+    if (!current.worktreePath || !current.branch || !current.headOid) {
+      return "The thread changed branch or worktree";
+    }
+    if (!current.baseBranch || !current.policyKey) {
+      return "PR Late settings changed";
+    }
   }
   if (current.worktreePath !== undefined && current.worktreePath !== handback.worktreePath) {
     return "The thread changed branch or worktree";
@@ -2111,12 +2122,18 @@ export function factoryHandbackMismatchReason(
 }
 
 export function activeFactoryHandback(
-  item: Pick<FactoryLocalItem, "run" | "projectKey" | "ownerProjectKey" | "worktreePath" | "branch" | "headOid" | "baseBranch" | "policyKey">,
+  item: Pick<FactoryLocalItem, "run" | "projectKey" | "ownerProjectKey" | "worktreePath" | "branch" | "headOid" | "baseBranch" | "policyKey"> & {
+    detached?: boolean;
+  },
   enrollment?: string,
 ): FactoryPublicationHandback | undefined {
   const handback = item.run?.handback;
   if (!handback || (handback.state !== "active" && handback.state !== "publishing")) return undefined;
-  if (factoryHandbackMismatchReason(handback, { ...item, ...(enrollment !== undefined ? { enrollment } : {}) })) {
+  if (factoryHandbackMismatchReason(handback, {
+    ...item,
+    requireCheckout: true,
+    ...(enrollment !== undefined ? { enrollment } : {}),
+  })) {
     return undefined;
   }
   return handback;
@@ -2245,6 +2262,7 @@ export function disposeLocalThread(params: {
   uxAction?: FactoryLaunchUxActionState;
   workflowId?: string;
   branch?: string;
+  detached?: boolean;
   worktreePath?: string;
   baseBranch?: string;
   policyKey?: string;
@@ -2253,7 +2271,7 @@ export function disposeLocalThread(params: {
 }): FactoryLocalDisposition {
   const {
     plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation, stoppedTurn, uxAction,
-    workflowId, branch, worktreePath, baseBranch, policyKey, dispatchHold, unconfirmedPr,
+    workflowId, branch, detached, worktreePath, baseBranch, policyKey, dispatchHold, unconfirmedPr,
   } = params;
   const now = params.now ?? Date.now();
   const nextStep = plan.find((entry) => entry.status === "current" || entry.status === "running" || entry.status === "blocked");
@@ -2324,7 +2342,15 @@ export function disposeLocalThread(params: {
 
   const handback = isPrLate ? run?.handback : undefined;
   if (handback && (handback.state === "active" || handback.state === "publishing")
-    && !factoryHandbackMismatchReason(handback, { worktreePath, branch, headOid, baseBranch, policyKey })) {
+    && !factoryHandbackMismatchReason(handback, {
+      worktreePath,
+      branch,
+      detached,
+      headOid,
+      baseBranch,
+      policyKey,
+      requireCheckout: true,
+    })) {
     const short = (headOid ?? handback.headOid).slice(0, 10);
     const reasonLine = `Waiting for this thread to open the PR at ${short}`;
     if (agentRunning) {

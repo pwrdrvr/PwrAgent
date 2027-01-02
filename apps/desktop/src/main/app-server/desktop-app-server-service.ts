@@ -5666,11 +5666,13 @@ class DesktopAppServerService {
         workflowId: item.workflowId,
         worktreePath: item.worktreePath,
         branch: item.branch,
+        detached: item.detached,
         headOid: item.headOid,
         baseBranch: item.baseBranch,
         policyKey: item.policyKey,
-        idleSinceAt: item.lastActivityAt,
+        idleSinceAt: item.idleSinceAt,
         stoppedTurn: item.disposition.stoppedTurn,
+        uxAction: item.uxAction,
         continuation: item.continuation,
         unconfirmedPr: pending || undefined,
         dispatchHold,
@@ -6524,6 +6526,7 @@ class DesktopAppServerService {
   }
 
   private async reconcileFactoryPublicationHandbacks(options?: { checkWorktrees?: boolean }): Promise<void> {
+    if (!this.factoryLaunchLeaseHeld()) return;
     let store: ReturnType<typeof createFactoryWorkflowRunStorage>;
     try {
       store = createFactoryWorkflowRunStorage();
@@ -6552,6 +6555,7 @@ class DesktopAppServerService {
         return {
           worktreePath: item.worktreePath,
           branch: item.branch,
+          detached: item.detached,
           headOid: item.headOid,
           baseBranch: item.baseBranch,
           policyKey: item.policyKey,
@@ -6706,6 +6710,9 @@ class DesktopAppServerService {
     ));
     if (!item) {
       throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
+    }
+    if (activeFactoryHandback(item)) {
+      throw new Error("Publication is handed to the thread. Return it to PR Late first.");
     }
     const result = await this.factoryLaunchOwner.runUxAction(item, request);
     this.factoryLaunchScheduler?.request();
@@ -10205,11 +10212,13 @@ class DesktopAppServerService {
               projectKey: current.ownerProjectKey ?? current.projectKey,
               worktreePath: current.worktreePath,
               branch: current.branch,
+              detached: current.detached,
               headOid: current.headOid,
               baseBranch: current.baseBranch,
               policyKey: current.policyKey,
               enrolled,
               enrollment,
+              requireCheckout: true,
             });
           if (mismatch) {
             const liveRun = store.get(backend, threadId);
