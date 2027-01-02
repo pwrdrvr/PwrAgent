@@ -498,6 +498,20 @@ export function createDesktopEventPublisher({
         }
         case "thread/rewound":
           return reset();
+        case "thread/status/changed": {
+          const status = notification.params.status;
+          const statusType = typeof status === "object" && status !== null && "type" in status
+            ? status.type
+            : undefined;
+          const reportedActive = statusType === "active";
+          const reportedIdle = statusType === "idle" || statusType === "notLoaded" || statusType === "systemError";
+          // A status echo that already matches this feed's active-turn state
+          // adds no transcript data; avoid spurious ERR_CURSOR_EXPIRED resets.
+          if ((reportedActive && active) || (reportedIdle && !active)) return;
+          if (active) rotateMidTurn();
+          else rotateImmediate();
+          return;
+        }
         default:
           // Metadata and completed items require a snapshot, but the
           // current turn can continue without another start notification.
@@ -772,15 +786,17 @@ export function createDesktopEventPublisher({
       case "thread/operatorQuestions/changed":
         // Inbox changes affect the navigation row, never transcript history.
         return notify(threadKey("row", t));
+      case "thread/name/updated":
+      case "thread/reactions/updated":
+        // Row metadata changes affect navigation, never transcript history.
+        return notify(threadKey("row", t));
       case "thread/rewound":
       case "turn/started":
       case "turn/completed":
       case "turn/failed":
       case "turn/cancelled":
-      case "thread/name/updated":
       case "thread/status/changed":
       case "thread/archived":
-      case "thread/reactions/updated":
         notify(threadKey("row", t));
         break;
       case "item/agentMessage/delta":

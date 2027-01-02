@@ -344,6 +344,33 @@ it.each([false, true])("keeps before cursors valid while the active turn emits t
   await expect(backend.readThread({ ...view, before })).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
 });
 
+it("keeps before cursors valid across a new turn start and completion while rejecting rewinds", async () => {
+  const graph = await network(false);
+  const { owner, backend } = graph;
+  const source = Array.from({ length: 12 }, (_, i) => message(i));
+  owner.entries.splice(0, owner.entries.length, ...source);
+
+  const head = await backend.readThread(view);
+  const before = head.replay.pagination.previousCursor;
+  expect(before).toBeTruthy();
+
+  // Normal head turn progression (sending a new message and finishing that turn)
+  // appends newer rows without mutating history behind `before`.
+  emit(graph, "turn/started", { turn: { id: "next-turn", status: "in_progress" } });
+  owner.entries.push({ ...message(12, "new reply"), turn: { id: "next-turn", status: "completed" } });
+  emit(graph, "turn/completed", { turnId: "next-turn", turn: { id: "next-turn", status: "completed" } });
+  await setImmediate();
+
+  const older = await backend.readThread({ ...view, before });
+  expect(older.replay.entries).toEqual(source.slice(0, 6));
+  expect(older.replay.pagination.hasPreviousPage).toBe(false);
+
+  // A thread rewind still invalidates the older continuation immediately.
+  emit(graph, "thread/rewound", {});
+  await setImmediate();
+  await expect(backend.readThread({ ...view, before })).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+});
+
 it("surfaces real bounded activity summaries on v20 peers and omits empty Activity/Reasoning stubs", async () => {
   const graph = await network(false);
   const { owner, backend } = graph;

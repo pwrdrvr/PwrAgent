@@ -1,5 +1,6 @@
 import { useSetupApprovalKeys } from "./useSetupProposals";
 import { failedTranscriptRead, type FailedTranscriptRead, type TranscriptReadFailure } from "./transcript-read-failure";
+import { evaluateBoundedWindowContinuity, recordObservedLiveTurn } from "./bounded-window-continuity";
 import { collectTranscriptMetrics } from "./transcript-metrics";
 import { codexAudioFilePart } from "@pwragent/shared/codex-audio";
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
@@ -248,6 +249,12 @@ type ThreadSessionEntry = ThreadActiveTurnState & ThreadPendingInteractionState 
    * Until then `response` may hold only live events that arrived first.
    */
   hydratedFromOwner?: true;
+  /**
+   * Operator explicitly expanded full details (`Load details`) for this open
+   * remote session; subsequent automatic refreshes stay in full-detail mode
+   * instead of re-collapsing behind a narrow deferred window.
+   */
+  detailsLoaded?: true;
   initialLoadDurationMs?: number;
   interacted: boolean;
   lastTouchedAt: number;
@@ -8171,6 +8178,8 @@ export function useThreadSessionState(params: {
   // the same initial request twice. Explicit reloads may still supersede it.
   const hydrationsRef = useRef(new Map<string, ThreadHydrationState>());
   const streamRecoveryVersionsRef = useRef(new Map<string, number>());
+  const observedLiveTurnIdsRef = useRef(new Map<string, Set<string>>());
+  const discontinuousStreamKeysRef = useRef(new Set<string>());
   const remoteDetailInterestRef = useRef<string | undefined>(undefined);
   const continuousRemoteInterestsRef = useRef(new Set<string>());
   const retainedRemoteThreadsRef = useRef(params.retainedRemoteThreads ?? []);
@@ -8243,6 +8252,8 @@ export function useThreadSessionState(params: {
     liveItemVersionsRef.current.delete(key);
     conditionalReadsRef.current.delete(key);
     streamRecoveryVersionsRef.current.delete(key);
+    observedLiveTurnIdsRef.current.delete(key);
+    discontinuousStreamKeysRef.current.delete(key);
     pendingStreamingDeltasRef.current.delete(key);
     if (pendingStreamingDeltasRef.current.size === 0) {
       cancelPendingDeltaFlush();
@@ -8487,19 +8498,20 @@ export function useThreadSessionState(params: {
       }));
 
       const federationTarget = targetThread.federation?.ref.target ?? readRendererFederationTarget();
+      const wantDetails = details || Boolean(sessionCache.get(targetThreadKey)?.detailsLoaded);
       try {
         desktopApi?.recordStartupProfileEvent?.("thread-hydration:start", {
           backend: targetThread.source,
           threadId: targetThread.id,
         });
-        const previousResponse = details || restart ? undefined : conditionalReadsRef.current.get(targetThreadKey);
+        const previousResponse = wantDetails || restart ? undefined : conditionalReadsRef.current.get(targetThreadKey);
         const hydrationStartedAt = performance.now();
         const fetchedResponse = await readThread({
           display: {
             resource: "transcript",
             deferReasoningBodies: true,
             ...(targetThread.source === "codex" && initialHistoryLimit !== undefined ? { deferCommandOutput: true } : {}),
-            ...(!details && federationTarget?.scope === "remote" ? { deferActivityDetails: true } : {}),
+            ...(!wantDetails && federationTarget?.scope === "remote" ? { deferActivityDetails: true } : {}),
           },
           backend: targetThread.source,
           ...(initialHistoryLimit !== undefined
@@ -8542,6 +8554,11 @@ export function useThreadSessionState(params: {
         ) {
           delete loadedHistoryIndexesRef.current[targetThreadKey];
         }
+
+        const continuousStream = !discontinuousStreamKeysRef.current.has(targetThreadKey);
+        let didArchiveWindowPrefix = false;
+        let archivedWindowPrefixSource: LoadedTranscriptHistory | undefined;
+        let archivedWindowHistory: LoadedTranscriptHistory | undefined;
 
         updateSession(targetThreadKey, (rawCurrent) => {
           // A read can capture active state before turn/completed and arrive
@@ -8609,10 +8626,31 @@ export function useThreadSessionState(params: {
           // A viewport can start anywhere in one long turn. A turn ID
           // alone cannot connect its predecessor to the new window. Never
           // bridge a gap or reuse a cursor from another projection.
-          const oldWindow = current.response?.replay.pagination.window;
-          const newWindow = response.replay.pagination.window;
-          const unprovenWindow = oldWindow?.membership !== newWindow?.membership;
-          const skipsProviderTurns = restart || (bridgesRetainedRows && (unprovenWindow
+          const windowContinuity = evaluateBoundedWindowContinuity({
+            currentResponse: current.response,
+            freshResponse: response,
+            restart,
+            hydratedFromOwner: Boolean(current.hydratedFromOwner),
+            continuousStream,
+            previousPageTurnIds,
+            observedLiveTurnIds: observedLiveTurnIdsRef.current.get(targetThreadKey),
+            optimisticEntries: current.optimisticEntries,
+            retainedLiveEntries,
+            matchesOptimisticUserMessage: (freshEntry, optimisticEntry) =>
+              messageMatchesOptimisticEntry(
+                {
+                  id: freshEntry.id,
+                  role: freshEntry.role,
+                  text: freshEntry.text,
+                  parts: freshEntry.parts,
+                  createdAt: freshEntry.createdAt,
+                },
+                optimisticEntry,
+                { allowImageUrlMismatch: true },
+              ),
+          });
+          const { unprovenWindow, provenWindowAdvance, archivedPrefixEntries } = windowContinuity;
+          const skipsProviderTurns = restart || (!provenWindowAdvance && bridgesRetainedRows && (unprovenWindow
             || (response.replay.pagination.supportsPagination
             && response.replay.pagination.hasPreviousPage
             && (lostRetiredPageBridge
@@ -8622,8 +8660,56 @@ export function useThreadSessionState(params: {
           if (skipsProviderTurns) {
             delete loadedHistoryIndexesRef.current[targetThreadKey];
           }
+          let nextLoadedHistory = current.loadedHistory;
+          let archivedPrefixIds: Set<string> | undefined;
+          if (
+            !skipsProviderTurns
+            && archivedPrefixEntries.length > 0
+            && current.response
+            && response.replay.pagination.supportsPagination
+            && response.replay.pagination.hasPreviousPage
+          ) {
+            archivedPrefixIds = new Set(archivedPrefixEntries.map((entry) => entry.id));
+            const historyIndex =
+              loadedHistoryIndexesRef.current[targetThreadKey]
+              ?? createTranscriptHistoryIndex();
+            loadedHistoryIndexesRef.current[targetThreadKey] = historyIndex;
+            if (!didArchiveWindowPrefix || archivedWindowPrefixSource !== current.loadedHistory) {
+              didArchiveWindowPrefix = true;
+              archivedWindowPrefixSource = current.loadedHistory;
+              archivedWindowHistory = appendTranscriptHistoryPage({
+                history: current.loadedHistory,
+                index: historyIndex,
+                page: {
+                  ...current.response,
+                  replay: {
+                    ...current.response.replay,
+                    entries: archivedPrefixEntries,
+                    messages: transcriptMessagesForEntries(
+                      archivedPrefixEntries,
+                      current.response.replay.messages,
+                    ),
+                  },
+                },
+                tailEntries: response.replay.entries,
+              });
+            }
+            nextLoadedHistory = archivedWindowHistory;
+          }
           let retainedResponse = current.response;
-          if (skipsProviderTurns && retainedResponse) {
+          if (archivedPrefixIds && retainedResponse) {
+            const entries = retainedResponse.replay.entries.filter(
+              (entry) => !archivedPrefixIds!.has(entry.id),
+            );
+            retainedResponse = {
+              ...retainedResponse,
+              replay: {
+                ...retainedResponse.replay,
+                entries,
+                messages: transcriptMessagesForEntries(entries, retainedResponse.replay.messages),
+              },
+            };
+          } else if (skipsProviderTurns && retainedResponse) {
             const versions = liveItemVersionsRef.current.get(targetThreadKey);
             const capture = liveTranscriptVersion ?? 0;
             const entries = retainedResponse.replay.entries.filter((entry) => {
@@ -8656,12 +8742,23 @@ export function useThreadSessionState(params: {
           const responseWithRetainedTail = preserveRetainedTranscriptTail(
             reconcileCorrespondenceSnapshot(orderedResponse, current.response),
             retainedResponse,
-            bridgesRetainedRows,
+            bridgesRetainedRows && !archivedPrefixIds,
             preservesLiveRows,
           );
+          const remainingPreviousTurnIds =
+            archivedPrefixIds && previousPageTurnIds
+              ? new Set(
+                  (retainedResponse?.replay.entries ?? [])
+                    .map((entry) => transcriptEntryTurnId(entry))
+                    .filter(
+                      (turnId): turnId is string =>
+                        turnId !== undefined && previousPageTurnIds.has(turnId),
+                    ),
+                )
+              : previousPageTurnIds;
           const providerPageTurnIds =
-            bridgesRetainedRows && !skipsProviderTurns && previousPageTurnIds
-              ? new Set([...previousPageTurnIds, ...pageTurnIds])
+            bridgesRetainedRows && !skipsProviderTurns && remainingPreviousTurnIds
+              ? new Set([...remainingPreviousTurnIds, ...pageTurnIds])
               : pageTurnIds;
           const pendingRequestTurnId = response.pendingRequest
             ? readNotificationTurnId(response.pendingRequest)
@@ -8800,6 +8897,7 @@ export function useThreadSessionState(params: {
           const droppedSkippedTurns =
             response.replay.pagination.supportsPagination
             && response.replay.pagination.hasPreviousPage
+            && !provenWindowAdvance
             && (skipsProviderTurns || (!pageSharesPreviousTurn && pageTurnIds.size > 0));
           // The viewer can miss a turn/completed and the next turn/started
           // (a dropped stream). When this page restarted history behind its
@@ -8917,6 +9015,10 @@ export function useThreadSessionState(params: {
               getEnvironmentSetupHydrationVersion(targetThread),
             hydratedInitialHistoryLimit: initialHistoryLimit,
             hydratedFromOwner: true,
+            detailsLoaded:
+              wantDetails && !response.replay.pagination.window
+                ? true
+                : current.detailsLoaded,
             hydratedStreamRecoveryVersion: streamRecoveryVersion,
             hydratedUpdatedAt:
               needsHydrationAfterCompletion && completionHydrationRetries < 2
@@ -8929,7 +9031,7 @@ export function useThreadSessionState(params: {
               response.replay.pagination.supportsPagination
               && response.replay.pagination.hasPreviousPage
               && !skipsProviderTurns
-                ? current.loadedHistory
+                ? nextLoadedHistory
                 : undefined,
             ...(skipsProviderTurns
               ? {
@@ -8993,6 +9095,10 @@ export function useThreadSessionState(params: {
               : current.transientMessage,
           };
         });
+        discontinuousStreamKeysRef.current.delete(targetThreadKey);
+        if (restart) {
+          observedLiveTurnIdsRef.current.delete(targetThreadKey);
+        }
         reportSlowThreadHydration({
           logRendererDiagnostic: desktopApi?.logRendererDiagnostic,
           backend: targetThread.source,
@@ -9030,6 +9136,7 @@ export function useThreadSessionState(params: {
       initialHistoryLimit,
       params.readReason,
       logStaleThinkingState,
+      sessionCache,
       suspended,
       takeBufferedStreamingDeltas,
       updateSession,
@@ -9118,6 +9225,8 @@ export function useThreadSessionState(params: {
         // prune that version and incorrectly invalidate the in-flight read.
         streamRecoveryVersionsRef.current.set(remoteDetailInterest,
           (streamRecoveryVersionsRef.current.get(remoteDetailInterest) ?? 0) + 1);
+        discontinuousStreamKeysRef.current.add(remoteDetailInterest);
+        observedLiveTurnIdsRef.current.delete(remoteDetailInterest);
       }
     }
     // Read suspension also covers the health probe on every owner switch. It
@@ -9542,6 +9651,10 @@ export function useThreadSessionState(params: {
           if (scopedThreadKey && key !== scopedThreadKey) continue;
           // Mark inactive cached sessions too; recover them lazily on selection.
           streamRecoveryVersionsRef.current.set(key, (streamRecoveryVersionsRef.current.get(key) ?? 0) + 1);
+          if (!scopedThreadKey) {
+            discontinuousStreamKeysRef.current.add(key);
+            observedLiveTurnIdsRef.current.delete(key);
+          }
           updateSession(key, (current) => ({ ...current, lastTouchedAt: Date.now() }));
         }
         return;
@@ -9721,6 +9834,13 @@ export function useThreadSessionState(params: {
 
       // Allocate the live version at delivery so reads and terminal promotions
       // agree on which events the captured owner response can cover.
+      if (retainTranscript && (isTranscriptUpdate || event.notification.method === "turn/started" || event.notification.method === "turn/completed" || event.notification.method === "turn/failed" || event.notification.method === "turn/cancelled")) {
+        recordObservedLiveTurn(
+          observedLiveTurnIdsRef.current,
+          targetThreadKey,
+          readNotificationTurnId(event.notification),
+        );
+      }
       if (retainTranscript && (isTranscriptUpdate || event.notification.method === "turn/completed")) {
         eventLiveTranscriptVersion =
           (liveTranscriptVersionsRef.current.get(targetThreadKey) ?? 0) + 1;
@@ -11631,6 +11751,8 @@ export function useThreadSessionState(params: {
 
         if (resetsTranscript) {
           delete loadedHistoryIndexesRef.current[targetThreadKey];
+          observedLiveTurnIdsRef.current.delete(targetThreadKey);
+          discontinuousStreamKeysRef.current.add(targetThreadKey);
           return {
             ...current,
             activeTurnId: undefined,
@@ -11954,7 +12076,9 @@ export function useThreadSessionState(params: {
         display: {
           resource: "transcript",
           deferReasoningBodies: true,
-          ...(federationTarget?.scope === "remote" ? { deferActivityDetails: true } : {}),
+          ...(federationTarget?.scope === "remote" && !selectedSession?.detailsLoaded
+            ? { deferActivityDetails: true }
+            : {}),
         },
         backend: thread.source,
         federationTarget,
@@ -12199,6 +12323,8 @@ export function useThreadSessionState(params: {
         return;
       }
 
+      recordObservedLiveTurn(observedLiveTurnIdsRef.current, threadKey, turnId);
+
       updateSession(threadKey, (current) => {
         const pending = current.optimisticEntries.find(
           (entry): entry is AppServerThreadMessageEntry =>
@@ -12438,6 +12564,8 @@ export function useThreadSessionState(params: {
       if (!threadKey) {
         return;
       }
+
+      recordObservedLiveTurn(observedLiveTurnIdsRef.current, threadKey, turnId);
 
       updateSession(threadKey, (current) => {
         // Check inside the updater: a terminal event queued in this same React

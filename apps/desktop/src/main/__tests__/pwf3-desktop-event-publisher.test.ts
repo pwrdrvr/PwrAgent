@@ -1424,3 +1424,43 @@ it("streams first text deltas arriving before turn/started from an idle feed or 
     publisher.dispose();
   }
 });
+
+it("does not emit spurious ERR_CURSOR_EXPIRED SUB_RESETs on redundant status echoes, renames, or reactions", async () => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  const from = feed.cursor();
+  const live = await watch("a", "thread", thread, from);
+  const emit = (method: string, params: object) => publisher.agent("a", {
+    backend,
+    notification: { method, params: { threadId, ...params } },
+  } as AgentEvent);
+  try {
+    // Idle metadata / status echoes must not rotate the transcript epoch.
+    emit("thread/status/changed", { status: { type: "idle" } });
+    emit("thread/name/updated", { threadName: "Renamed" });
+    emit("thread/reactions/updated", { reactions: ["👀"] });
+
+    // Normal active turn lifecycle with matching active/idle status echoes.
+    emit("turn/started", { turnId: "t-1", turn: { id: "t-1", status: "in_progress" } });
+    emit("thread/status/changed", { status: { type: "active" } });
+    emit("item/agentMessage/delta", { turnId: "t-1", itemId: "m-1", delta: "Option A" });
+    emit("turn/completed", {
+      turnId: "t-1",
+      turn: { id: "t-1", status: "completed", output: [{ type: "text", text: "Option A" }] },
+    });
+    emit("thread/status/changed", { status: { type: "idle" } });
+    emit("thread/reactions/updated", { reactions: ["🚀"] });
+
+    const { seq } = feed.cursor();
+    await vi.waitFor(() => expect((live.batches().at(-1) as { newSeq: bigint } | undefined)?.newSeq).toBe(seq));
+    expect(live.reasons()).toEqual([]);
+    expect(feed.cursor().epoch).toBe(from.epoch);
+
+    // A mismatched status change (active without turn/started) still rotates to recover.
+    emit("thread/status/changed", { status: { type: "active" } });
+    await vi.waitFor(() => expect(live.reasons()).toEqual([E.ERR_CURSOR_EXPIRED]));
+  } finally {
+    publisher.dispose();
+  }
+});

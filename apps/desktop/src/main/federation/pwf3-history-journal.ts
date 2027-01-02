@@ -65,7 +65,7 @@ function changedTurn({ method, params }: AgentEvent["notification"]) {
   return !method.startsWith("turn/") && "turnId" in params && typeof params.turnId === "string" ? params.turnId : undefined;
 }
 
-type Entry = { epoch: bigint; seq: bigint; earlier: bigint; barrier: bigint; completing?: string };
+type Entry = { epoch: bigint; seq: bigint; earlier: bigint; beforeCursor: bigint; barrier: bigint; completing?: string };
 
 /**
  * Numbers every change to each thread's transcript, and remembers the last one
@@ -80,7 +80,13 @@ export function createHistoryJournal(activeTurn: (thread: { backend: AppServerBa
   const key = (backend: string, id: string) => JSON.stringify([backend, id]);
   function entry({ backend, threadId }: ThreadKey) {
     const id = key(backend, threadId);
-    const value = entries.get(id) ?? { epoch: randomBytes(8).readBigUInt64BE(), seq: 0n, earlier: 0n, barrier: 0n };
+    const value = entries.get(id) ?? {
+      epoch: randomBytes(8).readBigUInt64BE(),
+      seq: 0n,
+      earlier: 0n,
+      beforeCursor: 0n,
+      barrier: 0n,
+    };
     entries.delete(id);
     if (entries.size >= 512) entries.delete(entries.keys().next().value!);
     entries.set(id, value);
@@ -101,6 +107,17 @@ export function createHistoryJournal(activeTurn: (thread: { backend: AppServerBa
       const { epoch, earlier } = entry(thread);
       return { epoch, seq: earlier };
     },
+    /**
+     * Revision for historical `thread.window` `before` cursors. Advances on
+     * rewinds, earlier-turn edits, and unscoped mutations, but stays stable
+     * across normal head turn progression (`turn/started`, active-turn
+     * completions, and terminal turn transitions) so previously displayed
+     * history can still page older turns after sending a new message.
+     */
+    beforeCursorRevision(thread: ThreadKey): ReplayCursor {
+      const { epoch, beforeCursor } = entry(thread);
+      return { epoch, seq: beforeCursor };
+    },
     record(backend: AppServerBackendKind, notification: AgentEvent["notification"]) {
       const { method, params } = notification;
       if (nonTranscriptHistoryCursorMethods.has(method)) return;
@@ -117,6 +134,14 @@ export function createHistoryJournal(activeTurn: (thread: { backend: AppServerBa
       current.completing = completion ? turn : undefined;
       if (stateMethods.has(method)) return;
       if (!active || turn !== active) current.earlier = current.seq;
+      const headTurnLifecycle =
+        method === "turn/started"
+        || method === "turn/completed"
+        || method === "turn/failed"
+        || method === "turn/cancelled";
+      if (!headTurnLifecycle && (!active || turn !== active)) {
+        current.beforeCursor = current.seq;
+      }
     },
   };
 }

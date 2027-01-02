@@ -405,18 +405,19 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
                   if (ingress(viewer) !== link || !visible(viewer, thread) || group.all.get(id) !== feed
                     || (link.receiveScopes & 3n) !== 3n) return;
                   // Fence live head reads with the full thread cursor, while
-                  // binding `before` continuations to `earlierRevision` so
-                  // active-turn progress never invalidates older-page cursors.
+                  // binding `before` continuations to `beforeCursorRevision` so
+                  // normal head turn progression never invalidates older-page
+                  // cursors while rewinds and earlier-turn edits still do.
                   const value = finish && completes() ? start : cursor(thread);
-                  const earlier = journal.earlierRevision(thread);
+                  const beforeCursor = journal.beforeCursorRevision(thread);
                   const currentEpoch = feed.cursor().epoch;
                   const stableEpoch = currentEpoch === finish?.epoch ? epoch : currentEpoch;
                   // Mid-turn tool completions rotate `feed.cursor().epoch` to
                   // notify head subscribers, without mutating earlier history.
-                  // Bind `before` cursors to `journal.earlierRevision` so
-                  // loading earlier pages succeeds throughout an active turn
-                  // while still rejecting rewinds and earlier-turn edits.
-                  const cursorRevision = String(earlier.epoch) + "/" + earlier.seq;
+                  // Bind `before` cursors to `journal.beforeCursorRevision` so
+                  // loading earlier pages succeeds across active turns and new
+                  // sends while still rejecting rewinds and earlier-turn edits.
+                  const cursorRevision = String(beforeCursor.epoch) + "/" + beforeCursor.seq;
                   const revision = request.before || request.at
                     ? cursorRevision
                     : String(value.epoch) + "/" + value.seq + "/" + stableEpoch;

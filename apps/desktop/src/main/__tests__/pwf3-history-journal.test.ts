@@ -61,3 +61,52 @@ it("permits a cut only across completed items from the same running writer", () 
     }
   }), { numRuns: dstRunCount(40) });
 });
+
+it("keeps beforeCursorRevision stable across normal head turn lifecycle while advancing on rewinds and earlier-turn edits", () => {
+  fc.assert(fc.property(
+    fc.array(fc.constantFrom("start", "complete", "fail", "cancel", "activeItem", "earlierItem", "rewind", "status"), {
+      minLength: 1,
+      maxLength: 32,
+      size: "max",
+    }),
+    (steps) => {
+      let active: string | undefined;
+      let turnIndex = 0;
+      const journal = createHistoryJournal(() => active);
+      let expectedMoved = 0;
+      for (const step of steps) {
+        const before = journal.beforeCursorRevision(thread);
+        if (step === "start") {
+          active = `turn-${++turnIndex}`;
+          journal.record(thread.backend, { method: "turn/started", params: { threadId: "t", turn: { id: active } } } as AgentEvent["notification"]);
+          expect(journal.beforeCursorRevision(thread)).toEqual(before);
+        } else if (step === "complete" || step === "fail" || step === "cancel") {
+          const turnId = active ?? `turn-${turnIndex}`;
+          const method = step === "complete" ? "turn/completed" : step === "fail" ? "turn/failed" : "turn/cancelled";
+          journal.record(thread.backend, { method, params: { threadId: "t", turnId } } as AgentEvent["notification"]);
+          active = undefined;
+          expect(journal.beforeCursorRevision(thread)).toEqual(before);
+        } else if (step === "activeItem") {
+          if (!active) continue;
+          journal.record(thread.backend, { method: "item/completed", params: { threadId: "t", turnId: active, item: { id: "i" } } } as AgentEvent["notification"]);
+          expect(journal.beforeCursorRevision(thread)).toEqual(before);
+        } else if (step === "status") {
+          journal.record(thread.backend, { method: "thread/status/changed", params: { threadId: "t" } } as AgentEvent["notification"]);
+          expect(journal.beforeCursorRevision(thread)).toEqual(before);
+        } else if (step === "earlierItem") {
+          journal.record(thread.backend, { method: "item/completed", params: { threadId: "t", turnId: "earlier-turn", item: { id: "i" } } } as AgentEvent["notification"]);
+          expectedMoved += 1;
+          expect(journal.beforeCursorRevision(thread).seq).toBeGreaterThan(before.seq);
+        } else {
+          journal.record(thread.backend, { method: "thread/rewound", params: { threadId: "t" } } as AgentEvent["notification"]);
+          active = undefined;
+          expectedMoved += 1;
+          expect(journal.beforeCursorRevision(thread).seq).toBeGreaterThan(before.seq);
+        }
+      }
+      if (expectedMoved === 0) {
+        expect(journal.beforeCursorRevision(thread).seq).toBe(0n);
+      }
+    },
+  ), { numRuns: dstRunCount(40) });
+});
