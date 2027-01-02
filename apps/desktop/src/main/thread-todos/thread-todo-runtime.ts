@@ -49,7 +49,12 @@ import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { buildThreadIdentityKey, isAcpBackendId, NAVIGATION_QUERY_MAX_PAGE_ROWS } from "@pwragent/shared/contracts/navigation";
 import { acpRecordedNativeRequiredExecutionMode } from "@pwragent/shared/acp-permission-mode";
-import { exceedsRestrictedAcpLaunchAccess } from "../app-server/acp-launch-access";
+import { mergeAcpRuntimeState } from "../app-server/acp-backend-adapter";
+import {
+  exceedsRestrictedAcpLaunchAccess,
+  promotesDefaultAcpLaunchToAuto,
+} from "../app-server/acp-launch-access";
+import { acpRuntimeModeDefaultsFromCapabilities } from "../app-server/thread-model-options";
 import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
 import { normalizePullRequestUrl } from "@pwragent/shared/pull-request-review";
@@ -1355,9 +1360,22 @@ export function createThreadTodoRunners(params: {
         )) {
           return "full-access" as const;
         }
+        const effectiveRuntime = mergeAcpRuntimeState(
+          acpRuntimeModeDefaultsFromCapabilities(runtimeCapabilities, 0),
+          access.acpRuntime,
+        );
+        if (promotesDefaultAcpLaunchToAuto({
+          backend: chosen.backend,
+          requestedRuntime: access.acpRuntime,
+          effectiveRuntime,
+          runtimeCapabilities,
+          maxExecutionMode: "default",
+        })) {
+          return "auto" as const;
+        }
         return acpRecordedNativeRequiredExecutionMode({
           backend: chosen.backend,
-          acpRuntime: access.acpRuntime,
+          acpRuntime: effectiveRuntime,
           runtimeCapabilities,
         }) ?? "default";
       })();

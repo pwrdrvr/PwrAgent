@@ -479,6 +479,7 @@ export class AcpSessionRuntimeOptions {
         if (slotB === ACP_PERMISSION_MODE_QUEUE_SLOT && slotA !== ACP_PERMISSION_MODE_QUEUE_SLOT) return 1;
         return 0;
       });
+      const versionAtClaim = this.queuedAcpRuntimeOptionVersions.get(queueKey) ?? 0;
       this.queuedAcpRuntimeOptions.delete(queueKey);
       const inflight = new Map(claimed);
       this.inflightAcpRuntimeOptions.set(queueKey, inflight);
@@ -499,6 +500,13 @@ export class AcpSessionRuntimeOptions {
         if (this.queuedAcpRuntimeOptionFlushes.get(queueKey) === flush) {
           this.queuedAcpRuntimeOptionFlushes.delete(queueKey);
         }
+      }
+      if (
+        (this.queuedAcpRuntimeOptionVersions.get(queueKey) ?? 0) !== versionAtClaim
+        && this.queuedAcpRuntimeOptions.has(queueKey)
+        && !this.host().threadHasActiveTurn(threadId, backend)
+      ) {
+        continue;
       }
       return;
     }

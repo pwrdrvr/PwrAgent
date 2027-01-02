@@ -132,8 +132,8 @@ export function resolveThreadTodoStartAccess(input: {
       ? acpNativeAccessOptions(runtime).filter((option) => option.executionMode !== "full-access" && option.id !== "full-access")
         .map((option) => ({ kind: "native" as const, ...option }))
       : [];
-    options.splice(1, 0, ...antigravityModes.filter((option) => option.id !== "default"
-      && !(option.id === "auto" && offers("auto"))));
+    options.splice(1, 0, ...antigravityModes.filter((option) => option.executionMode !== "default"
+      && !(option.executionMode === "auto" && offers("auto"))));
     const savedMode = card.nativeAccessMode?.backend === input.destinationBackend
       ? antigravityModes.find((option) => option.id === card.nativeAccessMode?.id
         && (option.executionMode === undefined || threadExecutionModeRank(option.executionMode) <= threadExecutionModeRank(wanted)))
@@ -145,11 +145,11 @@ export function resolveThreadTodoStartAccess(input: {
       };
     }
     const defaultProcessMode = wanted !== "full-access"
-      ? savedMode ?? (wanted === "auto" ? antigravityModes.find((option) => option.id === "auto") : undefined)
+      ? savedMode ?? (wanted === "auto" ? antigravityModes.find((option) => option.executionMode === "auto") : undefined)
       : undefined;
     if (defaultProcessMode) {
       return {
-        status: "ready", selected: defaultProcessMode.id === "default" ? { kind: "mode", mode: "default" } : defaultProcessMode,
+        status: "ready", selected: defaultProcessMode.executionMode === "default" ? { kind: "mode", mode: "default" } : defaultProcessMode,
         source: named, wanted, executionMode: "default",
         acpRuntime: acpNativeAccessRuntime(runtime, defaultProcessMode.id), options,
       };
@@ -321,6 +321,7 @@ export function resolveHandoffAccess(input: {
       sourceExecutionMode: input.sourceExecutionMode,
       destination: effectiveDestination,
       destinationBackend,
+      sameMachine: false,
     });
     // Inherited Full Access on listed-mode providers falls back to Auto (when
     // offered/available, including Antigravity native Auto) before Default,
@@ -336,6 +337,7 @@ export function resolveHandoffAccess(input: {
         sourceExecutionMode: "auto",
         destination: effectiveDestination,
         destinationBackend,
+        sameMachine: false,
       });
       if (autoFallback.status === "ready") {
         resolved = autoFallback;

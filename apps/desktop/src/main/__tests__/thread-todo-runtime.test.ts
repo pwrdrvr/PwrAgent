@@ -1710,4 +1710,93 @@ describe("strict Default-only todo starts (phoneStart and Dreaming claimBuilder)
     expect(claimBuilder).not.toHaveBeenCalled();
     expect(registry.startThread).not.toHaveBeenCalled();
   });
+
+  it.each([
+    { gate: "phoneStart" as const, cachedDefault: "auto" },
+    { gate: "phoneStart" as const, cachedDefault: "accept-edits" },
+    { gate: "claimBuilder" as const, cachedDefault: "auto" },
+    { gate: "claimBuilder" as const, cachedDefault: "accept-edits" },
+  ])("rejects $gate start BEFORE consuming claim when destination cached ACP default is $cachedDefault", async ({ gate, cachedDefault }) => {
+    const { registry } = fakeRegistry({ executionMode: "default" });
+    registry.readBackendModelOptions.mockResolvedValue({ models: [{ id: "gemini", label: "Gemini" }] } as never);
+    registry.listBackends.mockResolvedValue({
+      backends: [{
+        kind: "acp:antigravity",
+        label: "Antigravity",
+        available: true,
+        launchpadOptions: { models: [{ id: "gemini", label: "Gemini" }] },
+        executionModes: [
+          { mode: "default", available: true },
+          { mode: "full-access", available: true },
+        ],
+        acp: {
+          runtime: {
+            schemaVersion: 1,
+            status: "discovered",
+            configOptions: [{
+              id: "mode",
+              label: "Mode",
+              type: "select",
+              category: "mode",
+              currentValue: cachedDefault,
+              values: [
+                { value: "default", label: "Default" },
+                { value: "accept-edits", label: "Accept Edits" },
+                { value: "auto", label: "Auto" },
+                { value: "plan", label: "Plan" },
+              ],
+            }],
+          },
+        },
+      }],
+    } as never);
+    const project = { key: "directory:/project", label: "Project", path: "/project", kind: "directory" as const };
+    const runners = createThreadTodoRunners({
+      registry: registry as unknown as ThreadTodoRunnerRegistry,
+      listProjects: async () => [project],
+    });
+    const admit = vi.fn(async () => {});
+    const claimBuilder = vi.fn();
+
+    await expect(runners.startThread({
+      sourceBackend: "codex",
+      sourceThreadId: "source",
+      cwd: project.path,
+      project,
+      crossProject: false,
+      todo: CARD,
+      action: {
+        type: "start_thread",
+        backend: "acp:antigravity",
+        executionMode: "default",
+        prompt: "Fix",
+      },
+      ...(gate === "claimBuilder" ? { claimBuilder } : {}),
+      ...(gate === "phoneStart"
+        ? {
+            phoneStart: {
+              mode: "default" as const,
+              admit,
+              check() {},
+              ref: {
+                gateway: "gateway",
+                device: "phone",
+                source: "owner",
+                destination: "owner",
+                token: "nonce",
+                operation: "start",
+              },
+            },
+          }
+        : {}),
+    })).rejects.toThrow(
+      gate === "phoneStart"
+        ? "The phone cannot raise access."
+        : "Dreaming repair must start with Default Access",
+    );
+
+    expect(admit).not.toHaveBeenCalled();
+    expect(claimBuilder).not.toHaveBeenCalled();
+    expect(registry.startThread).not.toHaveBeenCalled();
+  });
 });

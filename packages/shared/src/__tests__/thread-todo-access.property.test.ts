@@ -844,4 +844,111 @@ describe("resolveHandoffAccess and acpSessionEffectiveExecutionMode", () => {
       ),
     );
   });
+
+  it("never bypasses destination mode availability on same-backend handoffs", () => {
+    // Same-backend Antigravity handoff from native Auto when destination runtime
+    // is undiscovered or lacks native Auto must fall back to default (not emit
+    // unsupported executionMode: "auto" without acpRuntime).
+    const antigravityUndiscovered: ThreadTodoAccessDestination = {
+      kind: "acp:antigravity",
+      label: "Antigravity",
+      executionModes: [
+        { mode: "default", label: "Default Access", available: true },
+        { mode: "full-access", label: "Full Access", available: true },
+      ],
+    };
+    expect(resolveHandoffAccess({
+      sourceBackend: "acp:antigravity",
+      sourceExecutionMode: "auto",
+      destination: antigravityUndiscovered,
+      destinationBackend: "acp:antigravity",
+    })).toEqual({ status: "ready", executionMode: "default" });
+
+    // Same-backend remote peer handoff where full-access is unavailable on the
+    // destination must fall back to auto/default instead of returning full-access.
+    const remoteCodexNoFull: ThreadTodoAccessDestination = {
+      kind: "codex",
+      label: "Codex",
+      executionModes: [
+        { mode: "default", label: "Default Access", available: true },
+        { mode: "auto", label: "Auto", available: true },
+        { mode: "full-access", label: "Full Access", available: false },
+      ],
+    };
+    expect(resolveHandoffAccess({
+      sourceBackend: "codex",
+      sourceExecutionMode: "full-access",
+      destination: remoteCodexNoFull,
+      destinationBackend: "codex",
+    })).toEqual({ status: "ready", executionMode: "auto" });
+  });
+
+  it("matches Antigravity native Auto and Default by normalized executionMode across case variants", () => {
+    const antigravityMixedCase: ThreadTodoAccessDestination = {
+      kind: "acp:antigravity",
+      label: "Antigravity",
+      executionModes: [
+        { mode: "default", label: "Default Access", available: true },
+        { mode: "full-access", label: "Full Access", available: true },
+      ],
+      acp: {
+        runtime: {
+          schemaVersion: 1,
+          status: "discovered",
+          configOptions: [{
+            id: "mode",
+            label: "Mode",
+            type: "select",
+            category: "mode",
+            currentValue: "Default",
+            values: [
+              { value: "Default", label: "Default" },
+              { value: "Auto", label: "Auto" },
+              { value: "Plan", label: "Plan" },
+            ],
+          }],
+        },
+      },
+    } as unknown as ThreadTodoAccessDestination;
+
+    expect(resolveHandoffAccess({
+      requestedExecutionMode: "auto",
+      sourceBackend: "codex",
+      sourceExecutionMode: "auto",
+      destination: antigravityMixedCase,
+      destinationBackend: "acp:antigravity",
+    })).toEqual({
+      status: "ready",
+      executionMode: "default",
+      acpRuntime: { configValues: { mode: "Auto" } },
+    });
+
+    expect(resolveHandoffAccess({
+      sourceBackend: "codex",
+      sourceExecutionMode: "auto",
+      destination: antigravityMixedCase,
+      destinationBackend: "acp:antigravity",
+    })).toEqual({
+      status: "ready",
+      executionMode: "default",
+      acpRuntime: { configValues: { mode: "Auto" } },
+    });
+
+    const todoAccess = resolveThreadTodoStartAccess({
+      card: { executionMode: "auto" },
+      sourceBackend: "codex",
+      sourceExecutionMode: "auto",
+      destination: antigravityMixedCase,
+      destinationBackend: "acp:antigravity",
+    });
+    expect(todoAccess.status).toBe("ready");
+    if (todoAccess.status === "ready") {
+      expect(todoAccess.acpRuntime).toEqual({ configValues: { mode: "Auto" } });
+      // "Default" must not be duplicated beside the PwrAgent "default" mode entry.
+      expect(todoAccess.options.filter((opt) =>
+        (opt.kind === "mode" && opt.mode === "default")
+        || (opt.kind === "native" && opt.executionMode === "default")
+      )).toHaveLength(1);
+    }
+  });
 });

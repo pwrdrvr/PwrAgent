@@ -49,7 +49,7 @@ export function promotesDefaultAcpLaunchToAuto(params: {
   if (params.maxExecutionMode === "default") {
     return true;
   }
-  if (params.maxExecutionMode === "auto") {
+  if (params.maxExecutionMode === "auto" || params.maxExecutionMode === "full-access") {
     return effectiveLevel === "full-access";
   }
   const requestedLevel = acpRecordedNativeRequiredExecutionMode({

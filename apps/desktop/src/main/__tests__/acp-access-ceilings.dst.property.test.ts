@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ACP_PERMISSION_MODE_OPTION_ID,
   acpNativeAccessLevel,
+  acpRecordedNativeModes,
   acpRecordedNativeRequiredExecutionMode,
 } from "@pwragent/shared/acp-permission-mode";
 import type {
@@ -409,6 +410,100 @@ describe("ACP access ceilings DST, MBT, and scaling audit", () => {
     expect(session.acpRuntime?.currentModeId).toBe("default");
   });
 
+  it("regression: drains ACP runtime options queued mid-flush when the thread is idle", async () => {
+    const backend: AcpBackendId = "acp:antigravity";
+    const threadId = "ag-idle-drain";
+    let session: AcpSessionMetadata = {
+      backendId: backend,
+      sessionId: threadId,
+      title: "Antigravity",
+      createdAt: 1,
+      updatedAt: 1,
+      status: "active",
+      executionMode: "default",
+      acpRuntime: { currentModeId: "auto", configValues: { mode: "auto" }, updatedAt: 1 },
+    };
+    let activeTurn = true;
+    const firstGate = Promise.withResolvers<BackendAcpSessionRuntimeState | undefined>();
+    const appliedValues: string[] = [];
+    const owner = new AcpSessionRuntimeOptions(
+      {
+        getSession: () => session,
+        getInstalledAgent: () => ({
+          registryId: "antigravity",
+          runtimeCapabilities: {
+            schemaVersion: 1,
+            status: "discovered",
+            configOptions: [{
+              id: "mode",
+              label: "Mode",
+              type: "select",
+              category: "mode",
+              currentValue: "auto",
+              values: [{ value: "default" }, { value: "auto" }, { value: "plan" }],
+            }],
+          },
+        } as never),
+        upsertSession: (next) => {
+          session = next;
+        },
+        acquireClientForSession: async () => ({
+          client: {
+            ensureSession: async () => {},
+            setRuntimeOption: async (params) => {
+              appliedValues.push(params.value);
+              if (appliedValues.length === 1) {
+                return await firstGate.promise;
+              }
+              return { currentModeId: params.value, configValues: { mode: params.value }, updatedAt: 3 };
+            },
+          },
+          [Symbol.dispose]() {},
+        }),
+      },
+      {
+        setThreadExecutionMode: async () => ({
+          backend,
+          threadId,
+          executionMode: "default",
+          extraLinkedDirectories: [],
+        }),
+      },
+      async () => {},
+      () => ({
+        threadHasActiveTurn: () => activeTurn,
+        appendPermissionTransition: async () => {},
+      }),
+    );
+
+    // Queue a downgrade while a turn is active, then the turn ends and flush begins.
+    await owner.setAcpSessionRuntimeOption({
+      backend,
+      threadId,
+      source: "configOption",
+      optionId: "mode",
+      value: "default",
+    });
+    activeTurn = false;
+    const flushPromise = owner.flushQueuedAcpRuntimeOptionIfPresent(backend, threadId);
+    // While the first flush is in flight on an idle thread, user selects "plan".
+    await owner.setAcpSessionRuntimeOption({
+      backend,
+      threadId,
+      source: "configOption",
+      optionId: "mode",
+      value: "plan",
+    });
+
+    firstGate.resolve({ currentModeId: "default", configValues: { mode: "default" }, updatedAt: 2 });
+    await flushPromise;
+
+    // The mid-flush selection must have been drained rather than stranded on an idle thread.
+    expect(appliedValues).toEqual(["default", "plan"]);
+    expect(owner.getQueuedModeOptionValue(backend, threadId)).toBeUndefined();
+    expect(session.acpRuntime?.currentModeId).toBe("plan");
+  });
+
   it("regression: retains queued executionMode downgrade ceiling while flush is in flight on DesktopBackendRegistry", async () => {
     const gate = Promise.withResolvers<void>();
     const codexClient = new MockBackendClient({
@@ -671,15 +766,55 @@ describe("ACP access ceilings DST, MBT, and scaling audit", () => {
           if (!effectiveReq || effectiveReq === "default") {
             expect(promoted).toBe(false);
           }
+          // Monotonicity in maxExecutionMode: a higher ceiling must never reject
+          // a launch that a lower ceiling accepts.
+          if (maxExecutionMode === "auto" && !promoted) {
+            expect(promotesDefaultAcpLaunchToAuto({
+              backend,
+              requestedRuntime,
+              effectiveRuntime,
+              runtimeCapabilities: undefined,
+              maxExecutionMode: "full-access",
+            })).toBe(false);
+          }
         },
       ),
       { numRuns: dstRunCount(100) },
     );
+
+    // Deterministic monotonicity regression: full-access caller with omitted
+    // requestedRuntime launching an ACP backend defaulting to accept-edits/auto.
+    for (const effectiveMode of ["auto", "accept-edits"]) {
+      expect(promotesDefaultAcpLaunchToAuto({
+        backend: "acp:qwen",
+        requestedRuntime: undefined,
+        effectiveRuntime: { currentModeId: effectiveMode, updatedAt: 1 },
+        runtimeCapabilities: undefined,
+        maxExecutionMode: "auto",
+      })).toBe(false);
+      expect(promotesDefaultAcpLaunchToAuto({
+        backend: "acp:qwen",
+        requestedRuntime: undefined,
+        effectiveRuntime: { currentModeId: effectiveMode, updatedAt: 1 },
+        runtimeCapabilities: undefined,
+        maxExecutionMode: "full-access",
+      })).toBe(false);
+      // Full-access native mode on a Default launch is still blocked.
+      expect(promotesDefaultAcpLaunchToAuto({
+        backend: "acp:qwen",
+        requestedRuntime: undefined,
+        effectiveRuntime: { currentModeId: "yolo", updatedAt: 1 },
+        runtimeCapabilities: undefined,
+        maxExecutionMode: "full-access",
+      })).toBe(true);
+    }
   });
 
   it("scaling: acpRecordedNativeRequiredExecutionMode stays linear with large configOptions catalogs (O(n))", () => {
-    const buildCatalog = (n: number): { runtime: BackendAcpSessionRuntimeState; caps: BackendAcpRuntimeCapabilities } => {
-      const configOptions = Array.from({ length: n }, (_, index) => ({
+    const measureCatalog = (n: number) => {
+      let optionReads = 0;
+      let valueReads = 0;
+      const rawOptions = Array.from({ length: n }, (_, index) => ({
         id: `mode_opt_${index}`,
         label: `Mode ${index}`,
         type: "select" as const,
@@ -687,22 +822,67 @@ describe("ACP access ceilings DST, MBT, and scaling audit", () => {
         currentValue: "default",
         values: [{ value: "default" }, { value: "auto" }],
       }));
-      const configValues = Object.fromEntries(
-        configOptions.map((option, index) => [option.id, index === n - 1 ? "auto" : "default"]),
+      const configOptions = new Proxy(rawOptions, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string" && /^\d+$/.test(prop)) {
+            optionReads += 1;
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const rawConfigValues = Object.fromEntries(
+        rawOptions.map((option, index) => [
+          option.id,
+          index === n - 1 ? "auto" : index % 2 === 0 ? `mode_val_${index}` : "default",
+        ]),
       );
-      return {
-        runtime: { configValues, updatedAt: 1 },
-        caps: { schemaVersion: 1, status: "discovered", configOptions },
+      const configValues = new Proxy(rawConfigValues, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string") {
+            valueReads += 1;
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const runtime: BackendAcpSessionRuntimeState = { configValues, updatedAt: 1 };
+      const caps: BackendAcpRuntimeCapabilities = {
+        schemaVersion: 1,
+        status: "discovered",
+        configOptions,
       };
-    };
-
-    for (const size of [10, 40, 160, 640]) {
-      const { runtime, caps } = buildCatalog(size);
-      expect(acpRecordedNativeRequiredExecutionMode({
+      const modes = acpRecordedNativeModes({
         backend: "acp:kimi",
         acpRuntime: runtime,
         runtimeCapabilities: caps,
-      })).toBe("auto");
+      });
+      const required = acpRecordedNativeRequiredExecutionMode({
+        backend: "acp:kimi",
+        acpRuntime: runtime,
+        runtimeCapabilities: caps,
+      });
+      return { modes, required, optionReads, valueReads };
+    };
+
+    const measurements = [10, 40, 160, 640].map((size) => ({
+      size,
+      ...measureCatalog(size),
+    }));
+    for (const entry of measurements) {
+      expect(entry.required).toBe("auto");
+      // Distinct values: n/2 distinct mode_val_*, plus "default", plus "auto".
+      expect(entry.modes.length).toBe(entry.size / 2 + 2);
+      // Two calls (acpRecordedNativeModes + acpRecordedNativeRequiredExecutionMode):
+      // each scans configOptions twice (permission-mode lookup + mode-id collection)
+      // and reads each mode key at most once.
+      expect(entry.optionReads).toBeLessThanOrEqual(entry.size * 4 + 8);
+      expect(entry.valueReads).toBeLessThanOrEqual(entry.size * 2 + 16);
+    }
+    for (let i = 1; i < measurements.length; i += 1) {
+      const prev = measurements[i - 1]!;
+      const curr = measurements[i]!;
+      // Size quadruples (4x) at each step; linear work grows <= 4.5x (O(n^2) would be ~16x).
+      expect(curr.optionReads / prev.optionReads).toBeLessThanOrEqual(4.5);
+      expect(curr.valueReads / prev.valueReads).toBeLessThanOrEqual(4.5);
     }
   });
 });
