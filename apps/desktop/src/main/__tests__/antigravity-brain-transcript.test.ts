@@ -174,6 +174,23 @@ describe("antigravity brain transcript hydration", () => {
       launchDescriptor: { args: ["acp", "--process-per-session"], env: {} },
       homeDir: "/Users/test",
     })).toBe("/Users/test");
+    // Inherited env vars pointing at the exact default storage dir must still
+    // use brain hydration (e.g. dev/PwrAgent launched inside an Antigravity shell).
+    expect(resolveDefaultAntigravityBrainHomeDir({
+      launchDescriptor: { args: ["acp", "--process-per-session"], env: {} },
+      processEnv: {
+        HOME: "/Users/test",
+        ANTIGRAVITY_APP_DATA_DIR: "/Users/test/.gemini/antigravity-cli",
+        GEMINI_HOME: "/Users/test/.gemini",
+      },
+    })).toBe("/Users/test");
+    expect(resolveDefaultAntigravityBrainHomeDir({
+      launchDescriptor: { args: ["acp", "--process-per-session"], env: {} },
+      processEnv: {
+        HOME: "/Users/test",
+        ANTIGRAVITY_APP_DATA_DIR: "/tmp/custom-agy-data",
+      },
+    })).toBeUndefined();
   });
 
   it("matches ACP session/load replay across prompts, attachments, thinking, tools, diffs, subagents, schedules, and overlays", () => {

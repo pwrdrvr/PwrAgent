@@ -257,14 +257,6 @@ export function resolveDefaultAntigravityBrainHomeDir(params: {
   }
   const launchEnv = params.launchDescriptor?.env;
   const processEnv = params.processEnv ?? process.env;
-  for (const key of NON_DEFAULT_ENV_KEYS) {
-    if (readTrimmedString(launchEnv?.[key])) {
-      return undefined;
-    }
-    if (!params.homeDir && readTrimmedString(processEnv[key])) {
-      return undefined;
-    }
-  }
   const resolvedHome =
     readTrimmedString(params.homeDir)
     ?? readTrimmedString(processEnv.HOME)
@@ -275,6 +267,29 @@ export function resolveDefaultAntigravityBrainHomeDir(params: {
     ?? readTrimmedString(launchEnv?.USERPROFILE);
   if (launchHome && path.resolve(launchHome) !== path.resolve(resolvedHome)) {
     return undefined;
+  }
+
+  const defaultAppDataDir = path.resolve(resolvedHome, ".gemini", "antigravity-cli");
+  const defaultGeminiDir = path.resolve(resolvedHome, ".gemini");
+  const isNonDefaultStorageEnv = (key: string, value: string | undefined): boolean => {
+    const trimmed = readTrimmedString(value);
+    if (!trimmed) return false;
+    const resolved = path.resolve(trimmed);
+    if (key === "ANTIGRAVITY_APP_DATA_DIR" || key === "AGY_APP_DATA_DIR") {
+      return resolved !== defaultAppDataDir;
+    }
+    if (key === "GEMINI_HOME" || key === "GEMINI_CLI_HOME") {
+      return resolved !== defaultGeminiDir;
+    }
+    return true;
+  };
+  for (const key of NON_DEFAULT_ENV_KEYS) {
+    if (isNonDefaultStorageEnv(key, launchEnv?.[key])) {
+      return undefined;
+    }
+    if (!params.homeDir && isNonDefaultStorageEnv(key, processEnv[key])) {
+      return undefined;
+    }
   }
   return resolvedHome;
 }
