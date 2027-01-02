@@ -3829,7 +3829,7 @@ export const ComposerTiptapInput = forwardRef<
     }
     appliedSelectionRequestIdRef.current = request.id;
     selectionIndexRef.current = request.index;
-    currentEditor.commands.focus();
+    currentEditor.view.focus();
     setEditorSelectionAtDraftRange(currentEditor, request.index, request.index, readMode);
   };
   const runUndoOrRedo = useCallback((
@@ -4612,7 +4612,7 @@ export const ComposerTiptapInput = forwardRef<
 
     appliedSelectionRequestIdRef.current = props.selectionRequest.id;
     selectionIndexRef.current = props.selectionRequest.index;
-    editor.commands.focus();
+    editor.view.focus();
     setEditorSelectionAtDraftRange(
       editor,
       props.selectionRequest.index,

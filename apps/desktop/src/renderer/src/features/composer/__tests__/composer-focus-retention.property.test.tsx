@@ -275,8 +275,11 @@ async function replay([busy, admission, attachments, commands]: Scenario): Promi
       await settle();
     } else if (cmd.kind === "button-then-focus") {
       const buttons = composerButtons();
+      const matchesName = (candidate: HTMLButtonElement, name: string): boolean =>
+        (candidate.getAttribute("aria-label") ?? candidate.textContent?.trim()) === name
+        || candidate.getAttribute("data-review-target") === name;
       const button = "name" in cmd
-        ? buttons.find((candidate) => (candidate.getAttribute("aria-label") ?? candidate.textContent?.trim()) === cmd.name)
+        ? buttons.find((candidate) => matchesName(candidate, cmd.name))
         : buttons[cmd.pick % (buttons.length || 1)];
       if (!button) {
         if ("name" in cmd) throw new Error(`No composer button named ${cmd.name}`);
@@ -290,7 +293,7 @@ async function replay([busy, admission, attachments, commands]: Scenario): Promi
       // Immediately move focus to another button before animation frames run.
       const nextButtons = [...composerButtons(), screen.getByRole<HTMLButtonElement>("button", { name: "Outside" })];
       const nextButton = "nextName" in cmd
-        ? nextButtons.find((candidate) => (candidate.getAttribute("aria-label") ?? candidate.textContent?.trim()) === cmd.nextName)
+        ? nextButtons.find((candidate) => matchesName(candidate, cmd.nextName))
         : nextButtons[cmd.nextPick % (nextButtons.length || 1)];
       if (!nextButton) {
         if ("nextName" in cmd) throw new Error(`No next button named ${cmd.nextName}`);
@@ -397,6 +400,34 @@ describe("composer keyboard focus", () => {
     ]]],
     ["focusing an external button immediately after a focused composer button unmounts", [false, "accept", true, [
       { kind: "button-then-focus", name: "Remove fixture.png", nextName: "Outside" },
+    ]]],
+    // Dismissing the review panel or picking a review target that focuses a
+    // detail input schedules next-frame focus; moving focus elsewhere before
+    // that frame must not have focus stolen back into Reply or the detail field.
+    ["focusing an external button immediately after clicking review Cancel", [false, "accept", false, [
+      { kind: "type-review" },
+      { kind: "key", key: "Enter" },
+      { kind: "button-then-focus", name: "Cancel", nextName: "Outside" },
+    ]]],
+    ["focusing an external button immediately after selecting Commit review target", [false, "accept", false, [
+      { kind: "type-review" },
+      { kind: "key", key: "Enter" },
+      { kind: "button-then-focus", name: "commit", nextName: "Outside" },
+    ]]],
+    ["focusing Cancel immediately after selecting Custom instructions review target", [false, "accept", false, [
+      { kind: "type-review" },
+      { kind: "key", key: "Enter" },
+      { kind: "button-then-focus", name: "custom", nextName: "Cancel" },
+    ]]],
+    // Expanding the peek bar calls focusComposerInput synchronously rather than
+    // queuing a next-frame editor.commands.focus() that steals subsequent focus.
+    ["focusing another button immediately after expanding the composer peek bar", [false, "accept", true, [
+      { kind: "button-then-focus", name: "Show the whole draft, 2 attachments", nextName: "Expand fixture.png" },
+    ]]],
+    // Recovering a rejected send must not steal focus after the operator moves
+    // focus to the error banner's Copy error button before the next frame.
+    ["focusing Copy error immediately after a rejected Send", [false, "reject", true, [
+      { kind: "button-then-focus", name: "Send", nextName: "Copy error: Action failed" },
     ]]],
   ])("keeps keyboard focus when %s", (_label, scenario) => replay(scenario));
 
