@@ -264,7 +264,7 @@ describe("turn engine observers", () => {
     state.observeTurnTerminal("thread", "turn");
     state.unregisterTurn("codex:thread:turn");
     state.forgetExecution("thread:turn");
-    await f.invoke("turn-started", "onTurnStarted", value);
+    expect(await f.invoke("turn-started", "onTurnStarted", value)).toBe(false);
     expect(state.registeredTurnKeys()).toEqual([]);
     expect(state.executionKeys()).toEqual([]);
     state.endStartDelivery(receipt);
@@ -424,6 +424,18 @@ describe("turn engine observers", () => {
     await f.invoke("turn-notifications", "onEvent");
     expect(calls).toEqual(["attention", "terminal"]);
   });
+  it("turn-notifications suppresses a retired Codex turn/started receipt before clearing terminal notifications", async () => {
+    const f = fixture(), state = f.modules.turnState, hooks = f.registry as unknown as RetainedEventHooks;
+    const attentionSpy = vi.spyOn(hooks, "notifyForAttentionRequired");
+    const terminalSpy = vi.spyOn(hooks, "notifyForTerminalOutcome").mockResolvedValue();
+    const receipt = state.beginStartDelivery("thread", "turn");
+    state.observeTurnTerminal("thread", "turn");
+    const value = delivery(event("turn/started"), { codexStartDelivery: receipt });
+    expect(await f.invoke("turn-notifications", "onEvent", value)).toBe(false);
+    expect(attentionSpy).not.toHaveBeenCalled();
+    expect(terminalSpy).not.toHaveBeenCalled();
+    state.endStartDelivery(receipt);
+  });
   it("batches the real turn-listeners event shape once per 50 ms and at the UTF-8 cap", async () => {
     const f = fixture();
     const delivered = vi.fn();
@@ -460,5 +472,15 @@ describe("turn engine observers", () => {
     await f.invoke("turn-listeners", "onEvent", value);
     expect(spy).toHaveBeenCalledExactlyOnceWith(value.event);
     expect(value.event).toHaveProperty("navigationDirectoryScope");
+  });
+  it("turn-listeners suppresses a retired Codex turn/started receipt", async () => {
+    const f = fixture(), state = f.modules.turnState, hooks = f.registry as unknown as RetainedEventHooks;
+    const spy = vi.spyOn(hooks, "emitToListeners").mockResolvedValue();
+    const receipt = state.beginStartDelivery("thread", "turn");
+    state.observeTurnTerminal("thread", "turn");
+    const value = delivery(event("turn/started"), { codexStartDelivery: receipt });
+    await f.invoke("turn-listeners", "onEvent", value);
+    expect(spy).not.toHaveBeenCalled();
+    state.endStartDelivery(receipt);
   });
 });
