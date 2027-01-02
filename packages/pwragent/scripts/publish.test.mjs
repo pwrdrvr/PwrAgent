@@ -103,21 +103,36 @@ const minute = 60_000;
 const receipt = (status = "accepted") => ({ ...source, version: "1.3.7", distTag: "latest", integrity,
   status, attemptedAt: 0 });
 
-test("next reconciliation can wait through npm's recorded publication visibility delay", async () => {
-  let time = 0;
-  const reads = [];
-  const writes = [];
-  await reconcileNextAfterPublish(input(), { ...receipt(), nextCheckAt: 5 * minute }, {
-    now: () => time,
-    wait: async (ms) => { time += ms; },
-    readTags: async () => {
-      reads.push(time);
-      return { latest: time < 5 * minute ? "1.3.6" : "1.3.7", next: writes.at(-1) ?? "1.3.6" };
-    },
-    setNext: async (version) => { writes.push(version); },
-  });
-  assert.deepEqual(reads, [0, 5 * minute, 5 * minute]);
-  assert.deepEqual(writes, ["1.3.7"]);
+test("a stale latest defers to a fresh runner without polling, republishing or replaying a tag target", async () => {
+  for (const nextCheckAt of [undefined, 5 * minute, 40 * minute]) {
+    const attempt = { ...receipt(), nextCheckAt };
+    const effects = [];
+    const tags = { latest: "1.3.6", next: "1.3.5" };
+    let time = 0;
+    const deps = {
+      now: () => time,
+      wait: async (ms) => { time += ms; effects.push("wait"); },
+      readTags: async () => { effects.push("read"); return { ...tags }; },
+      setNext: async (version) => { effects.push(version); tags.next = version; },
+    };
+    const retryAt = Math.max(20 * minute, nextCheckAt ?? 0);
+    const summaries = [];
+    await assert.rejects(reconcileNextAfterPublish(input(), attempt, {
+      ...deps, reportPending: (message) => summaries.push(message),
+    }));
+    assert.deepEqual(effects, ["read"]);
+    assert.match(summaries[0], /accepted.*latest.*1\.3\.6.*1\.3\.7.*next unchanged/);
+    assert.ok(summaries[0].includes(new Date(retryAt).toISOString()));
+
+    // Model a failed-job retry after a newer prerelease landed in the same queue.
+    time = retryAt;
+    const restored = await publishRelease(input(), { previousReceipt: attempt,
+      publish: async () => assert.fail("accepted bytes cannot be submitted again") });
+    tags.latest = "1.3.7";
+    tags.next = "1.3.8-alpha.1";
+    await reconcileNextAfterPublish(input(), restored, deps);
+    assert.deepEqual(effects, ["read", "read"]);
+  }
 });
 
 test("verification returns a pending receipt without waiting on a busy runner", async () => {
@@ -147,41 +162,30 @@ test("stable publication advances next by SemVer and a retry leaves it in place"
   }
 });
 
-test("the tag write waits for the published latest and never replays a saved target", async () => {
-  const snapshots = [{ latest: "1.3.6", next: "1.3.6" }, { latest: "1.3.7", next: "1.3.8-alpha.1" }];
-  let time = 0;
-  await reconcileNextAfterPublish(input(), receipt(), { readTags: async () => snapshots.shift(),
-    now: () => time, wait: async (ms) => { time += ms; }, setNext: async () => assert.fail("newer next must survive") });
-  assert.equal(time, 15_000);
-
+test("an older receipt uses the current latest even before the packument cache deadline", async () => {
   const tags = { latest: "1.4.0", next: "1.3.6" };
   const writes = [];
-  await reconcileNextAfterPublish(input(), receipt(), { readTags: async () => ({ ...tags }), setNext: async (version) => {
-    writes.push(version);
-    tags.next = version;
-  } });
+  await reconcileNextAfterPublish(input(), { ...receipt(), nextCheckAt: 5 * minute }, {
+    now: () => 0,
+    readTags: async () => ({ ...tags }),
+    setNext: async (version) => {
+      writes.push(version);
+      tags.next = version;
+    },
+  });
   assert.deepEqual(writes, ["1.4.0"], "a retained receipt must use the currently published latest");
 });
 
-test("a distant registry deadline defers the write without sleeping or lowering next", async () => {
-  const nextCheckAt = 20 * minute;
-  await assert.rejects(reconcileNextAfterPublish(input(), { ...receipt(), nextCheckAt }, {
-    now: () => 0,
-    readTags: async () => ({ latest: "1.3.6", next: "1.3.5" }),
-    wait: async () => assert.fail("must release the runner"),
-    setNext: async () => assert.fail("must wait for current latest"),
-  }), /retry the failed job after 1970-01-01T00:20:00.000Z/);
-});
-
-test("reconciliation stops after the visibility budget when npm still serves an older latest", async () => {
+test("an unconfirmed tag write fails closed after one short recheck", async () => {
+  const effects = [];
   let time = 0;
-  await assert.rejects(reconcileNextAfterPublish(input(), { ...receipt(), nextCheckAt: 5 * minute }, {
+  await assert.rejects(reconcileNextAfterPublish(input(), receipt(), {
     now: () => time,
-    readTags: async () => ({ latest: "1.3.6", next: "1.3.5" }),
-    wait: async (ms) => { time += ms; },
-    setNext: async () => assert.fail("must wait for current latest"),
-  }), /retry the failed job after 1970-01-01T00:06:15.000Z/);
-  assert.equal(time, 6 * minute);
+    readTags: async () => { effects.push("read"); return { latest: "1.3.7", next: "1.3.6" }; },
+    setNext: async (version) => { effects.push(version); },
+    wait: async (ms) => { time += ms; effects.push(ms); },
+  }), /npm next change is not visible/);
+  assert.deepEqual(effects, ["read", "1.3.7", "read", 15_000, "read"]);
 });
 
 test("late tag confirmation performs more reads without repeating the write", async () => {

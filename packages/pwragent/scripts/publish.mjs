@@ -29,8 +29,7 @@ function validateArtifact(input) {
 
 const minute = 60_000;
 const pendingVerificationDelay = 20 * minute;
-const tagPropagationBudget = 6 * minute;
-const tagReadInterval = 15_000;
+const tagConfirmationDelay = 15_000;
 
 function validateReceipt(receipt, base) {
   for (const key of ["version", "tag", "commit", "branch", "integrity"]) {
@@ -110,38 +109,34 @@ export async function verifyRelease(input, receipt, { readRegistry, previousVeri
   return { ...receipt, status: "verification-pending", publicationStatus: receipt.status, nextCheckAt };
 }
 
-async function observeTagsUntil(readTags, isReady, { now, wait, deadline, nextCheckAt = 0 }) {
-  for (;;) {
-    const tags = await readTags();
-    if (isReady(tags)) return tags;
-    const observedAt = now();
-    const recheckAt = Math.max(observedAt + tagReadInterval, nextCheckAt);
-    if (recheckAt > deadline) return undefined;
-    await wait(recheckAt - observedAt);
-  }
-}
-
 export async function reconcileNextAfterPublish(input, receipt, { readTags, setNext, now = Date.now,
-  wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+  wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), reportPending = () => {} }) {
   const { metadata, receipt: base } = validateArtifact(input);
   validateReceipt(receipt, base);
   if (receipt.distTag !== "latest" || !["accepted", "verified-existing"].includes(receipt.status)) return;
   const { version } = metadata;
   // The protected job still holds the shared npm publication concurrency group.
-  const deadline = now() + tagPropagationBudget;
-  const tags = await observeTagsUntil(readTags, ({ latest }) => compareVersions(latest, version) >= 0,
-    { now, wait, deadline, nextCheckAt: receipt.nextCheckAt });
-  if (!tags) {
-    const when = new Date(Math.max(now() + tagReadInterval, receipt.nextCheckAt ?? 0)).toISOString();
-    throw new Error(`Public npm latest has not reached ${version}; retry the failed job after ${when} using the retained attempt`);
+  const { latest, next } = await readTags();
+  if (compareVersions(latest, version) < 0) {
+    // A packument cache deadline does not predict when a version will go public.
+    // Release the writer and keep this job eligible for failed-job recovery.
+    const when = new Date(Math.max(now() + pendingVerificationDelay, receipt.nextCheckAt ?? 0)).toISOString();
+    const message = `npm publication ${receipt.status}. Public latest (${latest}) still trails ${version}, next unchanged. `
+      + `Check public tags at ${when}. Once latest catches up, rerun failed jobs on this run using the retained attempt.`;
+    reportPending(message);
+    throw new Error(message);
   }
-  const { latest, next } = tags;
   if (next === undefined || compareVersions(latest, next) <= 0) return;
   await setNext(latest);
-  const observed = await observeTagsUntil(readTags, ({ next }) => next && compareVersions(next, latest) >= 0,
-    { now, wait, deadline });
-  assert.ok(observed, "npm next change is not visible; rerun the failed job to check current tags before retrying");
-  console.log(`Public npm next has reached ${observed.next}`);
+  for (const delay of [0, tagConfirmationDelay]) {
+    if (delay) await wait(delay);
+    const observed = await readTags();
+    if (observed.next && compareVersions(observed.next, latest) >= 0) {
+      console.log(`Public npm next has reached ${observed.next}`);
+      return;
+    }
+  }
+  throw new Error("npm next change is not visible; rerun the failed job to check current tags before retrying");
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -166,7 +161,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const attemptPath = ".local/outpost-publication-attempt.json";
   if (process.argv.includes("--reconcile-next")) {
     const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
-    await reconcileNextAfterPublish(input, attempt, { readTags: readCurrentPublicTags, setNext: async (version) => {
+    await reconcileNextAfterPublish(input, attempt, { readTags: readCurrentPublicTags, reportPending: (message) => {
+      if (process.env.GITHUB_STEP_SUMMARY) {
+        appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Outpost npm visibility pending\n\n${message}\n`);
+      }
+    }, setNext: async (version) => {
       try {
         execFileSync("npm", ["dist-tag", "add", `pwragent@${version}`, "next", "--registry", "https://registry.npmjs.org",
           "--prefer-online", "--fetch-retries=0"], { cwd: process.env.RUNNER_TEMP, env, stdio: ["ignore", "inherit", "inherit"] });
