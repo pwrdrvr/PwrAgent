@@ -994,6 +994,68 @@ describe("Codex consecutive turn readiness", () => {
     },
   );
 
+  it("skips pre-observer emitEvent side effects when a Codex turn/started is retired before emitEvent", async () => {
+    const threadId = "thread-1";
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "thread/read"] },
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+      threadTitleGenerationService: null,
+    });
+    const modules = registryModules(registry);
+    const headlessAutomation = (registry as unknown as {
+      headlessAutomation: { emitHeadlessAutomationLifecycle: (backend: string, notification: AppServerNotification) => Promise<void> };
+    }).headlessAutomation;
+    const originalHeadless = headlessAutomation.emitHeadlessAutomationLifecycle.bind(headlessAutomation);
+    const pausedBeforeEmit = Promise.withResolvers<void>();
+    const releaseBeforeEmit = Promise.withResolvers<void>();
+    vi.spyOn(headlessAutomation, "emitHeadlessAutomationLifecycle").mockImplementation(async (backend, notification) => {
+      await originalHeadless(backend, notification);
+      if (
+        backend === "codex"
+        && notification.method === "turn/started"
+        && (notification.params.turnId ?? (notification.params.turn as { id?: string } | undefined)?.id) === "turn-1"
+      ) {
+        pausedBeforeEmit.resolve();
+        await releaseBeforeEmit.promise;
+      }
+    });
+    const trackUsageSpy = vi.spyOn(modules.threadUsageLedger, "trackRecentThreadUsageTurn");
+    const startedEvents: string[] = [];
+    registry.onEvent(({ backend, notification }) => {
+      if (backend === "codex" && notification.method === "turn/started" && notification.params.threadId === threadId) {
+        startedEvents.push(notification.params.turnId ?? (notification.params.turn as { id?: string } | undefined)?.id ?? "");
+      }
+    });
+
+    let turn1StartEmit: Promise<void> | undefined;
+    try {
+      turn1StartEmit = codexClient.emit({
+        method: "turn/started",
+        params: { threadId, turnId: "turn-1", turn: { id: "turn-1", status: "inProgress" } },
+      });
+      await pausedBeforeEmit.promise;
+
+      await codexClient.emit({
+        method: "turn/completed",
+        params: { threadId, turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+      });
+
+      trackUsageSpy.mockClear();
+      releaseBeforeEmit.resolve();
+      await turn1StartEmit;
+
+      expect(trackUsageSpy).not.toHaveBeenCalled();
+      expect(startedEvents).toEqual([]);
+    } finally {
+      releaseBeforeEmit.resolve();
+      await turn1StartEmit?.catch(() => undefined);
+      await registry.close();
+    }
+  });
+
   it("does not let a concurrent readThread suppress status-only idle teardown", async () => {
     const threadId = "thread-1";
     const codexClient = new MockBackendClient({

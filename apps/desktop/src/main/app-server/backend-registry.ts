@@ -32026,6 +32026,9 @@ export class DesktopBackendRegistry {
     codexStartDelivery?: CodexStartDeliveryReceipt,
     deliveryOrder?: "ordered",
   ): Promise<void> {
+    if (this.isRetiredCodexTurnStartEvent(event, codexStartDelivery)) {
+      return Promise.resolve();
+    }
     this.codexRuntimeSupervisor.trackLiveCodexToolItem(event);
     if (
       (event.backend === "codex" || event.backend === "claude" || event.backend === "acp:antigravity" || event.backend === "acp:opencode")
@@ -32169,13 +32172,20 @@ export class DesktopBackendRegistry {
     return event;
   }
 
-  private isRetiredCodexTurnStart(delivery: TurnEventDelivery): boolean {
+  private isRetiredCodexTurnStartEvent(
+    event: AgentEvent,
+    codexStartDelivery: CodexStartDeliveryReceipt | undefined,
+  ): boolean {
     return (
-      delivery.event.backend === "codex"
-      && delivery.event.notification.method === "turn/started"
-      && delivery.codexStartDelivery !== undefined
-      && !this.context.turnState.canCommitStart(delivery.codexStartDelivery)
+      event.backend === "codex"
+      && event.notification.method === "turn/started"
+      && codexStartDelivery !== undefined
+      && !this.context.turnState.canCommitStart(codexStartDelivery)
     );
+  }
+
+  private isRetiredCodexTurnStart(delivery: TurnEventDelivery): boolean {
+    return this.isRetiredCodexTurnStartEvent(delivery.event, delivery.codexStartDelivery);
   }
 
   private async observeTurnMessageContext(delivery: TurnEventDelivery): Promise<void | false> {
@@ -32918,7 +32928,8 @@ export class DesktopBackendRegistry {
     }
   }
 
-  private async observeTurnNotifications(delivery: TurnEventDelivery): Promise<void> {
+  private async observeTurnNotifications(delivery: TurnEventDelivery): Promise<void | false> {
+    if (this.isRetiredCodexTurnStart(delivery)) return false;
     const { event } = delivery;
     const requestKey = this.pendingRequestNotificationKeys.get(event.notification);
     if (requestKey !== undefined && this.pendingServerRequests.get(requestKey)?.notification !== event.notification) return;
