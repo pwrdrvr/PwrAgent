@@ -1492,7 +1492,7 @@ export function createFactoryAgentToolsHandler(
       // actual blocking reason, range-bound failure and any unexpired budget note visible independently.
       const blocking = factoryLaunchBlockingSummary(item);
       const failure = factoryLaunchFailure(item);
-      const reason = blocking
+      const reason = blocking && (item.agentRunning || next?.step.id === blocking.stepId)
         ? blocking.reason
         : failure && (item.agentRunning || next?.step.id === failure.stepId)
           ? failure.reason : disposition.reasonLine;
