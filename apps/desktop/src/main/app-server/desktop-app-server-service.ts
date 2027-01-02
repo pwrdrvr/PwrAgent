@@ -10175,88 +10175,88 @@ class DesktopAppServerService {
     if (initialHandback && !preview && !releaseInFlight) {
       throw new ForgeReadError("cancelled", "Another pull request creation is already running for this handback.");
     }
-    const attemptToken = initialHandback ? randomUUID() : undefined;
-    const reservation = {
-      kind: "turn" as const, turnId,
-      ownsReservation: () => registry.getActiveTurnForThread({ backend, threadId })?.turnId === turnId && !signal?.aborted,
-    };
-    const scope = await this.forgePrToolScope(context);
-    const authorize = async () => {
-      const current = await this.guardFactoryPrCreation(args, scope, context, true);
-      if (!current || handbackIdentity(item) !== handbackIdentity(current)) throw changed();
-      const setup = await owner.readSetup(projectKey);
-      if (setup.automation.paused) throw new ForgeReadError("forbidden", "Automation is paused. Check the project grant in Factory.");
-      if (!["semi_auto", "enforce"].includes(setup.effectiveMode)) {
-        throw new ForgeReadError("forbidden", "Factory policy is " + setup.effectiveMode + ". Check project grants in Factory.");
-      }
-      if (setup.openPrAuthority === "auto_draft" && !args.draft) {
-        throw new ForgeReadError("invalid_arguments", "This project opens draft PRs. Call create_pull_request with draft: true.");
-      }
-      if (!setup.ownership.complete || !setup.tracked || !setup.eligibleThreadRefs.includes(item.threadRef)) throw changed();
-      const currentHandback = activeFactoryHandback(current);
-      if (initialHandback) {
-        const config = getExistingDesktopConfigStore()?.read("factory");
-        const enrolled = isThreadEnrolledInPrLate(projectKey, config, item.threadRef);
-        const enrollment = factoryHandbackEnrollmentDigest(projectKey, config, item.threadRef);
-        const mismatch = !currentHandback || currentHandback.id !== initialHandback.id
-          ? "the handback changed"
-          : factoryHandbackMismatchReason(currentHandback, {
-            projectKey: current.ownerProjectKey ?? current.projectKey,
-            worktreePath: current.worktreePath,
-            branch: current.branch,
-            headOid: current.headOid,
-            baseBranch: current.baseBranch,
-            policyKey: current.policyKey,
-            enrolled,
-            enrollment,
-          });
-        if (mismatch) {
-          const liveRun = store.get(backend, threadId);
-          if (liveRun?.handback?.id === initialHandback.id && liveRun.handback.state === "active") {
-            endFactoryPublicationHandback(store, liveRun, mismatch, Date.now());
-          }
-          throw new ForgeReadError(
-            "forbidden",
-            `The handback for ${initialHandback.headOid.slice(0, 10)} ended because ${mismatch}. PR Late owns publication again. Check Factory.`,
-          );
+    try {
+      const attemptToken = initialHandback ? randomUUID() : undefined;
+      const reservation = {
+        kind: "turn" as const, turnId,
+        ownsReservation: () => registry.getActiveTurnForThread({ backend, threadId })?.turnId === turnId && !signal?.aborted,
+      };
+      const scope = await this.forgePrToolScope(context);
+      const authorize = async () => {
+        const current = await this.guardFactoryPrCreation(args, scope, context, true);
+        if (!current || handbackIdentity(item) !== handbackIdentity(current)) throw changed();
+        const setup = await owner.readSetup(projectKey);
+        if (setup.automation.paused) throw new ForgeReadError("forbidden", "Automation is paused. Check the project grant in Factory.");
+        if (!["semi_auto", "enforce"].includes(setup.effectiveMode)) {
+          throw new ForgeReadError("forbidden", "Factory policy is " + setup.effectiveMode + ". Check project grants in Factory.");
         }
-      }
-      await this.confirmFactoryLaunch(
-        current,
-        { step, resume: false, reconcileOnly: false, gate: false, operator: true },
-        reservation,
-        initialHandback?.id,
-      );
-      const checkForge = await registry.prepareOperatorPullRequestPolicy(threadId, repository, backend);
-      return () => {
-        checkForge();
-        if (!getDesktopSettingsService().isForgeEnabled("github") || !this.factoryLaunchReady(current, setup, reservation)) {
-          throw changed();
+        if (setup.openPrAuthority === "auto_draft" && !args.draft) {
+          throw new ForgeReadError("invalid_arguments", "This project opens draft PRs. Call create_pull_request with draft: true.");
         }
-        const liveRun = store.get(backend, threadId);
-        const liveRunning = liveRun?.running;
+        if (!setup.ownership.complete || !setup.tracked || !setup.eligibleThreadRefs.includes(item.threadRef)) throw changed();
+        const currentHandback = activeFactoryHandback(current);
         if (initialHandback) {
-          const liveHandback = liveRun?.handback;
-          if (!liveHandback || liveHandback.id !== initialHandback.id
-            || (liveHandback.state !== "active" && liveHandback.state !== "publishing")) {
+          const config = getExistingDesktopConfigStore()?.read("factory");
+          const enrolled = isThreadEnrolledInPrLate(projectKey, config, item.threadRef);
+          const enrollment = factoryHandbackEnrollmentDigest(projectKey, config, item.threadRef);
+          const mismatch = !currentHandback || currentHandback.id !== initialHandback.id
+            ? "the handback changed"
+            : factoryHandbackMismatchReason(currentHandback, {
+              projectKey: current.ownerProjectKey ?? current.projectKey,
+              worktreePath: current.worktreePath,
+              branch: current.branch,
+              headOid: current.headOid,
+              baseBranch: current.baseBranch,
+              policyKey: current.policyKey,
+              enrolled,
+              enrollment,
+            });
+          if (mismatch) {
+            const liveRun = store.get(backend, threadId);
+            if (liveRun?.handback?.id === initialHandback.id && liveRun.handback.state === "active") {
+              endFactoryPublicationHandback(store, liveRun, mismatch, Date.now());
+            }
+            throw new ForgeReadError(
+              "forbidden",
+              `The handback for ${initialHandback.headOid.slice(0, 10)} ended because ${mismatch}. PR Late owns publication again. Check Factory.`,
+            );
+          }
+        }
+        await this.confirmFactoryLaunch(
+          current,
+          { step, resume: false, reconcileOnly: false, gate: false, operator: true },
+          reservation,
+          initialHandback?.id,
+        );
+        const checkForge = await registry.prepareOperatorPullRequestPolicy(threadId, repository, backend);
+        return () => {
+          checkForge();
+          if (!getDesktopSettingsService().isForgeEnabled("github") || !this.factoryLaunchReady(current, setup, reservation)) {
             throw changed();
           }
-          const heldOk = !liveRunning || Boolean(
-            initialHandback.heldClaim
-            && liveRunning.uxHold
-            && !liveRunning.quotaHold
-            && !liveRunning.manualActionId
-            && liveRunning.stepId === initialHandback.heldClaim.stepId
-            && liveRunning.claim?.claimId === initialHandback.heldClaim.claimId,
-          );
-          if (!heldOk) throw changed();
-        } else if (liveRunning) {
-          throw changed();
-        }
+          const liveRun = store.get(backend, threadId);
+          const liveRunning = liveRun?.running;
+          if (initialHandback) {
+            const liveHandback = liveRun?.handback;
+            if (!liveHandback || liveHandback.id !== initialHandback.id
+              || (liveHandback.state !== "active" && liveHandback.state !== "publishing")) {
+              throw changed();
+            }
+            const heldOk = !liveRunning || Boolean(
+              initialHandback.heldClaim
+              && liveRunning.uxHold
+              && !liveRunning.quotaHold
+              && !liveRunning.manualActionId
+              && liveRunning.stepId === initialHandback.heldClaim.stepId
+              && liveRunning.claim?.claimId === initialHandback.heldClaim.claimId,
+            );
+            if (!heldOk) throw changed();
+          } else if (liveRunning) {
+            throw changed();
+          }
+        };
       };
-    };
-    const ports = this.factoryLaunchPublicationPorts();
-    try {
+      const ports = this.factoryLaunchPublicationPorts();
       return await publishOperatorPullRequest({
         item, directory,
         draft: args.draft === true, origin, git: defaultThreadGitRunner, request: ports.requestGithub, authorize,

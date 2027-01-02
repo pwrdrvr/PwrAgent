@@ -768,7 +768,7 @@ const api: Partial<DesktopApi> = {
       ...item.run!.handback!,
       state: "ended" as const,
       endedAt: NOW + 1000,
-      endReason: "You returned it",
+      endReason: "the operator returned it",
     };
     item.run = { ...item.run!, handback: ended };
     item.disposition = disposeLocalThread({ ...item, autopilotMode: "semi_auto", now: NOW });

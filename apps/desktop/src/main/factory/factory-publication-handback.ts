@@ -681,7 +681,7 @@ export async function handleFactoryPublicationHandbackAction(
   if (hasCreate || hasPending || isHandbackPublishInFlight(request.backend, request.threadId)) {
     throw new Error("A PR request may already have reached GitHub. Check GitHub first.");
   }
-  const updated = endFactoryPublicationHandback(ports.store, run, "You returned it", now);
+  const updated = endFactoryPublicationHandback(ports.store, run, "the operator returned it", now);
   if (!updated?.handback) {
     const latest = ports.store.get(request.backend, request.threadId)?.handback;
     if (latest?.id === request.handbackId && latest.state === "publishing") {

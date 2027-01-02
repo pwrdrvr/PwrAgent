@@ -14,6 +14,13 @@ import {
   type FactoryWorkflowLibrarySnapshot,
   type FactoryWorkflowRun,
 } from "@pwragent/shared/factory-workflow";
+import * as backendRegistry from "../app-server/backend-registry";
+import {
+  appServerService,
+  disposeDesktopAppServerService,
+  resetAppServerServiceForTests,
+} from "../app-server/desktop-app-server-service";
+import * as admissionStorage from "../storage/factory-admission-storage";
 import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
 import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr } from "../factory-launch-ingress";
 import { createFactoryLaunchPublisher } from "../factory-launch-publish";
@@ -24,6 +31,7 @@ import {
   endFactoryPublicationHandback,
   factoryHandbackEnrollmentDigest,
   handleFactoryPublicationHandbackAction,
+  isHandbackPublishInFlight,
   reconcileActivePublicationHandbacks,
   recoverUnreservedPublishingHandback,
   revertHandbackToActive,
@@ -649,7 +657,7 @@ describe("PR Late blocking reasons & deliberate scoped publication handback", ()
       threadId: f.threadId,
       handbackId: confirmed.handback.id,
     });
-    expect(returned).toMatchObject({ ok: true, action: "return", handback: { state: "ended", endReason: "You returned it" } });
+    expect(returned).toMatchObject({ ok: true, action: "return", handback: { state: "ended", endReason: "the operator returned it" } });
     expect(f.store.get(f.backend, f.threadId)?.running).toEqual(uxHoldRun.running);
   });
 
@@ -803,7 +811,9 @@ describe("PR Late blocking reasons & deliberate scoped publication handback", ()
       f.setMode("live");
       expect(activeFactoryHandback(f.buildItem())).toBeUndefined();
 
-      // Ingress explains why the previous handback ended AND does not offer handback on quota holds.
+      // Ingress explains why the previous handback ended when blocked, accepts clean ready items
+      // (for both same and older commits) and unconfirmed PR reconciliation, and never suggests
+      // handback on quota or unconfirmed_pr holds.
       const endedItem = f.buildItem();
       const repo = { provider: "github" as const, host: "github.com", owner: "sample", repo: "project" };
       await expect(guardFactoryLaunchCreatePullRequest(
@@ -813,6 +823,54 @@ describe("PR Late blocking reasons & deliberate scoped publication handback", ()
         async () => [endedItem],
         { base: "main" },
       )).rejects.toThrow(/ended because/);
+      // Clean ready item with an ended handback for the SAME commit is accepted when offering confirmation.
+      const readySameCommit: FactoryLocalItem = {
+        ...endedItem,
+        dispatchHold: undefined,
+      };
+      await expect(guardFactoryLaunchCreatePullRequest(
+        f.readConfig(),
+        { repository: repo, head: readySameCommit.branch, backend: f.backend, threadId: f.threadId },
+        async () => "github.com/sample/project",
+        async () => [readySameCommit],
+        { base: "main" },
+      )).resolves.toBe(readySameCommit);
+      // Clean ready item with an ended handback for an OLDER commit is also accepted.
+      const readyNewerCommit: FactoryLocalItem = {
+        ...readySameCommit,
+        headOid: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      };
+      await expect(guardFactoryLaunchCreatePullRequest(
+        f.readConfig(),
+        { repository: repo, head: readyNewerCommit.branch, backend: f.backend, threadId: f.threadId },
+        async () => "github.com/sample/project",
+        async () => [readyNewerCommit],
+        { base: "main" },
+      )).resolves.toBe(readyNewerCommit);
+      // Unconfirmed PR reconciliation with an ended handback is still accepted when offering confirmation,
+      // while refusing without offer tells the operator to check GitHub (not to hand back publication).
+      const unconfirmedWithEnded: FactoryLocalItem = {
+        ...readySameCommit,
+        unconfirmedPr: true,
+      };
+      await expect(guardFactoryLaunchCreatePullRequest(
+        f.readConfig(),
+        { repository: repo, head: unconfirmedWithEnded.branch, backend: f.backend, threadId: f.threadId },
+        async () => "github.com/sample/project",
+        async () => [unconfirmedWithEnded],
+        { base: "main" },
+      )).resolves.toBe(unconfirmedWithEnded);
+      await expect(guardFactoryLaunchCreatePullRequest(
+        f.readConfig(),
+        { repository: repo, head: unconfirmedWithEnded.branch, backend: f.backend, threadId: f.threadId },
+        async () => "github.com/sample/project",
+        async () => [unconfirmedWithEnded],
+      )).rejects.toSatisfy((error: unknown) => {
+        const msg = String(error);
+        return msg.includes("ended because")
+          && msg.includes("Check GitHub for the unconfirmed PR first")
+          && !msg.includes("Hand back publication");
+      });
       const quotaItem: FactoryLocalItem = {
         ...endedItem,
         dispatchHold: undefined,
@@ -1055,9 +1113,92 @@ describe("PR Late blocking reasons & deliberate scoped publication handback", ()
       reason: expect.stringMatching(/Return it to PR Late first/),
     });
     // Ending the handback clears the fence.
-    const ended = endFactoryPublicationHandback(f.store, run, "You returned it", 101);
+    const ended = endFactoryPublicationHandback(f.store, run, "the operator returned it", 101);
     expect(ended).toBeUndefined(); // not in store yet
     f.store.compareAndSet(undefined, run);
-    expect(endFactoryPublicationHandback(f.store, run, "You returned it", 101)?.handback?.state).toBe("ended");
+    expect(endFactoryPublicationHandback(f.store, run, "the operator returned it", 101)?.handback?.state).toBe("ended");
+  });
+
+  it("releases the in-flight publish guard when forgePrToolScope throws in operatorFactoryCreate", async () => {
+    const previousHome = process.env.PWRAGENT_HOME;
+    const tempHome = makeTempDir("factory-handback-scope-fail-");
+    process.env.PWRAGENT_HOME = tempHome;
+    resetAppServerServiceForTests();
+    try {
+      const f = handbackPortsFixture({ backend: "acp:antigravity" });
+      f.setDispatchHold({
+        stepId: "investigate",
+        stepLabel: "Investigate",
+        reason: "Implementing session is pinned to its provider.",
+        at: 100,
+      });
+      const preview = await handleFactoryPublicationHandbackAction(f.ports, {
+        action: "preview", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId,
+      });
+      if (!preview.ok || preview.action !== "preview") throw new Error("Expected preview");
+      const confirmed = await handleFactoryPublicationHandbackAction(f.ports, {
+        action: "confirm", projectKey: f.projectKey, backend: f.backend, threadId: f.threadId, digest: preview.digest,
+      });
+      if (!confirmed.ok || confirmed.action !== "confirm") throw new Error("Expected confirm");
+
+      const handedItem = f.buildItem();
+      const repo = { provider: "github" as const, host: "github.com", owner: "sample", repo: "project" };
+      vi.spyOn(backendRegistry, "getDesktopBackendRegistry").mockReturnValue({
+        getActiveTurnForThread: () => ({ turnId: "turn-scope-1" }),
+      } as never);
+      vi.spyOn(admissionStorage, "createFactoryWorkflowRunStorage").mockReturnValue(f.store as never);
+      let scopeCalls = 0;
+      Object.assign(appServerService, {
+        factoryLaunchOwner: {},
+        resolveFactoryProject: async () => ({ origin: f.origin }),
+        forgePrToolScope: async () => {
+          scopeCalls += 1;
+          if (scopeCalls === 1) throw new Error("Simulated git remote lookup failure");
+          throw new Error("Scope reached second attempt");
+        },
+      });
+
+      const callCreate = () => (appServerService as unknown as {
+        operatorFactoryCreate: (
+          item: FactoryLocalItem,
+          args: { repository: typeof repo; head: string; base: string; title: string },
+          context: { backend: string; threadId: string; turnId: string; transport: "mcp" },
+          preview?: boolean,
+          reconcileOnly?: boolean,
+        ) => Promise<unknown>;
+      }).operatorFactoryCreate(
+        handedItem,
+        { repository: repo, head: handedItem.branch!, base: "main", title: "Scoped handback PR" },
+        { backend: f.backend, threadId: f.threadId, turnId: "turn-scope-1", transport: "mcp" },
+        false,
+        false,
+      );
+
+      // First attempt fails inside forgePrToolScope after acquiring the in-flight guard.
+      await expect(callCreate()).rejects.toThrow("Simulated git remote lookup failure");
+      expect(isHandbackPublishInFlight(f.backend, f.threadId)).toBe(false);
+
+      // Second attempt is NOT blocked by a leaked in-flight guard (it reaches forgePrToolScope again).
+      await expect(callCreate()).rejects.toThrow("Scope reached second attempt");
+      expect(isHandbackPublishInFlight(f.backend, f.threadId)).toBe(false);
+      expect(scopeCalls).toBe(2);
+
+      // Return also succeeds cleanly because the in-flight guard was released.
+      const returned = await handleFactoryPublicationHandbackAction(f.ports, {
+        action: "return",
+        backend: f.backend,
+        threadId: f.threadId,
+        handbackId: confirmed.handback.id,
+      });
+      expect(returned).toMatchObject({
+        ok: true,
+        action: "return",
+        handback: { state: "ended", endReason: "the operator returned it" },
+      });
+    } finally {
+      disposeDesktopAppServerService();
+      if (previousHome === undefined) delete process.env.PWRAGENT_HOME;
+      else process.env.PWRAGENT_HOME = previousHome;
+    }
   });
 });

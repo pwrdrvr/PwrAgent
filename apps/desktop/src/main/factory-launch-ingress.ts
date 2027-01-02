@@ -87,6 +87,7 @@ export function guardFactoryLaunchLocalPr(config: Config | undefined, item: Loca
 function checkLocalPr(
   config: Config | undefined, item: LocalPrTarget, exclusions?: Map<string, ReadonlySet<string>>,
   otherThread = false,
+  prefix = "",
 ) {
   const project = item.ownerProjectKey ?? item.projectKey;
   const automation = enrolled(config, project);
@@ -109,7 +110,7 @@ function checkLocalPr(
   }
   throw new ForgeReadError(
     "forbidden",
-    "PR Late owns publication for this branch. Use create_pull_request from the owning thread on a clean, pushed branch with no unsettled step or review to request one operator confirmation in Factory. Do not use gh to bypass this workflow.",
+    `${prefix}PR Late owns publication for this branch. Use create_pull_request from the owning thread on a clean, pushed branch with no unsettled step or review to request one operator confirmation in Factory. Do not use gh to bypass this workflow.`,
   );
 }
 
@@ -320,36 +321,32 @@ export async function guardFactoryLaunchCreatePullRequest(
       const head10 = (blocking.headOid ?? self.headOid ?? "").slice(0, 10) || "current head";
       const guidance = blocking.source === "quota"
         ? "Tell the operator. Factory continues when plan quota returns, or they can check project budget in Factory."
-        : "Tell the operator. In Factory, they can fix this step or choose Hand back publication for this commit.";
+        : blocking.source === "unconfirmed_pr"
+          ? "Tell the operator. Check GitHub for the unconfirmed PR first before creating another pull request."
+          : "Tell the operator. In Factory, they can fix this step or choose Hand back publication for this commit.";
       throw new ForgeReadError(
         "forbidden",
         `${endedPrefix}PR Late can't confirm this request. ${blocking.stepLabel} is blocked at ${head10}: ${blocking.reason} ${guidance} Do not use gh to bypass this workflow.`,
-      );
-    }
-    if (endedHandback) {
-      throw new ForgeReadError(
-        "forbidden",
-        `${endedPrefix}PR Late owns publication again. Check Factory. Do not use gh to bypass this workflow.`,
       );
     }
     if (self.review?.open || self.review?.status === "running") {
       if (offer) {
         throw new ForgeReadError(
           "forbidden",
-          "PR Late cannot confirm this request. Finish the review and resolve its findings. Check Factory.",
+          `${endedPrefix}PR Late cannot confirm this request. Finish the review and resolve its findings. Check Factory.`,
         );
       }
     }
     if (offer && offer.base && self.baseBranch !== offer.base) {
       throw new ForgeReadError(
         "forbidden",
-        "PR Late cannot confirm this request. Use the configured base branch. Check Factory.",
+        `${endedPrefix}PR Late cannot confirm this request. Use the configured base branch. Check Factory.`,
       );
     }
     if (offer && (self.git?.dirtyFiles || self.git?.untrackedFiles || self.git?.rebaseInProgress || self.git?.conflictedFiles?.length)) {
       throw new ForgeReadError(
         "forbidden",
-        "PR Late cannot confirm this request. Commit or preserve edits and resolve conflicts. Check Factory.",
+        `${endedPrefix}PR Late cannot confirm this request. Commit or preserve edits and resolve conflicts. Check Factory.`,
       );
     }
     if (otherThreadOnBranch) {
@@ -370,10 +367,10 @@ export async function guardFactoryLaunchCreatePullRequest(
     if (offer) {
       throw new ForgeReadError(
         "forbidden",
-        "PR Late cannot confirm this request. Refresh the owning thread, branch and repository. Check Factory.",
+        `${endedPrefix}PR Late cannot confirm this request. Refresh the owning thread, branch and repository. Check Factory.`,
       );
     }
-    checkLocalPr(config, self, exclusions);
+    checkLocalPr(config, self, exclusions, false, endedPrefix);
   }
 
   // Caller is not the enrolled owning thread: keep diagnostics private.

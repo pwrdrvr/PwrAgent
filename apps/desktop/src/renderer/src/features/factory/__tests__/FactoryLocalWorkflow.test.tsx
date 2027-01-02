@@ -973,7 +973,7 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
           steps: [],
           confirmedAt: NOW,
           endedAt: NOW + 10,
-          endReason: "You returned it",
+          endReason: "the operator returned it",
         },
       };
     });
@@ -1102,7 +1102,7 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
           ...handedItem.run.handback,
           state: "ended" as const,
           endedAt: NOW + 10,
-          endReason: "You returned it",
+          endReason: "the operator returned it",
         },
       },
     };
