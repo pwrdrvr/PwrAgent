@@ -216,13 +216,13 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
     case "assess_factory_pr":
       return "Build verified owner PR evidence and run the registered factory_pr_review_v1 decision model for risk evaluation.";
     case "prepare_factory_pr":
-      return "Dispatch follow-up instructions or skills to the PR's owning thread or a new isolated worktree. Never use for PR reviews or review attribution; use review_factory_pr instead.";
+      return "Dispatch PR follow-up instructions to its owning thread or a worktree. Use review_factory_pr for reviews.";
     case "merge_factory_pr":
       return "Merge the focused Factory PR at expectedHeadSha after verifying focus, green CI, and settled independent review.";
     case "schedule_factory_merge_after_ready":
       return "Dispatch PR follow-up instructions or skills and arm a durable post-CI, post-review conditional merge gate.";
     case "review_factory_pr":
-      return "Start a managed review of a Factory PR in its owning thread, or pass privateReviewOnly=true for an isolated private read-only review of an ownerless contributor PR. Never starts an implementation thread, enables repairs, posts, approves, schedules, or merges.";
+      return "Start a managed PR review, or set privateReviewOnly for an ownerless PR. Never creates threads or writes to GitHub.";
   }
 }
 
@@ -341,16 +341,8 @@ function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Recor
           repository: { type: "string" },
           prNumber: { type: "integer", minimum: 1 },
           expectedHeadSha: { type: "string", minLength: 40, maxLength: 64 },
-          privateReviewOnly: {
-            type: "boolean",
-            description: "Run an isolated private read-only managed review for an ownerless PR (such as an external contributor fork) using live GitHub read-only metadata, an isolated PR ref fetch, and an ephemeral read-only Codex reviewer without creating an implementation thread, checking out or running contributor code, enabling repairs, or making GitHub writes.",
-          },
-          recoverUncertainAttemptId: {
-            type: "string",
-            minLength: 1,
-            maxLength: 128,
-            description: "Operator-acknowledged uncertain private review attempt ID to abandon before starting a fresh private review. Refused if the attempt is still running.",
-          },
+          privateReviewOnly: { type: "boolean" },
+          recoverUncertainAttemptId: { type: "string", minLength: 1, maxLength: 128 },
         },
       };
   }
