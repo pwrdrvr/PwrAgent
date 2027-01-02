@@ -623,16 +623,28 @@ export class FederationGatewayWebSocketServer {
   private pwf3?: ReturnType<typeof createRoutes>;
   private phone?: ReturnType<typeof createConnectRoute>;
 
-  attachPhone(hostname: string, options: ConnectHostOptions) {
+  attachPhone(hostname: string, options: ConnectHostOptions, tailnetReady?: () => Promise<boolean>) {
     const verify = this.options.verifyCloudflareAccessAssertion;
-    if (!verify || !this.httpServer || this.stopping || this.phone || this.options.cloudflareEnabled?.() === false) {
+    if (!this.httpServer || this.stopping || this.phone || (!tailnetReady && (!verify || this.options.cloudflareEnabled?.() === false))) {
       throw new Error("Protected gateway unavailable");
     }
     const route = createConnectRoute(options, {
       hostname,
-      verify: async (request, token) => isLoopbackAddress(request.socket.remoteAddress)
-        && await verify({ token, request }) === true && this.phone === route && !this.cloudflareDisabled(request)
-        && this.options.cloudflareEnabled?.() !== false,
+      verify: async request => {
+        if (!isLoopbackAddress(request.socket.remoteAddress)) return false;
+        if (tailnetReady) {
+          // Serve adds identity only for tailnet users. Never accept Funnel,
+          // a Cloudflare proxy or a bare device upgrade as a Serve connection.
+          const login = request.headers["tailscale-user-login"];
+          return typeof login === "string" && !!login.trim() && !hasCloudflareIngressHeaders(request)
+            && request.headers["tailscale-funnel-request"] === undefined
+            && await tailnetReady() && this.phone === route;
+        }
+        const token = request.headers["cf-access-jwt-assertion"];
+        return typeof token === "string" && !!token && !!verify
+          && await verify({ token, request }) === true && this.phone === route && !this.cloudflareDisabled(request)
+          && this.options.cloudflareEnabled?.() !== false;
+      },
     });
     this.phone = route;
     options.signal.addEventListener("abort", () => {

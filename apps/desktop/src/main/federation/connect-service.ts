@@ -25,6 +25,7 @@ import {
   saveConnectRegistration, type ConnectRegistration,
 } from "./cloudflare-setup-storage";
 import { connectOwnerPort } from "./connect-owner";
+import { getFederationTailscaleService } from "./federation-tailscale";
 import { PhonePairing } from "./connect-pairing";
 import { connectCompatibilityDetail, connectGatewayReadiness, connectReadinessDetail } from "./connect-readiness";
 import { startsFor } from "./connect-start-admission";
@@ -137,6 +138,28 @@ async function protectedGateway(saved: Awaited<ReturnType<typeof savedGateway>>,
   return { gateway, active, hostname, version, policy };
 }
 
+async function tailnetGateway(savedHost: string | undefined, signal: AbortSignal, claim: () => void) {
+  const read = () => getFederationTailscaleService().readStatus();
+  const { dnsName, serve, connected } = await read();
+  signal.throwIfAborted();
+  const port = serve?.proxyPort;
+  if (!connected || !dnsName?.endsWith(".ts.net") || !port || serve?.state !== "on" || serve.funnel) {
+    throw new SetupFailure("Enable Tailscale Serve for the Federation listener with Funnel off, then retry.");
+  }
+  if (savedHost && savedHost !== dnsName) throw new SetupFailure("Tailscale address changed. Unlink and pair again.");
+  const current = () => getConnectOwner().connectGateway(port, true);
+  const gateway = current();
+  if (!gateway) throw new SetupFailure("Start the Federation listener on the port used by Tailscale Serve.");
+  claim();
+  const active = () => !signal.aborted && current() === gateway;
+  const tailnetReady = async () => {
+    const next = await read();
+    return active() && next.connected && next.dnsName === dnsName && next.serve?.state === "on"
+      && !next.serve.funnel && next.serve.proxyPort === port;
+  };
+  return { hostname: dnsName, gateway, active, tailnetReady };
+}
+
 /** How many removed phones a gateway remembers, so that each can still learn of it. */
 const rememberedRemovals = 16;
 
@@ -197,12 +220,12 @@ class ManagedConnect {
     const runtime = record.devices.length && this.active?.() ? getConnectOwner() : undefined;
     const omitted = runtime?.phoneOmissions() ?? [];
     const relayGateway = runtime?.localFederationInstanceId?.();
-    const status = { ...state, hostname: record.hostname, devices: record.devices,
+    const status = { ...state, ...(record.tailscale && { tailscale: true }), hostname: record.hostname, devices: record.devices,
       ...(relayGateway && { relayGateway }), ...(omitted.length && { omitted }) };
     const pending = this.pairing.current;
-    if (!pending || !this.publicKey || !record.gateway || !this.active?.()) return status;
+    if (!pending || !this.publicKey || (!record.gateway && !record.tailscale) || !this.active?.()) return status;
     const params = new URLSearchParams({ id: record.host, host: record.hostname, key: this.publicKey,
-      access: "oauth", team: record.gateway.team,
+      ...(record.gateway ? { access: "oauth", team: record.gateway.team } : { access: "tailscale" }),
       name: ownerName(), nonce: pending.nonce, expires: String(pending.expires) });
     return { ...status, invite: { ...pending, url: "pwragent-mobile://pair?" + params } };
   }
@@ -392,7 +415,7 @@ class ManagedConnect {
       let record = await loadConnectRegistration();
       linked = !!record;
       signal.throwIfAborted();
-      if (!record && action !== "connect-gateway") {
+      if (!record && action !== "connect-gateway" && action !== "connect-tailscale") {
         this.withdraw();
         this.state = { linked: false, state: "off" };
         return;
@@ -404,7 +427,7 @@ class ManagedConnect {
         this.withdraw();
         this.mismatches.clear();
         this.logged = undefined;
-        this.state = { linked: false, state: "off", detail: record?.gateway
+        this.state = { linked: false, state: "off", detail: record?.tailscale ? "Phone access removed. Tailscale Serve is unchanged." : record?.gateway
           ? "Phone access removed. Your gateway is unchanged."
           : "Remove the unused DNS record for " + record?.hostname + " and tunnel pwragent-" + record?.host + " in Cloudflare." };
         return;
@@ -417,6 +440,22 @@ class ManagedConnect {
       // A background check can take a minute. Leave the reason the route is
       // closed, and Retry Connect, on screen until it has an answer.
       if (!automatic || this.state.state === "online") this.state = { linked, state: "starting" };
+      if (record?.tailscale || action === "connect-tailscale") {
+        if (record && (!record.tailscale || record.gateway)) throw new SetupFailure("Unlink the existing gateway first.");
+        const target = await tailnetGateway(record?.hostname, signal, this.claim);
+        if (!record) {
+          record = { host: randomUUID(), hostname: target.hostname, tailscale: true,
+            privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem, devices: [] };
+          await saveConnectRegistration(record);
+          linked = true;
+        }
+        signal.throwIfAborted();
+        this.serve(record, version);
+        this.start(record, target, signal);
+        this.state = { linked: true, state: "online" };
+        this.failures = 0;
+        return;
+      }
       const saved = await savedGateway(record, signal).catch(error => {
         if (!signal.aborted) this.withdraw();
         throw error;
@@ -518,7 +557,7 @@ class ManagedConnect {
       };
     };
     let relay: PhoneRelay | undefined;
-    getConnectOwner().setPhoneIngress({
+    if (!record.tailscale) getConnectOwner().setPhoneIngress({
       tag: phoneGatewayTag(identity.key),
       keys: () => open() ? this.pins.map(pin => pin.id.slice("device-".length)) : [],
       removed: () => open() ? this.gone() : [],
@@ -551,7 +590,7 @@ class ManagedConnect {
     } };
   }
 
-  private start(record: ConnectRegistration, target: Awaited<ReturnType<typeof protectedGateway>>, signal: AbortSignal) {
+  private start(record: ConnectRegistration, target: Awaited<ReturnType<typeof protectedGateway | typeof tailnetGateway>>, signal: AbortSignal) {
     const { identity, options } = this.service!;
     this.publicKey = Buffer.from(identity.key).toString("base64url");
     // A detached route must never consult the replacement gateway's grants.
@@ -571,7 +610,7 @@ class ManagedConnect {
         },
         subscribe: this.subscribe,
       },
-    });
+    }, "tailnetReady" in target ? target.tailnetReady : undefined);
     const timer = setInterval(() => {
       if (this.active?.()) return;
       this.cancel();

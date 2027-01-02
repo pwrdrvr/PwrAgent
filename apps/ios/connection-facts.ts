@@ -123,6 +123,7 @@ export function when(at: number, now = Date.now()) {
 /** What carries a session now, by the name that Settings and the copied facts use. */
 export function route(way: Way, name = "the computer"): Fact {
   switch (way) {
+    case "tailscale": return { value: "Tailscale", tone: "" };
     case "cloudflare": return { value: "Cloudflare", tone: "" };
     case "relay": return { value: "Connect relay", note: "PwrDrvr Connect passes on data that it cannot read.", tone: "" };
     case "direct-lan": return { value: "Direct QUIC", note: "Straight to " + name + " on the same network.", tone: "" };

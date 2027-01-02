@@ -43,7 +43,7 @@ export class PhoneSocket extends EventTarget implements ViewerSocket {
   }
 
   /** What carries the session now. An event of this name says that it changed. */
-  get way(): Way { return this.carrier === "cloudflare" ? "cloudflare" : this.path ?? "relay"; }
+  get way(): Way { return this.host.team === "tailscale" ? "tailscale" : this.carrier === "cloudflare" ? "cloudflare" : this.path ?? "relay"; }
 
   private call(action: string, extra: Record<string, string> = {}, carrier = this.carrier, id = this.id) {
     return window.webkit.messageHandlers.phone.postMessage({
@@ -93,7 +93,7 @@ export class PhoneSocket extends EventTarget implements ViewerSocket {
         : { host: hostname, team, interactive: interactive ? "yes" : "no" }, carrier).finally(() => { if (id === this.id) this.opening.delete(carrier); });
       if (carrier === "connect") direct = state === "ready:direct";
       return state === "ready:direct" ? "ready" : state;
-    }, carrier => { void this.call("close", {}, carrier, id).catch(() => {}); }, { interactive, computer, ways, pairing, stopped });
+    }, carrier => { void this.call("close", {}, carrier, id).catch(() => {}); }, { interactive: interactive || team === "tailscale", computer, ways, pairing, stopped });
     // Swift looks for the link. Its setup messages go through the session.
     if (opened === "connect" && direct && !stopped()) this.direct = {
       ready: send => {
