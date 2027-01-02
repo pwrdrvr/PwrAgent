@@ -65,7 +65,8 @@ describe("codex environment editor: reading", () => {
     const document = read(await readFile(REPO_ENVIRONMENT, "utf8"));
     expect(document.name).toBe("PwrAgent");
     expect(document.setup.mode).toBe("perPlatform");
-    expect(document.setup.script).toContain("nvm install");
+    expect(document.setup.script).toContain(". ./scripts/posix-environment.sh");
+    expect(document.setup.script).toContain("pnpm install");
     expect(Object.keys(document.setup.platformScripts)).toEqual(["win32"]);
     expect(document.cleanup.script).toBe("rm -rf node_modules");
     expect(document.actions.map((action) => action.name)).toEqual([

@@ -2,12 +2,12 @@
 version = 1
 name = "PwrAgent"
 
-# Embedded Git shells can export PREFIX; unset it before each POSIX nvm command.
+# Embedded Git shells can export PREFIX; the POSIX helper unsets it and prefers
+# mise when available, falling back to nvm otherwise.
 [setup]
 script = '''
-unset PREFIX
-nvm install
-corepack enable
+PWRAGENT_INSTALL_NODE=1
+. ./scripts/posix-environment.sh
 pnpm install
 '''
 
@@ -29,17 +29,16 @@ if (Test-Path -LiteralPath node_modules) {
 '''
 
 # Actions are explicitly scoped so each platform sees each name exactly once.
-# macOS and Linux retain the original POSIX commands. Windows actions use a child
-# PowerShell so profile/debug variables do not leak into later terminal commands.
+# macOS and Linux source the shared POSIX helper (mise preferred, nvm fallback).
+# Windows actions use a child PowerShell so profile/debug variables do not leak
+# into later terminal commands.
 
 [[actions]]
 name = "Work"
 icon = "run"
 platform = "darwin"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROFILE=work pnpm dev
 '''
 
@@ -48,9 +47,7 @@ name = "Work"
 icon = "run"
 platform = "linux"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROFILE=work pnpm dev
 '''
 
@@ -72,9 +69,7 @@ name = "Dev - Messaging"
 icon = "run"
 platform = "darwin"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROFILE=dev pnpm dev
 '''
 
@@ -83,9 +78,7 @@ name = "Dev - Messaging"
 icon = "run"
 platform = "linux"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROFILE=dev pnpm dev
 '''
 
@@ -107,9 +100,7 @@ name = "Dev - No Messaging"
 icon = "run"
 platform = "darwin"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROFILE=dev pnpm dev:no-messaging
 '''
 
@@ -118,9 +109,7 @@ name = "Dev - No Messaging"
 icon = "run"
 platform = "linux"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROFILE=dev pnpm dev:no-messaging
 '''
 
@@ -143,9 +132,7 @@ name = "Default - No Messaging"
 icon = "run"
 platform = "darwin"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROFILE=default pnpm dev:no-messaging
 '''
 
@@ -154,9 +141,7 @@ name = "Default - No Messaging"
 icon = "run"
 platform = "linux"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROFILE=default pnpm dev:no-messaging
 '''
 
@@ -179,9 +164,7 @@ name = "Dev - Protocol Capture"
 icon = "run"
 platform = "darwin"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROTOCOL_CAPTURE=1 PWRAGENT_PROTOCOL_CAPTURE_ROOT=.local/protocol-captures PWRAGENT_APP_SERVER_PROTOCOL_LOG=1 PWRAGENT_PROFILE=dev pnpm dev:no-messaging
 '''
 
@@ -190,9 +173,7 @@ name = "Dev - Protocol Capture"
 icon = "run"
 platform = "linux"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROTOCOL_CAPTURE=1 PWRAGENT_PROTOCOL_CAPTURE_ROOT=.local/protocol-captures PWRAGENT_APP_SERVER_PROTOCOL_LOG=1 PWRAGENT_PROFILE=dev pnpm dev:no-messaging
 '''
 
@@ -220,9 +201,7 @@ name = "React DevTools - Standalone"
 icon = "run"
 platform = "darwin"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 npx react-devtools --port 8097
 '''
 
@@ -231,9 +210,7 @@ name = "React DevTools - Standalone"
 icon = "run"
 platform = "linux"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 npx react-devtools --port 8097
 '''
 
@@ -254,9 +231,7 @@ name = "Dev - React DevTools"
 icon = "run"
 platform = "darwin"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROFILE=dev PWRAGENT_DEV_REACT_DEVTOOLS=1 PWRAGENT_DEV_REACT_DEVTOOLS_PORT=8097 pnpm dev
 '''
 
@@ -265,9 +240,7 @@ name = "Dev - React DevTools"
 icon = "run"
 platform = "linux"
 command = '''
-unset PREFIX
-nvm use --silent
-corepack enable
+. ./scripts/posix-environment.sh
 PWRAGENT_PROFILE=dev PWRAGENT_DEV_REACT_DEVTOOLS=1 PWRAGENT_DEV_REACT_DEVTOOLS_PORT=8097 pnpm dev
 '''
 
