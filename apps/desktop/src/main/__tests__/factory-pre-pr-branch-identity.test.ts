@@ -18,12 +18,17 @@ import {
 } from "../app-server/desktop-app-server-service";
 import * as threadGit from "../app-server/thread-git-actions";
 import { createFactoryAgentToolsHandler } from "../factory/factory-agent-tools-service";
+import { discoverFactoryLaunchThreads } from "../factory/factory-launch-checkout";
 import { FACTORY_UX_MISSING_DESIGN } from "../factory/factory-launch-ux";
 import {
   collectFactoryLocalItems,
+  projectFactoryRepoThreads,
   resolveFactoryLaunchPlan,
+  resolveFactoryOwnershipCheckoutBranches,
   type FactoryLocalItemsPorts,
+  type FactoryOwnershipThreadSummary,
 } from "../factory/factory-local-threads";
+import { guardFactoryLaunchCreatePullRequest } from "../factory-launch-ingress";
 import type { OperatorPublication } from "../factory-operator-publication";
 import * as profile from "../profile";
 import * as leases from "../runtime-lease-manager";
@@ -828,5 +833,274 @@ describe("pre-PR local branch and checkout identity across board, handback previ
     });
     expect(boardItems[0]!.disposition.nextStep?.step.id).toBe("investigate");
     expect(boardItems[0]!.disposition.reasonLine).toBe(FACTORY_UX_MISSING_DESIGN);
+  });
+
+  it("projects multi-repo ownership from each repository's own checkout without leaking factoryTurnCwd across repos", async () => {
+    const rootA = makeTempDir("pwragent-multirepo-a-");
+    const rootB = makeTempDir("pwragent-multirepo-b-");
+    const repoA = createSyntheticWorktreeRepo(rootA, { ahead: 1, behind: 0, remoteUrl: "https://github.com/example/repo-a.git" });
+    const repoB = createSyntheticWorktreeRepo(rootB, { ahead: 1, behind: 0, remoteUrl: "https://github.com/example/repo-b.git" });
+    git(repoA.worktree, "checkout", "-b", "feat/repo-a-branch");
+    git(repoB.worktree, "checkout", "-b", "feat/repo-b-branch");
+
+    const multiRepoThread = {
+      id: "multi-repo-thread",
+      source: "acp:antigravity",
+      title: "Multi-repo work",
+      projectKey: repoA.repo,
+      factoryTurnCwd: repoA.worktree,
+      updatedAt: 100,
+      threadStatus: "idle",
+      linkedDirectories: [
+        { id: "dir-a", kind: "worktree", label: "repo-a", path: repoA.repo, worktreePath: repoA.worktree, repositoryKey: "github.com/example/repo-a" },
+        { id: "dir-b", kind: "worktree", label: "repo-b", path: repoB.repo, worktreePath: repoB.worktree, repositoryKey: "github.com/example/repo-b" },
+      ],
+    } as unknown as FactoryOwnershipThreadSummary;
+
+    const observedBranchByPath = await resolveFactoryOwnershipCheckoutBranches([multiRepoThread]);
+    const repoBThreads = projectFactoryRepoThreads({
+      projectKey: `directory:${repoB.repo}`,
+      repositoryKey: "github.com/example/repo-b",
+      localHostLabel: "This machine",
+      hasActiveTurn: () => false,
+      observedBranchByPath,
+      threads: [multiRepoThread],
+    });
+    expect(repoBThreads).toHaveLength(1);
+    expect(repoBThreads[0]!.branches).toEqual(["feat/repo-b-branch"]);
+    expect(repoBThreads[0]!.branches).not.toContain("feat/repo-a-branch");
+
+    // Same-repo multi-directory thread (local primary + worktree secondary) still resolves the worktree's live branch.
+    const sameRepoThread = {
+      id: "same-repo-multi-dir",
+      source: "acp:antigravity",
+      title: "Same-repo worktree second",
+      projectKey: repoB.repo,
+      factoryTurnCwd: repoB.worktree,
+      updatedAt: 100,
+      threadStatus: "idle",
+      linkedDirectories: [
+        { id: "dir-b-local", kind: "local", label: "repo-b", path: repoB.repo, repositoryKey: "github.com/example/repo-b" },
+        { id: "dir-b-wt", kind: "worktree", label: "repo-b", path: repoB.repo, worktreePath: repoB.worktree, repositoryKey: "github.com/example/repo-b" },
+      ],
+    } as unknown as FactoryOwnershipThreadSummary;
+    const sameRepoObserved = await resolveFactoryOwnershipCheckoutBranches([sameRepoThread]);
+    const sameRepoProjected = projectFactoryRepoThreads({
+      projectKey: `directory:${repoB.repo}`,
+      repositoryKey: "github.com/example/repo-b",
+      localHostLabel: "This machine",
+      hasActiveTurn: () => false,
+      observedBranchByPath: sameRepoObserved,
+      threads: [sameRepoThread],
+    });
+    expect(sameRepoProjected).toHaveLength(1);
+    expect(sameRepoProjected[0]!.branches).toEqual(["feat/repo-b-branch"]);
+  });
+
+  it("preserves detached-HEAD drift rejection for non-handoff Codex threads while admitting non-Codex detached metadata", async () => {
+    const projectKey = "directory:/work/project";
+    const oid = "1".repeat(40);
+    const head = "2".repeat(40);
+    const fakeGit = vi.fn(async (_cwd: string, args: string[]) =>
+      args.includes("rev-list") ? "0\t2" : `# branch.oid ${head}\0# branch.head feat/switched\0`);
+
+    const nonHandoffCodexDetached = {
+      id: "codex-detached",
+      source: "codex",
+      projectKey,
+      factoryTurnCwd: "/work/linked-codex",
+      gitBranch: "HEAD",
+      linkedDirectories: [{
+        id: "local-1",
+        path: "/work/project",
+        worktreePath: "/work/linked-codex",
+        kind: "worktree",
+        gitBranch: "HEAD",
+      }],
+    } as unknown as FactoryOwnershipThreadSummary;
+
+    const acpHydratedDetachedMeta = {
+      id: "acp-hydrated",
+      source: "acp:antigravity",
+      projectKey,
+      factoryTurnCwd: "/work/linked-acp",
+      gitBranch: undefined,
+      linkedDirectories: [{
+        id: "local-2",
+        path: "/work/project",
+        worktreePath: "/work/linked-acp",
+        kind: "worktree",
+        gitBranch: "HEAD",
+      }],
+    } as unknown as FactoryOwnershipThreadSummary;
+
+    const { candidates } = await discoverFactoryLaunchThreads(
+      [nonHandoffCodexDetached, acpHydratedDetachedMeta],
+      new Map([[projectKey, { branch: "main", oid }]]),
+      fakeGit,
+    );
+    expect(candidates.map((candidate) => candidate.id)).toEqual(["acp-hydrated"]);
+  });
+
+  it("keeps board, launch, and handback checkout identity aligned when a thread's worktree is linked second", async () => {
+    const h = setupRealOwnerHarness({
+      summaryMode: "absent",
+      ahead: 2,
+      behind: 1,
+      storeMissingUxFailure: true,
+    });
+    // Replace the thread's linkedDirectories with local repo at index 0 and execution worktree at index 1.
+    const threads = await backendRegistry.getDesktopBackendRegistry().listThreads({} as never);
+    threads[0] = {
+      ...threads[0]!,
+      projectKey: h.repo,
+      linkedDirectories: [
+        { id: "primary-local", kind: "local", label: "project", path: h.repo },
+        { id: "secondary-wt", kind: "worktree", label: "project", path: h.repo, worktreePath: h.worktree },
+      ],
+    };
+
+    const [boardItems, launchItems] = await Promise.all([h.readBoard(), h.readLaunch()]);
+    expect(boardItems).toHaveLength(1);
+    expect(launchItems).toHaveLength(1);
+    expect(boardItems[0]).toMatchObject({
+      worktreePath: h.worktree,
+      branch: BRANCH,
+      detached: false,
+      headOid: h.headOid,
+    });
+    expect(boardItems[0]!.worktreePath).toBe(launchItems[0]!.worktreePath);
+
+    const preview = await appServerService.factoryPublicationHandback({
+      action: "preview",
+      projectKey: h.projectKey,
+      backend: h.backend,
+      threadId: THREAD_ID,
+    });
+    if (!preview.ok || preview.action !== "preview") {
+      throw new Error(`Expected handback preview to succeed: ${JSON.stringify(preview)}`);
+    }
+    expect(preview.preview.branch).toBe(BRANCH);
+    expect(preview.preview.headOid).toBe(h.headOid);
+
+    const confirmed = await appServerService.factoryPublicationHandback({
+      action: "confirm",
+      projectKey: h.projectKey,
+      backend: h.backend,
+      threadId: THREAD_ID,
+      digest: preview.digest,
+    });
+    if (!confirmed.ok || confirmed.action !== "confirm") {
+      throw new Error(`Expected handback confirm to succeed: ${JSON.stringify(confirmed)}`);
+    }
+    expect(confirmed.handback.state).toBe("active");
+  });
+
+  it("does not match unrelated detached threads in launch ingress when PR head is omitted", async () => {
+    const projectKey = "directory:/work/project";
+    const fixture = automaticFixture("auto_ready", projectKey);
+    const detachedOther: FactoryLocalItem = {
+      ...fixture.item(),
+      key: "thread:codex:detached-other",
+      threadId: "detached-other",
+      threadRef: buildThreadUrl({ backend: "codex", threadId: "detached-other" }),
+      projectKey,
+      ownerProjectKey: projectKey,
+      branch: undefined,
+      detached: true,
+    };
+    const config = {
+      tracking: { [projectKey]: true },
+      workflowLibrary: fixture.library,
+    };
+    const canonicalKey = async () => "github.com/example/project";
+    const items = async () => [detachedOther];
+
+    // Non-owning caller omitting `head` must NOT be blocked by an unrelated detached row.
+    await expect(
+      guardFactoryLaunchCreatePullRequest(
+        config,
+        { backend: "acp:antigravity", threadId: "unrelated-caller", repository: REPOSITORY },
+        canonicalKey,
+        items,
+      ),
+    ).resolves.toBeUndefined();
+
+    // Enrolled caller omitting `head` must get refresh-thread/branch guidance, NOT "another thread also uses it".
+    const selfEnrolled: FactoryLocalItem = {
+      ...fixture.item(),
+      key: "thread:acp:antigravity:self-enrolled",
+      backend: "acp:antigravity",
+      threadId: "self-enrolled",
+      threadRef: buildThreadUrl({ backend: "acp:antigravity", threadId: "self-enrolled" }),
+      projectKey,
+      ownerProjectKey: projectKey,
+      branch: BRANCH,
+      detached: false,
+    };
+    await expect(
+      guardFactoryLaunchCreatePullRequest(
+        config,
+        { backend: "acp:antigravity", threadId: "self-enrolled", repository: REPOSITORY },
+        canonicalKey,
+        async () => [selfEnrolled, detachedOther],
+        { base: "main" },
+      ),
+    ).rejects.toMatchObject({
+      code: "forbidden",
+      message: expect.stringMatching(/Refresh the owning thread, branch and repository/i),
+    });
+  });
+
+  it("skips git checkout inspection when a local worktree fails project identity verification", async () => {
+    const projectRoot = makeTempDir("pwragent-id-proj-");
+    const foreignRoot = makeTempDir("pwragent-id-foreign-");
+    const projectRepo = createSyntheticWorktreeRepo(projectRoot, { ahead: 1, behind: 0 });
+    const foreignRepo = createSyntheticWorktreeRepo(foreignRoot, { ahead: 1, behind: 0, remoteUrl: "https://github.com/other/foreign.git" });
+    const projectKey = `directory:${projectRepo.repo}`;
+    const readCheckoutHead = vi.fn(async () => ({ headOid: foreignRepo.headOid, branch: BRANCH, dirty: false }));
+
+    const thread = {
+      id: "foreign-wt-thread",
+      source: "acp:antigravity",
+      title: "Foreign worktree",
+      projectKey: projectRepo.repo,
+      updatedAt: 100,
+      threadStatus: "idle",
+      linkedDirectories: [{
+        id: "foreign-wt",
+        kind: "worktree",
+        label: "project",
+        path: projectRepo.repo,
+        worktreePath: foreignRepo.worktree,
+        gitBranch: "stale/should-not-leak",
+      }],
+    } as unknown as NavigationThreadSummary;
+
+    const items = await collectFactoryLocalItems(
+      {
+        listThreads: () => [thread],
+        hasActiveTurn: () => false,
+        isLiveReviewRunning: () => false,
+        iterateThreadReviews: () => [],
+        readWorkflowRun: () => undefined,
+        readDeliveryBaseBranch: () => "main",
+        readDeliveryRemoteName: () => "origin",
+        readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: { [projectKey]: { workflowId: BUILTIN_PR_LATE_WORKFLOW_ID } } }),
+        readProjectAutopilotMode: () => "semi_auto",
+        projectLabel: () => "project",
+        readCheckoutHead,
+        now: () => 100,
+      },
+      [projectKey],
+    );
+
+    // Checkout failed verifyLocalCheckoutBelongsToProject, so no checkout read / git status runs in foreignRepo.worktree
+    // and stale summary branch metadata never leaks.
+    expect(readCheckoutHead).not.toHaveBeenCalled();
+    expect(items).toHaveLength(1);
+    expect(items[0]!.branch).toBeUndefined();
+    expect(items[0]!.detached).toBe(true);
+    expect(items[0]!.headOid).toBeUndefined();
   });
 });

@@ -63,10 +63,13 @@ export async function discoverFactoryLaunchThreads(
         byPath.set(key, observation);
       }
       const checkout = await observation;
-      const isNamedBranchDrift = (expected: string | undefined) =>
-        Boolean(expected && expected !== "HEAD" && isBranchDrifted(expected, checkout?.branch));
-      if (!checkout || isNamedBranchDrift(thread.gitBranch)
-        || isNamedBranchDrift(directory.gitBranch)) continue;
+      const directoryBranchDrifted = Boolean(
+        directory.gitBranch
+        && (directory.gitBranch !== "HEAD" || thread.gitBranch === "HEAD")
+        && isBranchDrifted(directory.gitBranch, checkout?.branch),
+      );
+      if (!checkout || isBranchDrifted(thread.gitBranch, checkout.branch)
+        || directoryBranchDrifted) continue;
       candidates.push({
         ...thread, projectKey, gitWorkingState: checkout.state,
         linkedDirectories: [{ ...directory, gitBranch: checkout.branch }],

@@ -126,8 +126,10 @@ export function overlayHasHandoffWorkspace(
 
 export function isHandoffDirectory(directory: LinkedDirectorySummary): boolean {
   return (
-    directory.id.startsWith("pwragent-handoff:") ||
-    directory.id.startsWith("pwragnt-handoff:")  // legacy prefix from pre-rebrand data
+    typeof directory?.id === "string" && (
+      directory.id.startsWith("pwragent-handoff:") ||
+      directory.id.startsWith("pwragnt-handoff:")  // legacy prefix from pre-rebrand data
+    )
   );
 }
 

@@ -197,6 +197,7 @@ import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/threa
 import {
   advanceFactoryLocalStep,
   assertFactoryLaunchUnpublished,
+  canonicalCheckoutPathKey,
   collectFactoryLocalItems,
   collectFactoryProjectSkills,
   FactoryWorkflowAuthorityChanged,
@@ -5358,10 +5359,8 @@ class DesktopAppServerService {
         : { ...thread, linkedDirectories };
       const worktreePath = mergedThread.linkedDirectories[0]?.worktreePath
         ?? this.resolveThreadWorkingStatePath(mergedThread);
-      const factoryTurnCwd = includeFactoryTurnCwd
-        ? resolveThreadWorkspaceCwd(mergedThread, overlay?.extraLinkedDirectories)
-        : undefined;
-      const workingStatePath = factoryTurnCwd ?? worktreePath;
+      const factoryTurnCwd = resolveThreadWorkspaceCwd(mergedThread, overlay?.extraLinkedDirectories);
+      const workingStatePath = includeFactoryTurnCwd ? (factoryTurnCwd ?? worktreePath) : worktreePath;
       const rawExpected = includeFactoryTurnCwd ? resolveExpectedThreadBranch({ thread: mergedThread, overlay }) : undefined;
       const expected = rawExpected === "HEAD"
         && (thread.source !== "codex" || hasHandoffWorkspace(overlay?.extraLinkedDirectories))
@@ -5372,7 +5371,8 @@ class DesktopAppServerService {
         : undefined;
       return {
         ...mergedThread,
-        ...(includeFactoryTurnCwd ? { factoryTurnCwd, gitBranch: expected } : {}),
+        ...(factoryTurnCwd ? { factoryTurnCwd } : {}),
+        ...(includeFactoryTurnCwd ? { gitBranch: expected } : {}),
         ...(overlay?.handoffOrigin ? { handoffOrigin: overlay.handoffOrigin } : {}),
         ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
         ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
@@ -6775,7 +6775,7 @@ class DesktopAppServerService {
           const project = await this.resolveFactoryProject(item.ownerProjectKey ?? item.projectKey);
           const cwd = await registry.resolveThreadWorkspaceCwd(item.backend, item.threadId).catch(() => undefined);
           if (!project?.path || !item.worktreePath || !cwd
-            || normalizeWorktreePathForComparison(cwd) !== normalizeWorktreePathForComparison(item.worktreePath)) {
+            || canonicalCheckoutPathKey(cwd) !== canonicalCheckoutPathKey(item.worktreePath)) {
             return "The thread no longer owns this local worktree. Refresh Factory.";
           }
           const checkoutRemote = await readFactoryDeliveryRemote(item.worktreePath).catch(() => undefined);

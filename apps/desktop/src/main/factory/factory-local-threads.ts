@@ -274,7 +274,7 @@ export interface FactoryLocalItemsPorts {
 const HEAD_READ_TIMEOUT_MS = 5_000;
 const HEAD_READ_CONCURRENCY = 4;
 
-function canonicalCheckoutPathKey(value: string): string {
+export function canonicalCheckoutPathKey(value: string): string {
   const normalized = normalizeWorktreePathForComparison(value);
   return normalized.replace(/[\\/]+$/, "") || normalized;
 }
@@ -338,9 +338,9 @@ function resolveFactoryPrimaryDirectory(
 ): NavigationThreadSummary["linkedDirectories"][number] | undefined {
   const turnCwd = !isRemote ? (thread as FactoryOwnershipThreadSummary).factoryTurnCwd?.trim() : undefined;
   if (turnCwd) {
-    const normalizedTurnCwd = normalizeWorktreePathForComparison(turnCwd);
+    const normalizedTurnCwd = canonicalCheckoutPathKey(turnCwd);
     const matched = thread.linkedDirectories.find(
-      (dir) => normalizeWorktreePathForComparison(dir.worktreePath ?? dir.path) === normalizedTurnCwd,
+      (dir) => canonicalCheckoutPathKey(dir.worktreePath ?? dir.path) === normalizedTurnCwd,
     );
     if (matched) return matched;
   }
@@ -874,9 +874,21 @@ function* iterateFactoryRepoThreads(input: RepoThreadProjection & {
       ? titleDirectory === directory || (directory === undefined && titleDirectory === primary)
         || matchesRepo(titleDirectory.repositoryKey) || titleDirectory.repositoryKeys?.some(matchesRepo)
       : !effectivePath && isPrimary;
+    const effectiveMatchesProjected = Boolean(
+      effectivePath && (
+        (directory === undefined
+          && (!effectiveDirectory?.repositoryKey
+            || matchesRepo(effectiveDirectory.repositoryKey)
+            || effectiveDirectory.repositoryKeys?.some(matchesRepo)))
+        || effectiveDirectory === directory
+        || (projectPath && effectiveDirectory?.path === projectPath)
+        || (directory !== undefined && effectiveDirectory?.path === directory.path)
+        || (effectiveDirectory && (matchesRepo(effectiveDirectory.repositoryKey) || effectiveDirectory.repositoryKeys?.some(matchesRepo)))
+      ),
+    );
     const observedCheckoutPath = !instanceId
-      ? (effectivePath
-        ? canonicalCheckoutPathKey(effectivePath)
+      ? (effectiveMatchesProjected
+        ? canonicalCheckoutPathKey(effectivePath!)
         : (directory && canonicalCheckoutPathKey(directory.worktreePath ?? directory.path)))
       : undefined;
     const hasObservedBranch = Boolean(
@@ -998,10 +1010,12 @@ export async function collectFactoryLocalItems(
     const federationTarget = thread.federation?.ref.target;
     const isRemote = federationTarget?.scope === "remote";
     const primaryDir = resolveFactoryPrimaryDirectory(thread, isRemote);
-    const projectKey = normalizeFactoryLocalProjectKey(
-      thread,
-      primaryDir ? [primaryDir] : thread.linkedDirectories,
-    );
+    const projectKey = (!isRemote && primaryDir && primaryDir !== thread.linkedDirectories[0] && primaryDir.path)
+      ? `directory:${primaryDir.path}`
+      : normalizeFactoryLocalProjectKey(
+          thread,
+          primaryDir ? [primaryDir] : thread.linkedDirectories,
+        );
     if (!projectKey || !trackedSet.has(projectKey) || !primaryDir) continue;
     const repository = primaryDir.repositoryKey ?? ports.repositoryKey?.(projectKey) ?? thread.primaryGitRepository ?? thread.gitOriginUrl;
     const attached = checkoutPullRequests(primaryDir.worktreePath ?? primaryDir.path, repository, thread.prs ?? []);
@@ -1128,7 +1142,6 @@ export async function collectFactoryLocalItems(
   const headOidByPath = new Map<string, string | undefined>();
   const checkoutByPath = new Map<string, FactoryContinuationWorktreeHead | null>();
   const checkoutIdentityValidByPair = new Map<string, boolean>();
-  const localCheckoutsToRead = new Map<string, string>();
   const localIdentityPairs = new Map<string, { projectPath: string; checkoutPath: string }>();
   const validateRealCheckoutIdentity = !ports.git && !ports.readHeadOid;
   for (const { projectKey, primaryDir, isRemote } of eligibleThreads) {
@@ -1136,7 +1149,6 @@ export async function collectFactoryLocalItems(
     const checkoutPath = primaryDir.worktreePath ?? primaryDir.path;
     if (!checkoutPath) continue;
     const pathKey = canonicalCheckoutPathKey(checkoutPath);
-    if (!localCheckoutsToRead.has(pathKey)) localCheckoutsToRead.set(pathKey, checkoutPath);
     if (validateRealCheckoutIdentity && projectKey.startsWith("directory:")) {
       const projectPath = projectKey.slice("directory:".length);
       const pairKey = `${canonicalCheckoutPathKey(projectPath)}\0${pathKey}`;
@@ -1161,6 +1173,18 @@ export async function collectFactoryLocalItems(
         }
       }),
     );
+  }
+  const localCheckoutsToRead = new Map<string, string>();
+  for (const { projectKey, primaryDir, isRemote } of eligibleThreads) {
+    if (isRemote) continue;
+    const checkoutPath = primaryDir.worktreePath ?? primaryDir.path;
+    if (!checkoutPath) continue;
+    const pathKey = canonicalCheckoutPathKey(checkoutPath);
+    const pairKey = projectKey.startsWith("directory:")
+      ? `${canonicalCheckoutPathKey(projectKey.slice("directory:".length))}\0${pathKey}`
+      : undefined;
+    if (pairKey && checkoutIdentityValidByPair.get(pairKey) === false) continue;
+    if (!localCheckoutsToRead.has(pathKey)) localCheckoutsToRead.set(pathKey, checkoutPath);
   }
   const localEntries = [...localCheckoutsToRead.entries()];
   if (localEntries.length > 0) {
