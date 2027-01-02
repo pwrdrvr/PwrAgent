@@ -473,14 +473,16 @@ export function ConnectSetup({
         : "Set up and verify a Cloudflare Access sign-in gateway above first."
     : undefined;
 
-  const openTailscaleLink = openTailscale ? <>{" "}<button type="button" className="cloudflare-setup__link" onClick={openTailscale}>Open Tailscale settings</button></> : null;
+  const openTailscaleButton = openTailscale
+    ? <button type="button" className="cloudflare-setup__link" onClick={openTailscale}>Open Tailscale settings</button>
+    : null;
   const routeChoices = !status?.linked && !stopped && !repairing && <>
     <p>Choose how iPhones reach this computer. You approve each iPhone here.</p>
     <div className="connect-route-choices">
       <div className="connect-route-choice">
         <strong>Direct over tailnet</strong>
         <p>{directDescription}</p>
-        {directReady && !directReady.ok && <p id={directReasonId} className="cloudflare-setup__hint">{directReady.detail}{openTailscaleLink}</p>}
+        {directReady && !directReady.ok && <p id={directReasonId} className="cloudflare-setup__hint">{directReady.detail}</p>}
         <div className="settings-button-row">
           <button
             type="button"
@@ -490,12 +492,13 @@ export function ConnectSetup({
             aria-describedby={directReady && !directReady.ok ? directReasonId : undefined}
             onClick={() => void run({ action: "connect-tailscale-direct" }, true)}
           >Pair iPhone directly over tailnet</button>
+          {directReady && !directReady.ok && openTailscaleButton}
         </div>
       </div>
       <div className="connect-route-choice">
         <strong>Tailscale Serve</strong>
         <p>{serveDescription}</p>
-        {serveReady && !serveReady.ok && <p id={serveReasonId} className="cloudflare-setup__hint">{serveReady.detail}{openTailscaleLink}</p>}
+        {serveReady && !serveReady.ok && <p id={serveReasonId} className="cloudflare-setup__hint">{serveReady.detail}</p>}
         <div className="settings-button-row">
           <button
             type="button"
@@ -505,6 +508,7 @@ export function ConnectSetup({
             aria-describedby={serveReady && !serveReady.ok ? serveReasonId : undefined}
             onClick={() => void run({ action: "connect-tailscale" }, true)}
           >Pair iPhone with Tailscale Serve</button>
+          {serveReady && !serveReady.ok && openTailscaleButton}
         </div>
       </div>
       {!showRepair && <div className="connect-route-choice">
@@ -655,7 +659,8 @@ export function ConnectSetup({
             {otherRoutes.map(item => <div key={item.key} className="connect-route-choice">
               <strong>{item.title}</strong>
               <p>{item.description}</p>
-              {item.statusText && <p className="cloudflare-setup__hint">{item.statusText}{item.showTailscaleLink ? openTailscaleLink : null}</p>}
+              {item.statusText && <p className="cloudflare-setup__hint">{item.statusText}</p>}
+              {item.showTailscaleLink && openTailscaleButton && <div className="settings-button-row">{openTailscaleButton}</div>}
             </div>)}
           </div>
         </details>}

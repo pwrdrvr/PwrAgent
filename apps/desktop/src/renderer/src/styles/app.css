@@ -20226,8 +20226,8 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 .connect-route-choices { display: grid; }
 .connect-route-choice {
   display: grid;
-  gap: 6px;
-  padding-block: 10px;
+  gap: 8px;
+  padding-block: 12px;
   border-bottom: 1px solid var(--border-subtle);
 }
 .connect-route-choice:last-child { border-bottom: 0; padding-bottom: 0; }
