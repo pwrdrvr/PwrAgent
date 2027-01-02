@@ -3,7 +3,7 @@ import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { lock } from "proper-lockfile";
-import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
+import { activeFactoryHandback, BUILTIN_PR_LATE_WORKFLOW_ID, factoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
 import { defaultThreadGitRunner, type ThreadGitRunner } from "./app-server/thread-git-actions";
 import type { FactoryLaunchInput, FactoryLaunchResult } from "./factory-automatic-scheduler";
 import {
@@ -48,6 +48,9 @@ interface PublisherPorts extends FactoryLaunchPublicationPorts {
 
 function assertEligible(input: FactoryLaunchInput) {
   const { item, automation } = input;
+  if (activeFactoryHandback(item)) {
+    throw new Error("Publication is handed to the thread. Return it to PR Late first.");
+  }
   if (item.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || !input.policyKey || item.policyKey !== input.policyKey
     || item.peer || (item.ownerProjectKey ?? item.projectKey) !== input.ownerProjectKey
     || item.threadId !== input.threadId || item.backend !== input.backend || item.worktreePath !== input.worktreePath

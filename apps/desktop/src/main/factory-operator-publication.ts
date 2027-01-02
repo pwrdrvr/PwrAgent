@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import { factoryHandbackSteps, type FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import type { ThreadGitRunner } from "./app-server/thread-git-actions";
 import { confirmedPull, findFactoryLaunchPull } from "./factory-launch-forge";
 import { assertFactoryLaunchSignatures, readFactoryLaunchRemote, type FactoryLaunchTarget } from "./factory-launch-git";
@@ -42,18 +42,26 @@ export interface OperatorPublication {
   authorize(): Promise<() => void>;
   execute(prepare: Admission): Promise<unknown>;
   attach(url: string): Promise<void>;
+  /** Called right before reserving the durable create receipt (e.g. CAS active -> publishing). */
+  beforeReserve?(): Promise<void> | void;
+  /** Called after cancelling an unsent or definitively refused create receipt (e.g. CAS publishing -> active). */
+  onUnsent?(): Promise<void> | void;
+  /** Called after confirming and attaching the PR (e.g. CAS publishing -> published). */
+  onDelivered?(prNumber: number, prUrl: string): Promise<void> | void;
 }
 
+const HANDBACK_STATE_LABELS = {
+  done: "done",
+  passed: "passed",
+  skipped: "skipped",
+  failed: "failed",
+  ux_hold: "waiting for UX review",
+  not_done: "no receipt",
+} as const;
+
 export function handbackMessage(item: FactoryLocalItem, draft: boolean) {
-  const { run, headOid, policyKey, git } = item;
-  const exact = (step: { headOid?: string; baseOid?: string; policyKey?: string }) =>
-    step.headOid === headOid && step.baseOid === git.baseTipCommit && step.policyKey === policyKey;
-  const states = item.plan.filter(entry => entry.phase === "pre_pr" && entry.step.kind !== "open_pr").map(({ step }) => {
-    const state = run?.resumedGates.some(gate => gate.skipped && gate.stepId === step.id && exact(gate)) ? "skipped"
-      : run?.failed?.stepId === step.id && exact(run.failed) ? "failed"
-      : run?.done.some(done => done.stepId === step.id && exact(done)) ? "passed" : "no receipt";
-    return step.label + " · " + state;
-  });
+  const { headOid, git } = item;
+  const states = factoryHandbackSteps(item).map((step) => `${step.label} · ${HANDBACK_STATE_LABELS[step.state]}`);
   return "Open one " + (draft ? "draft" : "ready") + " PR from " + item.branch + " at " + headOid
     + " into " + item.baseBranch + " (currently " + git.baseTipCommit?.slice(0, 10) + ")? "
     + "This ends pre-PR automation for this branch. No steps are marked passed. " + states.join(", ");
@@ -81,7 +89,13 @@ export async function publishOperatorPullRequest(input: OperatorPublication, pre
   const verify = async () => {
     const check = await input.authorize();
     if (await readFactoryLaunchRemote(target, git, true) !== headOid) {
-      throw new ForgeReadError("stale_plan", "Push the exact approved commit and request confirmation again.");
+      const hasHandback = item.run?.handback && (item.run.handback.state === "active" || item.run.handback.state === "publishing");
+      throw new ForgeReadError(
+        "stale_plan",
+        hasHandback
+          ? `Publication is handed to this thread for ${headOid.slice(0, 10)}. Push that exact commit, then call create_pull_request again.`
+          : "Push the exact approved commit and request confirmation again.",
+      );
     }
     check();
     return check;
@@ -117,7 +131,13 @@ export async function publishOperatorPullRequest(input: OperatorPublication, pre
           throw new ForgeReadError("cancelled", "The GitHub publication target changed.");
         }
         const check = await verify();
-        await receipts.reserve(effect);
+        await input.beforeReserve?.();
+        try {
+          await receipts.reserve(effect);
+        } catch (reserveError) {
+          await input.onUnsent?.();
+          throw reserveError;
+        }
         reserved = true;
         await writeFile(pending, receipts.identity, { flag: "wx", mode: 0o600, flush: true });
         indexed = true;
@@ -132,6 +152,7 @@ export async function publishOperatorPullRequest(input: OperatorPublication, pre
       if (!dispatched || error instanceof ForgeCreateRefused) {
         if (indexed) await unlink(pending);
         await receipts.cancelUnsent(effect);
+        await input.onUnsent?.();
         throw error;
       }
       // A lost acknowledgement is read-only from here on.
@@ -163,6 +184,7 @@ export async function publishOperatorPullRequest(input: OperatorPublication, pre
   // approval wait. A create already sent can finish even after its turn ends.
   await receipts.deliver(suffix, publication, () => input.attach(publication.prUrl), async () => {},
     reconcile ? verify : undefined);
+  await input.onDelivered?.(publication.prNumber, publication.prUrl);
   await unlink(pending).catch(() => undefined);
   return { ...(result ?? {}), backend, threadId, attachedToThread: true, url: publication.prUrl, number: publication.prNumber,
     factory: { headOid, reconciled: !result, status: "operator_published" } };

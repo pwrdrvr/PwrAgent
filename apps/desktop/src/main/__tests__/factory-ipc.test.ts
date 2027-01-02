@@ -5,7 +5,7 @@ import {
   FACTORY_MERGE_PR_CHANNEL, FACTORY_READY_PR_CHANNEL, FACTORY_PROJECTS_BATCH_CHANNEL, FACTORY_LAUNCH_UX_ACTION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL,
   FACTORY_FLEET_CHANNEL, FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
-  FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
+  FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL, FACTORY_PUBLICATION_HANDBACK_CHANNEL,
   FACTORY_SELECT_DREAMING_CHANNEL, FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
 } from "../../shared/ipc";
 import { disposeFactoryIpcHandlers, registerFactoryIpcHandlers } from "../shell/ipc/factory-ipc";
@@ -56,12 +56,18 @@ function invoke(channel: string, event: Invoke, data?: unknown) {
 }
 
 const historyRead = vi.fn();
+const handbackAction = vi.fn();
 const read = vi.fn();
 const list = vi.fn();
 const reference = "pwragent://thread/fixture-review?backend=codex&messageId=review-proof";
 
 beforeEach(() => {
-  registerFactoryIpcHandlers({ readFactoryProject: read, listFactoryProjects: list, readFactoryStageHistory: historyRead });
+  registerFactoryIpcHandlers({
+    readFactoryProject: read,
+    listFactoryProjects: list,
+    readFactoryStageHistory: historyRead,
+    factoryPublicationHandback: handbackAction,
+  });
 });
 
 afterEach(() => {
@@ -461,4 +467,23 @@ it("limits Factory UX evidence actions to local operator top frames and rejects 
   invoke(FACTORY_LAUNCH_UX_ACTION_CHANNEL, local, request);
   invoke(FACTORY_LAUNCH_UX_ACTION_CHANNEL, factory, request);
   expect(runUx).toHaveBeenCalledTimes(2);
+});
+
+it("limits publication handback strictly to the local top-level Factory window and rejects peer instanceId", () => {
+  const main = windowFrame(WINDOW_KIND_MAIN);
+  const remoteFactory = windowFrame(WINDOW_KIND_FACTORY, true);
+  const factory = windowFrame(WINDOW_KIND_FACTORY);
+  const subframe = { ...factory, senderFrame: {} };
+  const request = { action: "preview", projectKey: "directory:/repo/aster", backend: "acp:antigravity", threadId: "t1" };
+
+  for (const denied of [main, remoteFactory, subframe, { ...factory, senderFrame: undefined }]) {
+    expect(() => invoke(FACTORY_PUBLICATION_HANDBACK_CHANNEL, denied, request)).toThrow("Factory window");
+  }
+  expect(() => invoke(FACTORY_PUBLICATION_HANDBACK_CHANNEL, factory, { ...request, instanceId: "peer-1" }))
+    .toThrow("owning machine");
+  expect(() => invoke(FACTORY_PUBLICATION_HANDBACK_CHANNEL, factory, null)).toThrow("Invalid publication handback");
+  expect(handbackAction).not.toHaveBeenCalled();
+
+  invoke(FACTORY_PUBLICATION_HANDBACK_CHANNEL, factory, request);
+  expect(handbackAction).toHaveBeenCalledExactlyOnceWith(request);
 });

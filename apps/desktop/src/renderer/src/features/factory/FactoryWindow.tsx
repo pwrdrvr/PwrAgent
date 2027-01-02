@@ -4017,6 +4017,8 @@ function FactoryWorkspace(props: {
           onOpenThread={(ref) => void props.openThread(ref)}
           onForgeSettings={api?.openFactorySettings ? () => void api.openFactorySettings?.({ destination: "forge-tools" })
             .catch(() => showToast("Could not open Agent forge tools.")) : undefined}
+          onHandback={api?.factoryPublicationHandback}
+          onRefreshAfterHandback={() => setLocalRefreshNonce((n) => n + 1)}
           onEditWorkflow={() => {
             if (!isPublicationWorkflow(localItem)) props.openPolicyOverlay(item.projectKey);
             else if (localItem.peer) showToast("Configure PR Late on " + localItem.peer.instanceLabel);

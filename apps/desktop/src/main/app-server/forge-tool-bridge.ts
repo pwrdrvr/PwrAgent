@@ -454,12 +454,15 @@ export class ForgeToolBridge {
         if (asyncRequest.requested) return asyncRequest.result;
         notes = asyncRequest.notes;
       } else {
+        const handbackPrompt = prepared?.factoryHandback?.requireApproval === false
+          ? undefined
+          : prepared?.factoryHandback?.message;
         const approval = await this.approveForgeToolWrite(operation, settled, context, group, repository,
-          prepared?.mergeMethods, prepared?.mergeQueue, onApprovalDelivered, prepared?.factoryHandback?.message);
+          prepared?.mergeMethods, prepared?.mergeQueue, onApprovalDelivered, handbackPrompt);
         if (prepared?.factoryHandback) {
           this.assertForgeWriteTurn(operation, context);
           context.signal?.throwIfAborted();
-          return await prepared.factoryHandback.run();
+          return withForgeApprovalNotes(await prepared.factoryHandback.run(), approval.notes);
         }
         notes = approval.notes;
         // The operator's pick from the merge menu replaces the settled method.
@@ -559,6 +562,15 @@ export class ForgeToolBridge {
       ...(backend === "codex" && !codexModelProviderKnown ? { codexModelProviderUnknown: true } : {}),
       ...(model ? { model } : {}),
     };
+  }
+
+  /** Resolves effective forge pull-request access for preview/display without mutating policy. */
+  async resolveOperatorPullRequestAccess(
+    threadId: string, repository: ForgeRepository, backend: AppServerBackendKind = "codex",
+    group: "pull_requests" | "approve_merge" = "pull_requests",
+  ): Promise<ForgeAgentToolAccess> {
+    const identity = await this.resolveForgeAgentIdentity({ backend, threadId });
+    return resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), group, repository, identity).level;
   }
 
   /** The local operator's confirmation supplies consent for Ask and Auto. Settings still bind. */

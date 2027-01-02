@@ -12,13 +12,14 @@ type TraceProps = {
   head?: string;
   base?: string;
   policyKey?: string;
+  hideCurrentReason?: boolean;
 };
 
 function money(amount?: number) {
   return amount === undefined ? "Unavailable" : formatExactDecisionUsd(amount);
 }
 
-export function FactoryStageTrace({ reference, peerInstanceId, run, head, base, policyKey }: TraceProps) {
+export function FactoryStageTrace({ reference, peerInstanceId, run, head, base, policyKey, hideCurrentReason }: TraceProps) {
   const api = useDesktopApi();
   const [error, setError] = useState<string>();
   const [reading, setReading] = useState(false);
@@ -45,12 +46,29 @@ export function FactoryStageTrace({ reference, peerInstanceId, run, head, base, 
     <button type="button" className="factory-link-btn" disabled={reading} onClick={() => void open(id)}>Open turn {id}</button>
   );
   const labels = new Map(run.log?.map((entry) => [entry.stepId, entry.stepLabel]));
+  const stepLabel = (id: string) => labels.get(id) ?? id;
   const attempts = run.log?.flatMap(({ attempt, headOid }) => attempt ? [{ ...attempt, headOid }] : []) ?? [];
+  const failedStale = run.failed
+    ? (head && run.failed.headOid && head !== run.failed.headOid ? "Head changed"
+      : base && run.failed.baseOid && base !== run.failed.baseOid ? "Base changed"
+      : policyKey && run.failed.policyKey && policyKey !== run.failed.policyKey ? "Policy changed"
+      : undefined)
+    : undefined;
   return (
     <div className="factory-stage-trace">
       <strong>Stage history · {run.workflowId}</strong>
-      {run.running && <p>Running · {run.running.stepId} {run.running.turnId && turnLink(run.running.turnId)}</p>}
-      {run.failed && <p>Held at {run.failed.stepId} · {run.failed.reason}</p>}
+      {run.running && (
+        run.running.uxHold || run.running.quotaHold
+          ? <p>Waiting · {stepLabel(run.running.stepId)} {run.running.turnId && turnLink(run.running.turnId)}</p>
+          : <p>Running · {stepLabel(run.running.stepId)} {run.running.turnId && turnLink(run.running.turnId)}</p>
+      )}
+      {run.failed && (
+        failedStale
+          ? <p>{stepLabel(run.failed.stepId)} failed{run.failed.headOid ? <> at <code>{run.failed.headOid.slice(0, 10)}</code></> : null} · {failedStale}</p>
+          : hideCurrentReason
+            ? <p>{stepLabel(run.failed.stepId)} failed{run.failed.headOid ? <> at <code>{run.failed.headOid.slice(0, 10)}</code></> : null}</p>
+            : <p>Held at {stepLabel(run.failed.stepId)} · {run.failed.reason}</p>
+      )}
       {attempts.length > 0 && (
         <details>
           <summary>Recent model attempts · {attempts.length}</summary>

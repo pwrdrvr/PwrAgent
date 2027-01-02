@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -861,5 +861,220 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     expect(savedSnippetLib.snippets).toHaveLength(1);
     expect(savedSnippetLib.workflows[0]!.steps[1]!.snippetId).toBe(savedSnippetLib.snippets[0]!.id);
     expect(savedSnippetLib.assignments["directory:/Users/dev/PwrAgnt"]?.override).toBeUndefined();
+  });
+
+  it("shows blocking reason once during status turns, gates handback with aria-disabled, previews/confirms/returns with focus & hides PR Late actions while handed back", async () => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    const head = "a".repeat(40);
+    const base = "b".repeat(40);
+    const policyKey = "f".repeat(64);
+    const reason = "Implementing session is pinned to its provider.";
+    Object.assign(item, {
+      workflowId: "pr-late",
+      prMode: "late",
+      backend: "acp:antigravity",
+      harnessLabel: "Antigravity",
+      headOid: head,
+      policyKey,
+      agentRunning: true,
+      dispatchHold: { stepId: "investigate", stepLabel: "Investigate", reason, at: NOW },
+    });
+    item.git.baseTipCommit = base;
+    item.plan = [
+      { phase: "pre_pr", status: "done", step: { id: "commit", kind: "commit", label: "Commit", gate: "auto" } },
+      { phase: "pre_pr", status: "current", step: { id: "investigate", kind: "prompt", label: "Investigate", gate: "auto" } },
+      { phase: "pre_pr", status: "pending", step: { id: "open_pr", kind: "open_pr", label: "Open PR", gate: "auto_ready" } },
+    ];
+    item.disposition = disposeLocalThread({
+      plan: item.plan,
+      agentRunning: true,
+      autopilotMode: "semi_auto",
+      workflowId: "pr-late",
+      worktreePath: item.worktreePath,
+      branch: item.branch,
+      headOid: head,
+      baseBranch: item.baseBranch,
+      policyKey,
+      dispatchHold: item.dispatchHold,
+      now: NOW,
+    });
+
+    const onHandback = vi.fn(async (req: import("@pwragent/shared/factory-workflow").FactoryPublicationHandbackRequest) => {
+      if (req.action === "preview") {
+        return {
+          ok: true as const,
+          action: "preview" as const,
+          digest: "digest-1",
+          preview: {
+            projectKey: item.projectKey,
+            backend: item.backend,
+            threadId: item.threadId,
+            threadRef: item.threadRef,
+            title: item.title,
+            repository: "sample/project",
+            branch: item.branch!,
+            headOid: head,
+            baseBranch: item.baseBranch,
+            baseOid: base,
+            policyKey,
+            enrollment: "enr-1",
+            blocking: { source: "denied" as const, stepId: "investigate", stepLabel: "Investigate", reason, headOid: head, recoverable: false },
+            steps: [
+              { stepId: "commit", label: "Commit", state: "done" as const },
+              { stepId: "investigate", label: "Investigate", state: "not_done" as const },
+            ],
+            forgeAccess: "ask" as const,
+            digest: "digest-1",
+          },
+        };
+      }
+      if (req.action === "confirm") {
+        return {
+          ok: true as const,
+          action: "confirm" as const,
+          handback: {
+            id: "hb-ui-1",
+            state: "active" as const,
+            projectKey: item.projectKey,
+            backend: item.backend,
+            threadId: item.threadId,
+            threadRef: item.threadRef,
+            worktreePath: item.worktreePath!,
+            branch: item.branch!,
+            headOid: head,
+            baseBranch: item.baseBranch,
+            baseOid: base,
+            policyKey,
+            enrollment: "enr-1",
+            blocking: { source: "denied" as const, stepId: "investigate", stepLabel: "Investigate", reason, headOid: head, recoverable: false },
+            steps: [{ stepId: "commit", label: "Commit", state: "done" as const }],
+            confirmedAt: NOW,
+          },
+        };
+      }
+      return {
+        ok: true as const,
+        action: "return" as const,
+        handback: {
+          id: "hb-ui-1",
+          state: "ended" as const,
+          projectKey: item.projectKey,
+          backend: item.backend,
+          threadId: item.threadId,
+          threadRef: item.threadRef,
+          worktreePath: item.worktreePath!,
+          branch: item.branch!,
+          headOid: head,
+          baseBranch: item.baseBranch,
+          baseOid: base,
+          policyKey,
+          enrollment: "enr-1",
+          blocking: { source: "denied" as const, stepId: "investigate", stepLabel: "Investigate", reason, headOid: head, recoverable: false },
+          steps: [],
+          confirmedAt: NOW,
+          endedAt: NOW + 10,
+          endReason: "You returned it",
+        },
+      };
+    });
+    const onRefresh = vi.fn();
+
+    const renderDrawer = (current: typeof item) => (
+      <FactoryLocalDrawer
+        item={current}
+        showRepo={false}
+        snippets={[]}
+        skills={[]}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={vi.fn()}
+        onOpenThread={vi.fn()}
+        onEditWorkflow={vi.fn()}
+        onAdvanceStep={vi.fn()}
+        onHandback={onHandback}
+        onRefreshAfterHandback={onRefresh}
+      />
+    );
+
+    const view = render(renderDrawer(item));
+
+    // Blocking reason appears ONCE, inside role="status", even while status turn is running.
+    expect(screen.getAllByText(reason)).toHaveLength(1);
+    expect(screen.getByText(reason)).toHaveAttribute("role", "status");
+    // Ordinary running turn does NOT disable handback.
+    const openBtn = screen.getByTestId("factory-handback-open");
+    expect(openBtn).not.toHaveAttribute("aria-disabled");
+
+    // Open preview dialog: initial focus lands on Cancel, full 40-char SHA is shown, Confirm succeeds.
+    await act(async () => {
+      fireEvent.click(openBtn);
+    });
+    const dialog = await screen.findByTestId("factory-handback-dialog");
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    expect(await within(dialog).findByText(head)).toBeVisible();
+    expect(within(dialog).getByText("Done")).toBeVisible();
+    expect(within(dialog).getByText("Not done")).toBeVisible();
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("factory-handback-confirm"));
+    });
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledOnce());
+
+    // Dirty tree keeps button mounted with aria-disabled="true" + aria-describedby.
+    const dirtyItem = { ...item, git: { ...item.git, dirtyFiles: 1 } };
+    view.rerender(renderDrawer(dirtyItem));
+    const disabledBtn = screen.getByTestId("factory-handback-open");
+    expect(disabledBtn).toHaveAttribute("aria-disabled", "true");
+    const descId = disabledBtn.getAttribute("aria-describedby");
+    expect(descId).toBeTruthy();
+    expect(document.getElementById(descId!)?.textContent).toContain("Hand back unavailable.");
+
+    // Peer row omits Hand back publication… and directs operator to owning computer.
+    const peerItem = { ...item, peer: { instanceId: "studio", instanceLabel: "Studio" } };
+    view.rerender(renderDrawer(peerItem));
+    expect(screen.queryByTestId("factory-handback-open")).toBeNull();
+    expect(screen.getByText("Act on Studio. Only that computer can hand back publication.")).toBeVisible();
+
+    // Active receipt card hides Retry/Approve/Skip/Continue and supports inline Return confirmation.
+    const handedItem = {
+      ...item,
+      agentRunning: false,
+      run: {
+        backend: item.backend,
+        threadId: item.threadId,
+        workflowId: "pr-late",
+        done: [],
+        resumedGates: [],
+        updatedAt: NOW,
+        running: { stepId: "investigate", startedAt: NOW, uxHold: "UX check needed at " + head.slice(0, 10) },
+        handback: {
+          id: "hb-ui-1",
+          state: "active" as const,
+          projectKey: item.projectKey,
+          backend: item.backend,
+          threadId: item.threadId,
+          threadRef: item.threadRef,
+          worktreePath: item.worktreePath!,
+          branch: item.branch!,
+          headOid: head,
+          baseBranch: item.baseBranch,
+          baseOid: base,
+          policyKey,
+          enrollment: "enr-1",
+          blocking: { source: "denied" as const, stepId: "investigate", stepLabel: "Investigate", reason, headOid: head, recoverable: false },
+          steps: [],
+          confirmedAt: NOW,
+        },
+      },
+    };
+    view.rerender(renderDrawer(handedItem));
+    expect(screen.getByTestId("factory-handback-receipt")).toHaveTextContent(`Publication handed to this thread · ${head.slice(0, 10)}`);
+    expect(screen.getByText(/Waiting · investigate/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Retry|Approve ready PR/ })).toBeNull();
+    fireEvent.click(screen.getByTestId("factory-handback-return"));
+    expect(screen.getByTestId("factory-handback-return-confirm")).toHaveFocus();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("factory-handback-return-confirm"));
+    });
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(2));
   });
 });

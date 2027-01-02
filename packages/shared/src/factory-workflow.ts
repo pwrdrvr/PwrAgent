@@ -510,6 +510,95 @@ export interface FactoryWorkflowLogEntry {
   detail?: string;
 }
 
+export type FactoryBlockingSource = "unconfirmed_pr" | "ux" | "quota" | "failed" | "denied";
+
+export interface FactoryBlockingReason {
+  source: FactoryBlockingSource;
+  stepId: string;
+  stepLabel: string;
+  reason: string;
+  headOid?: string;
+  recoverable: boolean;
+}
+
+export type FactoryPublicationHandbackStepState =
+  | "done"
+  | "passed"
+  | "skipped"
+  | "failed"
+  | "ux_hold"
+  | "not_done";
+
+export interface FactoryPublicationHandbackStep {
+  stepId: string;
+  label: string;
+  state: FactoryPublicationHandbackStepState;
+}
+
+export interface FactoryPublicationHandback {
+  id: string;
+  state: "active" | "publishing" | "published" | "ended";
+  projectKey: string;
+  backend: AppServerBackendKind;
+  threadId: string;
+  threadRef: string;
+  worktreePath: string;
+  branch: string;
+  headOid: string;
+  baseBranch: string;
+  policyKey: string;
+  /** Display only; base branch advances do not invalidate an active handback. */
+  baseOid: string;
+  enrollment: string;
+  blocking: FactoryBlockingReason;
+  steps: FactoryPublicationHandbackStep[];
+  /** Present only when handed back from a proven-settled post-turn UX hold. */
+  heldClaim?: { claimId: string; stepId: string; turnId?: string };
+  confirmedAt: number;
+  endedAt?: number;
+  endReason?: string;
+  prNumber?: number;
+  prUrl?: string;
+}
+
+export interface FactoryPublicationHandbackPreview {
+  projectKey: string;
+  backend: AppServerBackendKind;
+  threadId: string;
+  threadRef: string;
+  title: string;
+  repository: string;
+  branch: string;
+  headOid: string;
+  baseBranch: string;
+  baseOid: string;
+  policyKey: string;
+  enrollment: string;
+  blocking: FactoryBlockingReason;
+  steps: FactoryPublicationHandbackStep[];
+  forgeAccess: "allow" | "auto" | "ask";
+  heldClaim?: { claimId: string; stepId: string; turnId?: string };
+  digest: string;
+}
+
+export type FactoryPublicationHandbackRequest =
+  | { action: "preview"; projectKey: string; backend: AppServerBackendKind; threadId: string }
+  | { action: "confirm"; projectKey: string; backend: AppServerBackendKind; threadId: string; digest: string }
+  | { action: "return"; backend: AppServerBackendKind; threadId: string; handbackId: string };
+
+export type FactoryPublicationHandbackResponse =
+  | { ok: true; action: "preview"; preview: FactoryPublicationHandbackPreview; digest: string }
+  | { ok: false; action: "preview"; refusal: string }
+  | { ok: true; action: "confirm"; handback: FactoryPublicationHandback; reused?: boolean }
+  | { ok: true; action: "return"; handback: FactoryPublicationHandback };
+
+export interface FactoryLocalDispatchHold {
+  stepId: string;
+  stepLabel: string;
+  reason: string;
+  at: number;
+}
+
 export interface FactoryWorkflowRun {
   threadId: string;
   backend: AppServerBackendKind;
@@ -520,6 +609,7 @@ export interface FactoryWorkflowRun {
   resumedGates: FactoryWorkflowResumedGate[];
   heldUntil?: number;
   log?: FactoryWorkflowLogEntry[];
+  handback?: FactoryPublicationHandback;
   updatedAt: number;
 }
 
@@ -617,6 +707,10 @@ export interface FactoryLocalItem {
   /** Viewer-only. A missing hold is meaningful only with a negotiated recovery response. */
   peerReportsHolds?: true;
   canSkipPrompt?: boolean;
+  /** Owner-only scheduler denial for the exact head, base and policy. Stripped for federation peers. */
+  dispatchHold?: FactoryLocalDispatchHold;
+  /** Owner-only unconfirmed operator PR flag. Stripped for federation peers. */
+  unconfirmedPr?: boolean;
   /** Stable row key (`thread:${backend}:${threadId}` or federated variant). */
   key: `thread:${string}`;
   projectKey: string;
@@ -1915,6 +2009,225 @@ export function withCurrentFactoryBudgetHold(item: FactoryLocalItem, context: Fa
   return reasonLine === disposition.reasonLine ? item : { ...item, disposition: { ...disposition, reasonLine } };
 }
 
+export const FACTORY_BLOCKING_PREFIXES = {
+  pinnedProvider: "Implementing session is pinned to its provider.",
+  humanDispatch: "Provider requires human dispatch.",
+  missingUpfrontUx: "Missing upfront UX design.",
+  designFollowedImplementation: "Design followed implementation.",
+  uxCheckNeeded: "UX check needed at ",
+} as const;
+
+export const FACTORY_UNCONFIRMED_PR_REASON =
+  "PR unconfirmed. Check GitHub. Ask the thread to run create_pull_request again to attach the existing PR. It won't send a second request.";
+
+export function isUnrecoverableBlockingReason(reason: string): boolean {
+  return reason.startsWith(FACTORY_BLOCKING_PREFIXES.pinnedProvider)
+    || reason.startsWith(FACTORY_BLOCKING_PREFIXES.humanDispatch)
+    || reason.startsWith(FACTORY_BLOCKING_PREFIXES.missingUpfrontUx)
+    || reason.startsWith(FACTORY_BLOCKING_PREFIXES.designFollowedImplementation);
+}
+
+export function factoryBlockingAction(
+  blocking: Pick<FactoryBlockingReason, "source" | "stepLabel" | "reason">,
+  harnessLabel: string,
+): string {
+  const { source, stepLabel, reason } = blocking;
+  if (source === "unconfirmed_pr") {
+    return "Check GitHub for an existing pull request before asking the thread to attach it.";
+  }
+  if (source === "quota") {
+    return "Factory continues when quota returns.";
+  }
+  if (reason.startsWith(FACTORY_BLOCKING_PREFIXES.pinnedProvider)) {
+    return `${stepLabel} must run on ${harnessLabel}, which owns this thread. Choose a ${harnessLabel} model in PR Late setup. If Factory can't start ${harnessLabel} turns, exclude this thread or hand back publication.`;
+  }
+  if (reason.startsWith(FACTORY_BLOCKING_PREFIXES.humanDispatch)) {
+    return `Only a person can start ${harnessLabel} turns, so Factory can't run ${stepLabel} here. Exclude this thread or hand back publication.`;
+  }
+  if (reason.startsWith(FACTORY_BLOCKING_PREFIXES.missingUpfrontUx)
+    || reason.startsWith(FACTORY_BLOCKING_PREFIXES.designFollowedImplementation)) {
+    return "This commit can't pass the UX check. Hand back publication, or set UX review to Off for Investigate in PR Late setup if this project doesn't need it.";
+  }
+  if (reason.startsWith(FACTORY_BLOCKING_PREFIXES.uxCheckNeeded) || source === "ux") {
+    return "Resume the UX child. Factory continues when it clears this commit.";
+  }
+  if (source === "denied") {
+    return "Check PR Late setup, model accounts, and project grants on the owning machine.";
+  }
+  return `Inspect ${stepLabel} in the implementing thread or PR Late setup before retrying.`;
+}
+
+function recordedHoldHeadOid(run: FactoryWorkflowRun | undefined, stepId: string, hold: string): string | undefined {
+  if (!run?.log?.length) return undefined;
+  const prefix = hold.slice(0, 80);
+  for (let i = run.log.length - 1; i >= 0; i--) {
+    const entry = run.log[i]!;
+    if (entry.stepId === stepId && entry.event === "note" && entry.detail
+      && (hold.startsWith(entry.detail) || entry.detail.startsWith(prefix))) {
+      return entry.headOid;
+    }
+  }
+  return undefined;
+}
+
+export function factoryHandbackMismatchReason(
+  handback: FactoryPublicationHandback,
+  current: {
+    projectKey?: string;
+    ownerProjectKey?: string;
+    worktreePath?: string;
+    branch?: string;
+    headOid?: string;
+    baseBranch?: string;
+    policyKey?: string;
+    enrollment?: string;
+    enrolled?: boolean;
+  },
+): string | undefined {
+  if (current.enrolled === false) return "This thread left PR Late";
+  const projectKey = current.ownerProjectKey ?? current.projectKey;
+  if (projectKey && projectKey !== handback.projectKey) return "This thread left PR Late";
+  if (current.enrollment !== undefined && current.enrollment !== handback.enrollment) {
+    return "PR Late settings changed";
+  }
+  if (current.worktreePath !== undefined && current.worktreePath !== handback.worktreePath) {
+    return "The thread changed branch or worktree";
+  }
+  if (current.branch !== undefined && current.branch !== handback.branch) {
+    return "The thread changed branch or worktree";
+  }
+  if (current.baseBranch !== undefined && current.baseBranch !== handback.baseBranch) {
+    return "PR Late settings changed";
+  }
+  if (current.policyKey !== undefined && current.policyKey !== handback.policyKey) {
+    return "PR Late settings changed";
+  }
+  if (current.headOid !== undefined && current.headOid !== handback.headOid) {
+    return `The branch moved to ${current.headOid.slice(0, 10)}`;
+  }
+  return undefined;
+}
+
+export function activeFactoryHandback(
+  item: Pick<FactoryLocalItem, "run" | "projectKey" | "ownerProjectKey" | "worktreePath" | "branch" | "headOid" | "baseBranch" | "policyKey">,
+  enrollment?: string,
+): FactoryPublicationHandback | undefined {
+  const handback = item.run?.handback;
+  if (!handback || (handback.state !== "active" && handback.state !== "publishing")) return undefined;
+  if (factoryHandbackMismatchReason(handback, { ...item, ...(enrollment !== undefined ? { enrollment } : {}) })) {
+    return undefined;
+  }
+  return handback;
+}
+
+export function factoryHandbackSteps(
+  item: Pick<FactoryLocalItem, "plan" | "run" | "headOid" | "policyKey" | "git">,
+): FactoryPublicationHandbackStep[] {
+  const { run, headOid, policyKey, git } = item;
+  const exact = (entry: { headOid?: string; baseOid?: string; policyKey?: string }) =>
+    Boolean(headOid && git.baseTipCommit && policyKey)
+    && entry.headOid === headOid && entry.baseOid === git.baseTipCommit && entry.policyKey === policyKey;
+  return item.plan
+    .filter((entry) => entry.phase === "pre_pr" && entry.step.kind !== "open_pr")
+    .map((entry) => {
+      const { step } = entry;
+      if (step.kind === "commit") {
+        const cleanCommitted = entry.status === "done"
+          || (Boolean(headOid) && git.dirtyFiles === 0 && git.untrackedFiles === 0
+            && Number(git.baseAheadCommitCount ?? git.unpushedCommits ?? 0) > 0);
+        return { stepId: step.id, label: step.label, state: cleanCommitted ? "done" : "not_done" };
+      }
+      const state: FactoryPublicationHandbackStepState = run?.running?.stepId === step.id && run.running.uxHold
+        ? "ux_hold"
+        : run?.resumedGates.some((gate) => gate.skipped && gate.stepId === step.id && exact(gate))
+          ? "skipped"
+          : run?.failed?.stepId === step.id && exact(run.failed)
+            ? "failed"
+            : run?.done.some((done) => done.stepId === step.id && exact(done))
+              ? "passed"
+              : "not_done";
+      return { stepId: step.id, label: step.label, state };
+    });
+}
+
+export function factoryBlockingReason(
+  item: Pick<FactoryLocalItem, "workflowId" | "prMode" | "plan" | "run" | "headOid" | "policyKey" | "git" | "dispatchHold" | "unconfirmedPr" | "disposition">,
+): FactoryBlockingReason | undefined {
+  if (item.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || item.prMode !== "late") return undefined;
+  const stepLabel = (stepId: string) => item.plan.find((entry) => entry.step.id === stepId)?.step.label ?? stepId;
+  if (item.unconfirmedPr || item.disposition?.pill === "PR unconfirmed") {
+    return {
+      source: "unconfirmed_pr",
+      stepId: "open_pr",
+      stepLabel: stepLabel("open_pr"),
+      reason: FACTORY_UNCONFIRMED_PR_REASON,
+      ...(item.headOid ? { headOid: item.headOid } : {}),
+      recoverable: true,
+    };
+  }
+  const running = item.run?.running;
+  if (running?.uxHold) {
+    const headOid = recordedHoldHeadOid(item.run, running.stepId, running.uxHold)
+      ?? item.headOid
+      ?? running.claim?.headOid;
+    return {
+      source: "ux",
+      stepId: running.stepId,
+      stepLabel: stepLabel(running.stepId),
+      reason: running.uxHold,
+      ...(headOid ? { headOid } : {}),
+      recoverable: !isUnrecoverableBlockingReason(running.uxHold),
+    };
+  }
+  if (running?.quotaHold) {
+    const headOid = item.headOid ?? running.claim?.headOid;
+    return {
+      source: "quota",
+      stepId: running.stepId,
+      stepLabel: stepLabel(running.stepId),
+      reason: running.quotaHold,
+      ...(headOid ? { headOid } : {}),
+      recoverable: true,
+    };
+  }
+  const failed = item.run?.failed;
+  const base = item.git.baseTipCommit;
+  if (failed && item.run?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+    && item.headOid && base && item.policyKey
+    && failed.headOid === item.headOid && failed.baseOid === base && failed.policyKey === item.policyKey) {
+    return {
+      source: "failed",
+      stepId: failed.stepId,
+      stepLabel: stepLabel(failed.stepId),
+      reason: failed.reason,
+      headOid: failed.headOid,
+      recoverable: !isUnrecoverableBlockingReason(failed.reason),
+    };
+  }
+  const issue = item.plan.find((entry) => entry.currentFailure);
+  if (issue?.currentFailure) {
+    return {
+      source: "failed",
+      stepId: issue.step.id,
+      stepLabel: issue.step.label,
+      reason: issue.currentFailure,
+      ...(item.headOid ? { headOid: item.headOid } : {}),
+      recoverable: !isUnrecoverableBlockingReason(issue.currentFailure),
+    };
+  }
+  if (item.dispatchHold) {
+    return {
+      source: "denied",
+      stepId: item.dispatchHold.stepId,
+      stepLabel: item.dispatchHold.stepLabel,
+      reason: item.dispatchHold.reason,
+      ...(item.headOid ? { headOid: item.headOid } : {}),
+      recoverable: !isUnrecoverableBlockingReason(item.dispatchHold.reason),
+    };
+  }
+  return undefined;
+}
+
 export function disposeLocalThread(params: {
   plan: readonly FactoryPlannedStep[];
   autopilotMode: FactoryAutopilotMode;
@@ -1928,8 +2241,18 @@ export function disposeLocalThread(params: {
   stoppedTurn?: FactoryStoppedTurn;
   /** Local owner UX action projection when upfront UX design or same-child review is missing or in flight. */
   uxAction?: FactoryLaunchUxActionState;
+  workflowId?: string;
+  branch?: string;
+  worktreePath?: string;
+  baseBranch?: string;
+  policyKey?: string;
+  dispatchHold?: FactoryLocalDispatchHold;
+  unconfirmedPr?: boolean;
 }): FactoryLocalDisposition {
-  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation, stoppedTurn, uxAction } = params;
+  const {
+    plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation, stoppedTurn, uxAction,
+    workflowId, branch, worktreePath, baseBranch, policyKey, dispatchHold, unconfirmedPr,
+  } = params;
   const now = params.now ?? Date.now();
   const nextStep = plan.find((entry) => entry.status === "current" || entry.status === "running" || entry.status === "blocked");
 
@@ -1984,6 +2307,46 @@ export function disposeLocalThread(params: {
     };
   }
 
+  const isPrLate = (workflowId ?? run?.workflowId) === BUILTIN_PR_LATE_WORKFLOW_ID;
+  if (isPrLate && unconfirmedPr) {
+    return {
+      lane: "needs_you",
+      reasonRank: 1,
+      pill: "PR unconfirmed",
+      pillKind: "blocked",
+      reasonLine: FACTORY_UNCONFIRMED_PR_REASON,
+      auto: false,
+      nextStep,
+    };
+  }
+
+  const handback = isPrLate ? run?.handback : undefined;
+  if (handback && (handback.state === "active" || handback.state === "publishing")
+    && !factoryHandbackMismatchReason(handback, { worktreePath, branch, headOid, baseBranch, policyKey })) {
+    const short = (headOid ?? handback.headOid).slice(0, 10);
+    const reasonLine = `Waiting for this thread to open the PR at ${short}`;
+    if (agentRunning) {
+      return {
+        lane: "pre_pr",
+        reasonRank: 2,
+        pill: "Handed to thread · turn running",
+        pillKind: "running",
+        reasonLine,
+        auto: false,
+        nextStep,
+      };
+    }
+    return {
+      lane: "needs_you",
+      reasonRank: 2,
+      pill: "Handed to thread",
+      pillKind: "paused",
+      reasonLine,
+      auto: false,
+      nextStep,
+    };
+  }
+
   const isSemiAuto = autopilotMode === "semi_auto" || autopilotMode === "enforce";
   const isHeld = Boolean(run?.heldUntil && run.heldUntil > now);
 
@@ -2034,14 +2397,6 @@ export function disposeLocalThread(params: {
     };
   }
 
-  if (agentRunning && run?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID) {
-    const issue = plan.find(entry => entry.currentFailure);
-    if (issue) return {
-      lane: "pre_pr", reasonRank: 2, pill: issue.step.label + " failed · turn running", pillKind: "running",
-      reasonLine: issue.currentFailure!, auto: false, nextStep,
-    };
-  }
-
   // A cleanly restarted PR Late branch at 0 commits ahead stays actionable for upfront UX design approval.
   if (uxAction?.kind === "start_design" && nextStep.step.kind === "commit" && nextStep.status === "blocked" && !agentRunning && !isHeld) {
     return {
@@ -2053,6 +2408,34 @@ export function disposeLocalThread(params: {
       auto: false,
       nextStep,
     };
+  }
+
+  if (agentRunning && isPrLate) {
+    if (run?.running?.uxHold) {
+      return {
+        lane: "pre_pr", reasonRank: 2, pill: "UX review · turn running", pillKind: "running",
+        reasonLine: run.running.uxHold, auto: false, nextStep,
+      };
+    }
+    if (run?.running?.quotaHold) {
+      return {
+        lane: "pre_pr", reasonRank: 2, pill: "Plan quota · turn running", pillKind: "running",
+        reasonLine: run.running.quotaHold, auto: false, nextStep,
+      };
+    }
+    const issue = plan.find((entry) => entry.currentFailure);
+    if (issue) {
+      return {
+        lane: "pre_pr", reasonRank: 2, pill: `${issue.step.label} failed · turn running`, pillKind: "running",
+        reasonLine: issue.currentFailure!, auto: false, nextStep,
+      };
+    }
+    if (dispatchHold && isSemiAuto) {
+      return {
+        lane: "pre_pr", reasonRank: 2, pill: "Dispatch held · turn running", pillKind: "running",
+        reasonLine: dispatchHold.reason, auto: false, nextStep,
+      };
+    }
   }
 
   // 1. Running step (or active agent turn) stays in Pre-PR background.
@@ -2124,6 +2507,17 @@ export function disposeLocalThread(params: {
     }
 
     if (canAuto && stoppedTurn && step.kind !== "commit") return waitForTurn(stoppedTurn, nextStep);
+    if (canAuto && isPrLate && dispatchHold) {
+      return {
+        lane: "needs_you",
+        reasonRank: 1,
+        pill: "Dispatch held",
+        pillKind: "blocked",
+        reasonLine: `Last dispatch held · ${dispatchHold.reason}`,
+        auto: false,
+        nextStep,
+      };
+    }
     if (canAuto) {
       return {
         lane: "pre_pr",

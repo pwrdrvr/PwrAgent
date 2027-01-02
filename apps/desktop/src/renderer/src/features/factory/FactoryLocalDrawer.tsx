@@ -1,6 +1,8 @@
 import { useId, useMemo, useRef, useState, type RefObject } from "react";
 import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import {
+  activeFactoryHandback,
+  factoryBlockingReason,
   factoryHeldStepReason,
   factoryItemBudgetHold,
   factoryLocalHold,
@@ -13,6 +15,8 @@ import {
   type FactoryLocalItem,
   type FactoryProjectSkill,
   type FactoryPromptSnippet,
+  type FactoryPublicationHandbackRequest,
+  type FactoryPublicationHandbackResponse,
 } from "@pwragent/shared/factory-workflow";
 import type { FactoryBudgetHoldContext } from "@pwragent/shared/factory-budget-hold";
 import { BranchIcon, CloseIcon, ThreadIcon } from "../../icons";
@@ -23,6 +27,8 @@ import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
 import { isPublicationWorkflow, launchApproval, launchUxActionState, stalledLaunchStep } from "./factory-launch-policy";
 import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
 import { FactoryLaunchUxActionCard } from "./FactoryLaunchUxActionCard";
+import { FactoryHandbackDialog } from "./FactoryHandbackDialog";
+import { FactoryHandbackReceiptCard, FactoryLocalBlockingSection } from "./FactoryPublicationHandbackSection";
 import { FactoryStageTrace } from "./FactoryStageTrace";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
@@ -61,6 +67,8 @@ function FactoryLocalDrawerSheet(props: {
   titleRef: RefObject<HTMLHeadingElement | null>;
   onClose: () => void;
   onForgeSettings?: () => void;
+  onHandback?: (request: FactoryPublicationHandbackRequest) => Promise<FactoryPublicationHandbackResponse>;
+  onRefreshAfterHandback?: () => void;
   onOpenThread: (threadRef: string) => void;
   onEditWorkflow: () => void;
   onSetupSemiAuto?: () => void;
@@ -110,12 +118,15 @@ function FactoryLocalDrawerSheet(props: {
   const [commitMessage, setCommitMessage] = useState("");
   const [confirmOpenPrNow, setConfirmOpenPrNow] = useState(false);
   const [landingMethod, setLandingMethod] = useState<FactoryLocalLandingMethod>("squash");
+  const [handbackDialogOpen, setHandbackDialogOpen] = useState(false);
+  const handbackOpenerRef = useRef<HTMLButtonElement>(null);
+  const receiptHeadingRef = useRef<HTMLHeadingElement>(null);
 
   const nextStep = item.disposition.nextStep;
   const { pausedAfter, stoppedTurn } = item.disposition;
   const protectedLate = isPublicationWorkflow(item);
-  const issue = protectedLate && item.plan.find(entry => entry.currentFailure);
-  const running = item.run?.running;
+  const activeHandback = protectedLate ? activeFactoryHandback(item) : undefined;
+  const blocking = protectedLate ? factoryBlockingReason(item) : undefined;
   const stalled = stalledLaunchStep(item, Date.now());
   const localOnly = item.prMode === "local";
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
@@ -529,7 +540,7 @@ function FactoryLocalDrawerSheet(props: {
 
         {protectedLate && item.run && (
           <FactoryStageTrace key={item.threadRef} reference={item.threadRef} run={item.run} peerInstanceId={item.peer?.instanceId}
-            head={item.headOid} base={item.git.baseTipCommit} policyKey={item.policyKey} />
+            head={item.headOid} base={item.git.baseTipCommit} policyKey={item.policyKey} hideCurrentReason />
         )}
         <FactoryLaunchUxActionCard
           item={item}
@@ -539,46 +550,43 @@ function FactoryLocalDrawerSheet(props: {
           onRunUxAction={onRunUxAction}
         />
         <section className="factory-decision-card" data-testid="factory-decision-card">
-          {recovery && <p role="status" ref={recoveryStatus} tabIndex={-1}>
+          {protectedLate ? (
+            <FactoryHandbackReceiptCard
+              item={item}
+              busy={busy}
+              receiptHeadingRef={receiptHeadingRef}
+              onAction={props.onHandback}
+              onReturned={props.onRefreshAfterHandback}
+            />
+          ) : null}
+          {protectedLate ? (
+            <FactoryLocalBlockingSection
+              item={item}
+              approval={approval}
+              busy={busy}
+              canApprove={props.canApprove}
+              handbackOpenerRef={handbackOpenerRef}
+              onEditWorkflow={onEditWorkflow}
+              onForgeSettings={props.onForgeSettings}
+              onAdvanceStep={onAdvanceStep}
+              onOpenHandback={props.onHandback ? () => setHandbackDialogOpen(true) : undefined}
+            />
+          ) : null}
+          {recovery && !activeHandback && <p role="status" ref={recoveryStatus} tabIndex={-1}>
             {recovery.explanation === "Verification failed." ? "" : recovery.explanation + " "}{recovery.detail}
             {recovery.automatic && " If Verify passes, Factory may open the PR automatically."}
           </p>}
-          {approval && !isHeld && !stoppedTurn && (
+          {approval && !activeHandback && !isHeld && !stoppedTurn && (
             <p className="factory-stage-trace">
               Approve once for <code>{approval.headOid}</code> on base <code>{approval.baseOid}</code>
               {" "}with policy <code>{approval.policyKey}</code>.
             </p>
           )}
-          {protectedLate && !item.disposition.auto && item.disposition.pillKind === "blocked"
+          {protectedLate && !blocking && !activeHandback && !item.disposition.auto && item.disposition.pillKind === "blocked"
             && !nextStep?.blockedReason && <p className="factory-field__help" role="status">{item.disposition.reasonLine}</p>}
-          {issue && <div className="factory-stage-trace">
-            <strong>{issue.step.label} failed · {item.headOid?.slice(0, 10)}</strong>
-            <p role="status">{issue.currentFailure}</p>
-            {item.agentRunning && <p>A turn is running. Retry becomes available when it ends and the branch is clean.</p>}
-            {item.peer ? <p>Act on {item.peer.instanceLabel}.</p> : <>
-              {(issue.step.kind === "prompt" || issue.step.kind === "review") && <p>
-                Investigation and repair stay on {item.harnessLabel ?? item.backend}. Human-only providers cannot run this step automatically.
-                A separate turn does not complete it.
-              </p>}
-              <button type="button" className="factory-link-btn" onClick={onEditWorkflow}>
-                Choose models or exclude this thread
-              </button>
-              {props.onForgeSettings && <button type="button" className="factory-link-btn" onClick={props.onForgeSettings}>
-                Agent forge tools
-              </button>}
-              {approval && !stoppedTurn && !pausedAfter && nextStep?.step.id === issue.step.id && issue.step.kind === "prompt"
-                && issue.step.id !== "investigate" && item.canSkipPrompt && <button type="button" className="factory-link-btn" disabled={busy}
-                  onClick={() => onAdvanceStep({ stepId: issue.step.id, approval, override: "skip" })}>
-                  Skip {issue.step.label} for this commit
-                </button>}
-              <p>Exclusion stops this thread’s automation. For one PR, push this commit and request
-                {" "}<code>create_pull_request</code> here. Confirm the exact branch and commit. Unfinished steps stay unfinished.</p>
-            </>}
-          </div>}
-          {protectedLate && running?.uxHold && <p>{running.uxHold}</p>}
           {stalled && <p role="status">{item.plan.find(row => row.step.id === stalled.stepId)?.step.label ?? "Step"} has no active turn.
             Check the thread and the forge before starting more work.</p>}
-          {protectedLate && !issue && nextStep?.blockedReason && <p>{nextStep.blockedReason}</p>}
+          {protectedLate && !blocking && nextStep?.blockedReason && <p>{nextStep.blockedReason}</p>}
           <div className="factory-decision-card__eyebrow">{eyebrow}</div>
           {resolvedNextPrompt ? (
             <div className="factory-decision-card__quote">
@@ -904,6 +912,19 @@ function FactoryLocalDrawerSheet(props: {
         </div>
       </div>
       <FactoryActionBarHost />
+      {handbackDialogOpen && props.onHandback ? (
+        <FactoryHandbackDialog
+          item={item}
+          returnFocus={handbackOpenerRef}
+          onAction={props.onHandback}
+          onConfirmed={() => {
+            setHandbackDialogOpen(false);
+            props.onRefreshAfterHandback?.();
+            requestAnimationFrame(() => receiptHeadingRef.current?.focus());
+          }}
+          onClose={() => setHandbackDialogOpen(false)}
+        />
+      ) : null}
     </aside>
   );
 }

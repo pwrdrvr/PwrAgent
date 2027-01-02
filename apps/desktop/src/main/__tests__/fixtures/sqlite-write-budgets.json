@@ -1,4 +1,5 @@
 {
+  "factory-publication-handback-lifecycle": {"commits": 2, "note": "Preview (0) + confirm (1) + duplicate confirm (0) + idle reconcile (0) + return (1) + post-end reconcile (0) = 2 commits.", "observedWalBytes": 12392, "rowsChanged": 2, "statements": 2},
   "codex-artifact-cursor-advance": {"commits": 1, "note": "Advance one Codex artifact cursor once; repeated observations of the same settled turn write nothing (~8.3 KB WAL per settled turn; ~0.83 MB/day at 100 settled Codex turns/day).", "observedWalBytes": 8272, "rowsChanged": 1, "statements": 1},
   "phone-thread-access-save": {"commits": 5, "note": "One confirmed native access save plus a duplicate and two settings reads", "observedWalBytes": 49440, "rowsChanged": 5, "statements": 6},
   "phone-thread-model-save": {"commits": 4, "note": "One owner model save plus a duplicate and two settings reads", "observedWalBytes": 37080, "rowsChanged": 4, "statements": 5},

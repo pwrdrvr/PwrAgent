@@ -13,12 +13,19 @@ function route({ origin }: FactoryLaunchTarget) {
   return `repos/${encodeURIComponent(origin.owner)}/${encodeURIComponent(origin.repo)}/pulls`;
 }
 
-export function confirmedPull(target: FactoryLaunchTarget, pull: Pull, draft = false, operator = false) {
+export function confirmedPull(
+  target: FactoryLaunchTarget,
+  pull: Pull,
+  draft = false,
+  operator = false,
+  allowDraftAny = false,
+) {
   const { host, owner, repo } = target.origin;
   const name = `${owner}/${repo}`.toLowerCase();
   const url = `https://${host}/${owner}/${repo}/pull/${pull.number}`;
   if (!pull.number || !Number.isSafeInteger(pull.number) || pull.number <= 0
-    || pull.html_url?.toLowerCase() !== url.toLowerCase() || pull.state !== "open" || pull.draft !== draft
+    || pull.html_url?.toLowerCase() !== url.toLowerCase() || pull.state !== "open"
+    || (!allowDraftAny && pull.draft !== draft)
     || pull.head?.repo?.full_name?.toLowerCase() !== name || pull.base?.repo?.full_name?.toLowerCase() !== name
     || pull.head.ref !== target.branch || pull.head.sha !== target.headOid
     || pull.base.ref !== target.baseBranch || (operator ? !/^[a-f0-9]{40}$/.test(pull.base.sha ?? "") : pull.base.sha !== target.baseOid)) {
@@ -27,24 +34,38 @@ export function confirmedPull(target: FactoryLaunchTarget, pull: Pull, draft = f
   return { prUrl: url, prNumber: pull.number, prTitle: pull.title };
 }
 
-export async function findFactoryLaunchPull(target: FactoryLaunchTarget, request: Request, closed?: Set<number>, draft = false, operator = false) {
+export async function findFactoryLaunchPull(
+  target: FactoryLaunchTarget,
+  request: Request,
+  closed?: Set<number>,
+  draft = false,
+  operator = false,
+  options?: { allowDraftAny?: boolean; reportClosedAtHead?: boolean },
+) {
   const head = encodeURIComponent(`${target.origin.owner}:${target.branch}`);
   const rows = await request({ ...target.origin, provider: "github" }, {
     path: `${route(target)}?state=all&head=${head}&per_page=100`,
   });
   if (!Array.isArray(rows) || rows.length >= 100) throw new Error("Could not confirm PR history for this branch.");
+  const repo = `${target.origin.owner}/${target.origin.repo}`.toLowerCase();
   let found;
   for (const row of rows as Pull[]) {
-    if (row?.state === "closed" && row.head?.ref === target.branch && row.head.sha && row.head.sha !== target.headOid) {
-      const repo = `${target.origin.owner}/${target.origin.repo}`.toLowerCase();
-      if (row.number && Number.isSafeInteger(row.number) && row.number > 0
+    if (row?.state === "closed" && row.head?.ref === target.branch && row.head.sha) {
+      if (row.head.sha === target.headOid && options?.reportClosedAtHead
+        && row.number && Number.isSafeInteger(row.number) && row.number > 0
         && row.head.repo?.full_name?.toLowerCase() === repo && row.base?.repo?.full_name?.toLowerCase() === repo) {
-        closed?.add(row.number);
+        throw new Error(`PR #${row.number} for this commit is closed. Reopen it on GitHub or add a new commit.`);
       }
-      continue;
+      if (row.head.sha !== target.headOid) {
+        if (row.number && Number.isSafeInteger(row.number) && row.number > 0
+          && row.head.repo?.full_name?.toLowerCase() === repo && row.base?.repo?.full_name?.toLowerCase() === repo) {
+          closed?.add(row.number);
+        }
+        continue;
+      }
     }
     if (found) throw new Error("Several PRs match this branch. Reconcile them in Factory.");
-    found = confirmedPull(target, row, draft, operator);
+    found = confirmedPull(target, row, draft, operator, options?.allowDraftAny === true);
   }
   return found;
 }

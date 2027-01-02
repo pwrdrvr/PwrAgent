@@ -36,7 +36,7 @@ export type ForgePrToolPreflight = (
  */
 export type ForgePrToolPreflightResult = Omit<ForgePrToolPreparedCall, "mergeMethods"> & {
   /** Owner closure only. Never accepted from tool arguments or serialized to the client. */
-  factoryHandback?: { message: string; run(): Promise<unknown> };
+  factoryHandback?: { message: string; requireApproval?: boolean; run(): Promise<unknown> };
   mergeMethods?: NonNullable<ForgePrToolPreparedCall["mergeMethods"]> & {
     remember?: (method: ThreadTodoMergeMethod) => void;
   };

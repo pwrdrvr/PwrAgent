@@ -1222,6 +1222,11 @@ export async function collectFactoryLocalItems(
         now,
         run,
         continuation,
+        workflowId: effectiveWorkflow.workflowId,
+        branch: !detached ? branch : undefined,
+        worktreePath: primaryDir.worktreePath ?? primaryDir.path,
+        baseBranch,
+        policyKey,
         ...(late && !isRemote && review.status !== "running" ? { stoppedTurn: ports.stoppedTurn?.(identity) } : {}),
       }),
       badges,
@@ -1290,6 +1295,11 @@ export async function collectFactoryLocalItems(
             run: candidate.run,
             continuation: candidate.continuation,
             uxAction,
+            workflowId: candidate.prelimItem.workflowId,
+            branch: candidate.prelimItem.branch,
+            worktreePath: candidate.prelimItem.worktreePath,
+            baseBranch: candidate.prelimItem.baseBranch,
+            policyKey: candidate.prelimItem.policyKey,
             ...(candidate.late && !candidate.isRemote && candidate.review.status !== "running"
               ? { stoppedTurn: ports.stoppedTurn?.(candidate.identity) }
               : {}),

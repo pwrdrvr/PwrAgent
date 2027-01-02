@@ -36,6 +36,8 @@ import type {
   FactoryWorkflowRun,
   FactoryOpenLocalPrRequestPayload,
   FactoryOpenLocalPrResultPayload,
+  FactoryPublicationHandbackRequest,
+  FactoryPublicationHandbackResponse,
   FactoryProjectSkillsResponse,
   FactoryReadLocalItemsRequest,
   FactoryWorkflowLibrarySnapshot,
@@ -71,6 +73,7 @@ import {
   FACTORY_ADVANCE_LOCAL_STEP_CHANNEL,
   FACTORY_LAUNCH_UX_ACTION_CHANNEL,
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
+  FACTORY_PUBLICATION_HANDBACK_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
   FACTORY_PROJECT_SETUP_CHANNEL,
@@ -127,6 +130,7 @@ const channels = [
   FACTORY_ADVANCE_LOCAL_STEP_CHANNEL,
   FACTORY_LAUNCH_UX_ACTION_CHANNEL,
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
+  FACTORY_PUBLICATION_HANDBACK_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
   FACTORY_PROJECT_SETUP_CHANNEL,
@@ -189,6 +193,7 @@ export function registerFactoryIpcHandlers(
     approveFactoryLaunch?(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload>;
     runFactoryLaunchUxAction?(request: FactoryLaunchUxActionRequestPayload): Promise<FactoryLaunchUxActionResultPayload>;
     openFactoryLocalPullRequest?(request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload>;
+    factoryPublicationHandback?(request: FactoryPublicationHandbackRequest): Promise<FactoryPublicationHandbackResponse>;
     controlFactoryThreadContinuation?(request: FactoryControlThreadContinuationRequest): Promise<FactoryControlThreadContinuationResult>;
     listFactoryProjectSkills?(request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse>;
     factoryProjectSetup?(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot>;
@@ -360,6 +365,17 @@ export function registerFactoryIpcHandlers(
       throw new Error("Approve Factory UX actions on the owning machine.");
     }
     return owner.runFactoryLaunchUxAction(request);
+  });
+  ipcMain.handle(FACTORY_PUBLICATION_HANDBACK_CHANNEL, (event, request: unknown) => {
+    requireFactoryWindow(event);
+    if (!request || typeof request !== "object") {
+      throw new Error("Invalid publication handback request.");
+    }
+    if ("instanceId" in request && (request as { instanceId?: unknown }).instanceId) {
+      throw new Error("Hand back publication on the owning machine.");
+    }
+    if (!owner.factoryPublicationHandback) throw new Error("Factory requires an active owner profile.");
+    return owner.factoryPublicationHandback(request as FactoryPublicationHandbackRequest);
   });
   ipcMain.handle(FACTORY_READ_PORTFOLIOS_CHANNEL, (event) => {
     if (!isLocalFactoryOperator(event)) throw new Error("Factory actions require the local operator window.");

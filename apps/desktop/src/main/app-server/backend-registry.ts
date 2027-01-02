@@ -2141,6 +2141,10 @@ export class DesktopBackendRegistry {
     return this.forgeToolBridge.gatedForgePrToolHandler("publish_stack_layer", args, context, onApprovalDelivered);
   }
 
+  resolveOperatorPullRequestAccess(...args: Parameters<ForgeToolBridge["resolveOperatorPullRequestAccess"]>) {
+    return this.forgeToolBridge.resolveOperatorPullRequestAccess(...args);
+  }
+
   prepareOperatorPullRequestPolicy(...args: Parameters<ForgeToolBridge["prepareOperatorPullRequestPolicy"]>): Promise<() => void> {
     return this.forgeToolBridge.prepareOperatorPullRequestPolicy(...args);
   }

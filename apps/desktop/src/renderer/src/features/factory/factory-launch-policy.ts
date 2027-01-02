@@ -1,5 +1,6 @@
 import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery";
 import {
+  activeFactoryHandback,
   BUILTIN_FACTORY_WORKFLOWS,
   BUILTIN_PR_LATE_WORKFLOW_ID,
   normalizeFactoryPrLateSteps,
@@ -143,7 +144,34 @@ export function stalledLaunchStep(item: FactoryLocalItem, now: number) {
   if (now - Math.max(running.startedAt, item.lastActivityAt) >= 10 * 60_000) return running;
 }
 
+export function handbackUnavailableReason(item: FactoryLocalItem): string | undefined {
+  if (!isPublicationWorkflow(item) || item.prMode !== "late") return "Available only for PR Late branches.";
+  if (item.unconfirmedPr || item.disposition.pill === "PR unconfirmed") {
+    return "Check GitHub for the unconfirmed PR first.";
+  }
+  const running = item.run?.running;
+  if (running?.quotaHold) return "Wait for plan quota or adjust budget first.";
+  if (running && !running.uxHold) return "Wait for the running step to finish.";
+  if (item.review.status === "running") return "Wait for the current review to finish.";
+  if (item.review.open > 0) return "Resolve open review findings first.";
+  if (item.git.rebaseInProgress || (item.git.conflictedFiles?.length ?? 0) > 0) {
+    return "Finish or abort the rebase first.";
+  }
+  if (item.git.dirtyFiles > 0 || item.git.untrackedFiles > 0) {
+    return "Commit or set aside local edits first.";
+  }
+  if (item.detached || !item.worktreePath || !item.branch || !item.headOid || !item.git.baseTipCommit
+    || item.branch === item.baseBranch) {
+    return "Check out a branch with commits ahead of base.";
+  }
+  const ahead = Number(item.git.baseAheadCommitCount ?? item.git.unpushedCommits ?? 0);
+  if (!(ahead > 0)) return "Add a commit ahead of base first.";
+  if (item.continuation) return "Wait for continuation to settle first.";
+  return undefined;
+}
+
 export function launchApproval(item: FactoryLocalItem) {
+  if (activeFactoryHandback(item)) return;
   const headOid = item.headOid;
   const baseOid = item.git.baseTipCommit;
   const policyKey = item.policyKey;

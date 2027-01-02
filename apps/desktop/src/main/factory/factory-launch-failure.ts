@@ -1,5 +1,10 @@
 import type { AgentReviewRefusal } from "@pwragent/owner-core/agent-review-admission";
-import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import {
+  factoryBlockingAction,
+  factoryBlockingReason,
+  type FactoryBlockingReason,
+  type FactoryLocalItem,
+} from "@pwragent/shared/factory-workflow";
 
 import { currentFactoryFailure, verifyRecovery } from "@pwragent/shared/factory-verify-recovery";
 
@@ -61,15 +66,26 @@ function currentFailure(item: FactoryLocalItem) {
   if (!current) return;
   const { step, failure, headOid } = current;
   if (step.kind !== "review" && step.kind !== "verify") {
+    const harness = item.harnessLabel?.trim() || item.backend;
     const operatorAction = step.kind === "open_pr"
       ? "Check for an existing PR first. Approve in Factory or confirm create_pull_request once in the implementing thread. Check Settings → Git → Agent forge tools if disabled."
       : step.kind === "prompt"
-        ? "Inspect the failed turn and evidence. For a routing hold, choose an approved " + item.backend
-          + " model in PR Late setup. Human-only dispatch cannot satisfy this automatic step."
+        ? factoryBlockingAction({ source: "failed", stepLabel: step.label, reason: failure.reason }, harness)
         : "Check the worktree and retry this step in Factory.";
     return { step, headOid, failure, explanation: "Factory could not complete the step.", operatorAction };
   }
   return { step, headOid, failure, ...recovery(step.kind, failure.reason, step.label, headOid) };
+}
+
+export function factoryLaunchBlockingSummary(item: FactoryLocalItem): (FactoryBlockingReason & { action: string }) | undefined {
+  const blocking = factoryBlockingReason(item);
+  if (!blocking) return undefined;
+  const failure = blocking.source === "failed" ? currentFailure(item) : undefined;
+  const harness = item.harnessLabel?.trim() || item.backend;
+  return {
+    ...blocking,
+    action: failure?.operatorAction ?? factoryBlockingAction(blocking, harness),
+  };
 }
 
 export function factoryLaunchFailure(item: FactoryLocalItem) {

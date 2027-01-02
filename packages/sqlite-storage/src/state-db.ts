@@ -3367,6 +3367,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         resumed_json TEXT NOT NULL,
         held_until INTEGER,
         log_json TEXT,
+        handback_json TEXT,
         updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS factory_launch_days (
@@ -3470,6 +3471,9 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec("CREATE INDEX IF NOT EXISTS assigned_waiter_caller ON assigned_waiters(caller)");
     if (!tableColumnExists(db, "factory_workflow_runs", "turn_ids_json")) {
       db.exec("ALTER TABLE factory_workflow_runs ADD COLUMN turn_ids_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!tableColumnExists(db, "factory_workflow_runs", "handback_json")) {
+      db.exec("ALTER TABLE factory_workflow_runs ADD COLUMN handback_json TEXT");
     }
     if (!tableColumnExists(db, "thread_todos", "dreaming_review_json")) {
       db.exec("ALTER TABLE thread_todos ADD COLUMN dreaming_review_json TEXT");

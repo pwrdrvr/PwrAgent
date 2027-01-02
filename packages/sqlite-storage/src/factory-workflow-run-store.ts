@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { FACTORY_RUN_NOTE_MAX_LENGTH } from "@pwragent/shared/factory-budget";
 import type {
+  FactoryPublicationHandback,
   FactoryWorkflowCompletedStep,
   FactoryWorkflowLogEntry,
   FactoryWorkflowResumedGate,
@@ -24,6 +25,7 @@ type WorkflowRunRow = {
   resumed_json: string;
   held_until: number | null;
   log_json: string | null;
+  handback_json: string | null;
   updated_at: number;
 };
 
@@ -44,6 +46,7 @@ function rowToRun(row: WorkflowRunRow): FactoryWorkflowRun {
   const running = parseJson<FactoryWorkflowRunningStep | undefined>(row.running_json, undefined);
   const failed = parseJson<FactoryWorkflowRun["failed"]>(row.failed_json, undefined);
   const log = parseJson<FactoryWorkflowLogEntry[] | undefined>(row.log_json, undefined);
+  const handback = parseJson<FactoryPublicationHandback | undefined>(row.handback_json, undefined);
   return {
     backend: row.backend as AppServerBackendKind,
     threadId: row.thread_id,
@@ -54,6 +57,7 @@ function rowToRun(row: WorkflowRunRow): FactoryWorkflowRun {
     resumedGates: parseJson<FactoryWorkflowResumedGate[]>(row.resumed_json, []),
     ...(row.held_until !== null ? { heldUntil: row.held_until } : {}),
     ...(log && log.length > 0 ? { log } : {}),
+    ...(handback ? { handback } : {}),
     updatedAt: row.updated_at,
   };
 }
@@ -97,6 +101,7 @@ function serializeRunPayload(run: FactoryWorkflowRun) {
     resumedJson: JSON.stringify(run.resumedGates),
     heldUntil: run.heldUntil ?? null,
     logJson: log,
+    handbackJson: run.handback ? JSON.stringify(run.handback) : null,
   };
 }
 
@@ -115,7 +120,7 @@ export class SqliteFactoryWorkflowRunStore {
     const key = workflowRunThreadKey(backend, threadId);
     const row = this.db.raw.prepare(
       `SELECT thread_key, backend, thread_id, workflow_id, done_json, running_json, failed_json,
-              resumed_json, held_until, log_json, updated_at
+              resumed_json, held_until, log_json, handback_json, updated_at
          FROM factory_workflow_runs
         WHERE thread_key = ?`,
     ).get(key) as WorkflowRunRow | undefined;
@@ -126,8 +131,21 @@ export class SqliteFactoryWorkflowRunStore {
     const bounded = Math.max(1, Math.min(2000, Math.trunc(limit)));
     const rows = this.db.raw.prepare(
       `SELECT thread_key, backend, thread_id, workflow_id, done_json, running_json, failed_json,
-              resumed_json, held_until, log_json, updated_at
+              resumed_json, held_until, log_json, handback_json, updated_at
          FROM factory_workflow_runs
+        ORDER BY updated_at DESC
+        LIMIT ?`,
+    ).all(bounded) as WorkflowRunRow[];
+    return rows.map(rowToRun);
+  }
+
+  listWithHandback(limit = 500): FactoryWorkflowRun[] {
+    const bounded = Math.max(1, Math.min(2000, Math.trunc(limit)));
+    const rows = this.db.raw.prepare(
+      `SELECT thread_key, backend, thread_id, workflow_id, done_json, running_json, failed_json,
+              resumed_json, held_until, log_json, handback_json, updated_at
+         FROM factory_workflow_runs
+        WHERE handback_json IS NOT NULL
         ORDER BY updated_at DESC
         LIMIT ?`,
     ).all(bounded) as WorkflowRunRow[];
@@ -146,7 +164,7 @@ export class SqliteFactoryWorkflowRunStore {
     const key = workflowRunThreadKey(run.backend, run.threadId);
     const serialized = serializeRunPayload(run);
     const existing = this.db.raw.prepare(
-      `SELECT workflow_id, turn_ids_json, done_json, running_json, failed_json, resumed_json, held_until, log_json
+      `SELECT workflow_id, turn_ids_json, done_json, running_json, failed_json, resumed_json, held_until, log_json, handback_json
          FROM factory_workflow_runs
         WHERE thread_key = ?`,
     ).get(key) as Omit<WorkflowRunRow, "thread_key" | "backend" | "thread_id" | "updated_at"> | undefined;
@@ -160,6 +178,7 @@ export class SqliteFactoryWorkflowRunStore {
       && existing.resumed_json === serialized.resumedJson
       && existing.held_until === serialized.heldUntil
       && existing.log_json === serialized.logJson
+      && existing.handback_json === serialized.handbackJson
     ) {
       return { changed: false, run };
     }
@@ -172,8 +191,8 @@ export class SqliteFactoryWorkflowRunStore {
     this.db.raw.prepare(
       `INSERT INTO factory_workflow_runs (
          thread_key, backend, thread_id, workflow_id, done_json, running_json, failed_json,
-         resumed_json, held_until, log_json, updated_at, turn_ids_json
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         resumed_json, held_until, log_json, handback_json, updated_at, turn_ids_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(thread_key) DO UPDATE SET
          workflow_id = excluded.workflow_id,
          turn_ids_json = excluded.turn_ids_json,
@@ -183,6 +202,7 @@ export class SqliteFactoryWorkflowRunStore {
          resumed_json = excluded.resumed_json,
          held_until = excluded.held_until,
          log_json = excluded.log_json,
+         handback_json = excluded.handback_json,
          updated_at = excluded.updated_at`,
     ).run(
       key,
@@ -195,6 +215,7 @@ export class SqliteFactoryWorkflowRunStore {
       serialized.resumedJson,
       serialized.heldUntil,
       serialized.logJson,
+      serialized.handbackJson,
       run.updatedAt,
       JSON.stringify([...turns].slice(-MAX_LOG_ENTRIES)),
     );
