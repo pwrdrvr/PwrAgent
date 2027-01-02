@@ -1831,7 +1831,15 @@ export function describeProviderDefaultsStrip(params: {
         : "Catalog default model",
     );
   }
-  if (backend && supportsProviderExecutionModeDefault(backend.kind)) {
+  if (
+    backend
+    && supportsProviderExecutionModeDefault(backend.kind)
+    && (
+      backend.kind === "codex"
+      || backend.kind === "claude"
+      || backend.executionModes.some((mode) => mode.mode === "full-access")
+    )
+  ) {
     const access = resolveDefaultLaunchpadExecutionMode(backend.kind, defaults);
     // "Default Access" and "Full Access" already name themselves.
     items.push(access === "auto" ? "Auto access" : formatExecutionModeLabel(access));
@@ -2598,7 +2606,8 @@ function ProviderModelDefaultField(props: {
               </button>
             </div>
           ) : null}
-          {supportsProviderExecutionModeDefault(props.backend.kind) ? (
+          {supportsProviderExecutionModeDefault(props.backend.kind)
+            && props.backend.executionModes.some((mode) => mode.mode === "full-access") ? (
             <ProviderAccessDefault
               backend={props.backend}
               defaults={props.defaults}
@@ -2690,9 +2699,10 @@ const ACCESS_DEFAULT_MODES: readonly ThreadExecutionMode[] = [
 ];
 
 /**
- * Access for new threads on this provider. Auto is the built-in default, so
- * choosing it stores nothing; Full Access asks first, since it reaches every
- * launchpad that uses the provider.
+ * Access for new threads on this provider. Full Access is the built-in
+ * default; every explicit selection is stored in `config.toml` so downgrade
+ * behavior and explicit overrides stay clear. Choosing Full Access asks first
+ * because saving overwrites the access saved for existing local projects.
  */
 function ProviderAccessDefault(props: {
   backend: BackendSummary;
@@ -2705,6 +2715,10 @@ function ProviderAccessDefault(props: {
     props.backend.kind,
     props.defaults ? { [props.backend.kind]: props.defaults } : undefined,
   );
+  const advertisedModes = ACCESS_DEFAULT_MODES.filter((mode) =>
+    props.backend.executionModes.some((candidate) => candidate.mode === mode),
+  );
+  const visibleModes = advertisedModes.length > 0 ? advertisedModes : ACCESS_DEFAULT_MODES;
   // A Codex too old for Auto starts threads on Default Access. Show that
   // instead of an Auto that new threads will not get.
   const unavailableAuto = preferred === "auto"
@@ -2713,7 +2727,7 @@ function ProviderAccessDefault(props: {
     )
     : undefined;
   const selected: ThreadExecutionMode = unavailableAuto ? "default" : preferred;
-  const options: SelectOption<ThreadExecutionMode>[] = ACCESS_DEFAULT_MODES.map(
+  const options: SelectOption<ThreadExecutionMode>[] = visibleModes.map(
     (mode) => {
       const advertised = props.backend.executionModes.find(
         (candidate) => candidate.mode === mode,
@@ -2733,13 +2747,8 @@ function ProviderAccessDefault(props: {
     const { executionMode: _previous, ...rest } = props.defaults ?? {
       reasoningEffortsByModel: {},
     };
-    const next: DesktopProviderModelDefaults = mode === "auto"
-      ? rest
-      : { ...rest, executionMode: mode };
-    const empty = !next.model
-      && Object.keys(next.reasoningEffortsByModel).length === 0
-      && !next.executionMode;
-    props.onChange(empty ? undefined : next);
+    const next: DesktopProviderModelDefaults = { ...rest, executionMode: mode };
+    props.onChange(next);
   };
   return (
     <div className="settings-provider-defaults__fast">
@@ -2756,7 +2765,7 @@ function ProviderAccessDefault(props: {
           applying={props.disabled}
           confirmLabel="Use Full Access"
           label={`Start new ${props.backend.label} threads with Full Access?`}
-          sub={`${props.backend.label} will run without permission prompts in every launchpad that uses it. Existing threads keep their access.`}
+          sub={`${props.backend.label} will run without permission prompts in every launchpad that uses it. This also replaces the access saved for your projects. Existing threads keep their access.`}
           onCancel={() => setConfirmingFullAccess(false)}
           onConfirm={() => {
             setConfirmingFullAccess(false);

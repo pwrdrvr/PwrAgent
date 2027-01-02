@@ -1,5 +1,11 @@
 import { type MonitorCommandAction, readStringValue } from "./messaging-command-helpers";
 import { codexSpeedOptions } from "@pwragent/shared/codex-speed";
+import { acpRuntimeModeIsFullAccess } from "@pwragent/shared/acp-permission-mode";
+import {
+  highestExecutionModeAtOrBelow,
+  lowerThreadExecutionMode,
+  threadExecutionModeExceeds,
+} from "@pwragent/shared/thread-execution-mode";
 import {
   defaultModelOption,
   defaultReasoningEffort,
@@ -668,21 +674,66 @@ export function newThreadModelForSession(
   ]);
 }
 
+function clampInheritedAcpRuntime(
+  runtime: BackendAcpSessionRuntimeState | undefined,
+  ceiling: ThreadExecutionMode,
+): BackendAcpSessionRuntimeState | undefined {
+  if (!runtime || ceiling === "full-access") {
+    return runtime;
+  }
+  const hasPrivilegedCurrentMode = acpRuntimeModeIsFullAccess(runtime.currentModeId);
+  const configEntries = Object.entries(runtime.configValues ?? {});
+  const hasPrivilegedConfig = configEntries.some(([, value]) =>
+    acpRuntimeModeIsFullAccess(value),
+  );
+  if (!hasPrivilegedCurrentMode && !hasPrivilegedConfig) {
+    return runtime;
+  }
+  const nextConfigValues = runtime.configValues
+    ? Object.fromEntries(
+        configEntries.filter(([, value]) => !acpRuntimeModeIsFullAccess(value)),
+      )
+    : undefined;
+  return {
+    ...runtime,
+    ...(hasPrivilegedCurrentMode ? { currentModeId: undefined } : {}),
+    ...(nextConfigValues
+      ? {
+          configValues:
+            Object.keys(nextConfigValues).length > 0 ? nextConfigValues : undefined,
+        }
+      : {}),
+  };
+}
+
 export function newThreadOptionsForSession(
   session: MessagingBrowseSessionRecord,
   navigation: MessagingNewThreadNavigation,
   directory: MessagingLaunchpadDirectory | undefined,
   streamingResponsesDefault: boolean,
   backend: BackendSummary,
+  inheritedExecutionCeiling: ThreadExecutionMode,
 ): NewThreadOptionsSummary {
+  const backendProviderDefaults =
+    backend.modelProviderDefaults || backend.modelDefaults
+      ? {
+          ...(backend.modelProviderDefaults ?? {}),
+          ...(backend.modelDefaults && !backend.modelProviderDefaults?.[backend.kind]
+            ? { [backend.kind]: backend.modelDefaults }
+            : {}),
+        }
+      : undefined;
   const launchpadDefaults = applyNavigationLaunchpadProviderSettingsPatch(
     navigation.launchpadDefaults,
     { backend: backend.kind },
+    backendProviderDefaults,
   );
   const directoryLaunchpad = directory?.launchpad
-    ? applyNavigationLaunchpadProviderSettingsPatch(directory.launchpad, {
-        backend: backend.kind,
-      })
+    ? applyNavigationLaunchpadProviderSettingsPatch(
+        directory.launchpad,
+        { backend: backend.kind },
+        backendProviderDefaults,
+      )
     : undefined;
   const workMode = resolveNewThreadWorkMode({
     requestedWorkMode:
@@ -714,15 +765,29 @@ export function newThreadOptionsForSession(
     Boolean(modelOption?.supportsFast);
   const supportsReasoning =
     reasoningEfforts.length > 0 || Boolean(modelOption?.supportsReasoning);
-  const acpRuntime = isAcpBackendId(backend.kind)
+  const rawAcpRuntime = isAcpBackendId(backend.kind)
     ? session.preferences?.acpRuntime ??
       directoryLaunchpad?.acpRuntime ??
       launchpadDefaults.acpRuntime
     : undefined;
+  const acpRuntime = session.preferences?.acpRuntime
+    ? rawAcpRuntime
+    : clampInheritedAcpRuntime(rawAcpRuntime, inheritedExecutionCeiling);
+  const inheritedExecutionMode =
+    directoryLaunchpad?.executionMode ?? launchpadDefaults.executionMode;
+  const availableModes = (backend.executionModes ?? [])
+    .filter((mode) => mode.available)
+    .map((mode) => mode.mode);
+  const clampedInheritedMode = threadExecutionModeExceeds(
+    inheritedExecutionMode,
+    inheritedExecutionCeiling,
+  )
+    ? availableModes.length > 0
+      ? (highestExecutionModeAtOrBelow(availableModes, inheritedExecutionCeiling) ?? "default")
+      : lowerThreadExecutionMode(inheritedExecutionMode, inheritedExecutionCeiling)
+    : inheritedExecutionMode;
   const executionMode =
-    session.preferences?.executionMode ??
-    directoryLaunchpad?.executionMode ??
-    launchpadDefaults.executionMode;
+    session.preferences?.executionMode ?? clampedInheritedMode;
   const executionModeSource = session.preferences?.executionMode
     ? "session"
     : directoryLaunchpad?.executionMode

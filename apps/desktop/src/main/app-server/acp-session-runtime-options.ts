@@ -30,6 +30,7 @@ import {
   type AcpRuntimeClient,
 } from "./acp-backend-adapter";
 import { MAX_QUEUE_FLUSH_ATTEMPTS } from "./backend-registry-runtime-helpers";
+import { formatMidTurnAutoApprovalAuditNote } from "./mid-turn-approvals";
 import type { BackendRegistryOverlayStoreLike } from "./backend-registry-types";
 import type { RegistryContext, RegistryHost } from "./registry-context";
 import type { RegistryHostPorts } from "./registry-host-ports";
@@ -42,6 +43,8 @@ export interface AcpSessionRuntimeOptionsHost extends Pick<RegistryHostPorts, "t
     threadId: string;
     transition: ThreadPermissionTransition;
   }): Promise<void>;
+  onFullAccessOptionQueued?: (backend: AcpBackendId, threadId: string) => Promise<void> | void;
+  onFullAccessOptionCancelled?: (backend: AcpBackendId, threadId: string) => Promise<void> | void;
 }
 
 type AcpRuntimeOptionProvider = Pick<AcpBackendAdapter, "getSession" | "getInstalledAgent" | "upsertSession"> & {
@@ -67,12 +70,43 @@ export class AcpSessionRuntimeOptions {
       queuedAt: number;
       queueId: string;
       flushAttempts: number;
+      autoApprovedCount?: number;
       fromValue?: string;
       fromLabel?: string;
       toLabel?: string;
     }
   >();
   private readonly queuedAcpRuntimeOptionFlushes = new Map<string, Promise<void>>();
+
+  /**
+   * Returns the queued native full-access (e.g. `yolo`) runtime mode entry
+   * for this ACP thread, if one is currently queued for the next turn.
+   */
+  getQueuedFullAccessRuntimeOption(
+    backend: AcpBackendId,
+    threadId: string,
+  ): { queueId: string; value: string; autoApprovedCount: number } | undefined {
+    const entry = this.queuedAcpRuntimeOptions.get(this.buildAcpRuntimeQueueKey(backend, threadId));
+    if (!entry || !this.isAcpRuntimeExecutionModeOption({ backend, source: entry.source, optionId: entry.optionId })) {
+      return undefined;
+    }
+    if (!acpRuntimeModeIsFullAccess(entry.value)) {
+      return undefined;
+    }
+    return {
+      queueId: entry.queueId,
+      value: entry.value,
+      autoApprovedCount: entry.autoApprovedCount ?? 0,
+    };
+  }
+
+  /** Records one routine prompt auto-approved while a native full-access option is queued. */
+  recordQueuedAutoApproved(backend: AcpBackendId, threadId: string): number {
+    const entry = this.queuedAcpRuntimeOptions.get(this.buildAcpRuntimeQueueKey(backend, threadId));
+    if (!entry) return 0;
+    entry.autoApprovedCount = (entry.autoApprovedCount ?? 0) + 1;
+    return entry.autoApprovedCount;
+  }
 
   async setAcpSessionRuntimeOption(
     params: SetAcpSessionRuntimeOptionRequest,
@@ -86,7 +120,45 @@ export class AcpSessionRuntimeOptions {
     }
 
     const currentValue = this.readAcpRuntimeOptionValue(session.acpRuntime, params);
+    const queueKey = this.buildAcpRuntimeQueueKey(params.backend, params.threadId);
     if (currentValue === params.value) {
+      // Re-selecting the currently applied mode while a switch for the SAME
+      // option is queued cancels the pending queue synchronously so mid-turn
+      // auto-approval stops immediately. Re-selecting an unrelated option
+      // (e.g. model) must not cancel a queued permission mode.
+      const queued = this.queuedAcpRuntimeOptions.get(queueKey);
+      if (queued && queued.source === params.source && queued.optionId === params.optionId) {
+        this.queuedAcpRuntimeOptions.delete(queueKey);
+        const autoNote = formatMidTurnAutoApprovalAuditNote(queued.autoApprovedCount ?? 0);
+        const antigravityAccess = params.backend === "acp:antigravity"
+          ? session.executionMode : undefined;
+        await this.host().appendPermissionTransition({
+          backend: params.backend,
+          threadId: params.threadId,
+          transition: {
+            id: randomUUID(),
+            fromExecutionMode: antigravityAccess ?? (acpRuntimeModeIsFullAccess(currentValue) ? "full-access" : "default"),
+            toExecutionMode: antigravityAccess ?? (acpRuntimeModeIsFullAccess(queued.value) ? "full-access" : "default"),
+            ...(queued.fromLabel ? { fromLabel: queued.fromLabel } : {}),
+            ...(queued.toLabel ? { toLabel: queued.toLabel } : {}),
+            status: "cancelled",
+            occurredAt: Date.now(),
+            queueId: queued.queueId,
+            ...(autoNote ? { note: autoNote } : {}),
+          },
+        });
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/executionMode/queueCleared",
+            params: {
+              threadId: params.threadId,
+              reason: "cancelled",
+            },
+          },
+        });
+        await this.host().onFullAccessOptionCancelled?.(params.backend, params.threadId);
+      }
       return {
         backend: params.backend,
         threadId: params.threadId,
@@ -156,6 +228,13 @@ export class AcpSessionRuntimeOptions {
       to: params.value,
       queueId,
     });
+
+    if (
+      this.isAcpRuntimeExecutionModeOption(params)
+      && acpRuntimeModeIsFullAccess(params.value)
+    ) {
+      await this.host().onFullAccessOptionQueued?.(params.backend, params.threadId);
+    }
   }
 
   async applyAcpSessionRuntimeOptionNow(
@@ -166,6 +245,7 @@ export class AcpSessionRuntimeOptions {
       fromValue?: string;
       fromLabel?: string;
       toLabel?: string;
+      note?: string;
     },
   ): Promise<SetAcpSessionRuntimeOptionResponse> {
     return await this.applyAcpSessionRuntimeOption(params, options);
@@ -179,6 +259,7 @@ export class AcpSessionRuntimeOptions {
       fromValue?: string;
       fromLabel?: string;
       toLabel?: string;
+      note?: string;
     },
   ): Promise<SetAcpSessionRuntimeOptionResponse> {
     if (!isAcpBackendId(params.backend)) {
@@ -260,6 +341,7 @@ export class AcpSessionRuntimeOptions {
         status: "applied",
         occurredAt: Date.now(),
         queueId: options?.queueId,
+        ...(options?.note ? { note: options.note } : {}),
       },
     });
 
@@ -330,11 +412,13 @@ export class AcpSessionRuntimeOptions {
       value: string;
       queueId: string;
       flushAttempts: number;
+      autoApprovedCount?: number;
       fromValue?: string;
       fromLabel?: string;
       toLabel?: string;
     },
   ): Promise<void> {
+    const autoNote = formatMidTurnAutoApprovalAuditNote(queue.autoApprovedCount ?? 0);
     try {
       await this.applyAcpSessionRuntimeOption(
         {
@@ -350,11 +434,13 @@ export class AcpSessionRuntimeOptions {
           fromValue: queue.fromValue,
           fromLabel: queue.fromLabel,
           toLabel: queue.toLabel,
+          ...(autoNote ? { note: autoNote } : {}),
         },
       );
     } catch (error) {
       const attempts = queue.flushAttempts + 1;
       if (attempts >= MAX_QUEUE_FLUSH_ATTEMPTS) {
+        const failureNote = `auto-cancelled after ${MAX_QUEUE_FLUSH_ATTEMPTS} failed flush attempts`;
         await this.host().appendPermissionTransition({
           backend,
           threadId,
@@ -371,7 +457,7 @@ export class AcpSessionRuntimeOptions {
             status: "cancelled",
             occurredAt: Date.now(),
             queueId: queue.queueId,
-            note: `auto-cancelled after ${MAX_QUEUE_FLUSH_ATTEMPTS} failed flush attempts`,
+            note: autoNote ? `${failureNote} (${autoNote})` : failureNote,
           },
         });
         backendRegistryLog.error(

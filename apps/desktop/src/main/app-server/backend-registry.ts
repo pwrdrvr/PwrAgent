@@ -151,7 +151,7 @@ import { PlanLimitStore, planLimitKey } from "./plan-limit-store";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { assertFactoryTurnPin, FactoryDispatchRefused, factoryReasoningEffort, factoryReservation, type FactoryTurnPin } from "./factory-turn-pin";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
-import { lowerThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
+import { highestExecutionModeAtOrBelow, lowerThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import {
   applySetupProgressToStartupStages,
   changeThreadStartupStage,
@@ -336,6 +336,7 @@ import {
   type AppServerPendingThreadStartPhase,
   type AppServerPendingThreadStartReport,
   type AppServerPendingRequestNotification,
+  type PendingRequestApprovalSignals,
   type PendingRequestSubAgentOrigin,
   type AppServerReadThreadRequest,
   type AppServerReadThreadResponse,
@@ -726,6 +727,13 @@ import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { DiscoveryTool, DynamicToolPermissionCheck, DynamicToolPermissionResult, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
 
 import { buildAutomationMcpConsent, isMcpToolApproval } from "../mcp-connections/mcp-approval-consent";
+import {
+  evaluateMidTurnApprovalRequest,
+  formatMidTurnAutoApprovalAuditNote,
+  queuedExecutionModeTargetsFullAccess,
+  type MidTurnApprovalDecision,
+  type MidTurnApprovalEligibilityInput,
+} from "./mid-turn-approvals";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import {
   buildStarMapIntakeAgentTools,
@@ -1346,6 +1354,7 @@ type QueuedExecutionMode = {
   queuedAt: number;
   queueId: string;
   flushAttempts: number;
+  autoApprovedCount?: number;
 };
 
 export class ThreadInspectionUnavailable extends Error {}
@@ -2092,6 +2101,20 @@ export class DesktopBackendRegistry {
     } else if (!isPendingCodexTurn && !this.isReviewFixTurn(identity)) {
       this.managedReviewService.observeOperatorReviewInput(identity, entry.turnInputSource);
     }
+    if (
+      !terminalObserved
+      && (
+        refusesContactFullAccess(entry.origin, "full-access")
+        || (entry.turnInputSource === "messaging" && entry.origin?.fullAccessCleared !== true)
+        || (
+          entry.origin?.kind === "agent"
+          && (Boolean(entry.origin.causalMessagingSource) || entry.origin.causalMessagingAmbiguous === true)
+          && entry.origin.fullAccessCleared !== true
+        )
+      )
+    ) {
+      this.unclearedFullAccessTurnKeys.add(buildActiveTurnKey(entry.backend, turn.threadId, turn.turnId));
+    }
     if ((entry.turnInputSource !== undefined || entry.reviewFix) && !terminalObserved
       && (entry.backend === "codex" || this.context.turnState.hasRegisteredTurn(identity))) {
       this.context.turnState.rememberTurnInputSource(
@@ -2533,6 +2556,37 @@ export class DesktopBackendRegistry {
    */
   private readonly queuedExecutionModes = new Map<string, QueuedExecutionMode>();
   private readonly queuedExecutionModeFlushes = new Map<string, Promise<void>>();
+  /**
+   * Active turns that received input or a steer from a messaging contact
+   * without Full Access clearance. Checked in memory before mid-turn
+   * auto-approval (because `fullAccessCleared` is stripped before storage).
+   */
+  private readonly unclearedFullAccessTurnKeys = new Set<string>();
+  /**
+   * Owner turn state recorded when a Codex native sub-agent is first linked to
+   * its visible owner. Prevents workers spawned in an earlier, plan, or
+   * uncleared-contact turn (or with an unknown origin) from being auto-approved
+   * under a later clean turn.
+   */
+  private readonly codexSubAgentOriginTurns = new Map<
+    string,
+    {
+      ownerThreadId: string;
+      ownerTurnId: string;
+      isPlanTurn: boolean;
+      hasUnclearedContactInput: boolean;
+      ended?: boolean;
+    }
+  >();
+  private linkingSubAgentsFromListing = false;
+  /**
+   * Owner-local structured risk signals extracted from ACP/Claude adapters and
+   * stripped from `notification.params` before IPC/Federation broadcast.
+   */
+  private readonly trustedPendingApprovalSignals = new WeakMap<
+    AppServerPendingRequestNotification,
+    PendingRequestApprovalSignals
+  >();
   private readonly executionModeSelectionLocks = new PerKeyAsyncLock();
   private readonly acpSessionPromptLocks = new PerKeyAsyncLock();
   private readonly activeTurnControlLocks = new PerKeyAsyncLock();
@@ -2911,6 +2965,14 @@ export class DesktopBackendRegistry {
     this.threadModelSettings?.forgetPendingManualSettings(key);
     this.jobMonitorCreationDeferredTurns.delete(key);
     this.codexCheckoutDeclarations.delete(key);
+    this.unclearedFullAccessTurnKeys.delete(key);
+    for (const [workerId, origin] of this.codexSubAgentOriginTurns) {
+      if (key.startsWith(`codex:${workerId}:`)) {
+        this.codexSubAgentOriginTurns.delete(workerId);
+      } else if (buildActiveTurnKey("codex", origin.ownerThreadId, origin.ownerTurnId) === key) {
+        origin.ended = true;
+      }
+    }
     this.blockingCheckoutTurns.get(key)?.abort();
     this.blockingCheckoutTurns.delete(key);
   }
@@ -2941,6 +3003,10 @@ export class DesktopBackendRegistry {
       approveGatewayInvocation: (...args: Parameters<ThreadMcpConnections["approveGatewayInvocation"]>) =>
         this.isFactoryBuilderCall(args[1].backend, args[1]) ? Promise.resolve(false) : this.threadMcpConnections.approveGatewayInvocation(...args),
       appendPermissionTransition: (...args: Parameters<typeof this.appendPermissionTransition>) => this.appendPermissionTransition(...args),
+      onFullAccessOptionQueued: (backend: AcpBackendId, threadId: string) =>
+        this.sweepPendingRequestsForMidTurnFullAccess(backend, threadId),
+      onFullAccessOptionCancelled: (backend: AcpBackendId, threadId: string) =>
+        this.clearMidTurnHoldReasonsForThread(backend, threadId),
       archiveOrphanedClaudeThread: (event: ClaudeOwnSessionGoneEvent) => this.archiveOrphanedClaudeThread(event),
       archiveThread: (...args: Parameters<ThreadArchiveCoordinator["archiveThread"]>) => this.threadArchiveCoordinator.archiveThread(...args),
       assertNotBootstrap: (...args: Parameters<typeof this.assertNotBootstrap>) => this.assertNotBootstrap(...args),
@@ -19673,6 +19739,15 @@ export class DesktopBackendRegistry {
     turnInputSource?: TurnInputSource,
   ): Promise<SteerTurnResponse> {
     this.assertOrdinaryThread(params.backend, params.threadId);
+    // Taint the active turn synchronously before ThreadSteeringLifecycle yields
+    // so a prompt raised while admission or steering is in flight never auto-approves.
+    this.taintTurnIfUnclearedContact(
+      params.backend,
+      params.threadId,
+      params.expectedTurnId,
+      messageOrigin,
+      turnInputSource,
+    );
     const result = await this.threadSteering.steerTurn(params, messageOrigin);
     if ((turnInputSource === "desktop" || turnInputSource === "federation") && messageOrigin === undefined) {
       await this.unsnoozeThreadAndAncestorsOnOperatorReply(params.backend, params.threadId);
@@ -19700,6 +19775,9 @@ export class DesktopBackendRegistry {
       await this.threadGoals.messageAccepted(params.threadId);
     }
     if (result.disposition === "steered" && messageOrigin && !isHostNoticeSteer(messageOrigin)) {
+      if (result.turnId !== params.expectedTurnId) {
+        this.taintTurnIfUnclearedContact(params.backend, params.threadId, result.turnId, messageOrigin);
+      }
       const turn = { backend: params.backend, threadId: params.threadId, turnId: result.turnId };
       // Read-modify-write: overlapping steers must merge, not overwrite.
       await this.turnCausalContextLocks.run(`${turn.backend}:${turn.threadId}:${turn.turnId}`, async () => {
@@ -20052,10 +20130,20 @@ export class DesktopBackendRegistry {
     if (this.restartGate.phase === "quieting" && messageOrigin !== QUIET_RESTART_STEER_ORIGIN) {
       throw new Error("PwrAgent is restarting. Retry after it relaunches; this message was not accepted.");
     }
+    // Taint the active turn SYNCHRONOUSLY before any `await` so a prompt raised
+    // while admission or `submit` is in flight can never be auto-approved.
+    // Leave it marked even if admission or `submit` fails.
+    this.taintTurnIfUnclearedContact(
+      params.backend,
+      params.threadId,
+      params.expectedTurnId,
+      messageOrigin,
+    );
     if (refusesContactFullAccess(messageOrigin, "full-access")) {
       this.assertContactWithinAccess(messageOrigin, await this.resolveTurnExecutionMode(params, params.expectedTurnId));
     }
-    return await this.threadSteerSubmission.submit(params, messageOrigin);
+    const result = await this.threadSteerSubmission.submit(params, messageOrigin);
+    return result;
   }
 
   private isSteerTargetCompacting(request: SteerTurnRequest): boolean {
@@ -20335,9 +20423,17 @@ export class DesktopBackendRegistry {
     if (params.backend === "claude") {
       if (await this.claudeBackend.executionMode(params.threadId) === params.executionMode) return params;
       authorize?.();
+      // Read live plan state before `setExecutionMode` overwrites the SDK mode.
+      const wasPlanTurn = this.claudeBackend.livePermissionMode(params.threadId) === "plan";
       await this.claudeBackend.setExecutionMode(params.threadId, params.executionMode);
       await this.overlayStore.setThreadExecutionMode(params);
       await this.emit({ backend: "claude", notification: { method: "thread/executionMode/updated", params } });
+      if (params.executionMode === "full-access") {
+        await this.sweepPendingRequestsForMidTurnFullAccess("claude", params.threadId, {
+          claudeOneShot: true,
+          claudeWasPlanTurn: wasPlanTurn,
+        });
+      }
       return params;
     }
     if (params.backend !== "codex") {
@@ -20559,6 +20655,7 @@ export class DesktopBackendRegistry {
             },
           },
         });
+        await this.clearMidTurnHoldReasonsForThread(params.backend, params.threadId);
       }
       return result;
     }
@@ -20685,6 +20782,9 @@ export class DesktopBackendRegistry {
           },
         },
       });
+      if (queuedExecutionModeTargetsFullAccess(action.target.executionMode)) {
+        await this.sweepPendingRequestsForMidTurnFullAccess(params.backend, params.threadId);
+      }
       return {
         backend: params.backend,
         threadId: params.threadId,
@@ -20725,6 +20825,7 @@ export class DesktopBackendRegistry {
     toLabel: string;
     fromQueue?: boolean;
     queueId?: string;
+    note?: string;
   }): Promise<SetThreadExecutionModeResponse> {
     const backend: AcpBackendId = "acp:antigravity";
     if (params.target.executionMode !== params.applied.executionMode) {
@@ -20759,6 +20860,7 @@ export class DesktopBackendRegistry {
           queueId: params.queueId,
           fromLabel: params.fromLabel,
           toLabel: params.toLabel,
+          note: params.note,
         },
       );
     }
@@ -21044,6 +21146,7 @@ export class DesktopBackendRegistry {
     const queueId = randomUUID();
 
     const queueKey = executionModeQueueKey(params.backend, params.threadId);
+    const previousQueue = this.queuedExecutionModes.get(queueKey);
 
     this.setQueuedExecutionMode(queueKey, {
       backend: params.backend,
@@ -21051,6 +21154,7 @@ export class DesktopBackendRegistry {
       queuedAt,
       queueId,
       flushAttempts: 0,
+      ...(previousQueue?.autoApprovedCount ? { autoApprovedCount: previousQueue.autoApprovedCount } : {}),
     });
 
     await this.appendPermissionTransition({
@@ -21084,6 +21188,10 @@ export class DesktopBackendRegistry {
         },
       },
     });
+
+    if (queuedExecutionModeTargetsFullAccess(params.executionMode)) {
+      await this.sweepPendingRequestsForMidTurnFullAccess(params.backend, params.threadId);
+    }
 
     return {
       backend: params.backend,
@@ -21127,6 +21235,7 @@ export class DesktopBackendRegistry {
       };
     }
 
+    const autoApprovedNote = formatMidTurnAutoApprovalAuditNote(queue.autoApprovedCount ?? 0);
     await this.appendPermissionTransition({
       backend: params.backend,
       threadId: params.threadId,
@@ -21139,6 +21248,7 @@ export class DesktopBackendRegistry {
         status: "cancelled",
         occurredAt: Date.now(),
         queueId: queue.queueId,
+        ...(autoApprovedNote ? { note: autoApprovedNote } : {}),
       },
     });
 
@@ -21159,12 +21269,402 @@ export class DesktopBackendRegistry {
         },
       },
     });
+    await this.clearMidTurnHoldReasonsForThread(params.backend, params.threadId);
 
     return {
       backend: params.backend,
       threadId: params.threadId,
       executionMode: currentApplied,
     };
+  }
+
+  private activeQueuedFullAccessInfo(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): { queueId: string; source: "execution-mode" | "acp-runtime" } | undefined {
+    const entry = this.queuedExecutionModes.get(executionModeQueueKey(backend, threadId));
+    if (entry && queuedExecutionModeTargetsFullAccess(entry.mode)) {
+      return { queueId: entry.queueId, source: "execution-mode" };
+    }
+    if (isAcpBackendId(backend)) {
+      const nativeQueued = this.acpSessionRuntimeOptions.getQueuedFullAccessRuntimeOption(backend, threadId);
+      if (nativeQueued) {
+        return { queueId: nativeQueued.queueId, source: "acp-runtime" };
+      }
+    }
+    return undefined;
+  }
+
+  private recordMidTurnAutoApproval(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): void {
+    const entry = this.queuedExecutionModes.get(executionModeQueueKey(backend, threadId));
+    if (entry && queuedExecutionModeTargetsFullAccess(entry.mode)) {
+      entry.autoApprovedCount = (entry.autoApprovedCount ?? 0) + 1;
+      return;
+    }
+    if (isAcpBackendId(backend)) {
+      this.acpSessionRuntimeOptions.recordQueuedAutoApproved(backend, threadId);
+    }
+  }
+
+  private taintTurnIfUnclearedContact(
+    backend: AppServerBackendKind,
+    threadId: string,
+    turnId: string,
+    messageOrigin?: AppServerThreadMessageOrigin,
+    turnInputSource?: TurnInputSource,
+  ): void {
+    if (
+      refusesContactFullAccess(messageOrigin, "full-access")
+      || (turnInputSource === "messaging" && messageOrigin?.fullAccessCleared !== true)
+      || (
+        messageOrigin?.kind === "agent"
+        && (Boolean(messageOrigin.causalMessagingSource) || messageOrigin.causalMessagingAmbiguous === true)
+        && messageOrigin.fullAccessCleared !== true
+      )
+    ) {
+      this.unclearedFullAccessTurnKeys.add(buildActiveTurnKey(backend, threadId, turnId));
+    }
+  }
+
+  private isTurnTaintedByUnclearedContact(
+    backend: AppServerBackendKind,
+    threadId: string,
+    turnId: string,
+  ): boolean {
+    const turnKey = buildActiveTurnKey(backend, threadId, turnId);
+    if (this.unclearedFullAccessTurnKeys.has(turnKey)) {
+      return true;
+    }
+    if (backend === "codex") {
+      const pendingKey = buildActiveTurnKey("codex", threadId, buildPendingTurnId(threadId));
+      if (this.unclearedFullAccessTurnKeys.has(pendingKey)) {
+        return true;
+      }
+    }
+    for (const starting of this.context.turnState.startingOriginsForThread({ backend, threadId })) {
+      if (
+        refusesContactFullAccess(starting.origin, "full-access")
+        || (starting.turnInputSource === "messaging" && starting.origin?.fullAccessCleared !== true)
+        || (
+          starting.origin?.kind === "agent"
+          && (Boolean(starting.origin.causalMessagingSource) || starting.origin.causalMessagingAmbiguous === true)
+          && starting.origin.fullAccessCleared !== true
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private exactFileChangeFilesForRequest(
+    backend: AppServerBackendKind,
+    request: AppServerPendingRequestNotification,
+  ): Array<{ path?: string; action?: string }> | undefined {
+    if (request.method !== "item/fileChange/requestApproval") {
+      return undefined;
+    }
+    const threadId = readNonEmptyString(request.params.threadId);
+    const turnId = readNonEmptyString(request.params.turnId);
+    const itemId =
+      readNonEmptyString(request.params.itemId) ??
+      readNonEmptyString(request.params.item_id) ??
+      readNonEmptyString(request.params.callId) ??
+      readNonEmptyString(request.params.call_id);
+    if (!threadId || !itemId) {
+      return undefined;
+    }
+    // Look up strictly by exact itemId; never use the turn-level fallback.
+    const exact = this.fileChangeApprovalContexts.get(
+      fileChangeApprovalContextKey({ backend, threadId, turnId, itemId }),
+    );
+    return exact?.files?.map((file) => ({ path: file.path, action: file.action }));
+  }
+
+  private recordCodexSubAgentOriginTurn(workerThreadId: string): void {
+    if (this.linkingSubAgentsFromListing || this.codexSubAgentOriginTurns.has(workerThreadId)) return;
+    const ownerThreadId = this.subAgentMonitorService.codexNativeSubAgentRequestOwner(workerThreadId);
+    if (!ownerThreadId) return;
+    const ownerActiveTurn = this.getActiveTurnForThread({
+      backend: "codex",
+      threadId: ownerThreadId,
+    });
+    if (!ownerActiveTurn) return;
+    const pendingKey = buildActiveTurnKey("codex", ownerThreadId, buildPendingTurnId(ownerThreadId));
+    const exactMode = this.context.turnState.collaborationMode({
+      backend: "codex",
+      threadId: ownerThreadId,
+      turnId: ownerActiveTurn.turnId,
+    });
+    const mode = exactMode ?? this.context.turnState.collaborationMode(pendingKey);
+    this.codexSubAgentOriginTurns.set(workerThreadId, {
+      ownerThreadId,
+      ownerTurnId: ownerActiveTurn.turnId,
+      isPlanTurn: mode === "plan",
+      hasUnclearedContactInput: this.isTurnTaintedByUnclearedContact(
+        "codex",
+        ownerThreadId,
+        ownerActiveTurn.turnId,
+      ),
+    });
+  }
+
+  private evaluateMidTurnAutoApprovalForRequest(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    request: AppServerPendingRequestNotification;
+    trustedSignals?: PendingRequestApprovalSignals;
+    isWorkflowRequest?: boolean;
+    isManagedReview?: boolean;
+    isHeadlessAutomation?: boolean;
+    isRaisedTurnEnded?: boolean;
+    isCodexSubAgent?: boolean;
+    codexSubAgentOwnerThreadId?: string;
+    codexSubAgentTurnId?: string;
+    claudeOneShot?: boolean;
+    claudeWasPlanTurn?: boolean;
+  }): { decision: MidTurnApprovalDecision; queueId?: string } {
+    const queued = params.claudeOneShot
+      ? undefined
+      : this.activeQueuedFullAccessInfo(params.backend, params.threadId);
+    const fullAccessActive = params.claudeOneShot === true || queued !== undefined;
+    if (!fullAccessActive) {
+      return { decision: { approve: false, ineligible: true } };
+    }
+
+    const activeTurn = this.getActiveTurnForThread({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    const activeTurnId = activeTurn?.turnId;
+
+    const subAgentOrigin = params.isCodexSubAgent && params.codexSubAgentOwnerThreadId
+      ? this.codexSubAgentOriginTurns.get(params.codexSubAgentOwnerThreadId)
+      : undefined;
+
+    // Require the card to belong to the currently active turn. Cards raised on
+    // an earlier turn (e.g. an earlier plan turn or uncleared contact turn),
+    // cards missing a turnId (such as idle ACP prompts), or sub-agent cards
+    // whose origin turn is unknown or ended must never be auto-approved under
+    // a later turn.
+    let isRaisedTurnEnded = Boolean(params.isRaisedTurnEnded);
+    if (!isRaisedTurnEnded) {
+      if (params.isCodexSubAgent) {
+        const workerThreadId = params.codexSubAgentOwnerThreadId;
+        const workerActiveTurn = workerThreadId
+          ? this.getActiveTurnForThread({ backend: "codex", threadId: workerThreadId })
+          : undefined;
+        if (
+          !workerThreadId
+          || !workerActiveTurn
+          || (params.codexSubAgentTurnId && workerActiveTurn.turnId !== params.codexSubAgentTurnId)
+          || !subAgentOrigin
+          || subAgentOrigin.ended
+          || subAgentOrigin.ownerThreadId !== params.threadId
+          || !activeTurnId
+          || subAgentOrigin.ownerTurnId !== activeTurnId
+        ) {
+          isRaisedTurnEnded = true;
+        }
+      } else {
+        const requestTurnId = readNonEmptyString(params.request.params.turnId);
+        if (!activeTurnId || !requestTurnId || requestTurnId !== activeTurnId) {
+          isRaisedTurnEnded = true;
+        }
+      }
+    }
+
+    let codexCollaborationMode: "default" | "plan" | undefined;
+    let isPlanTurn = false;
+    let acpApprovalPolicy: string | undefined;
+
+    if (params.backend === "codex" && activeTurnId) {
+      const pendingKey = buildActiveTurnKey("codex", params.threadId, buildPendingTurnId(params.threadId));
+      const exactMode = this.context.turnState.collaborationMode({
+        backend: "codex",
+        threadId: params.threadId,
+        turnId: activeTurnId,
+      });
+      const mode = exactMode ?? this.context.turnState.collaborationMode(pendingKey);
+      if (mode === "default" || mode === "plan") {
+        codexCollaborationMode = mode;
+      }
+      if (subAgentOrigin?.isPlanTurn) {
+        codexCollaborationMode = "plan";
+        isPlanTurn = true;
+      }
+    } else if (params.backend === "claude") {
+      isPlanTurn = params.claudeWasPlanTurn ?? (this.claudeBackend.livePermissionMode(params.threadId) === "plan");
+    } else if (isAcpBackendId(params.backend)) {
+      const session = this.acpBackend.getSession(params.backend, params.threadId);
+      acpApprovalPolicy = session?.approvalPolicy;
+      if (params.backend === "acp:antigravity") {
+        const capabilities = this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
+        const applied = readAppliedAntigravityAccessState({
+          executionMode: session?.executionMode,
+          acpRuntime: session?.acpRuntime,
+          capabilities,
+        });
+        isPlanTurn = applied.nativeMode === "plan";
+      } else {
+        const currentMode = session?.acpRuntime?.currentModeId ?? session?.acpRuntime?.configValues?.mode;
+        isPlanTurn = typeof currentMode === "string" && currentMode.trim().toLowerCase() === "plan";
+      }
+    }
+
+    const hasUnclearedContactInput =
+      (activeTurnId
+        ? this.isTurnTaintedByUnclearedContact(params.backend, params.threadId, activeTurnId)
+        : false)
+      || Boolean(subAgentOrigin?.hasUnclearedContactInput)
+      || Boolean(
+        subAgentOrigin
+        && this.isTurnTaintedByUnclearedContact("codex", params.threadId, subAgentOrigin.ownerTurnId),
+      );
+
+    const eligibility: MidTurnApprovalEligibilityInput = {
+      backend: params.backend,
+      fullAccessActive,
+      activeTurnId,
+      codexCollaborationMode,
+      isPlanTurn,
+      acpApprovalPolicy,
+      runtimePolicy: getOwnerHostServices().runtimePolicy,
+      isTaskMonitor: this.subAgentMonitorService.isTaskMonitorThread({
+        backend: params.backend,
+        threadId: params.threadId,
+      }),
+      isHeadlessAutomation: params.isHeadlessAutomation,
+      isManagedReview: params.isManagedReview,
+      isWorkflowRequest: params.isWorkflowRequest,
+      isRaisedTurnEnded,
+      hasUnclearedContactInput,
+    };
+
+    const decision = evaluateMidTurnApprovalRequest({
+      eligibility,
+      request: params.request,
+      exactFileChangeFiles: this.exactFileChangeFilesForRequest(params.backend, params.request),
+      trustedSignals: params.trustedSignals ?? this.trustedPendingApprovalSignals.get(params.request),
+    });
+
+    return { decision, queueId: queued?.queueId };
+  }
+
+  /**
+   * Synchronously scans already-pending permission requests on `(backend, threadId)`
+   * right after switching/queuing Full Access mid-turn, approves routine prompts
+   * in one atomic settle batch, and annotates any held dangerous prompts.
+   */
+  private async sweepPendingRequestsForMidTurnFullAccess(
+    backend: AppServerBackendKind,
+    threadId: string,
+    options?: { claudeOneShot?: boolean; claudeWasPlanTurn?: boolean },
+  ): Promise<void> {
+    const keysToApprove = new Set<string>();
+    const responsesByKey = new Map<string, Record<string, unknown>>();
+    const heldToRepublish: PendingServerRequest[] = [];
+
+    // Collect in oldest-first arrival order; skip any key an operator is already answering.
+    for (const key of this.pendingServerRequests.keysOnThread(backend, threadId).reverse()) {
+      if (this.answeringServerRequests.has(key)) continue;
+      const pending = this.pendingServerRequests.get(key);
+      if (!pending) continue;
+      const isManagedReview = Boolean(
+        pending.owner
+        && !pending.subAgent
+        && this.managedReviewService.findManagedReviewForChildRequest({
+          backend: pending.owner.backend,
+          reviewThreadId: pending.owner.threadId,
+          turnId: pending.owner.turnId,
+        }),
+      );
+      const { decision, queueId } = this.evaluateMidTurnAutoApprovalForRequest({
+        backend,
+        threadId,
+        request: pending.notification,
+        isWorkflowRequest: Boolean(pending.workflow),
+        isManagedReview,
+        isRaisedTurnEnded: Boolean(pending.raisedTurnEnded),
+        isCodexSubAgent: Boolean(pending.subAgent),
+        codexSubAgentOwnerThreadId: pending.subAgent ? pending.owner?.threadId : undefined,
+        codexSubAgentTurnId: pending.subAgent ? pending.owner?.turnId : undefined,
+        claudeOneShot: options?.claudeOneShot,
+        claudeWasPlanTurn: options?.claudeWasPlanTurn,
+      });
+      if (decision.approve) {
+        keysToApprove.add(key);
+        responsesByKey.set(key, decision.response);
+        if (!options?.claudeOneShot) {
+          this.recordMidTurnAutoApproval(backend, threadId);
+        }
+        backendRegistryLog.info("auto-approved pending prompt during mid-turn Full Access sweep", {
+          backend,
+          threadId,
+          method: pending.notification.method,
+          requestId: pending.notification.params.requestId,
+          ...(queueId ? { queueId } : {}),
+        });
+      } else if (!decision.ineligible && decision.holdLabel) {
+        if (pending.notification.params.midTurnHoldReason !== decision.holdLabel) {
+          pending.notification.params.midTurnHoldReason = decision.holdLabel;
+          heldToRepublish.push(pending);
+        }
+        backendRegistryLog.info("kept risky pending prompt open during mid-turn Full Access sweep", {
+          backend,
+          threadId,
+          method: pending.notification.method,
+          requestId: pending.notification.params.requestId,
+          ...(queueId ? { queueId } : {}),
+          rule: decision.holdRule,
+        });
+      }
+    }
+
+    if (keysToApprove.size > 0) {
+      await this.settlePendingRequests(keysToApprove, (pending) => {
+        const key = buildPendingRequestKey({
+          backend: pending.backend,
+          threadId: pending.notification.params.threadId,
+          requestId: pending.notification.params.requestId,
+        });
+        const response = responsesByKey.get(key);
+        if (!response) {
+          throw new Error(`Missing single-shot mid-turn approval response for ${key}`);
+        }
+        return response;
+      });
+    }
+
+    // Republish the currently visible held card if its hold reason was just added.
+    const latest = this.pendingServerRequests.latestFor(backend, threadId);
+    if (latest && heldToRepublish.includes(latest)) {
+      await this.emitPendingServerRequest(latest.backend, latest.notification);
+    }
+  }
+
+  private async clearMidTurnHoldReasonsForThread(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): Promise<void> {
+    let latestCleared: PendingServerRequest | undefined;
+    const latest = this.pendingServerRequests.latestFor(backend, threadId);
+    for (const key of this.pendingServerRequests.keysOnThread(backend, threadId)) {
+      const pending = this.pendingServerRequests.get(key);
+      if (!pending || pending.notification.params.midTurnHoldReason === undefined) {
+        continue;
+      }
+      delete pending.notification.params.midTurnHoldReason;
+      if (pending === latest) {
+        latestCleared = pending;
+      }
+    }
+    if (latestCleared) {
+      await this.emitPendingServerRequest(latestCleared.backend, latestCleared.notification);
+    }
   }
 
   /**
@@ -21183,6 +21683,7 @@ export class DesktopBackendRegistry {
       activeTurnId?: string;
       fromLabel?: string;
       toLabel?: string;
+      note?: string;
     },
   ): Promise<SetThreadExecutionModeResponse> {
     options?.authorize?.();
@@ -21294,6 +21795,7 @@ export class DesktopBackendRegistry {
         status: "applied",
         occurredAt: Date.now(),
         queueId: queueIdForAuditLink,
+        ...(options?.note ? { note: options.note } : {}),
       },
     });
 
@@ -21336,7 +21838,7 @@ export class DesktopBackendRegistry {
 
   private async applyAcpThreadExecutionMode(
     params: SetThreadExecutionModeRequest & { backend: AcpBackendId },
-    options?: { fromQueue?: boolean; queueId?: string; fromLabel?: string; toLabel?: string },
+    options?: { fromQueue?: boolean; queueId?: string; fromLabel?: string; toLabel?: string; note?: string },
   ): Promise<SetThreadExecutionModeResponse> {
     const session = this.acpBackend.getSession(params.backend, params.threadId);
     if (!session) {
@@ -21363,6 +21865,7 @@ export class DesktopBackendRegistry {
         toLabel: options?.toLabel ?? formatAntigravityAccessStateLabel(target, capabilities),
         fromQueue: options?.fromQueue,
         queueId: options?.queueId,
+        note: options?.note,
       });
     } else if (params.backend === "acp:grok") {
       await this.acpBackend.moveGrokSession(params.threadId, params.executionMode);
@@ -21439,7 +21942,7 @@ export class DesktopBackendRegistry {
   private async publishAcpThreadExecutionMode(
     params: SetThreadExecutionModeRequest & { backend: AcpBackendId },
     previousApplied: ThreadExecutionMode,
-    options?: { fromQueue?: boolean; queueId?: string; fromLabel?: string; toLabel?: string },
+    options?: { fromQueue?: boolean; queueId?: string; fromLabel?: string; toLabel?: string; note?: string },
   ): Promise<SetThreadExecutionModeResponse> {
     const updatedAt = Date.now();
     const handleProjectionError = (error: unknown) => {
@@ -21477,6 +21980,7 @@ export class DesktopBackendRegistry {
         status: "applied",
         occurredAt: updatedAt,
         queueId: options?.queueId,
+        ...(options?.note ? { note: options.note } : {}),
       },
     }).catch(handleProjectionError);
 
@@ -21877,6 +22381,7 @@ export class DesktopBackendRegistry {
           queueId: queue.queueId,
           fromLabel: queue.fromLabel,
           toLabel: queue.toLabel,
+          note: formatMidTurnAutoApprovalAuditNote(queue.autoApprovedCount ?? 0),
         },
       );
     } catch (error) {
@@ -23586,7 +24091,10 @@ export class DesktopBackendRegistry {
     const key = codexModelProviderPickerValue(providerId);
     const savedMode = settings.providerSettings?.[key]?.executionMode;
     const preferredMode = savedMode ?? resolveDefaultLaunchpadExecutionMode(key, this.resolveProviderModelDefaultsFn());
-    const executionMode = policy.executionModes.includes(preferredMode) ? preferredMode : policy.executionModes[0] ?? "default";
+    const executionMode =
+      highestExecutionModeAtOrBelow(policy.executionModes, preferredMode)
+      ?? policy.executionModes[0]
+      ?? "default";
     const resolved = this.applyCodexFastPolicy("codex", resolveModelSettingsFromOptions("codex", launchpadOptions, choice));
     const projected = applyNavigationLaunchpadProviderSettingsPatch<NavigationLaunchpadDefaults>(
       settings,
@@ -25684,10 +26192,15 @@ export class DesktopBackendRegistry {
     // nearest ordinary thread. Keep accounting and the right-rail cards on
     // that same visible owner instead of writing them to a hidden worker's
     // overlay.
-    for (const parent of groupedThreads) {
-      for (const subAgent of parent.codexNativeSubAgents ?? []) {
-        this.subAgentMonitorService.setCodexNativeSubAgentParent(subAgent.threadId, parent.id);
+    this.linkingSubAgentsFromListing = true;
+    try {
+      for (const parent of groupedThreads) {
+        for (const subAgent of parent.codexNativeSubAgents ?? []) {
+          this.subAgentMonitorService.setCodexNativeSubAgentParent(subAgent.threadId, parent.id);
+        }
       }
+    } finally {
+      this.linkingSubAgentsFromListing = false;
     }
     const allThreads = groupedThreads.map((thread) => ({
       ...thread,
@@ -28291,6 +28804,16 @@ export class DesktopBackendRegistry {
     phoneStart?: import("../federation/connect-start-admission").PhoneStart,
   ): Promise<unknown> {
     if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
+    // Only trust owner-generated approvalSignals from local ACP/Claude adapters.
+    // Strip the field immediately so it never reaches IPC, renderer, or Federation.
+    const trustedSignals = (isAcpBackendId(backend) || backend === "claude")
+      ? request.params.approvalSignals
+      : undefined;
+    if ("approvalSignals" in request.params) {
+      const nextParams = { ...request.params };
+      delete nextParams.approvalSignals;
+      request = { ...request, params: nextParams };
+    }
     if (request.method === "item/tool/call") {
       const allowed = this.assignedAgents?.store.tools({ backend, threadId: request.params.threadId }, { liveAssignment: true });
       if (allowed && (typeof request.params.tool !== "string" || !allowed.includes(request.params.tool)
@@ -28795,6 +29318,45 @@ export class DesktopBackendRegistry {
       });
     }
 
+    const workflow = lifetime === "workflow" && !subAgentRoute && !managedReview;
+    if (trustedSignals) {
+      this.trustedPendingApprovalSignals.set(routedRequest, trustedSignals);
+    }
+    const midTurnResult = this.evaluateMidTurnAutoApprovalForRequest({
+      backend: routedBackend,
+      threadId: routedRequest.params.threadId,
+      request: routedRequest,
+      trustedSignals,
+      isWorkflowRequest: workflow,
+      isManagedReview: Boolean(managedReview),
+      isHeadlessAutomation: Boolean(headlessAutomation),
+      isCodexSubAgent: Boolean(subAgentRoute),
+      codexSubAgentOwnerThreadId: subAgentRoute?.owner.threadId,
+      codexSubAgentTurnId: subAgentRoute?.owner.turnId,
+    });
+    if (midTurnResult.decision.approve) {
+      this.recordMidTurnAutoApproval(routedBackend, routedRequest.params.threadId);
+      backendRegistryLog.info("auto-approved routine prompt during queued Full Access turn", {
+        backend: routedBackend,
+        threadId: routedRequest.params.threadId,
+        method: routedRequest.method,
+        requestId: routedRequest.params.requestId,
+        queueId: midTurnResult.queueId,
+      });
+      return midTurnResult.decision.response;
+    }
+    if (!midTurnResult.decision.ineligible && midTurnResult.decision.holdLabel) {
+      routedRequest.params.midTurnHoldReason = midTurnResult.decision.holdLabel;
+      backendRegistryLog.info("held risky prompt for operator review during queued Full Access turn", {
+        backend: routedBackend,
+        threadId: routedRequest.params.threadId,
+        method: routedRequest.method,
+        requestId: routedRequest.params.requestId,
+        queueId: midTurnResult.queueId,
+        rule: midTurnResult.decision.holdRule,
+      });
+    }
+
     const key = buildPendingRequestKey({
       backend: routedBackend,
       threadId: routedRequest.params.threadId,
@@ -28804,7 +29366,6 @@ export class DesktopBackendRegistry {
     if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
     let cancelRequest: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
-      const workflow = lifetime === "workflow" && !subAgentRoute && !managedReview;
       const pending: PendingServerRequest = {
         ...(workflow ? { workflow: true } : {}),
         ...(subAgentRoute ? { owner: subAgentRoute.owner, subAgent: true as const } : {}),
@@ -28924,6 +29485,7 @@ export class DesktopBackendRegistry {
    * automation owning that thread would cancel, is withdrawn instead.
    */
   private async rerouteCodexNativeSubAgentRequests(threadId: string): Promise<void> {
+    this.recordCodexSubAgentOriginTurn(threadId);
     const moved: Array<{ key: string; pending: PendingServerRequest; workerThreadId: string; ownerThreadId: string }> = [];
     const cancelled: PendingServerRequest[] = [];
     // Only the cards on this thread, oldest first: a link per listed worker
@@ -32332,6 +32894,17 @@ export class DesktopBackendRegistry {
           this.context.turnState.setCollaboration(
             { backend: "codex", threadId: notification.params.threadId, turnId: turnId }, collaborationMode,
           );
+        }
+        if (canTransferPending && this.unclearedFullAccessTurnKeys.has(pendingActiveKey)) {
+          this.unclearedFullAccessTurnKeys.add(buildActiveTurnKey("codex", notification.params.threadId, turnId));
+        }
+        if (canTransferPending) {
+          const pendingTurnId = buildPendingTurnId(notification.params.threadId);
+          for (const origin of this.codexSubAgentOriginTurns.values()) {
+            if (origin.ownerThreadId === notification.params.threadId && origin.ownerTurnId === pendingTurnId) {
+              origin.ownerTurnId = turnId;
+            }
+          }
         }
         const key = buildActiveTurnModeKey(
           notification.params.threadId,

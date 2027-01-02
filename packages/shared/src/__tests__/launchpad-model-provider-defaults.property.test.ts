@@ -47,7 +47,7 @@ describe("launchpad model-provider isolation", () => {
         expect(navigationLaunchpadProviderKey(launchpad)).toBe(step.key);
         expect(launchpad.model).toBe(memory.get(step.key)?.model);
         expect(launchpad.reasoningEffort).toBe(memory.get(step.key)?.reasoningEffort);
-        expect(launchpad.executionMode).toBe(memory.get(step.key)?.executionMode ?? "auto");
+        expect(launchpad.executionMode).toBe(memory.get(step.key)?.executionMode ?? "full-access");
         const model = id ? `@${id}/model-${step.modelIndex}` : `gpt-${step.modelIndex}`;
         launchpad = applyNavigationLaunchpadProviderSettingsPatch(launchpad, {
           model, reasoningEffort: step.effort, executionMode: step.access,

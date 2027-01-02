@@ -1049,7 +1049,9 @@ test("directory launchpad keeps full access as the sticky default after user cha
 
     const settings = app.window.getByLabel("New thread settings");
     const accessMode = accessTrigger(settings);
-    // A Codex launchpad with no saved access starts on Auto.
+    // A Codex launchpad with no saved access starts on Full Access.
+    await expect(accessMode).toHaveAttribute("data-value", "full-access");
+    await chooseAccessStop(settings, "auto");
     await expect(accessMode).toHaveAttribute("data-value", "auto");
     const picker = await chooseAccessStop(settings, "full-access");
     await expect(picker).toContainText("network and almost every file");

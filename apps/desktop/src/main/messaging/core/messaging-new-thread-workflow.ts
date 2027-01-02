@@ -450,12 +450,17 @@ export class MessagingNewThreadWorkflow {
     const directory = ensured.directory ?? (effectiveSession.selectedProject
       ? directoryForProjectSelection(snapshot, effectiveSession.selectedProject)
       : undefined);
+    const inheritedCeiling = await this.context.host().inheritedExecutionCeiling(
+      event,
+      effectiveSession.selectedProject?.federationTarget?.scope === "remote",
+    );
     const options = newThreadOptionsForSession(
       effectiveSession,
       snapshot,
       directory,
       this.context.streamingResponsesDefault,
       selectedBackend,
+      inheritedCeiling,
     );
     const canCreateWorktree = canCreateNewThreadWorktree(directory);
     const fullAccessControls = await this.context.host().resolveFullAccessControls();
@@ -913,12 +918,17 @@ export class MessagingNewThreadWorkflow {
     const directory = session.selectedProject
       ? directoryForProjectSelection(navigation, session.selectedProject)
       : undefined;
+    const inheritedCeiling = await this.context.host().inheritedExecutionCeiling(
+      event,
+      session.selectedProject?.federationTarget?.scope === "remote",
+    );
     const options = newThreadOptionsForSession(
       session,
       navigation,
       directory,
       this.context.streamingResponsesDefault,
       summary,
+      inheritedCeiling,
     );
     const runtimeMode = buildMessagingAcpRuntimeModeSummary({
       backend: summary,
@@ -1002,6 +1012,10 @@ export class MessagingNewThreadWorkflow {
       },
       event,
     );
+    const inheritedCeiling = await this.context.host().inheritedExecutionCeiling(
+      event,
+      session.selectedProject?.federationTarget?.scope === "remote",
+    );
     const currentOptions = backend
       ? newThreadOptionsForSession(
           session,
@@ -1009,6 +1023,7 @@ export class MessagingNewThreadWorkflow {
           directory,
           this.context.streamingResponsesDefault,
           backend,
+          inheritedCeiling,
         )
       : undefined;
     const currentMode = currentOptions?.executionMode ?? session.preferences?.executionMode ?? "default";
@@ -1115,12 +1130,17 @@ export class MessagingNewThreadWorkflow {
       await this.context.host().deliverInvalidBrowseSelection(event);
       return;
     }
+    const inheritedCeiling = await this.context.host().inheritedExecutionCeiling(
+      event,
+      session.selectedProject?.federationTarget?.scope === "remote",
+    );
     const { executionMode: currentMode, acpRuntime: currentRuntime } = newThreadOptionsForSession(
       session,
       navigation,
       directory,
       this.context.streamingResponsesDefault,
       backend,
+      inheritedCeiling,
     );
     const currentAcpValue = acpMode
       ? (acpMode.source === "mode"
@@ -1290,12 +1310,17 @@ export class MessagingNewThreadWorkflow {
     const directory = session.selectedProject
       ? directoryForProjectSelection(navigation, session.selectedProject)
       : undefined;
+    const inheritedCeiling = await this.context.host().inheritedExecutionCeiling(
+      event,
+      session.selectedProject?.federationTarget?.scope === "remote",
+    );
     const options = newThreadOptionsForSession(
       session,
       navigation,
       directory,
       this.context.streamingResponsesDefault,
       summary,
+      inheritedCeiling,
     );
     const currentRuntime = options.acpRuntime;
     const currentRuntimeMode = buildMessagingAcpRuntimeModeSummary({
@@ -1348,6 +1373,10 @@ export class MessagingNewThreadWorkflow {
     const directory = session.selectedProject
       ? directoryForProjectSelection(navigation, session.selectedProject)
       : undefined;
+    const inheritedCeiling = await this.context.host().inheritedExecutionCeiling(
+      event,
+      session.selectedProject?.federationTarget?.scope === "remote",
+    );
     const currentRuntime = summary
       ? newThreadOptionsForSession(
           session,
@@ -1355,6 +1384,7 @@ export class MessagingNewThreadWorkflow {
           directory,
           this.context.streamingResponsesDefault,
           summary,
+          inheritedCeiling,
         ).acpRuntime
       : session.preferences?.acpRuntime;
     const acpRuntime: BackendAcpSessionRuntimeState = {

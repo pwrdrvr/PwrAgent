@@ -81,3 +81,61 @@ it("retires a rejected option after three flushes without emitting an applied mo
     db.close();
   }
 });
+
+it("cancels a queued native yolo option immediately when re-selecting the applied mode (B6)", async () => {
+  const db = openInMemoryStateDb();
+  const overlay = new SqliteOverlayStore(db);
+  const events: string[] = [];
+  const transitions: ThreadPermissionTransition[] = [];
+  const onFullAccessOptionQueued = vi.fn();
+  const onFullAccessOptionCancelled = vi.fn();
+  const session: AcpSessionMetadata = {
+    backendId: backend, sessionId: threadId, title: "Fixture",
+    createdAt: 1, updatedAt: 1, status: "active", executionMode: "default",
+    acpRuntime: { currentModeId: "default", currentModelId: "kimi-k2", updatedAt: 1 },
+  };
+  const owner = new AcpSessionRuntimeOptions({
+    getSession: () => session,
+    acquireClientForSession: async () => ({
+      client: { ensureSession: async () => {}, setRuntimeOption: async () => undefined },
+      [Symbol.dispose]() {},
+    }),
+    getInstalledAgent: () => undefined,
+    upsertSession: () => {},
+  }, overlay, async ({ notification }) => {
+    events.push(notification.method);
+  }, () => ({
+    threadHasActiveTurn: () => true,
+    appendPermissionTransition: async ({ transition }) => {
+      transitions.push(transition);
+    },
+    onFullAccessOptionQueued,
+    onFullAccessOptionCancelled,
+  }));
+  try {
+    await owner.setAcpSessionRuntimeOption(request);
+    expect(onFullAccessOptionQueued).toHaveBeenCalledWith(backend, threadId);
+    expect(owner.getQueuedFullAccessRuntimeOption(backend, threadId)?.value).toBe("yolo");
+
+    // Re-selecting the current value of an UNRELATED option (model) must NOT
+    // cancel the queued yolo permission mode.
+    await owner.setAcpSessionRuntimeOption({
+      backend,
+      threadId,
+      source: "model",
+      optionId: "model",
+      value: "kimi-k2",
+    });
+    expect(owner.getQueuedFullAccessRuntimeOption(backend, threadId)?.value).toBe("yolo");
+    expect(onFullAccessOptionCancelled).not.toHaveBeenCalled();
+
+    // Re-selecting the currently applied mode cancels the queue immediately.
+    await owner.setAcpSessionRuntimeOption({ ...request, value: "default" });
+    expect(owner.getQueuedFullAccessRuntimeOption(backend, threadId)).toBeUndefined();
+    expect(events).toContain("thread/executionMode/queueCleared");
+    expect(transitions.at(-1)?.status).toBe("cancelled");
+    expect(onFullAccessOptionCancelled).toHaveBeenCalledWith(backend, threadId);
+  } finally {
+    db.close();
+  }
+});

@@ -3829,7 +3829,7 @@ describe("SettingsScreen", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("sets each provider's access for new threads, defaulting Codex and Claude to Auto", async () => {
+  it("sets each provider's access for new threads, defaulting Codex and Claude to Full Access", async () => {
     const snapshot = createSnapshot();
     snapshot.models.providerDefaults = {
       codex: {
@@ -3914,14 +3914,14 @@ describe("SettingsScreen", () => {
     const claudeAccess = screen.getByRole("combobox", {
       name: "Claude access for new threads",
     });
-    expect(codexAccess).toHaveAttribute("data-value", "auto");
-    expect(claudeAccess).toHaveAttribute("data-value", "auto");
+    expect(codexAccess).toHaveAttribute("data-value", "full-access");
+    expect(claudeAccess).toHaveAttribute("data-value", "full-access");
     expect(selectOptionLabels(codexAccess)).toEqual([
       "Default Access",
       "Auto",
       "Full Access",
     ]);
-    // Providers with their own runtime modes get no access default.
+    // Providers whose summary omits Full Access get no access default.
     expect(
       screen.queryByRole("combobox", { name: "Grok access for new threads" }),
     ).not.toBeInTheDocument();
@@ -3941,9 +3941,49 @@ describe("SettingsScreen", () => {
       });
     });
 
+    // Lowering Claude to Auto saves explicit Auto; raising back to Full Access asks first.
+    chooseSelectOption(claudeAccess, "Auto");
+    await waitFor(() => {
+      expect(settings.writeConfig).toHaveBeenLastCalledWith({
+        models: {
+          providerDefaults: {
+            codex: {
+              model: "gpt-5.6-sol",
+              reasoningEffortsByModel: { "gpt-5.6-sol": "high" },
+            },
+            claude: {
+              reasoningEffortsByModel: {},
+              executionMode: "auto",
+            },
+          },
+        },
+      });
+    });
+
     // Full Access reaches every launchpad for the provider, so it asks first.
+    const nextAuto = createSnapshot();
+    nextAuto.models.providerDefaults = {
+      codex: {
+        model: "gpt-5.6-sol",
+        reasoningEffortsByModel: { "gpt-5.6-sol": "high" },
+      },
+      claude: {
+        reasoningEffortsByModel: {},
+        executionMode: "auto",
+      },
+    };
+    rerender(
+      <SettingsScreen
+        desktopApi={desktopApi}
+        initialSection="models"
+        settings={{ ...settings, snapshot: nextAuto }}
+      />,
+    );
     const writesBefore = vi.mocked(settings.writeConfig).mock.calls.length;
-    chooseSelectOption(claudeAccess, "Full Access");
+    chooseSelectOption(
+      screen.getByRole("combobox", { name: "Claude access for new threads" }),
+      "Full Access",
+    );
     expect(
       await screen.findByText("Start new Claude threads with Full Access?"),
     ).toBeInTheDocument();
@@ -4000,8 +4040,11 @@ describe("SettingsScreen", () => {
     });
   });
 
-  it("shows Default Access when Codex is too old for Auto and holds Full Access while saving", async () => {
+  it("shows Default Access when saved Auto is unavailable on an older Codex and holds Full Access while saving", async () => {
     const snapshot = createSnapshot();
+    snapshot.models.providerDefaults = {
+      codex: { reasoningEffortsByModel: {}, executionMode: "auto" },
+    };
     const settings = createSettingsState(snapshot);
     const capabilities = {
       listThreads: true,
@@ -10989,12 +11032,16 @@ describe("SettingsScreen", () => {
     expect(await screen.findByText("Full Access")).toBeInTheDocument();
     expect(screen.queryByText(/Access access/)).not.toBeInTheDocument();
 
+    const autoSnapshot = createSnapshot();
+    autoSnapshot.models.providerDefaults = {
+      claude: { reasoningEffortsByModel: {}, executionMode: "auto" },
+    };
     rerender(
       <SettingsScreen
         desktopApi={desktopApi}
         initialSection="models"
         initialSubsection="claude"
-        settings={createSettingsState(createSnapshot())}
+        settings={createSettingsState(autoSnapshot)}
         onClose={() => undefined}
       />,
     );

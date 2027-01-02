@@ -52,12 +52,23 @@ says when to read this document. Relative links were updated for this location.
   at Full Access and the start passes this gate; `seenNativeAccessMode` makes
   the owner refuse a start whose stored pick changed. An agent's `update_todo`
   that names a mode drops the operator's native pick.
+- New local threads default to Full Access for Codex, Claude, Antigravity,
+  and Grok when no provider access default is configured in Settings
+  (`resolveDefaultLaunchpadExecutionMode` in
+  `packages/shared/src/contracts/navigation.ts`). Starting a new thread at the
+  built-in default does not open the escalation confirmation; escalating an
+  existing thread, to-do card, or launchpad from a lower mode still goes
+  through `useExecutionModeSelection`.
 - Messaging surfaces deliberately do NOT share this gate. An escalation
   requested over Telegram or Discord is made by a remote actor, so
   `MessagingAccessControl.ensureFullAccessEscalationAllowed` gates it on the
   `thread.execution.full_access` permission, the operator's `warningPolicy`,
-  and a per-contact dismissal. The desktop-local preference is the operator's
-  own acknowledgement and must never dismiss a contact's warning.
+  and a per-contact dismissal. Inherited launchpad defaults are clamped by
+  `MessagingAccessControl.inheritedExecutionCeiling` so uncleared contacts
+  start on Auto (or the provider's lower mode) rather than silently inheriting
+  Full Access or being blocked from `/new`. The desktop-local preference is the
+  operator's own acknowledgement and must never dismiss a contact's warning.
   A contact's message to a thread that already has Full Access is checked by
-  the thread's owner when it starts or joins a turn. See
+  the thread's owner when it starts or joins a turn — uncleared contacts cannot
+  reply to threads the operator starts under the Full Access default. See
   [messaging RBAC](../../../docs/messaging-rbac.md).

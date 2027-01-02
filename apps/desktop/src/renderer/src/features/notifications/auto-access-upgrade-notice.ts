@@ -3,35 +3,38 @@ import type { AppNoticeToastNotice } from "./AppNoticeToast";
 export const AUTO_ACCESS_UPGRADE_NOTICE_ID = "auto-access-upgrade";
 
 /**
- * Shown once to a profile whose saved launchpad access the upgrade changed:
- * new Codex and Claude threads now start on Auto instead of Default Access.
- * Every way out of the card closes it for good, so each one calls `onDismiss`.
+ * Shown once to an existing profile with saved launchpad state after new
+ * threads default to Full Access. Saved projects keep their existing access
+ * level unless the operator explicitly chooses to apply Full Access
+ * everywhere or keep Auto. Every way out closes the notice for good.
  */
 export function buildAutoAccessUpgradeNotice(params: {
   onDismiss: () => void;
-  onReviewAccess: () => void;
+  onKeepAuto?: () => void;
+  onUseFullAccessEverywhere?: () => void;
+  onReviewAccess?: () => void;
 }): AppNoticeToastNotice {
   return {
     actions: [
       {
-        label: "Got it",
-        onClick: params.onDismiss,
+        label: "Keep Auto",
+        onClick: params.onKeepAuto ?? params.onDismiss,
         tone: "secondary",
       },
       {
-        label: "Review access",
-        onClick: params.onReviewAccess,
+        label: "Use Full Access everywhere",
+        onClick: params.onUseFullAccessEverywhere ?? params.onReviewAccess ?? params.onDismiss,
         tone: "primary",
       },
     ],
     autoDismiss: false,
     detail:
-      "To be asked first again, set Access to Default Access for each provider in Settings.",
+      "You can change each provider's default access at any time in Settings → Models.",
     id: AUTO_ACCESS_UPGRADE_NOTICE_ID,
     message:
-      "New Codex and Claude threads now run on Auto. The workspace sandbox stays on, and the provider approves routine requests instead of asking you. Threads you already have keep their access.",
+      "Agents run without the workspace sandbox or permission prompts. Projects with a saved access level keep it.",
     onDismiss: params.onDismiss,
-    title: "New threads start on Auto",
+    title: "New threads start with Full Access",
     tone: "neutral",
   };
 }

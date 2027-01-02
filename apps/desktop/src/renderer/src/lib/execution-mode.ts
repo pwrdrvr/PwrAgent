@@ -43,13 +43,40 @@ export function describeClaudeExecutionMode(mode: ThreadExecutionMode): string {
   }
 }
 
+export function describeAntigravityExecutionMode(mode: ThreadExecutionMode): string {
+  switch (mode) {
+    case "full-access":
+      return "Runs in the Full Access Antigravity session without permission prompts.";
+    default:
+      return "Runs in the standard Antigravity session and asks before privileged actions.";
+  }
+}
+
+export function describeGrokExecutionMode(mode: ThreadExecutionMode): string {
+  switch (mode) {
+    case "auto":
+      return "Approves routine actions automatically while still asking on higher-risk calls.";
+    case "full-access":
+      return "Runs without permission prompts.";
+    default:
+      return "Asks you to approve edits and commands.";
+  }
+}
+
 export function describeExecutionModeForBackend(
   backend: AppServerBackendKind,
   mode: ThreadExecutionMode,
 ): string {
-  return backend === "claude"
-    ? describeClaudeExecutionMode(mode)
-    : describeCodexExecutionMode(mode);
+  switch (backend) {
+    case "claude":
+      return describeClaudeExecutionMode(mode);
+    case "acp:antigravity":
+      return describeAntigravityExecutionMode(mode);
+    case "acp:grok":
+      return describeGrokExecutionMode(mode);
+    default:
+      return describeCodexExecutionMode(mode);
+  }
 }
 
 export type AcpRuntimeModeControl = {

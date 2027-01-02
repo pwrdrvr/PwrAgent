@@ -1154,10 +1154,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     callback: (state: PwrSuiteInstallerState) => void,
   ) => () => void;
   getRuntimeIdentity?: () => Promise<RuntimeIdentity>;
-  /** Whether the one-time "new threads start on Auto" upgrade notice is pending. */
+  /** Whether the one-time "new threads start with Full Access" upgrade notice is pending. */
   readLaunchpadAccessNoticePending?: () => Promise<boolean>;
-  /** Closes the upgrade notice for good. */
-  dismissLaunchpadAccessNotice?: () => Promise<void>;
+  /** Closes the upgrade notice for good, optionally applying Keep Auto or Use Full Access everywhere. */
+  dismissLaunchpadAccessNotice?: (request?: {
+    choice?: "keep-auto" | "use-full-access-everywhere";
+  }) => Promise<void>;
   readAppMetadata?: () => Promise<AppMetadata>;
   readLicenseDocument?: (
     kind: AppLicenseDocumentKind,

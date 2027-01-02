@@ -1571,41 +1571,61 @@ function seedNavigationLaunchpadProviderSettings<T extends NavigationLaunchpadDe
 ): Partial<Record<string, NavigationLaunchpadProviderSettings>> {
   const providerSettings = { ...(launchpad.providerSettings ?? {}) };
   const key = navigationLaunchpadProviderKey(launchpad);
+  const extracted = extractNavigationLaunchpadProviderSettings(launchpad);
+  // Once `providerSettings` exists, top-level `executionMode` is a projection
+  // unless `providerSettings[key]` already recorded an explicit choice OR the
+  // top-level value differs from the built-in default (never silently escalate
+  // an explicit lower top-level access mode like "default" or "auto").
+  if (
+    launchpad.providerSettings !== undefined
+    && providerSettings[key]?.executionMode === undefined
+    && extracted.executionMode === resolveDefaultLaunchpadExecutionMode(key)
+  ) {
+    delete extracted.executionMode;
+  }
   providerSettings[key] = mergeNavigationLaunchpadProviderSettings(
     providerSettings[key] ?? {},
-    extractNavigationLaunchpadProviderSettings(launchpad),
+    extracted,
   );
   return providerSettings;
 }
 
 /**
- * Providers whose new threads start on Auto when nothing else says otherwise.
- * Both run Auto inside the workspace sandbox; other providers advertise their
- * own runtime modes and keep Default Access.
+ * Providers whose new threads start with Full Access when nothing else says
+ * otherwise. Other providers (Kimi, OpenCode, Gemini, or agents with their own
+ * native mode selector) keep Default Access.
  */
-const AUTO_ACCESS_DEFAULT_BACKENDS: ReadonlySet<AppServerBackendKind> = new Set([
+const FULL_ACCESS_DEFAULT_BACKENDS: ReadonlySet<AppServerBackendKind> = new Set([
   "codex",
   "claude",
+  "acp:antigravity",
+  "acp:grok",
 ]);
 
 /** Whether Settings offers an access default for this provider. */
 export function supportsProviderExecutionModeDefault(
   backend: AppServerBackendKind,
 ): boolean {
-  return AUTO_ACCESS_DEFAULT_BACKENDS.has(backend);
+  return FULL_ACCESS_DEFAULT_BACKENDS.has(backend);
 }
 
 /**
  * Access for a new thread when its launchpad has none saved for the provider:
- * the profile's provider default from Settings, else Auto for Codex and
- * Claude, else Default Access.
+ * exact provider-picker override from Settings, then base backend override
+ * (so custom Codex model providers inherit Codex's access choice unless they
+ * set their own), then Full Access for supported providers, else Default Access.
  */
 export function resolveDefaultLaunchpadExecutionMode(
   backend: string,
   providerDefaults?: Record<string, Pick<DesktopProviderModelDefaults, "executionMode">>,
 ): ThreadExecutionMode {
-  if (!supportsProviderExecutionModeDefault(parseProviderPickerValue(backend).backend)) return "default";
-  return providerDefaults?.[backend]?.executionMode ?? "auto";
+  const base = parseProviderPickerValue(backend).backend;
+  if (!supportsProviderExecutionModeDefault(base)) return "default";
+  return (
+    providerDefaults?.[backend]?.executionMode
+    ?? providerDefaults?.[base]?.executionMode
+    ?? "full-access"
+  );
 }
 
 function clearNavigationLaunchpadProviderFields<T extends NavigationLaunchpadDefaults>(
@@ -1629,11 +1649,22 @@ function clearNavigationLaunchpadProviderFields<T extends NavigationLaunchpadDef
 
 export function projectNavigationLaunchpadProviderSettings<
   T extends NavigationLaunchpadDefaults,
->(launchpad: T): T {
+>(
+  launchpad: T,
+  providerDefaults?: Record<string, Pick<DesktopProviderModelDefaults, "executionMode">>,
+): T {
+  const hasExplicitProviderMap = launchpad.providerSettings !== undefined;
   launchpad = normalizeNavigationLaunchpadProviders(launchpad);
   const legacySettings = extractNavigationLaunchpadProviderSettings(launchpad);
   const key = navigationLaunchpadProviderKey(launchpad);
   const providerSettings = launchpad.providerSettings?.[key];
+  if (
+    hasExplicitProviderMap
+    && providerSettings?.executionMode === undefined
+    && legacySettings.executionMode === resolveDefaultLaunchpadExecutionMode(key)
+  ) {
+    delete legacySettings.executionMode;
+  }
   const settings = {
     ...legacySettings,
     ...(providerSettings ?? {}),
@@ -1646,7 +1677,7 @@ export function projectNavigationLaunchpadProviderSettings<
     codexSkillProfileId: launchpad.backend === "codex" ? settings.codexSkillProfileId : undefined,
     executionMode:
       settings.executionMode
-      ?? resolveDefaultLaunchpadExecutionMode(key),
+      ?? resolveDefaultLaunchpadExecutionMode(key, providerDefaults),
     model: settings.model,
     reasoningEffort: settings.reasoningEffort,
     serviceTier: settings.serviceTier,
@@ -1658,7 +1689,11 @@ export function projectNavigationLaunchpadProviderSettings<
 
 export function applyNavigationLaunchpadProviderSettingsPatch<
   T extends NavigationLaunchpadDefaults,
->(launchpad: T, patch: Partial<T>): T {
+>(
+  launchpad: T,
+  patch: Partial<T>,
+  providerDefaults?: Record<string, Pick<DesktopProviderModelDefaults, "executionMode">>,
+): T {
   launchpad = normalizeNavigationLaunchpadProviders(launchpad);
   const providerPatch = extractNavigationLaunchpadProviderSettings(patch);
   const backend = patch.backend ?? launchpad.backend;
@@ -1700,7 +1735,7 @@ export function applyNavigationLaunchpadProviderSettingsPatch<
           codexModelProviderId,
           providerSettings,
         };
-  return projectNavigationLaunchpadProviderSettings(base as T);
+  return projectNavigationLaunchpadProviderSettings(base as T, providerDefaults);
 }
 
 /** Carry an explicit model choice from a viewer's draft to the instance that runs it. */
@@ -1708,8 +1743,9 @@ export function applyLaunchpadDraftSettingsPatch(
   draft: NavigationLaunchpadDraft,
   patch: Partial<NavigationLaunchpadDraft>,
   rememberModelSettings?: boolean,
+  providerDefaults?: Record<string, Pick<DesktopProviderModelDefaults, "executionMode">>,
 ): NavigationLaunchpadDraft {
-  const next = applyNavigationLaunchpadProviderSettingsPatch(draft, patch);
+  const next = applyNavigationLaunchpadProviderSettingsPatch(draft, patch, providerDefaults);
   if ("model" in patch || "reasoningEffort" in patch) {
     return {
       ...next,
@@ -1820,8 +1856,11 @@ export function changedProviderExecutionModeDefaultBackends(
     ...Object.keys(next),
   ])].filter((backend) =>
     supportsProviderExecutionModeDefault(parseProviderPickerValue(backend).backend)
-    && resolveDefaultLaunchpadExecutionMode(backend, previous)
-      !== resolveDefaultLaunchpadExecutionMode(backend, next)
+    && (
+      previous[backend]?.executionMode !== next[backend]?.executionMode
+      || resolveDefaultLaunchpadExecutionMode(backend, previous)
+        !== resolveDefaultLaunchpadExecutionMode(backend, next)
+    )
   );
 }
 
@@ -1852,15 +1891,20 @@ export function applyNavigationLaunchpadProviderExecutionModeDefaults<
       executionMode: resolveDefaultLaunchpadExecutionMode(backend, defaults),
     };
   }
-  return projectNavigationLaunchpadProviderSettings({ ...seeded, providerSettings });
+  return projectNavigationLaunchpadProviderSettings({ ...seeded, providerSettings }, defaults);
 }
 
 /**
- * Before Auto became the default, an unset access projected to "default" and
- * was then saved as if chosen. Forget those saved "default" values for the
- * providers that now start on Auto, so they resolve to the new default.
+ * Legacy helper retained for compatibility. Before Auto became the default, an
+ * unset access projected to "default" and was saved as if chosen. Only forgets
+ * saved "default" values for Codex and Claude (never widens to other backends).
  * Returns the input unchanged when nothing applies.
  */
+const LEGACY_AUTO_MIGRATION_BACKENDS: ReadonlySet<string> = new Set([
+  "codex",
+  "claude",
+]);
+
 export function forgetLegacyDefaultLaunchpadExecutionModes<
   T extends NavigationLaunchpadDefaults,
 >(value: T): T {
@@ -1868,7 +1912,7 @@ export function forgetLegacyDefaultLaunchpadExecutionModes<
   let providerSettings = value.providerSettings;
   for (const [backend, settings] of Object.entries(value.providerSettings ?? {})) {
     if (
-      !supportsProviderExecutionModeDefault(backend as AppServerBackendKind)
+      !LEGACY_AUTO_MIGRATION_BACKENDS.has(backend)
       || settings?.executionMode !== "default"
     ) {
       continue;
@@ -1883,7 +1927,7 @@ export function forgetLegacyDefaultLaunchpadExecutionModes<
     changed = true;
   }
   const clearTopLevel =
-    supportsProviderExecutionModeDefault(value.backend)
+    LEGACY_AUTO_MIGRATION_BACKENDS.has(value.backend)
     && value.executionMode === "default";
   if (!changed && !clearTopLevel) return value;
   const next = {

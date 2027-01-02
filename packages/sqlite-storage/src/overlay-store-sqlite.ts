@@ -210,7 +210,6 @@ import {
   applyNavigationLaunchpadProviderModelDefaults,
   changedProviderExecutionModeDefaultBackends,
   changedProviderModelDefaultBackends,
-  forgetLegacyDefaultLaunchpadExecutionModes,
   isAcpBackendId,
   isRemoteLaunchpadStorageKey,
   normalizeNavigationBrowseMode,
@@ -950,14 +949,18 @@ function normalizeLaunchpadDefaults(
 }
 
 const NAVIGATION_BROWSE_MODE_META_KEY = "navigation_browse_mode";
-/** Set once the saved "default" launchpad access for Codex and Claude is forgotten. */
+/** Retired: older builds used this for the Auto default migration. */
 const LAUNCHPAD_AUTO_ACCESS_MIGRATION_META_KEY = "launchpad_auto_access_migrated";
-/**
- * "pending" when that migration changed a saved access, until the operator
- * closes the notice that says so; then "dismissed". Absent for profiles the
- * migration left alone, including fresh ones.
- */
+/** Retired: superseded by the Full Access default notice. */
 const LAUNCHPAD_AUTO_ACCESS_NOTICE_META_KEY = "launchpad_auto_access_notice";
+/** Set once the Full Access default migration check has run for this profile. */
+const LAUNCHPAD_FULL_ACCESS_MIGRATION_META_KEY = "launchpad_full_access_migrated";
+/**
+ * "pending" for existing profiles with saved launchpad state when upgrading to
+ * the Full Access default, until the operator acts on or closes the notice;
+ * then "dismissed". Absent for fresh profiles.
+ */
+const LAUNCHPAD_FULL_ACCESS_NOTICE_META_KEY = "launchpad_full_access_notice";
 /**
  * Whether the Pinned group, which Updated and Created share, is collapsed.
  * Beside the lens for the same reason: the first paint reads it, and
@@ -13175,7 +13178,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     patch: Partial<NavigationLaunchpadDefaults>,
     options?: { provider?: string },
   ): Promise<NavigationLaunchpadDefaults> {
-    const current = this.readLaunchpadDefaults();
+    const hasSavedRows = Boolean(
+      this.stateDb.raw.prepare("SELECT 1 FROM launchpad_defaults LIMIT 1").get(),
+    );
+    const current = hasSavedRows
+      ? this.readLaunchpadDefaults()
+      : {
+          backend: "codex" as const,
+          executionMode: resolveDefaultLaunchpadExecutionMode("codex"),
+          providerSettings: {},
+        };
     const next = normalizeLaunchpadDefaults(
       applyNavigationLaunchpadDefaultsPatch(
         current,
@@ -13256,64 +13268,82 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }
 
   /**
-   * One-time: forget the "Default Access" that launchpads saved for Codex and
-   * Claude back when an unset access projected to it, so they start on the
-   * Auto default. One commit, at most once per profile.
+   * One-time startup check for the Full Access default.
+   *
+   * Retires the older Auto-access rewrite without modifying any saved
+   * launchpad row: upgrading from Default or Auto must never silently remove
+   * the workspace sandbox from projects with a saved access level. Existing
+   * profiles with saved launchpads instead receive a one-time notice offering
+   * to keep Auto or apply Full Access everywhere. One commit, at most once per
+   * profile.
    */
   migrateLegacyLaunchpadExecutionModes(): void {
-    if (this.stateDb.getMeta(LAUNCHPAD_AUTO_ACCESS_MIGRATION_META_KEY)) return;
+    if (this.stateDb.getMeta(LAUNCHPAD_FULL_ACCESS_MIGRATION_META_KEY)) return;
     this.stateDb.raw.transaction(() => {
-      let changed = false;
+      let hasLowerSavedAccess = false;
       const defaultsRows = this.stateDb.raw
         .prepare("SELECT key, value FROM launchpad_defaults")
         .all() as { key: string; value: string }[];
       if (defaultsRows.length > 0) {
-        const stored = Object.fromEntries(
-          defaultsRows.map((row) => [row.key, JSON.parse(row.value) as unknown]),
-        ) as NavigationLaunchpadDefaults;
-        const migrated = forgetLegacyDefaultLaunchpadExecutionModes(stored);
-        if (migrated !== stored) {
-          this.writeLaunchpadDefaults(migrated);
-          changed = true;
-        }
-      }
-      const rows = this.stateDb.raw
-        .prepare("SELECT directory_path, payload FROM directory_launchpads")
-        .all() as { directory_path: string; payload: string }[];
-      const update = this.stateDb.raw.prepare(
-        "UPDATE directory_launchpads SET payload = ? WHERE directory_path = ?",
-      );
-      for (const row of rows) {
-        // This runs during startup: an unreadable row must not stop the app.
-        let stored: DirectoryLaunchpadOverlayState;
         try {
-          stored = JSON.parse(row.payload) as DirectoryLaunchpadOverlayState;
+          const stored = Object.fromEntries(
+            defaultsRows.map((row) => [row.key, JSON.parse(row.value) as unknown]),
+          ) as Partial<NavigationLaunchpadDefaults>;
+          if (stored.executionMode && stored.executionMode !== "full-access") {
+            hasLowerSavedAccess = true;
+          }
+          for (const entry of Object.values(stored.providerSettings ?? {})) {
+            if (entry?.executionMode && entry.executionMode !== "full-access") {
+              hasLowerSavedAccess = true;
+            }
+          }
         } catch {
-          continue;
-        }
-        if (typeof stored !== "object" || stored === null) continue;
-        const migrated = forgetLegacyDefaultLaunchpadExecutionModes(stored);
-        if (migrated !== stored) {
-          update.run(JSON.stringify(migrated), row.directory_path);
-          changed = true;
+          // Ignore malformed rows during startup check.
         }
       }
-      if (changed) {
-        this.stateDb.setMeta(LAUNCHPAD_AUTO_ACCESS_NOTICE_META_KEY, "pending");
+      if (!hasLowerSavedAccess) {
+        const rows = this.stateDb.raw
+          .prepare("SELECT payload FROM directory_launchpads")
+          .all() as { payload: string }[];
+        for (const row of rows) {
+          try {
+            const stored = JSON.parse(row.payload) as Partial<DirectoryLaunchpadOverlayState>;
+            if (stored?.executionMode && stored.executionMode !== "full-access") {
+              hasLowerSavedAccess = true;
+              break;
+            }
+            for (const entry of Object.values(stored?.providerSettings ?? {})) {
+              if (entry?.executionMode && entry.executionMode !== "full-access") {
+                hasLowerSavedAccess = true;
+                break;
+              }
+            }
+            if (hasLowerSavedAccess) break;
+          } catch {
+            continue;
+          }
+        }
+      }
+      if (hasLowerSavedAccess) {
+        this.stateDb.setMeta(LAUNCHPAD_FULL_ACCESS_NOTICE_META_KEY, "pending");
+      }
+      if (this.stateDb.getMeta(LAUNCHPAD_AUTO_ACCESS_NOTICE_META_KEY) === "pending") {
+        this.stateDb.setMeta(LAUNCHPAD_AUTO_ACCESS_NOTICE_META_KEY, "dismissed");
       }
       this.stateDb.setMeta(LAUNCHPAD_AUTO_ACCESS_MIGRATION_META_KEY, "1");
+      this.stateDb.setMeta(LAUNCHPAD_FULL_ACCESS_MIGRATION_META_KEY, "1");
     })();
   }
 
-  /** Whether the upgrade notice about Auto access still waits to be closed. */
+  /** Whether the upgrade notice about the Full Access default still waits to be closed. */
   isLaunchpadAutoAccessNoticePending(): boolean {
-    return this.stateDb.getMeta(LAUNCHPAD_AUTO_ACCESS_NOTICE_META_KEY) === "pending";
+    return this.stateDb.getMeta(LAUNCHPAD_FULL_ACCESS_NOTICE_META_KEY) === "pending";
   }
 
   /** Closes the upgrade notice for good. Writes only when it was pending. */
   dismissLaunchpadAutoAccessNotice(): void {
     if (!this.isLaunchpadAutoAccessNoticePending()) return;
-    this.stateDb.setMeta(LAUNCHPAD_AUTO_ACCESS_NOTICE_META_KEY, "dismissed");
+    this.stateDb.setMeta(LAUNCHPAD_FULL_ACCESS_NOTICE_META_KEY, "dismissed");
   }
 
   /** The remembered Star Map manager thread, if one was ever created. */
@@ -14780,20 +14810,24 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     for (const row of rows) {
       defaults[row.key] = JSON.parse(row.value);
     }
+    const hasRows = Object.keys(defaults).length > 0;
     const parsed = (
-      Object.keys(defaults).length > 0
+      hasRows
         ? defaults
-        // Already in projected form, so reading an empty table never writes.
+        // Include empty providerSettings so callers know no executionMode has
+        // been explicitly chosen yet (config.toml defaults still win). Reading
+        // an empty table must never trigger a write.
         : {
             backend: "codex",
             executionMode: resolveDefaultLaunchpadExecutionMode("codex"),
+            providerSettings: {},
           }
     ) as NavigationLaunchpadDefaults;
     const normalized = normalizeLaunchpadDefaults(parsed);
-    if (JSON.stringify(parsed) !== JSON.stringify(normalized)) {
+    if (hasRows && JSON.stringify(parsed) !== JSON.stringify(normalized)) {
       this.writeLaunchpadDefaults(normalized);
     }
-    return normalized;
+    return hasRows ? normalized : { ...normalized, providerSettings: {} };
   }
 
   private writeLaunchpadDefaults(defaults: NavigationLaunchpadDefaults): void {

@@ -64,13 +64,12 @@ type Real = {
   store: SqliteOverlayStore;
 };
 
-/** A provider's saved access, written into its slot or still implied by the top level. */
+/** A provider's explicitly saved access in its providerSettings slot. */
 function savedAccess(
   defaults: NavigationLaunchpadDefaults,
   provider: Provider,
 ): string | undefined {
-  return defaults.providerSettings?.[provider]?.executionMode
-    ?? (defaults.backend === provider ? defaults.executionMode : undefined);
+  return defaults.providerSettings?.[provider]?.executionMode;
 }
 
 async function expectAgreement(model: Model, real: Real): Promise<void> {
@@ -82,6 +81,9 @@ async function expectAgreement(model: Model, real: Real): Promise<void> {
       .toBe(model.stickyAccess[provider]);
   }
   expect(defaults.backend).toBe(model.defaultsBackend);
+  expect(defaults.executionMode).toBe(
+    model.stickyAccess[defaults.backend as Provider] ?? "full-access",
+  );
   expect(CATALOGS[defaults.backend as Provider]).toContain(defaults.model);
   for (const directoryKey of DIRECTORIES) {
     const launchpad = await real.store.getDirectoryLaunchpad({ directoryKey });

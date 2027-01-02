@@ -2639,8 +2639,10 @@ const desktopApi = Object.freeze({
   },
   readLaunchpadAccessNoticePending: async (): Promise<boolean> =>
     await ipcRenderer.invoke(LAUNCHPAD_ACCESS_NOTICE_READ_CHANNEL),
-  dismissLaunchpadAccessNotice: async (): Promise<void> => {
-    await ipcRenderer.invoke(LAUNCHPAD_ACCESS_NOTICE_DISMISS_CHANNEL);
+  dismissLaunchpadAccessNotice: async (request?: {
+    choice?: "keep-auto" | "use-full-access-everywhere";
+  }): Promise<void> => {
+    await ipcRenderer.invoke(LAUNCHPAD_ACCESS_NOTICE_DISMISS_CHANNEL, request);
   },
   ...(isDevelopment
     ? {
