@@ -258,6 +258,7 @@ export type ScheduledThreadTurnPayload = {
 export type ScheduledThreadReviewPayload = {
   target: AppServerReviewTarget;
   messagingSource?: StartReviewRequest["messagingSource"];
+  requestedBy?: StartReviewRequest["requestedBy"];
   /** An operator's review card, completed by the owner when this review starts. */
   todo?: { id: string; allowOpenItems?: boolean };
   draftText?: string;

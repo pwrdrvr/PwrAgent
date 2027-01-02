@@ -626,12 +626,11 @@ export function installThreadTodoRuntime(params: {
         ? registry.resolveReviewTurnId?.({ ...completed.identity, turnId: completed.turnId })
         : undefined;
       const reviewTurnId = resolvedReviewTurnId ?? completed.turnId;
-      const fix = reviewAutoFix.takeOnCompletion(completed.identity, completed.turnId, resolvedReviewTurnId, (text, autoFix) => {
-        if (review) reviewAutoFixDispatcher.onSuccessfulReview(review, reviewTurnId, text, autoFix);
+      reviewAutoFix.takeOnCompletion(completed.identity, completed.turnId, resolvedReviewTurnId, (text, autoFix, requestedBy) => {
+        if (review) reviewAutoFixDispatcher.onSuccessfulReview(review, reviewTurnId, text, autoFix, requestedBy);
+      }, (requestedBy) => {
+        if (review) reviewAutoFixDispatcher.onReviewLanded(review.id, completed.identity, reviewTurnId, requestedBy);
       });
-      if (fix && review) {
-        reviewAutoFixDispatcher.onReviewLanded(review.id, completed.identity, reviewTurnId);
-      }
     }
     const autoFixQueue = reviewAutoFixQueueEvent(event);
     if (autoFixQueue) {

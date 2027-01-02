@@ -3565,6 +3565,57 @@ describe("Claude SDK backend", () => {
     expect(item).not.toHaveProperty("origin");
   });
 
+  it.each(["hook first", "turn first"] as const)("names the turn that scheduled each turn Claude starts by itself: %s", async (order) => {
+    const cron = { id: "cron-1", schedule: "*/5 * * * *", recurring: true, prompt: "check CI" };
+    const loop = { id: "loop-1", schedule: "5 14 3 11 *", recurring: false, prompt: "/loop check the deploy" };
+    const init = { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+    const result = { type: "result", subtype: "success", is_error: false, result: "done" } as SDKMessage;
+    const fires: [prompt: string, source: string][] = [
+      [cron.prompt, "schedule_wakeup"], ["The expanded /loop text", "loop_wakeup"],
+      [TASK_NOTIFICATION, "system"], [TASK_NOTIFICATION.replace("task-1", "task-2"), "system"],
+      // Command output inside a notification can add turns, never replace the one it came from.
+      [TASK_NOTIFICATION.replace("Build passed", "<task-id>task-2</task-id>"), "system"],
+      [TASK_NOTIFICATION.replace("task-1", "unknown").replace("Build passed", "<task-id>task-2</task-id>"), "system"],
+    ];
+    const f = await fixture(async function* (options, prompt) {
+      const requests = prompt[Symbol.asyncIterator]();
+      const task = (id: string) => ({ type: "system", subtype: "task_started", task_id: id, tool_use_id: `tool-${id}`,
+        description: id, is_backgrounded: true }) as SDKMessage;
+      await requests.next();
+      yield init;
+      await runHooks(options, "PostToolUse", {
+        tool_name: "CronCreate", tool_use_id: "create", tool_input: { cron: cron.schedule, prompt: cron.prompt },
+        tool_response: { id: cron.id, recurring: true },
+      });
+      yield* scheduleLoopWakeup(options, loop.prompt);
+      yield task("task-1");
+      await runHooks(options, "Stop", { stop_hook_active: false, session_crons: [cron, loop] });
+      yield result;
+      const next = await requests.next();
+      yield init;
+      yield task("task-2");
+      await runHooks(options, "Stop", { stop_hook_active: false, session_crons: [cron, loop] });
+      yield { ...result, user_message_uuids: [next.value!.uuid] } as SDKMessage;
+      for (const [text, source] of fires) {
+        if (order === "hook first") await runPromptSubmit(options, { prompt: text, source });
+        yield init;
+        if (order === "turn first") await runPromptSubmit(options, { prompt: text, source });
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: text, content: [{ type: "text", text: "Checked." }] } } as SDKMessage;
+        yield result;
+      }
+    });
+    const named = new Map<string, string[] | undefined>();
+    const backend = f.openBackend({ ...f.backendOptions, onFollowUpTurnStarted: ({ turnId, scheduledBy }) => { named.set(turnId, scheduledBy); } });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    const first = await backend.startTurn({ threadId, input: [{ type: "text", text: "Watch CI" }] });
+    await f.waitForTurn();
+    const second = await backend.startTurn({ threadId, input: [{ type: "text", text: "Build it" }] });
+    await vi.waitFor(() => expect(named.size).toBe(fires.length));
+    expect([...named.values()]).toEqual([
+      [first.turnId], [first.turnId], [first.turnId], [second.turnId], [first.turnId, second.turnId], undefined,
+    ]);
+  });
+
   it("keeps the process open for Claude's own /loop wake-up, and carries the turn it starts", async () => {
     const fire = Promise.withResolvers<void>();
     const firedTurnDone = Promise.withResolvers<void>();
@@ -3977,7 +4028,10 @@ describe("Claude SDK backend", () => {
       expect(backend.listSessionWakes(threadId)).toHaveLength(1);
       fire.resolve();
       await vi.waitFor(() => expect(backend.liveSessionThreadIds()).toEqual([]));
-      expect(hold).toHaveBeenCalledExactlyOnceWith({ threadId, prompt: loop.prompt, source: "loop_wakeup" });
+      const schedulingTurnId = (turnsStarted(f.events)[0]!.notification.params as { turn: { id: string } }).turn.id;
+      expect(hold).toHaveBeenCalledExactlyOnceWith({
+        threadId, prompt: loop.prompt, source: "loop_wakeup", scheduledBy: [schedulingTurnId],
+      });
       expect(outputs).toEqual([expect.objectContaining({ decision: "block" })]);
       expect(turnsStarted(f.events)).toHaveLength(1);
       expect(backend.listSessionWakes(threadId)).toEqual([]);

@@ -13,6 +13,7 @@ export type ThreadGoalView = {
   tokenBudget: number | null;
   tokensUsed: number;
   timeUsedSeconds: number;
+  createdAt?: number;
   updatedAt: number;
 };
 

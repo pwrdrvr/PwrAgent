@@ -31,7 +31,7 @@ type GoalPorts = {
   read: (threadId: string) => Promise<ThreadGoalView | null | undefined>;
   set: (threadId: string, status: "paused" | "active", objective?: string) => Promise<ThreadGoalView>;
   clear: (threadId: string) => Promise<boolean>;
-  submit: (threadId: string, entryId: string, text: string) => Promise<boolean>;
+  submit: (threadId: string, entryId: string, text: string, resumed: boolean) => Promise<boolean>;
   cancel: (entryId: string) => void;
   retry: (entryId: string) => Promise<ThreadTurnQueueReleaseResult>;
   hasWaitingMessages: (threadId: string) => boolean;
@@ -76,6 +76,11 @@ export class ThreadGoalControl {
     const previous = control.goal;
     const read = await this.ports.read(threadId);
     if (read === undefined || control.goal === previous) control.goal = read;
+  }
+
+  /** The goal as last reported, or undefined before any report. */
+  observedGoal(threadId: string): ThreadGoalView | null | undefined {
+    return this.controls.get(threadId)?.goal;
   }
 
   async hasActiveGoalOnLockedThread(threadId: string): Promise<boolean> {
@@ -220,7 +225,7 @@ export class ThreadGoalControl {
     try {
       const queued = await this.ports.submit(threadId, entryId, action === "set"
         ? `This thread's goal is already set. Do not call create_goal. Start working on it now: ${objective}`
-        : "Continue working on this thread's goal.");
+        : "Continue working on this thread's goal.", action === "resume");
       if (queued) {
         await this.locks.run(threadId, async () => {
           const control = this.get(threadId);

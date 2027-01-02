@@ -7,6 +7,9 @@ import { openResourceCheckoutStore } from "@pwragent/sqlite-storage/resource-che
 import type {
   AppServerPendingRequestNotification, AppServerThreadEntry, AppServerThreadMessageOrigin,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadGoalView } from "@pwragent/shared/contracts/thread-goal";
+import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { StartReviewRequest } from "@pwragent/shared/contracts/agent";
 import { createResourceCheckoutToolHandler } from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import * as registryModule from "../app-server/backend-registry";
@@ -14,21 +17,27 @@ import { createDesktopBackendRegistry } from "../app-server/backend-registry-wir
 import { initializeDesktopAppServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import { createRegistryAutoCompactionMonitor } from "../app-server/thread-auto-compaction-monitor";
 import { createRegistryTurnRecoveryController } from "../app-server/thread-turn-recovery-controller";
+import { ReviewAutoFixArming, ReviewAutoFixDispatcher } from "../thread-reviews/review-auto-fix";
 import * as federationMessagingTools from "../federation/federation-messaging-tools";
 import * as ownerAccess from "../federation/owner-access";
 import { createContinuationHandoffBackend } from "../federation/thread-continuation-handoff-backend";
 import { DesktopMessagingRuntime } from "../messaging/messaging-runtime";
 import { DesktopResourceCheckoutService } from "../resource-checkouts/resource-checkout-service";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { StateDb } from "../state/state-db";
 import { RestartContinuationStore } from "../state/restart-continuation-store";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { messagingAccessHarness } from "./fixtures/messaging-access-harness";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { MockBackendClient } from "./helpers/backend-registry-fixture";
 
 /**
  * Rule: a turn PwrAgent starts to carry on an earlier turn's work acts for
  * whoever that turn acted for. A contact keeps their limits, an ambiguous turn
  * stays refused, and the local operator's work stays unrestricted. Only a
- * fresh request changes who the thread acts for.
+ * fresh request changes who the thread acts for. Work an agent registers for
+ * later, and turns a provider starts by itself, follow the same rule from the
+ * turn that registered or scheduled them.
  */
 const text = (value: string) => [{ type: "text" as const, text: value }];
 const log = { info: () => {}, warn: () => {} };
@@ -40,6 +49,9 @@ let codexClient: MockBackendClient;
 let registry: DesktopBackendRegistry;
 let checkouts: DesktopResourceCheckoutService;
 let sequence = 0;
+const databases: StateDb[] = [];
+/** The goal Codex keeps across launches. */
+let savedGoal: ThreadGoalView | null = null;
 /** What a read of each thread returns: one entry per turn, oldest first. */
 const transcripts = new Map<string, AppServerThreadEntry[]>();
 
@@ -48,7 +60,15 @@ const handoffs: { abort: AbortController; summary: Promise<unknown> }[] = [];
 
 /** A registry on the same profile database, as one app launch creates it. */
 function launch() {
-  codexClient = new MockBackendClient({ initializeResult: { methods: ["turn/start", "turn/steer"] } });
+  codexClient = Object.assign(new MockBackendClient({ initializeResult: { methods: ["turn/start", "turn/steer"] } }), {
+    readThreadGoal: async () => savedGoal,
+    setThreadGoal: async ({ threadId, status, objective }: { threadId: string; status?: ThreadGoalView["status"] | null; objective?: string | null }) => (
+      savedGoal = {
+        ...(savedGoal ?? { threadId, tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, createdAt: ++sequence, objective: "Ship it" }),
+        ...(objective ? { objective, createdAt: ++sequence } : {}), status: status ?? "active", updatedAt: ++sequence,
+      }),
+    clearThreadGoal: async () => { savedGoal = null; return true; },
+  });
   vi.spyOn(codexClient, "startTurn").mockImplementation(async ({ threadId }) => ({ threadId, turnId: `turn-${++sequence}` }));
   vi.spyOn(codexClient, "compactThread").mockImplementation(async ({ threadId }) => (
     { threadId, turnId: `compact-${++sequence}`, itemId: "compact-item" }
@@ -73,6 +93,7 @@ function launch() {
 }
 
 beforeEach(async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   root = mkdtempSync(path.join(os.tmpdir(), "pwragent-continuation-authority-"));
   messaging = await messagingAccessHarness("telegram", true);
   // The contact may reply and nothing else: no tools.thread_orchestration.
@@ -89,6 +110,7 @@ beforeEach(async () => {
     warn: () => {},
   });
   transcripts.clear();
+  savedGoal = null;
   launch();
 });
 
@@ -96,9 +118,11 @@ afterEach(async () => {
   for (const { abort } of handoffs) abort.abort();
   await Promise.all(handoffs.splice(0).map(({ summary }) => summary));
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   await registry.close();
   await checkouts.close();
   await messaging.close();
+  for (const db of databases.splice(0)) db.close();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -327,7 +351,69 @@ async function workspaceMove(turn: Turn): Promise<Turn> {
   return await nextTurn(turn, () => service["startWorkspaceMoveContinuation"]({ kind: "failure", moveId, error: new Error("fixture") }));
 }
 
+/** Codex reports a goal's progress with the turn that made it. */
+const goalReport = (threadId: string, turnId?: string, changes: Partial<ThreadGoalView> = {}) => codexClient.emit({
+  method: "thread/goal/updated",
+  params: { threadId, ...(turnId ? { turnId } : {}), goal: {
+    threadId, objective: "Ship it", status: "active", tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0,
+    createdAt: 1, updatedAt: ++sequence, ...changes,
+  } },
+});
+
+/** The agent sets a goal, and Codex starts the next turn for it without being asked. */
+async function goalTurn(turn: Turn): Promise<Turn> {
+  await goalReport(turn.threadId, turn.turnId, { createdAt: ++sequence });
+  await end(turn);
+  const next = await started(turn.threadId, `goal-turn-${++sequence}`);
+  // The model finishes the goal, so the next carrier starts from an idle thread.
+  await codexClient.emit({ method: "thread/goal/cleared", params: { threadId: turn.threadId } });
+  return next;
+}
+
+async function decisionBatch(turn: Turn): Promise<Turn> {
+  await end(turn);
+  return await nextTurn(turn, () => registry.deliverDecisionBatchWakeup({ ...turn, batchId: `batch-${++sequence}`, text: "Batch finished" }));
+}
+
+/** A landed review whose repair and next step the real dispatcher sends. */
+const reviewed = (findings: boolean, step: string | undefined) => async (turn: Turn): Promise<Turn> => {
+  const review = {
+    id: `review-${++sequence}`, backend: "codex", threadId: turn.threadId, status: "open", prs: [],
+    items: findings ? [{ id: "finding", status: "open", title: "A bug", priority: 1 }] : [],
+  } as unknown as ThreadReview;
+  const arming = new ReviewAutoFixArming();
+  const dispatcher = new ReviewAutoFixDispatcher({
+    getReview: () => review, isThreadArchived: () => false, recordRun: () => {},
+    submitTurn: (request) => registry.submitTurn(request), submitTurnIfIdle: (request) => registry.submitTurnIfIdle(request),
+  });
+  try {
+    arming.starting(turn, findings ? "auto-fix" : "wait", step, await registry.registeredWorkContext(turn)).accepted("review-turn");
+    await end(turn);
+    return await nextTurn(turn, () => {
+      arming.takeOnCompletion(turn, "review-turn", undefined,
+        (text, fix, requestedBy) => dispatcher.onSuccessfulReview(review, "review-turn", text, fix, requestedBy),
+        (requestedBy) => dispatcher.onReviewLanded(review.id, turn, "review-turn", requestedBy));
+      arming.turnEnded(turn, "review-turn", true);
+    });
+  } finally {
+    dispatcher.dispose();
+  }
+};
+const reviewRepair = reviewed(true, undefined);
+const reviewRepairWithStep = reviewed(true, "Then open the PR");
+const reviewNextStep = reviewed(false, "Open the PR");
+
+async function reviewStartFailure(turn: Turn): Promise<Turn> {
+  const requestedBy = await registry.registeredWorkContext(turn);
+  await end(turn);
+  return await nextTurn(turn, () => registry["managedReviewService"]["sendReviewStartFailureNotice"]({
+    backend: "codex", threadId: turn.threadId, requestedBy,
+    failures: [{ error: `No reviewer ${++sequence}`, target: { type: "uncommittedChanges" } }],
+  }));
+}
+
 const carriers = {
+  goalTurn, decisionBatch, reviewRepair, reviewRepairWithStep, reviewNextStep, reviewStartFailure,
   recovery, operatorRetry, failedCompaction, unannouncedCompaction, compaction, restart, dependencyNotice, handoffSummary, workspaceMove,
 };
 type Carrier = keyof typeof carriers;
@@ -410,6 +496,15 @@ it("waits for a steer that is still merging into the turn it carries on", async 
   expect(await origin).toEqual({ kind: "pwragent", causalMessagingAmbiguous: true });
 });
 
+it("keeps another contact's steer out of the turn that repairs a review's findings", async () => {
+  const repair = await reviewRepair(await request("contact"));
+  const steered = await registry.steerTurn({
+    backend: "codex", threadId: repair.threadId, expectedTurnId: repair.turnId, requestId: "during-repair", input: text("Also this"),
+  }, otherContact());
+  expect(steered.disposition).toBe("queued");
+  await expectAuthority(repair, "contact");
+});
+
 it("refuses a continuation of a turn it cannot name", async () => {
   expect(await registry.continuationMessageOrigin({ kind: "pwragent" }, { backend: "codex", threadId: "thread" }))
     .toEqual({ kind: "pwragent", causalMessagingAmbiguous: true });
@@ -424,7 +519,11 @@ it("keeps one authority through any chain of continuations (generated)", async (
     async (actor, steps) => {
       let turn = await request(actor);
       let authority: Authority = actor === "contact" ? "contact" : "operator";
+      let repairing = false;
       for (const next of steps) {
+        // Nothing joins a turn that repairs a review's findings. A steer and a steered /compact both wait for it to end.
+        if (repairing && (next === "steer" || next === "compaction")) continue;
+        repairing = next === "reviewRepair" || next === "reviewRepairWithStep";
         if (next === "steer") {
           await registry.steerTurn({
             backend: "codex", threadId: turn.threadId, expectedTurnId: turn.turnId, requestId: `steer-${++sequence}`, input: text("Also this"),
@@ -445,5 +544,193 @@ it("keeps one authority through any chain of continuations (generated)", async (
     ["contact", ["failedCompaction", "dependencyNotice", "operatorRetry"]],
     ["operator", ["unannouncedCompaction", "contact", "unannouncedCompaction", "failedCompaction"]],
     ["operator", ["recovery", "steer", "handoffSummary", "operator", "restart"]],
+    ["contact", ["reviewRepair", "goalTurn", "steer", "decisionBatch"]],
   ] });
+});
+
+/** Two requesters on one thread. The first one registers the work, and the second writes before it runs. */
+const interleavings = (["contact", "operator"] as const).flatMap((first) => ([
+  ["goal", first], ["batch", first], ["wake", first], ["reply", first],
+] as const));
+
+it.each(interleavings)("keeps a %s with the %s whose turn registered it, whoever wrote since", async (kind, first) => {
+  const second = first === "contact" ? "operator" : "contact";
+  if (kind === "wake" || kind === "reply") {
+    const thread = { backend: "claude" as const, threadId: "claude-thread" };
+    await claudeTurn(thread, "scheduling", first);
+    await claudeTurn(thread, "later", second);
+    await registry["bindSelfStartedTurn"]({ ...thread, turnId: "woken" }, kind === "wake" ? ["scheduling"] : undefined);
+    // Nothing names what a turn answers, so it gets the narrowest authority of both.
+    await expectClaudeAuthority({ ...thread, turnId: "woken" }, kind === "wake" ? first : "ambiguous");
+    return;
+  }
+  const registering = await request(first);
+  if (kind === "goal") await goalReport(registering.threadId, registering.turnId);
+  await end(registering);
+  const later = await request(second, registering.threadId);
+  await expectAuthority(later, second);
+  if (kind === "goal") await goalReport(later.threadId, later.turnId);
+  await end(later);
+  const next = kind === "goal" ? await started(registering.threadId, "goal-turn")
+    : await nextTurn(later, () => registry.deliverDecisionBatchWakeup({ ...registering, batchId: "batch", text: "Batch finished" }));
+  await expectAuthority(next, first);
+});
+
+async function claudeTurn(thread: { backend: "claude"; threadId: string }, turnId: string, actor: Actor) {
+  const starting = registry["beginStartingTurnOrigin"]({ ...thread, origin: origins[actor]() });
+  registry["bindStartingTurnOrigin"](starting, { threadId: thread.threadId, turnId });
+  await registry["persistStartingTurnOrigin"](starting);
+}
+
+async function expectClaudeAuthority(turn: { backend: "claude"; threadId: string; turnId: string }, authority: Authority) {
+  const denied = await registry["dynamicToolPermissionDenied"]("claude", "thread_orchestration", { ...turn, tool: "resource_checkout_discover" });
+  expect(denied).toBe({ contact: "tools.thread_orchestration", ambiguous: "ambiguous_messaging_source", operator: null }[authority]);
+}
+
+it("gives a self-started Claude turn to whoever scheduled it", async () => {
+  const thread = { backend: "claude" as const, threadId: "claude-thread" };
+  const selfStarted = (turnId: string, scheduledBy?: string[]) =>
+    registry["claudeBackend"]["options"].onFollowUpTurnStarted!({ threadId: thread.threadId, turnId, ...(scheduledBy ? { scheduledBy } : {}) });
+  for (const [actor, authority] of [["operator", "operator"], ["contact", "contact"], ["unretained", "ambiguous"]] as const) {
+    await claudeTurn(thread, `turn-of-${actor}`, actor);
+    selfStarted(`woken-by-${actor}`, [`turn-of-${actor}`]);
+    await expectClaudeAuthority({ ...thread, turnId: `woken-by-${actor}` }, authority);
+  }
+  // A wake-up that schedules the next one passes its own authority on.
+  selfStarted("next", ["woken-by-contact"]);
+  await expectClaudeAuthority({ ...thread, turnId: "next" }, "contact");
+  // Claude can open the turn first and name what scheduled it before the model runs.
+  selfStarted("renamed");
+  selfStarted("renamed", ["turn-of-operator"]);
+  await expectClaudeAuthority({ ...thread, turnId: "renamed" }, "operator");
+  selfStarted("both", ["turn-of-operator", "turn-of-contact"]);
+  await expectClaudeAuthority({ ...thread, turnId: "both" }, "ambiguous");
+});
+
+it("gives a self-started ACP turn to everyone the thread has worked for", async () => {
+  const thread = { backend: "acp:grok" as const, threadId: "grok-thread" };
+  const wake = async (turnId: string) => {
+    registry["acpBackend"]["options"].onFollowUpTurnStarted!({ ...thread, turnId });
+    return await registry.readCausalMessagingContext({ ...thread, turnId });
+  };
+  for (const [actor, context] of [
+    ["operator", {}], ["contact", { causalMessagingAmbiguous: true }], ["operator", { causalMessagingAmbiguous: true }],
+  ] as const) {
+    registry["dropStartingTurnOrigin"](registry["beginStartingTurnOrigin"]({ ...thread, origin: origins[actor]() }));
+    expect(await wake(`woken-${++sequence}`)).toEqual(context);
+  }
+});
+
+it("holds a self-started turn on a locked thread for whoever scheduled it", async () => {
+  const thread = { backend: "claude" as const, threadId: "claude-thread" };
+  await claudeTurn(thread, "scheduling", "contact");
+  await claudeTurn(thread, "later", "operator");
+  await registry.setThreadLock({ ...thread, locked: true }, { source: "operator" });
+  await registry["holdBackendSelfStartedTurn"]({ ...thread, prompt: "check", source: "cron", scheduledBy: ["scheduling"] });
+  expect([...registry["threadTurnQueue"].iterateQueuedEntries(thread)].map(({ messageOrigin }) => messageOrigin))
+    .toEqual([{ kind: "pwragent", causalMessagingSource: messaging.source.ref }]);
+});
+
+it("remembers after a restart who set a goal", async () => {
+  for (const actor of ["contact", "operator"] as const) {
+    const setter = await request(actor);
+    const goal = { createdAt: ++sequence };
+    await goalReport(setter.threadId, setter.turnId, goal);
+    await end(setter);
+    const other = await request(actor === "contact" ? "operator" : "contact", setter.threadId);
+    await end(other);
+    savedGoal = {
+      threadId: setter.threadId, objective: "Ship it", status: "active", tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0,
+      updatedAt: ++sequence, ...goal,
+    };
+    await registry.close();
+    launch();
+    // The first report after the launch names the turn that made progress, not the setter.
+    if (actor === "contact") await goalReport(setter.threadId, other.turnId, goal);
+    await expectAuthority(await started(setter.threadId, `goal-turn-${++sequence}`), actor);
+  }
+});
+
+it("keeps a contact's goal theirs when the operator resumes it, and not when the operator sets it", async () => {
+  const setter = await request("contact");
+  savedGoal = {
+    threadId: setter.threadId, objective: "Ship it", status: "paused", tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0,
+    createdAt: ++sequence, updatedAt: ++sequence,
+  };
+  await goalReport(setter.threadId, setter.turnId, savedGoal);
+  await end(setter);
+  const resumed = await nextTurn(setter, () => registry.controlThreadGoal({ threadId: setter.threadId, action: "resume" }));
+  await expectAuthority(resumed, "contact");
+  await end(resumed);
+  const set = await nextTurn(resumed, () => registry.controlThreadGoal({
+    threadId: setter.threadId, action: "set", objective: "Ship it", confirmedObjective: "Ship it",
+  }));
+  await expectAuthority(set, "operator");
+  await end(set);
+  await end(await request("contact", setter.threadId));
+  await expectAuthority(await started(setter.threadId, "goal-turn"), "operator");
+});
+
+it("writes one row for a contact's self-started turn or goal, and none for the operator's turn", async () => {
+  // Only a database on disk has a WAL to measure.
+  const db = StateDb.open(path.join(root, "state.db"));
+  databases.push(db);
+  await registry.close();
+  overlay = new SqliteOverlayStore(db);
+  launch();
+  const thread = { backend: "claude" as const, threadId: "claude-thread" };
+  await claudeTurn(thread, "operator-turn", "operator");
+  await claudeTurn(thread, "contact-turn", "contact");
+  const wake = async (scheduledBy: string) => (await measureSqliteWrites(async () => {
+    registry["bindSelfStartedTurn"]({ ...thread, turnId: `woken-${scheduledBy}` }, [scheduledBy]);
+    await registry.readCausalMessagingContext({ ...thread, turnId: `woken-${scheduledBy}` });
+  })).writes;
+  expect((await wake("operator-turn")).commits).toBe(0);
+  expectSqliteWriteBudget({
+    budgetFile: "self-started-turn-write-budgets.json", scenario: "contact-self-started-turn",
+    note: "One turn a provider starts by itself for a contact's work: one origin row, ~1.2 MB/day at 100 such turns a day. The operator's own write nothing.",
+    writes: await wake("contact-turn"),
+  });
+  const setter = await request("contact");
+  expectSqliteWriteBudget({
+    budgetFile: "self-started-turn-write-budgets.json", scenario: "goal-set-and-two-progress-reports",
+    note: "One Codex goal: one row naming who set it. Progress reports write nothing.",
+    writes: (await measureSqliteWrites(async () => {
+      for (let report = 0; report < 3; report += 1) await goalReport(setter.threadId, setter.turnId);
+      await registry["selfStartedTurns"].goalContext(setter.threadId);
+    })).writes,
+  });
+});
+
+it("saves who asked with a review the agent schedules", async () => {
+  messaging.policy.named = new Set(["tools.thread_orchestration"]);
+  const schedule = vi.spyOn(registry["managedReviewService"] as unknown as { scheduleReviewStart: (params: { request: StartReviewRequest }) => unknown }, "scheduleReviewStart");
+  for (const [actor, requestedBy] of [
+    ["contact", { causalMessagingSource: messaging.source.ref }], ["unretained", { causalMessagingAmbiguous: true }], ["operator", undefined],
+  ] as const) {
+    const turn = await request(actor);
+    const callId = `call-${++sequence}`;
+    await codexClient.emitRequest({
+      method: "item/tool/call",
+      params: {
+        threadId: turn.threadId, turnId: turn.turnId, callId, requestId: callId, namespace: "pwragent", tool: "start_review",
+        arguments: { target: { type: "baseBranch", branch: "main" }, cwd: root, afterReview: "auto-fix", continuation: "Open the PR" },
+      },
+    } as AppServerPendingRequestNotification);
+    expect(schedule).toHaveBeenCalledOnce();
+    const { request: scheduled } = schedule.mock.lastCall![0];
+    expect(scheduled).toMatchObject({ afterReview: "auto-fix", continuation: "Open the PR" });
+    expect(scheduled.requestedBy).toEqual(requestedBy);
+    schedule.mockClear();
+  }
+});
+
+it("marks a local child ambiguous when its contact cannot be verified outside their turn", async () => {
+  for (const [actor, context] of [
+    ["unretained", { causalMessagingAmbiguous: true }], ["contact", { causalMessagingSource: messaging.source.ref }], ["operator", {}],
+  ] as const) {
+    const parent = await request(actor);
+    const { kind, sourceThread: _sourceThread, ...rest } = await registry.buildAgentMessageOrigin(parent);
+    expect([kind, rest]).toEqual(["agent", context]);
+  }
 });

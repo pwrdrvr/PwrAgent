@@ -555,6 +555,7 @@ export class ScheduledThreadActionService {
       ...request.review,
       todo: current.review?.todo,
       messagingSource: current.review?.messagingSource,
+      requestedBy: current.review?.requestedBy,
       // Another machine never sees this choice, so its edits omit it. Keep it
       // for the same reviewer; another one follows the thread.
       cyberAccessProgram: request.review.cyberAccessProgram
@@ -803,6 +804,7 @@ export class ScheduledThreadActionService {
           threadId: action.threadId,
           idempotencyKey: action.id,
           messagingSource: action.review.messagingSource,
+          requestedBy: action.review.requestedBy,
           target: action.review.target,
           delivery: action.review.delivery ?? "inline",
           runMode: action.review.runMode,

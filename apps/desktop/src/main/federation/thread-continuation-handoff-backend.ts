@@ -32,7 +32,7 @@ const HANDOFF_IDLE_POLL_MS = 250;
 export type ContinuationHandoffRegistry = Pick<DesktopBackendRegistry,
   | "withThreadHandoff" | "resolveHandoffSourceCwd" | "readThread" | "getCachedThreadSummary"
   | "getActiveTurnForThread" | "steerTurn" | "interruptTurn" | "startTurn" | "waitForThreadTurnsToEnd"
-  | "continuationMessageOrigin" | "isThreadTurnOccupied" | "listBackends" | "startThread" | "renameThread" | "setThreadLock">;
+  | "continuationMessageOrigin" | "registeredWorkContext" | "isThreadTurnOccupied" | "listBackends" | "startThread" | "renameThread" | "setThreadLock">;
 
 export function handoffBackendLabel(backend: AppServerBackendKind): string {
   if (backend === "codex") return "Codex";
@@ -156,7 +156,9 @@ export function createContinuationHandoffBackend(deps: {
         registry.resolveHandoffSourceCwd(backend, threadId),
       ]);
       const title = registry.getCachedThreadSummary({ backend, threadId })?.title?.trim();
+      const requestedBy = await registry.registeredWorkContext({ backend, threadId, turnId: latestRequestedTurnId(replay.entries) });
       return {
+        ...(Object.keys(requestedBy).length ? { requestedBy } : {}),
         ...(cwd ? { cwd } : {}),
         ...(title ? { title } : {}),
         historyDigest: deps.historyDigest(replay),
@@ -304,6 +306,7 @@ export function createContinuationHandoffBackend(deps: {
         await registry.startTurn({
           backend: params.backend, threadId,
           input: [{ type: "text", text: params.prompt }],
+          ...(params.messageOrigin ? { messageOrigin: params.messageOrigin } : {}),
           clientUserMessageId: `handoff:${params.handoffId}`,
           ...(params.executionMode ? { executionMode: params.executionMode } : {}),
           ...(params.model ? { model: params.model } : {}),

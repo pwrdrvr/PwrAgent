@@ -12606,6 +12606,7 @@ describe("CodexAppServerClient", () => {
         method: "thread/goal/updated",
         params: {
           threadId: "thread-2",
+          turnId: "turn-of-the-setter",
           goal: { ...goal, createdAt: 1 },
         },
       });
@@ -12614,7 +12615,9 @@ describe("CodexAppServerClient", () => {
 
       await vi.waitFor(() => expect(notifications).toContainEqual(status));
       expect(notifications).toEqual([
-        { method: "thread/goal/updated", params: { threadId: "thread-2", goal } },
+        { method: "thread/goal/updated", params: {
+          threadId: "thread-2", turnId: "turn-of-the-setter", goal: { ...goal, createdAt: 1 },
+        } },
         { method: "thread/goal/cleared", params: { threadId: "thread-2" } },
         status,
       ]);

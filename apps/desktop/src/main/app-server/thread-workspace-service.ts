@@ -227,7 +227,7 @@ type CheckoutOccupantRequest = {
 export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   "assertThreadNotLocked" | "findThreadForWorkspaceHandoff" | "getCachedThreadSummary"
   | "getClient" | "getPendingRequestForThread" | "invalidateThreadListCache" | "isLiveDynamicToolCall"
-  | "publishLocalEvent" | "continuationMessageOrigin" | "readCausalMessagingContext" | "readDelegatedTurnAncestry"
+  | "publishLocalEvent" | "continuationMessageOrigin" | "registeredWorkContext" | "readDelegatedTurnAncestry"
   | "readProjectPathRedirects" | "renameThread" | "resolveAgentCallerExecutionMode"
   | "resolveCodexThreadExecutionModeForActiveTurn" | "resolveModelSettings" | "resolveThreadEnvironmentCwd"
   | "threadHasActiveTurn" | "withCodexThreadClient"
@@ -2901,7 +2901,7 @@ export class ThreadWorkspaceService {
     const sourceBackend = request.context.backend;
     const sourceThreadId = request.context.threadId;
     const sourceTurnId = request.context.turnId?.trim();
-    const causalContext = await this.host().readCausalMessagingContext(request.context);
+    const causalContext = await this.host().registeredWorkContext(request.context);
     if (
       !sourceTurnId ||
       !this.host().isLiveDynamicToolCall(sourceBackend, {

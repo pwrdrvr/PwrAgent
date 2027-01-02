@@ -123,6 +123,15 @@ message. Any new automatic turn start must do the same or name the source
 captured when its work was registered: a turn without a source reads as the
 local operator's and is unrestricted.
 
+Work registered for later uses `registeredWorkContext`, or passes the
+registering turn to `deliverOwnerWakeup` as `registeredIn`. A review carries it
+as `StartReviewRequest.requestedBy`, which never crosses Federation. A turn the
+provider starts by itself is bound by `SelfStartedTurnAuthority` in
+`self-started-turn-authority.ts`, to the turns that scheduled it. A tool call
+waits for that record. [Source retention across
+wakes](messaging-rbac.md#source-retention-across-wakes) says who each one acts
+for.
+
 `list_messaging_surfaces` returns authorized candidates ordered by descending
 human interaction time, with a separate causal recommendation, stable selectors,
 revision, route, conversation hierarchy and operation capabilities. Newer traffic

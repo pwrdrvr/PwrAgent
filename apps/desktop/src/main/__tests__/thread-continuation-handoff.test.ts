@@ -113,6 +113,40 @@ describe("continuation handoff", () => {
     expect([...new Set(phases)]).toEqual(["summarize", "package", "send", "import"]);
   });
 
+  it.each([
+    ["a local contact", { causalMessagingSource: { ownerId: "owner", requestId: "request" } },
+      { causalMessagingSource: { ownerId: "owner", requestId: "request", instanceId: "pwr_sender" } }],
+    ["a contact another machine verifies", { causalMessagingSource: { ownerId: "owner", requestId: "request", instanceId: "pwr_third" } },
+      { causalMessagingSource: { ownerId: "owner", requestId: "request", instanceId: "pwr_third" } }],
+    ["nobody who can be verified", { causalMessagingAmbiguous: true }, { causalMessagingAmbiguous: true }],
+    ["the operator, or an older sender", undefined, undefined],
+  ] as const)("starts the moved thread for %s", async (_name, requestedBy, received) => {
+    const { sender, senderSide, receiverSide } = await setup();
+    senderSide.backend.readHandoffSource.mockResolvedValue({
+      historyDigest: "digest-1", backendLabel: "Codex", ...(requestedBy ? { requestedBy } : {}),
+    });
+    await sender.send({
+      sourceThreadId: "source-thread", sourceBackend: "codex", targetInstanceId: "pwr_receiver", operation: "copy",
+      continuation: { backend: "claude" },
+    });
+    expect(receiverSide.backend.startContinuation.mock.calls[0]![0].messageOrigin)
+      .toEqual(received ? { kind: "pwragent", ...received } : undefined);
+  });
+
+  it.each([
+    {}, { causalMessagingAmbiguous: false }, { causalMessagingSource: { ownerId: "owner" } }, "contact",
+  ])("refuses a package whose contact is malformed: %j", async (requestedBy) => {
+    const { sender, senderSide, receiverSide } = await setup();
+    senderSide.backend.readHandoffSource.mockResolvedValue({
+      historyDigest: "digest-1", backendLabel: "Codex", requestedBy: requestedBy as never,
+    });
+    await expect(sender.send({
+      sourceThreadId: "source-thread", sourceBackend: "codex", targetInstanceId: "pwr_receiver", operation: "copy",
+      continuation: { backend: "claude" },
+    })).rejects.toThrow("invalid thread handoff package");
+    expect(receiverSide.backend.startContinuation).not.toHaveBeenCalled();
+  });
+
   it("locks the source with a link to its continuation only after the receiver acknowledges", async () => {
     const { sender, senderSide, receiverSide } = await setup();
     const result = await sender.send({

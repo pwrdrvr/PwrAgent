@@ -13,6 +13,25 @@ function tracker(start = 1_000_000) {
 }
 
 describe("ClaudeSessionWakeTracker", () => {
+  it("keeps the turn that scheduled each wake, and does not publish it", () => {
+    const { wakes, now } = tracker();
+    wakes.applyToolResult("ScheduleWakeup", { prompt: "/loop deploy" }, { scheduledFor: now() + MINUTE }, "turn-1");
+    wakes.applyToolResult("CronCreate", { cron: "*/5 * * * *", prompt: "check CI" }, { id: "ci", recurring: true }, "turn-2");
+    const crons = [
+      { id: "deploy", schedule: "5 14 3 11 *", recurring: false, prompt: "/loop deploy" },
+      { id: "ci", schedule: "*/5 * * * *", recurring: true, prompt: "check CI" },
+      // No tool result reported this one, so the turn that ended here scheduled it.
+      { id: "late", schedule: "0 9 * * *", recurring: true, prompt: "morning" },
+    ];
+    wakes.replace(crons, "turn-3");
+    wakes.replace(crons, "turn-4");
+    expect(wakes.scheduledBy("/loop deploy")).toEqual(["turn-1"]);
+    expect(wakes.scheduledBy("check CI")).toEqual(["turn-2"]);
+    expect(wakes.scheduledBy("morning")).toEqual(["turn-3"]);
+    expect(wakes.scheduledBy("expanded").sort()).toEqual(["turn-1", "turn-2", "turn-3"]);
+    expect(wakes.pending().every((wake) => !("turnId" in wake))).toBe(true);
+  });
+
   it("keeps a /loop wake-up's time and reason, and takes its id from the Stop hook", () => {
     const { wakes, now } = tracker();
     wakes.applyToolResult("ScheduleWakeup",

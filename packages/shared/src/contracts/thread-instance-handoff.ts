@@ -1,3 +1,4 @@
+import type { CausalMessagingContext } from "../messaging-causal-context";
 import type { AppServerBackendKind, AppServerThreadReplay, ThreadExecutionMode } from "./normalized-app-server";
 
 /**
@@ -143,6 +144,8 @@ export type ThreadHandoffContinuation = {
   summarySource: ThreadHandoffSummaryMode;
   /** The whole first prompt, summary included. */
   prompt: string;
+  /** Whoever the thread last acted for. Absent for its operator, and from older senders. */
+  requestedBy?: CausalMessagingContext;
 };
 
 /**

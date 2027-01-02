@@ -169,6 +169,9 @@ export interface RegistryHostPorts {
     notice: AppServerThreadMessageOrigin,
     earlier: { backend: AppServerBackendKind; threadId: string; turnId?: string },
   ): Promise<AppServerThreadMessageOrigin>;
+  registeredWorkContext(
+    turn: { backend: AppServerBackendKind; threadId: string; turnId?: string },
+  ): Promise<Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">>;
   readCausalMessagingContext(
     context: { backend: AppServerBackendKind; threadId: string; turnId?: string },
   ): Promise<

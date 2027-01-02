@@ -1,0 +1,4 @@
+{
+  "goal-set-and-two-progress-reports": {"commits": 1, "note": "One Codex goal: one row naming who set it. Progress reports write nothing.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
+  "contact-self-started-turn": {"commits": 1, "note": "One turn a provider starts by itself for a contact's work: one origin row, ~1.2 MB/day at 100 such turns a day. The operator's own write nothing.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1}
+}

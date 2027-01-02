@@ -1,5 +1,6 @@
 import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 import type { ThreadHandoffPackageV3 } from "@pwragent/shared/contracts/thread-instance-handoff";
+import type { CausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import {
   THREAD_HANDOFF_INSTRUCTIONS_MAX_LENGTH,
   THREAD_HANDOFF_SUMMARY_MAX_LENGTH,
@@ -77,6 +78,16 @@ export function decodeContinuationHandoff(bytes: Buffer): { manifest: ThreadHand
   return result;
 }
 
+function isCausalContext(value: CausalMessagingContext): boolean {
+  if (!value || typeof value !== "object") return false;
+  const source = value.causalMessagingSource;
+  if (value.causalMessagingAmbiguous !== undefined) return value.causalMessagingAmbiguous === true && source === undefined;
+  return Boolean(source) && typeof source === "object"
+    && [source.ownerId, source.requestId].every((id) => typeof id === "string" && id.length > 0 && id.length <= 1024)
+    && [source.instanceId, source.connectionId, source.surfaceSelector]
+      .every((id) => id === undefined || (typeof id === "string" && id.length <= 1024));
+}
+
 /** Checks everything a peer sent before any of it is used. */
 export function validateContinuationManifest(value: ThreadHandoffPackageV3, sections: ThreadContinuationSections): void {
   const continuation = value?.continuation;
@@ -91,6 +102,7 @@ export function validateContinuationManifest(value: ThreadHandoffPackageV3, sect
     || (continuation.model !== undefined && (typeof continuation.model !== "string" || continuation.model.length > 256))
     || (continuation.reasoningEffort !== undefined && (typeof continuation.reasoningEffort !== "string" || continuation.reasoningEffort.length > 64))
     || (continuation.executionMode !== undefined && !["default", "auto", "full-access"].includes(continuation.executionMode))
+    || (continuation.requestedBy !== undefined && !isCausalContext(continuation.requestedBy))
     || !["agent", "digest"].includes(continuation.summarySource)
     || typeof continuation.summary !== "string" || !continuation.summary.trim()
     || continuation.summary.length > THREAD_HANDOFF_SUMMARY_MAX_LENGTH

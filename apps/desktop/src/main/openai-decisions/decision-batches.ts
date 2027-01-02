@@ -114,6 +114,8 @@ export type DecisionBatchStatusFilter = "all" | "succeeded" | "failed" | "skippe
 export type DecisionBatchRecord = {
   batchId: string;
   caller: DecisionBatchCaller;
+  /** The turn that started it, whose contact its wake-up keeps. Not saved. */
+  turnId?: string;
   decisionId: string;
   name: string;
   version: number;

@@ -13,6 +13,8 @@ import type { AppServerBackendWake } from "@pwragent/shared/contracts/normalized
 export type ClaudeSessionWake = AppServerBackendWake & {
   /** When this process first saw the wake; held in memory only. */
   firstSeenAt: number;
+  /** The turn that scheduled it. */
+  turnId?: string;
 };
 
 /**
@@ -34,7 +36,7 @@ const FIRE_SKEW_MS = 60_000;
 const CLIPPED_PROMPT_MARKER = /… \[\+\d+ chars\]$/;
 
 /** A `ScheduleWakeup` result whose cron id the CLI does not report. */
-type PendingLoopWakeup = { prompt: string; scheduledFor: number; reason?: string; seenAt: number };
+type PendingLoopWakeup = { prompt: string; scheduledFor: number; reason?: string; seenAt: number; turnId?: string };
 
 /**
  * Tracks the wakes one Claude process will start on its own. The Stop hook's
@@ -48,8 +50,11 @@ export class ClaudeSessionWakeTracker {
 
   constructor(private readonly now: () => number = Date.now) {}
 
-  /** The Stop hook's set. Undefined means a CLI that does not report one. */
-  replace(crons: readonly SessionCronSummary[] | undefined): void {
+  /**
+   * The Stop hook's set. Undefined means a CLI that does not report one. Every
+   * turn ends in one, so a wake first seen here came from the ending turn.
+   */
+  replace(crons: readonly SessionCronSummary[] | undefined, endingTurnId?: string): void {
     if (!crons) return;
     const now = this.now();
     const unclaimed = [...this.loopWakeups];
@@ -72,6 +77,7 @@ export class ClaudeSessionWakeTracker {
         ...(known?.reason ?? wakeup?.reason ? { reason: known?.reason ?? wakeup?.reason } : {}),
         ...(fireAt !== undefined ? { nextFireAt: fireAt } : {}),
         firstSeenAt: known?.firstSeenAt ?? wakeup?.seenAt ?? now,
+        turnId: (known ?? wakeup)?.turnId ?? endingTurnId,
       });
     }
     this.wakes.clear();
@@ -80,7 +86,7 @@ export class ClaudeSessionWakeTracker {
   }
 
   /** A `ScheduleWakeup`, `CronCreate` or `CronDelete` result. */
-  applyToolResult(toolName: string, input: unknown, response: unknown): void {
+  applyToolResult(toolName: string, input: unknown, response: unknown, turnId?: string): void {
     const fields = record(input);
     const output = record(response);
     if (!fields || !output) return;
@@ -97,6 +103,7 @@ export class ClaudeSessionWakeTracker {
         scheduledFor: output.scheduledFor,
         ...(typeof fields.reason === "string" && fields.reason.trim() ? { reason: fields.reason } : {}),
         seenAt: this.now(),
+        turnId,
       });
     } else if (toolName === "CronCreate") {
       if (typeof output.id !== "string" || typeof fields.cron !== "string" || typeof fields.prompt !== "string") return;
@@ -114,6 +121,7 @@ export class ClaudeSessionWakeTracker {
         ...(typeof output.humanSchedule === "string" && output.humanSchedule.trim() ? { humanSchedule: output.humanSchedule } : {}),
         ...(fireAt !== undefined ? { nextFireAt: fireAt } : {}),
         firstSeenAt: now,
+        turnId,
       });
     } else if (toolName === "CronDelete") {
       if (typeof output.id === "string") this.wakes.delete(output.id);
@@ -126,7 +134,7 @@ export class ClaudeSessionWakeTracker {
    */
   pending(): AppServerBackendWake[] {
     const now = this.prune();
-    const rows: AppServerBackendWake[] = [...this.wakes.values()].map(({ firstSeenAt, nextFireAt, ...wake }) => ({
+    const rows: AppServerBackendWake[] = [...this.wakes.values()].map(({ firstSeenAt, nextFireAt, turnId: _turnId, ...wake }) => ({
       ...wake,
       // A recurring job's first fire time goes stale once it passes.
       ...(nextFireAt !== undefined && !(wake.recurring && nextFireAt <= now) ? { nextFireAt } : {}),
@@ -181,6 +189,16 @@ export class ClaudeSessionWakeTracker {
       return true;
     }
     return dueWake ? this.wakes.delete(dueWake.id) : false;
+  }
+
+  /**
+   * The turns that can have scheduled a fire, by its prompt. A /loop fire can
+   * submit expanded text, so a prompt no wake has could be any of them.
+   */
+  scheduledBy(prompt: string): string[] {
+    const wakes = [...this.loopWakeups, ...this.wakes.values()];
+    const matches = wakes.filter((wake) => wake.prompt === prompt || samePrompt(prompt, wake.prompt));
+    return (matches.length ? matches : wakes).flatMap(({ turnId }) => turnId ?? []);
   }
 
   /** Whether any wake is still to come; cheaper than `pending()`. */

@@ -271,6 +271,7 @@ import type { StackThreadRef } from "@pwragent/owner-core/stacks/stack-coordinat
 import type { StackThreadActivity } from "../stacks/stack-reader";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
 import { downstreamCausalMessagingContext, mergeCausalMessagingContext } from "./causal-messaging-context";
+import { SelfStartedTurnAuthority } from "./self-started-turn-authority";
 import { isHostNoticeSteer, QUIET_RESTART_STEER_ORIGIN } from "./host-notice-steer-origins";
 import { rememberBoundedMap } from "../bounded-map";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -708,6 +709,7 @@ import {
   refusesContactFullAccess,
   sameCausalMessagingSource,
   transcriptMessageOrigin,
+  type CausalMessagingContext,
 } from "@pwragent/shared/messaging-causal-context";
 import type { PwrAgentStarMapHandler } from "../agent-tools/pwragent-star-map-agent-tools";
 import {
@@ -1651,16 +1653,21 @@ export class DesktopBackendRegistry {
       await client.readThreadGoal?.({ threadId })),
     set: (threadId, status, objective) => this.withActiveCodexThreadClient(threadId, async (client) => {
       if (!client.setThreadGoal) throw new Error("This Codex version doesn’t support goals.");
-      return await client.setThreadGoal({ threadId, status, ...(objective === undefined ? {} : { objective }) });
+      const goal = await client.setThreadGoal({ threadId, status, ...(objective === undefined ? {} : { objective }) });
+      if (objective !== undefined) await this.selfStartedTurns.operatorSetGoal(threadId, goal);
+      return goal;
     }),
     clear: (threadId) => this.withActiveCodexThreadClient(threadId, async (client) => {
       if (!client.clearThreadGoal) throw new Error("This Codex version doesn’t support goals.");
       return await client.clearThreadGoal({ threadId });
     }),
-    submit: async (threadId, queueEntryId, message) => {
+    submit: async (threadId, queueEntryId, message, resumed) => {
+      // Resuming a goal approves its work again. It does not take the goal over.
+      const context = resumed ? await this.selfStartedTurns.goalContext(threadId) ?? {} : {};
       const result = await this.submitTurn({
         backend: "codex", threadId, queueEntryId,
         input: [{ type: "text", text: message }],
+        ...(Object.keys(context).length ? { messageOrigin: { kind: "pwragent" as const, ...context } } : {}),
       });
       return result.status === "queued";
     },
@@ -1994,6 +2001,60 @@ export class DesktopBackendRegistry {
     return { ...notice, ...downstreamCausalMessagingContext(origin, this.currentTurnInputSource(turn) === "messaging") };
   }
 
+  /** What work an agent registered during this turn may carry of its contact. */
+  async registeredWorkContext(turn: { backend: AppServerBackendKind; threadId: string; turnId?: string }): Promise<CausalMessagingContext> {
+    const { kind: _kind, ...context } = await this.continuationMessageOrigin({ kind: "pwragent" }, turn);
+    return context;
+  }
+
+  private readonly selfStartedTurns = new SelfStartedTurnAuthority({
+    readTurn: async (turn) => await this.registeredWorkContext(turn),
+    read: async (thread, id) => (await this.overlayStore.readThreadMessageOrigins?.({ ...thread, messageIds: [id] }))?.[id],
+    persist: async (thread, id, origin) => await this.persistThreadMessageOrigin({ ...thread, messageId: id, origin }),
+    turnRecordId: buildTurnCausalMessagingContextId,
+  });
+
+  /** A provider started this turn by itself, for work that `scheduledBy` left behind. */
+  bindSelfStartedTurn(
+    turn: { backend: AppServerBackendKind; threadId: string; turnId: string }, scheduledBy?: readonly string[],
+  ): void {
+    void this.selfStartedTurns.bind(turn, async () => await this.selfStartedTurns.scheduled(turn, scheduledBy));
+  }
+
+  /** Turn starts waiting on Codex. Until one answers, a new turn can be the one it asked for. */
+  private readonly codexTurnStarts = new Map<string, { pending: number; accepted?: string }>();
+
+  private beginCodexTurnStart(threadId: string): (acceptedTurnId?: string) => void {
+    const starts = this.codexTurnStarts.get(threadId) ?? { pending: 0 };
+    starts.pending += 1;
+    this.codexTurnStarts.set(threadId, starts);
+    return (acceptedTurnId) => {
+      starts.pending -= 1;
+      if (acceptedTurnId) starts.accepted = acceptedTurnId;
+    };
+  }
+
+  /**
+   * Codex continues an active goal in turns PwrAgent did not ask for. Such a
+   * turn acts for whoever set the goal. For a goal PwrAgent did not see being
+   * set, it acts for whoever the turn before it acted for.
+   */
+  private bindGoalTurn(threadId: string, turnId: string): void {
+    const starts = this.codexTurnStarts.get(threadId);
+    const previous = this.codexRequestedTurns.get(threadId);
+    if (isPendingTurnId(threadId, turnId) || starts?.pending || starts?.accepted === turnId
+      || previous?.compacting || previous?.compaction === turnId || previous?.requested === turnId) return;
+    const turn = { backend: "codex" as const, threadId, turnId };
+    if (this.currentTurnInputSource(turn) !== "unknown" || this.context.turnState.retryOperation(threadId)?.kind === "compact") return;
+    void this.selfStartedTurns.bind(turn, async () => {
+      const goal = this.threadGoals.observedGoal(threadId)
+        ?? await this.withActiveCodexThreadClient(threadId, async (client) => await client.readThreadGoal?.({ threadId }));
+      if (!goal || goal.status === "complete") return {};
+      return await this.selfStartedTurns.goalContext(threadId, goal)
+        ?? (previous?.requested ? await this.registeredWorkContext({ ...turn, turnId: previous.requested }) : {});
+    });
+  }
+
   /**
    * Codex runs a compaction between turns as its own turn with no origin. Per
    * thread: the last turn somebody requested, and a compaction that followed
@@ -2034,6 +2095,7 @@ export class DesktopBackendRegistry {
     allowUnbound = true,
   ): Promise<AppServerThreadMessageOrigin | undefined> {
     if (!context.turnId) return undefined;
+    const selfStarted = await this.selfStartedTurns.bound(context);
     const starting = this.findStartingTurnOrigin(context);
     const causalId = buildTurnCausalMessagingContextId(context.turnId);
     const promptId = buildTurnUserMessageOriginId(context.turnId);
@@ -2045,7 +2107,7 @@ export class DesktopBackendRegistry {
     return origins[causalId]
       ?? (starting?.turnId ? starting.origin : undefined)
       ?? origins[promptId]
-      ?? (allowUnbound ? starting?.origin : undefined);
+      ?? (selfStarted ? { kind: "pwragent", ...selfStarted } : allowUnbound ? starting?.origin : undefined);
   }
 
   /** The origin bound to this turn, else the thread's origin still awaiting its turn id. */
@@ -2109,6 +2171,8 @@ export class DesktopBackendRegistry {
     reviewFix?: boolean;
     input?: readonly AppServerTurnInputItem[];
   }): StartingTurnOrigin | undefined {
+    this.selfStartedTurns.noteRequest(params,
+      downstreamCausalMessagingContext(params.origin, params.turnInputSource === "messaging"));
     const reviewFix = isReviewFixTurnInput({
       reviewFix: params.reviewFix,
       messageOrigin: params.origin,
@@ -3142,6 +3206,8 @@ export class DesktopBackendRegistry {
       publishLiveTokenMiserLedgerEntryInOrder: (...args: Parameters<ThreadUsageLedger["publishLiveTokenMiserLedgerEntryInOrder"]>) => this.threadUsageLedger.publishLiveTokenMiserLedgerEntryInOrder(...args),
       publishLocalEvent: (...args: Parameters<typeof this.publishLocalEvent>) => this.publishLocalEvent(...args),
       publishNativeVoiceMcpToolCall: (call: CodexAgentToolMcpResult) => this.publishNativeVoiceMcpToolCall(call),
+      registeredWorkContext: (...args: Parameters<typeof this.registeredWorkContext>) => this.registeredWorkContext(...args),
+      bindSelfStartedTurn: (...args: Parameters<typeof this.bindSelfStartedTurn>) => this.bindSelfStartedTurn(...args),
       continuationMessageOrigin: (...args: Parameters<typeof this.continuationMessageOrigin>) => this.continuationMessageOrigin(...args),
       readCausalMessagingContext: (...args: Parameters<typeof this.readCausalMessagingContext>) => this.readCausalMessagingContext(...args),
       factoryRoutingAccess: async (caller: import("../agent-tools/agent-tool-definition").AgentToolCallContext) => {
@@ -4338,14 +4404,21 @@ export class DesktopBackendRegistry {
     threadId: string;
     batchId: string;
     text: string;
+    turnId?: string;
   }): Promise<void> {
-    return this.deliverOwnerWakeup(params, "decision-batch:" + params.batchId, "Decision batch finished", params.batchId);
+    return this.deliverOwnerWakeup({
+      backend: params.backend, threadId: params.threadId, text: params.text, registeredIn: { turnId: params.turnId },
+    }, "decision-batch:" + params.batchId, "Decision batch finished", params.batchId);
   }
 
   readonly usesDurableRoleDeliveryFence = true;
 
+  /**
+   * `registeredIn` is the turn whose agent asked for the work. Its contact
+   * keeps their limits in the wake-up. Work the operator started has none.
+   */
   async deliverOwnerWakeup(
-    params: { backend: string; threadId: string; text: string },
+    params: { backend: string; threadId: string; text: string; registeredIn?: { turnId?: string } },
     queueEntryId: string,
     title: string,
     reference: string,
@@ -4356,7 +4429,11 @@ export class DesktopBackendRegistry {
       threadId: params.threadId,
       input: [{ type: "text" as const, text: params.text }],
       origin: "automation" as const,
-      messageOrigin: { kind: "pwragent" as const },
+      messageOrigin: params.registeredIn
+        ? await this.continuationMessageOrigin({ kind: "pwragent" }, {
+          backend: params.backend as AppServerBackendKind, threadId: params.threadId, ...params.registeredIn,
+        })
+        : { kind: "pwragent" as const },
     };
     const lock = await this.readThreadLock(wake.backend, wake.threadId);
     if (lock) {
@@ -14626,8 +14703,10 @@ export class DesktopBackendRegistry {
     threadId: string;
     prompt: string;
     source: ClaudeSelfStartedTurnSource;
+    scheduledBy?: string[];
   }): Promise<boolean> {
     const identity = { backend: params.backend, threadId: params.threadId };
+    const context = await this.selfStartedTurns.scheduled(identity, params.scheduledBy);
     return await this.admitThreadAttachments({ ...identity, input: [{ type: "text", text: params.prompt }] }, async (input, onAdmission) => {
       // Deduplicate inside the existing admission reservation. Concurrent hooks
       // see the first accepted row even while its lifecycle publication awaits.
@@ -14647,7 +14726,7 @@ export class DesktopBackendRegistry {
         id: `${SELF_STARTED_TURN_ENTRY_PREFIX}${randomUUID()}`,
         input,
         origin: "manual",
-        messageOrigin: { kind: "pwragent" },
+        messageOrigin: { kind: "pwragent", ...context },
         title: selfStartedTurnTitle(params.source),
       }, threadLockRefusalMessage(lock), { onAdmission });
       return true;
@@ -17802,7 +17881,15 @@ export class DesktopBackendRegistry {
                 () => this.threadTurnQueue.getQueuedEntries(params).length > 0,
               ));
             }
-            return await this.submitReportOrTurn(params, start);
+            const settled = this.beginCodexTurnStart(params.threadId);
+            try {
+              const turn = await this.submitReportOrTurn(params, start);
+              settled(turn.turnId);
+              return turn;
+            } catch (error) {
+              settled();
+              throw error;
+            }
           });
           activeTurnMode = effectiveMode;
           return started;
@@ -19773,9 +19860,11 @@ export class DesktopBackendRegistry {
         if (isCausalMessagingContext(previous) || isCausalMessagingContext(messageOrigin)) {
           // `user:<turnId>` is also the first prompt's displayed origin, and
           // the steerer did not write that prompt. Keep routing in its own row.
+          const merged = mergeCausalMessagingContext([previous, messageOrigin]);
+          this.selfStartedTurns.noteRequest(turn, merged);
           await this.persistThreadMessageOrigin({ backend: turn.backend, threadId: turn.threadId,
             messageId: buildTurnCausalMessagingContextId(turn.turnId),
-            origin: { kind: messageOrigin.kind, ...mergeCausalMessagingContext([previous, messageOrigin]) } });
+            origin: { kind: messageOrigin.kind, ...merged } });
         }
       });
     }
@@ -25130,7 +25219,8 @@ export class DesktopBackendRegistry {
       onRequest: (request: AppServerPendingRequestNotification) => this.handleServerRequest(backend, request),
       onNotification: async (notification: AppServerNotification) => {
         if (backend === "codex" && notification.method === "thread/goal/updated") {
-          const { threadId, goal } = (notification as Extract<AppServerNotification, { method: "thread/goal/updated" }>).params;
+          const { threadId, turnId, goal } = (notification as Extract<AppServerNotification, { method: "thread/goal/updated" }>).params;
+          this.selfStartedTurns.observeGoal(threadId, goal, turnId);
           this.threadGoals.observe(threadId, goal);
           return;
         }
@@ -25206,6 +25296,7 @@ export class DesktopBackendRegistry {
             const started = notification as Extract<AppServerNotification, { method: "turn/started" }>;
             void this.guardLockedGoalTurn(started);
             const candidate = this.context.turnState.retryOperation(started.params.threadId);
+            this.bindGoalTurn(started.params.threadId, turnIdFromStartedNotification(started));
             this.observeCodexRequestedTurn(started.params.threadId, turnIdFromStartedNotification(started), "started");
             if (candidate?.kind === "compact") {
               this.context.turnState.updateRetry(candidate, {
@@ -29595,19 +29686,22 @@ export class DesktopBackendRegistry {
   }
 
   async buildAgentFederationMessageOrigin(params: PwrAgentFederationContext): Promise<AppServerThreadMessageOrigin> {
-    const origin = await this.readTurnCausalMessagingOrigin(params);
-    // Live-only providers authorize the caller on its owner. Leave a durable
-    // denial marker on the child rather than transferring an unverified actor.
-    return this.buildAgentMessageOrigin(params,
-      downstreamCausalMessagingContext(origin, this.currentTurnInputSource(params) === "messaging"));
+    return this.buildAgentMessageOrigin(params);
   }
 
+  /**
+   * Live-only providers authorize a contact only inside the turn that answers
+   * them. Work sent to another thread carries a durable denial marker instead
+   * of an unverified contact.
+   */
   async buildAgentMessageOrigin(params: {
     backend: AppServerBackendKind;
     threadId: string;
     turnId?: string;
   }, capturedCausality?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">): Promise<AppServerThreadMessageOrigin> {
-    const causalContext = capturedCausality ?? await this.readCausalMessagingContext(params);
+    const causalContext = capturedCausality ?? downstreamCausalMessagingContext(
+      await this.readTurnCausalMessagingOrigin(params), this.currentTurnInputSource(params) === "messaging",
+    );
     const sourceThread = await this.resolveThread(params).catch(() => undefined);
     const voiceLabel = this.isPrivateDirectorWorker(params.backend, params.threadId) ? this.directorWorker?.label : undefined;
     const sourceTitle = voiceLabel ?? sourceThread?.title.trim();
