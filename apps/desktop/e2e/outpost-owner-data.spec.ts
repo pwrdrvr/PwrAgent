@@ -201,6 +201,7 @@ test("viewer pause, order and held Retry controls act on the mounted owner's que
     await expect.poll(async () => (await queue()).entries.find(entry => entry.queueEntryId === first.queueEntryId)?.paused).toBe(true);
     await row("Invented first waiting input").getByRole("button", { name: "Resume", exact: true }).click();
     await expect.poll(async () => Boolean((await queue()).entries.find(entry => entry.queueEntryId === first.queueEntryId)?.paused)).toBe(false);
+    await expect(row("Invented first waiting input").getByRole("button", { name: "Pause", exact: true })).toBeVisible();
     await row("Invented second waiting input").getByRole("button", { name: /^Reorder:/ }).press("ArrowUp");
     await expect.poll(async () => (await queue()).entries.map(entry => entry.queueEntryId)).toEqual([second.queueEntryId, first.queueEntryId]);
     await outpost.client.cancelQueuedTurn({ queueEntryId: first.queueEntryId! });

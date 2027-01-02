@@ -582,6 +582,29 @@ function isEditingOutsideComposer(): boolean {
     && !focused.closest("form.composer");
 }
 
+function focusOnNextFrameIfUnmoved(
+  focus: () => void,
+  options?: {
+    beforeFocus?: () => void;
+    allowCurrent?: (current: Element) => boolean;
+  },
+): void {
+  const origin = document.activeElement;
+  requestAnimationFrame(() => {
+    options?.beforeFocus?.();
+    const current = document.activeElement;
+    if (
+      current
+      && current !== document.body
+      && current !== origin
+      && !options?.allowCurrent?.(current)
+    ) {
+      return;
+    }
+    focus();
+  });
+}
+
 export type { ComposerReviewSetup } from "./useReviewCardStart";
 
 export type ComposerProps = {
@@ -3975,8 +3998,11 @@ function useComposerController(props: ComposerProps) {
     recentFileAuthorityKeyRef.current = filesystemAuthorityKey;
     const inputRef = useRef<ComposerInputHandle>(null);
     // A queued thumbnail's lightbox can close after its row has gone (the
-    // message was sent); focus then comes back to the input.
-    const focusComposerInput = (): void => inputRef.current?.focus();
+    // message was sent); focus then comes back to the input. Focus
+    // synchronously so focus retention and fallback handoffs settle in the
+    // same turn instead of queuing a next-frame focus that can steal focus
+    // after the user or another control has already moved it elsewhere.
+    const focusComposerInput = (): void => inputRef.current?.focus({ synchronous: true });
     // A control that removes itself while focused (a review target that
     // starts the review, Start review, Remove on an attachment) hands the
     // keyboard back to the input instead of dropping it on <body>.
@@ -5628,14 +5654,20 @@ function useComposerController(props: ComposerProps) {
     });
     saveComposerDraftSnapshot(composerScopeKey, snapshot);
     setSendError(undefined);
-    requestAnimationFrame(() => {
-      recoveringDraftRef.current = false;
-      inputRef.current?.focus();
-      inputRef.current?.setSelectionRange(0, 0);
-      requestAnimationFrame(() => {
+    focusOnNextFrameIfUnmoved(
+      () => {
+        inputRef.current?.focus({ synchronous: true });
         inputRef.current?.setSelectionRange(0, 0);
-      });
-    });
+        requestAnimationFrame(() => {
+          inputRef.current?.setSelectionRange(0, 0);
+        });
+      },
+      {
+        beforeFocus: () => {
+          recoveringDraftRef.current = false;
+        },
+      },
+    );
   };
   const hasNewLiveComposerContentSinceSubmittedClear = (
     submittedSnapshot: ComposerDraftSnapshot,
@@ -5743,14 +5775,20 @@ function useComposerController(props: ComposerProps) {
       });
     });
     setSendError(undefined);
-    requestAnimationFrame(() => {
-      recoveringDraftRef.current = false;
-      inputRef.current?.focus();
-      inputRef.current?.setSelectionRange(0, 0);
-      requestAnimationFrame(() => {
+    focusOnNextFrameIfUnmoved(
+      () => {
+        inputRef.current?.focus({ synchronous: true });
         inputRef.current?.setSelectionRange(0, 0);
-      });
-    });
+        requestAnimationFrame(() => {
+          inputRef.current?.setSelectionRange(0, 0);
+        });
+      },
+      {
+        beforeFocus: () => {
+          recoveringDraftRef.current = false;
+        },
+      },
+    );
   };
   const isRecoveryLookupCurrent = (
     request: RecoveryLookupRequest,
@@ -8693,7 +8731,7 @@ function useComposerController(props: ComposerProps) {
     latestDraftSnapshotRef.current = { scopeKey: composerScopeKey, snapshot: remaining };
     updateVisibleDraft(remaining.draft, remaining.skillTokens);
     setSendError(undefined);
-    requestAnimationFrame(() => inputRef.current?.focus());
+    focusOnNextFrameIfUnmoved(() => inputRef.current?.focus({ synchronous: true }));
   };
 
   const submitConfiguredReviewComposer = async (): Promise<void> => {
@@ -8841,21 +8879,28 @@ function useComposerController(props: ComposerProps) {
   };
 
   const focusReviewOption = (index: number): void => {
-    requestAnimationFrame(() => {
+    focusOnNextFrameIfUnmoved(() => {
       reviewOptionRefs.current[index]?.focus();
     });
   };
 
   const focusReviewDetail = (target: ReviewTargetChoice): void => {
-    requestAnimationFrame(() => {
-      if (target === "commit") {
-        reviewCommitInputRef.current?.focus();
-      } else if (target === "custom") {
-        reviewCustomTextareaRef.current?.focus();
-      } else if (target === "pullRequest") {
-        reviewPullRequestInputRef.current?.focus();
-      }
-    });
+    focusOnNextFrameIfUnmoved(
+      () => {
+        if (target === "commit") {
+          reviewCommitInputRef.current?.focus();
+        } else if (target === "custom") {
+          reviewCustomTextareaRef.current?.focus();
+        } else if (target === "pullRequest") {
+          reviewPullRequestInputRef.current?.focus();
+        }
+      },
+      {
+        // Selecting a new review target focuses its option button via effect
+        // before this frame runs; still advance focus into the target's field.
+        allowCurrent: (current) => current.getAttribute("data-review-target") === target,
+      },
+    );
   };
 
   const withReviewWorkspace = (
@@ -9166,7 +9211,7 @@ function useComposerController(props: ComposerProps) {
                 || activeElement === preparationFocusedElement
               )
             ) {
-              inputRef.current?.focus();
+              inputRef.current?.focus({ synchronous: true });
             }
           });
         }
@@ -18940,7 +18985,7 @@ function useComposerController(props: ComposerProps) {
               + pdfPreviewReferences.length
               + remoteFileUploads.uploads.length
             }
-            onExpand={() => inputRef.current?.focus()}
+            onExpand={focusComposerInput}
           />
         )}
         {renderComposerDirectoryReferences()}
