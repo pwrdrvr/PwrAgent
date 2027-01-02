@@ -63,8 +63,10 @@ export async function discoverFactoryLaunchThreads(
         byPath.set(key, observation);
       }
       const checkout = await observation;
-      if (!checkout || isBranchDrifted(thread.gitBranch, checkout.branch)
-        || isBranchDrifted(directory.gitBranch, checkout.branch)) continue;
+      const isNamedBranchDrift = (expected: string | undefined) =>
+        Boolean(expected && expected !== "HEAD" && isBranchDrifted(expected, checkout?.branch));
+      if (!checkout || isNamedBranchDrift(thread.gitBranch)
+        || isNamedBranchDrift(directory.gitBranch)) continue;
       candidates.push({
         ...thread, projectKey, gitWorkingState: checkout.state,
         linkedDirectories: [{ ...directory, gitBranch: checkout.branch }],
@@ -72,8 +74,19 @@ export async function discoverFactoryLaunchThreads(
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, threads.length) }, worker));
+  const byCwd = new Map<string, ReturnType<typeof probe>>();
+  const canonicalCwd = (value: string) => normalize(value).replace(/[\\/]+$/, "") || normalize(value);
+  for (const [key, value] of byPath) {
+    const cwdKey = canonicalCwd(key.slice(key.indexOf("\0") + 1));
+    if (!byCwd.has(cwdKey)) byCwd.set(cwdKey, value);
+  }
   return {
     candidates,
+    async readCheckoutHead(cwd: string) {
+      const sample = await byCwd.get(canonicalCwd(cwd));
+      if (!sample) return undefined;
+      return { headOid: sample.oid, branch: sample.branch, dirty: false };
+    },
     async readLaunchBase(cwd: string, projectKey: string, baseBranch: string, headOid: string) {
       const sample = await byPath.get(`${projectKey}\0${normalize(cwd)}`);
       if (!sample || sample.oid !== headOid || sample.state.baseBranch !== baseBranch) return;

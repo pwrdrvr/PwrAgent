@@ -288,7 +288,7 @@ export async function guardFactoryLaunchCreatePullRequest(
       if (otherThreadOnBranch) {
         checkLocalPr(config, otherThreadOnBranch, exclusions, true);
       }
-      if (branch === self.branch
+      if (branch && self.branch && branch === self.branch
         && source.toLowerCase() === repository.owner.toLowerCase()
         && await canonicalKey(selfProject) === key
         && self.prMode === "late" && self.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
@@ -357,7 +357,7 @@ export async function guardFactoryLaunchCreatePullRequest(
       checkLocalPr(config, otherThreadOnBranch, exclusions, true);
     }
     if (offer
-      && branch === self.branch
+      && branch && self.branch && branch === self.branch
       && source.toLowerCase() === repository.owner.toLowerCase()
       && await canonicalKey(selfProject) === key
       && self.prMode === "late" && self.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID

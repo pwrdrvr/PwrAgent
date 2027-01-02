@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isNavigationThreadRunning, pullRequestMatchesRepositoryKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
@@ -16,7 +16,11 @@ import {
   extractLocalGithubIssueReferences,
   type FactoryRepoThread,
 } from "@pwragent/owner-core/factory-delivery-ownership";
-import { normalizeWorktreePathForComparison } from "../app-server/linked-directory-identity";
+import {
+  isHandoffDirectory,
+  normalizeWorktreePathForComparison,
+  readCurrentGitBranch,
+} from "../app-server/linked-directory-identity";
 import {
   evaluateFactoryPostMergeContinuation,
   selectLatestMergedContinuationPr,
@@ -259,6 +263,8 @@ export interface FactoryLocalItemsPorts {
   hasUxState?: (workspace: Pick<FactoryLocalItem, "backend" | "threadId" | "branch" | "worktreePath">) => boolean;
   /** Read-only local PR Late UX evidence inspection for the owner UI. Never mutates state or launches work. */
   inspectUx?: (item: FactoryLocalItem) => Promise<FactoryLaunchUxActionState | undefined>;
+  /** Optional pre-probed local checkout observation (e.g. from launch discovery). */
+  readCheckoutHead?: (cwd: string) => Promise<FactoryContinuationWorktreeHead | undefined> | FactoryContinuationWorktreeHead | undefined;
   /** Resolves real git HEAD OID for a local checkout (defaults to `git rev-parse HEAD`). */
   readHeadOid?: (cwd: string) => Promise<string | undefined> | string | undefined;
   git?: ThreadGitRunner;
@@ -267,6 +273,79 @@ export interface FactoryLocalItemsPorts {
 
 const HEAD_READ_TIMEOUT_MS = 5_000;
 const HEAD_READ_CONCURRENCY = 4;
+
+function canonicalCheckoutPathKey(value: string): string {
+  const normalized = normalizeWorktreePathForComparison(value);
+  return normalized.replace(/[\\/]+$/, "") || normalized;
+}
+
+async function readGitCheckoutCommonDirFs(directory: string): Promise<string | undefined> {
+  const realDir = await realpath(directory).catch(() => undefined);
+  if (!realDir) return undefined;
+  const dotGit = path.join(realDir, ".git");
+  const dotGitInfo = await stat(dotGit).catch(() => undefined);
+  if (!dotGitInfo) return undefined;
+  if (dotGitInfo.isDirectory()) {
+    return await realpath(dotGit).catch(() => undefined);
+  }
+  if (!dotGitInfo.isFile() || dotGitInfo.size > 4096) return undefined;
+  const link = await readFile(dotGit, "utf8").catch(() => undefined);
+  const match = link ? /^gitdir:\s*([^\r\n]+)\r?\n?$/.exec(link) : undefined;
+  if (!match) return undefined;
+  const gitDir = path.resolve(realDir, match[1]!.trim());
+  const gitDirInfo = await stat(gitDir).catch(() => undefined);
+  if (!gitDirInfo?.isDirectory()) return undefined;
+  const commondirFile = path.join(gitDir, "commondir");
+  const commondirInfo = await stat(commondirFile).catch(() => undefined);
+  if (commondirInfo?.isFile() && commondirInfo.size <= 4096) {
+    const raw = await readFile(commondirFile, "utf8").catch(() => undefined);
+    const trimmed = raw?.trim();
+    if (!trimmed || /[\r\n]/.test(trimmed)) return undefined;
+    return await realpath(path.resolve(gitDir, trimmed)).catch(() => undefined);
+  }
+  return await realpath(gitDir).catch(() => undefined);
+}
+
+/**
+ * Validates that `checkoutPath` is a real Git checkout toplevel belonging to
+ * the same Git repository (`git-common-dir`) as `projectPath`, using filesystem
+ * `.git` / `commondir` pointers with zero Git subprocesses.
+ */
+export async function verifyLocalCheckoutBelongsToProject(
+  projectPath: string,
+  checkoutPath: string,
+  commonDirCache?: Map<string, Promise<string | undefined>>,
+): Promise<boolean> {
+  const readCommon = (dir: string) => {
+    const key = canonicalCheckoutPathKey(dir);
+    let pending = commonDirCache?.get(key);
+    if (!pending) {
+      pending = readGitCheckoutCommonDirFs(dir);
+      commonDirCache?.set(key, pending);
+    }
+    return pending;
+  };
+  const [projectCommon, checkoutCommon] = await Promise.all([
+    readCommon(projectPath),
+    readCommon(checkoutPath),
+  ]);
+  return Boolean(projectCommon && checkoutCommon && projectCommon === checkoutCommon);
+}
+
+function resolveFactoryPrimaryDirectory(
+  thread: NavigationThreadSummary,
+  isRemote: boolean,
+): NavigationThreadSummary["linkedDirectories"][number] | undefined {
+  const turnCwd = !isRemote ? (thread as FactoryOwnershipThreadSummary).factoryTurnCwd?.trim() : undefined;
+  if (turnCwd) {
+    const normalizedTurnCwd = normalizeWorktreePathForComparison(turnCwd);
+    const matched = thread.linkedDirectories.find(
+      (dir) => normalizeWorktreePathForComparison(dir.worktreePath ?? dir.path) === normalizedTurnCwd,
+    );
+    if (matched) return matched;
+  }
+  return thread.linkedDirectories[0];
+}
 
 async function readCheckoutHeadOid(
   cwd: string,
@@ -606,8 +685,18 @@ export function normalizeFactoryLocalProjectKey(
   thread: NavigationThreadSummary, directories = thread.linkedDirectories,
 ): string | undefined {
   const linked = directories[0];
-  if (linked?.worktreePath && linked.path !== linked.worktreePath && (!thread.projectKey || thread.projectKey === linked.worktreePath
-    || thread.projectKey === `directory:${linked.worktreePath}`)) return `directory:${linked.path}`;
+  if (linked?.id && isHandoffDirectory(linked) && linked.path) {
+    return `directory:${linked.path}`;
+  }
+  if (linked?.worktreePath && linked.path !== linked.worktreePath) {
+    const rawProjectKey = thread.projectKey?.startsWith("directory:")
+      ? thread.projectKey.slice("directory:".length)
+      : thread.projectKey;
+    if (!rawProjectKey
+      || canonicalCheckoutPathKey(rawProjectKey) === canonicalCheckoutPathKey(linked.worktreePath)) {
+      return `directory:${linked.path}`;
+    }
+  }
   if (thread.projectKey?.startsWith("directory:")) return thread.projectKey;
   if (thread.projectKey) return `directory:${thread.projectKey}`;
   const checkoutKey = thread.checkoutProject?.key;
@@ -652,6 +741,52 @@ interface RepoThreadProjection {
   localHostLabel: string;
   threads: readonly FactoryOwnershipThreadSummary[];
   hasActiveTurn: FactoryLocalItemsPorts["hasActiveTurn"];
+  observedBranchByPath?: ReadonlyMap<string, string | undefined>;
+}
+
+/**
+ * Resolves live local Git branches for unique local checkout paths in a
+ * bounded, deduplicated pass (zero subprocesses for standard files-backend
+ * repositories via `probeCurrentGitBranch`). Skips remote peer threads and
+ * non-existent paths.
+ */
+export async function resolveFactoryOwnershipCheckoutBranches(
+  threads: readonly FactoryOwnershipThreadSummary[],
+): Promise<Map<string, string | undefined>> {
+  const pathsToRead = new Map<string, string>();
+  for (const thread of threads) {
+    if (thread.archivedAt !== undefined || thread.settledAt !== undefined) continue;
+    if (thread.federation?.ref.target.scope === "remote") continue;
+    const rawPaths = [
+      thread.factoryTurnCwd,
+      ...thread.linkedDirectories.map((dir) => dir.worktreePath ?? dir.path),
+    ];
+    for (const raw of rawPaths) {
+      const trimmed = raw?.trim();
+      if (!trimmed) continue;
+      const key = canonicalCheckoutPathKey(trimmed);
+      if (!pathsToRead.has(key)) pathsToRead.set(key, trimmed);
+    }
+  }
+  const entries = [...pathsToRead.entries()];
+  const result = new Map<string, string | undefined>();
+  if (entries.length === 0) return result;
+  let cursor = 0;
+  const workerCount = Math.min(HEAD_READ_CONCURRENCY, entries.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < entries.length) {
+        const [key, checkoutPath] = entries[cursor++]!;
+        const info = await stat(checkoutPath).catch(() => undefined);
+        if (!info?.isDirectory()) continue;
+        const branch = await readCurrentGitBranch(checkoutPath).catch(() => undefined);
+        if (branch !== undefined) {
+          result.set(key, branch);
+        }
+      }
+    }),
+  );
+  return result;
 }
 
 export function projectFactoryRepoThreads(input: RepoThreadProjection): FactoryRepoThread[] {
@@ -663,6 +798,7 @@ export function projectFactoryPeerOwnership(input: {
   matched: ReadonlyMap<string, string>;
   localIndex: ReturnType<typeof indexFactoryOwnershipThreads>;
   hasActiveTurn: FactoryLocalItemsPorts["hasActiveTurn"];
+  observedBranchByPath?: ReadonlyMap<string, string | undefined>;
 }): FactoryPeerLocalItemsResponse {
   const projectsByRepo = new Map<string, string[]>(input.repositoryKeys.map((repo) => [repo, []]));
   for (const [key, repo] of input.matched) projectsByRepo.get(repo)?.push(key);
@@ -678,6 +814,7 @@ export function projectFactoryPeerOwnership(input: {
       // contribute threads known only by their directory.
       for (const thread of iterateFactoryRepoThreads({
         projectKey, repositoryKey, localHostLabel: "This machine", hasActiveTurn: input.hasActiveTurn,
+        observedBranchByPath: input.observedBranchByPath,
         threads: input.localIndex(projectKey, index === 0 ? repositoryKey : undefined),
         peerProjects: input.matched, seen,
       })) {
@@ -737,8 +874,21 @@ function* iterateFactoryRepoThreads(input: RepoThreadProjection & {
       ? titleDirectory === directory || (directory === undefined && titleDirectory === primary)
         || matchesRepo(titleDirectory.repositoryKey) || titleDirectory.repositoryKeys?.some(matchesRepo)
       : !effectivePath && isPrimary;
-    const branches = [directory?.gitBranch, ...(isPrimary ? [thread.observedGitBranch, thread.gitBranch] : [])]
-      .filter((branch): branch is string => Boolean(branch));
+    const observedCheckoutPath = !instanceId
+      ? (effectivePath
+        ? canonicalCheckoutPathKey(effectivePath)
+        : (directory && canonicalCheckoutPathKey(directory.worktreePath ?? directory.path)))
+      : undefined;
+    const hasObservedBranch = Boolean(
+      observedCheckoutPath && input.observedBranchByPath?.has(observedCheckoutPath),
+    );
+    const observedBranch = hasObservedBranch
+      ? input.observedBranchByPath!.get(observedCheckoutPath!)
+      : undefined;
+    const branches = hasObservedBranch
+      ? (observedBranch && observedBranch !== "HEAD" ? [observedBranch] : [])
+      : [directory?.gitBranch, ...(isPrimary ? [thread.observedGitBranch, thread.gitBranch] : [])]
+          .filter((branch): branch is string => Boolean(branch));
     const prs = (thread.prs ?? []).filter((pr) => isOpenPr(pr) && (
       matchesRepo(`${pr.provider}/${pr.org}/${pr.repo}`)
       || (!input.repositoryKey && isPrimary)
@@ -845,13 +995,16 @@ export async function collectFactoryLocalItems(
   }> = [];
 
   for (const thread of threads) {
-    const projectKey = normalizeFactoryLocalProjectKey(thread);
-    const primaryDir = thread.linkedDirectories[0];
+    const federationTarget = thread.federation?.ref.target;
+    const isRemote = federationTarget?.scope === "remote";
+    const primaryDir = resolveFactoryPrimaryDirectory(thread, isRemote);
+    const projectKey = normalizeFactoryLocalProjectKey(
+      thread,
+      primaryDir ? [primaryDir] : thread.linkedDirectories,
+    );
     if (!projectKey || !trackedSet.has(projectKey) || !primaryDir) continue;
     const repository = primaryDir.repositoryKey ?? ports.repositoryKey?.(projectKey) ?? thread.primaryGitRepository ?? thread.gitOriginUrl;
     const attached = checkoutPullRequests(primaryDir.worktreePath ?? primaryDir.path, repository, thread.prs ?? []);
-    const federationTarget = thread.federation?.ref.target;
-    const isRemote = federationTarget?.scope === "remote";
     // A local branch in navigation can lag a switch or detach. Only the
     // owner can resolve it against the live checkout below.
     const hasOpenPr = isRemote && attached.some(isOpenPr);
@@ -912,15 +1065,35 @@ export async function collectFactoryLocalItems(
         }
       : thread.gitWorkingState;
     const isPrLateAssignment = !isRemote && library.assignments[projectKey]?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID;
+    const deliveryBaseBranch = ports.readDeliveryBaseBranch?.(projectKey);
     const checkDeliveryBase = isPrLateAssignment
-      && ports.readDeliveryBaseBranch?.(projectKey) !== thread.gitWorkingState?.baseBranch;
-    // A clean navigation cache can predate the failed commit. Only a fresh checkout read can retire it.
-    const pendingVerify = isPrLateAssignment
+      && deliveryBaseBranch !== thread.gitWorkingState?.baseBranch;
+    // A clean navigation cache can predate new commits, a stored failure/handback,
+    // or absent/stale ACP summary fields. Only a fresh checkout read can settle it.
+    const idleCleanPrLate = isPrLateAssignment
       && !agentRunning && !checkDeliveryBase && !prelimContinuation && !thread.lock
       && thread.archivedAt === undefined && thread.settledAt === undefined
       && !thread.gitWorkingState?.baseAheadCommitCount && !thread.gitWorkingState?.unpushedCommits
-      && !thread.gitWorkingState?.dirtyFiles && !thread.gitWorkingState?.untrackedFiles
+      && !thread.gitWorkingState?.dirtyFiles && !thread.gitWorkingState?.untrackedFiles;
+    const pendingRun = idleCleanPrLate
       ? ports.readWorkflowRun(thread.source, thread.id) : undefined;
+    const hasPendingPrLateRun = Boolean(
+      pendingRun?.failed
+      || pendingRun?.running
+      || pendingRun?.handback?.state === "active"
+      || pendingRun?.handback?.state === "publishing",
+    );
+    const hasPrePrLinkedWorktreeOrMissingBranch = idleCleanPrLate
+      && !thread.prs?.length
+      && (
+        !prelimBranch
+        || prelimBranch === "HEAD"
+        || Boolean(
+          primaryDir.worktreePath
+          && normalizeWorktreePathForComparison(primaryDir.worktreePath)
+            !== normalizeWorktreePathForComparison(primaryDir.path),
+        )
+      );
     const hasUxState = isPrLateAssignment && Boolean(ports.hasUxState?.({
       backend: thread.source,
       threadId: thread.id,
@@ -937,7 +1110,7 @@ export async function collectFactoryLocalItems(
         hasGitDirectory: Boolean(primaryDir),
         hasOpenPr,
         hasPendingContinuation: Boolean(
-          pendingVerify?.failed?.stepId === "verify" || pendingVerify?.running?.stepId === "verify"
+          hasPendingPrLateRun || hasPrePrLinkedWorktreeOrMissingBranch
           || prelimContinuation || checkDeliveryBase || hasUxState || (!isRemote && ports.isLocalOnly?.(projectKey)),
         ),
         gitWorkingState: effectiveGitWorkingState,
@@ -948,38 +1121,75 @@ export async function collectFactoryLocalItems(
     eligibleThreads.push({ thread, projectKey, primaryDir, isRemote, remoteInstanceId, attached, repository });
   }
 
-  // Resolve real git HEAD OIDs for local checkouts in parallel (bounded concurrency),
-  // deduplicated by checkout path so we never recycle stale run.done or baseCommit OIDs.
+  // Resolve real git checkout state (HEAD OID, branch, cleanliness) for local
+  // checkouts in parallel (bounded concurrency), deduplicated by normalized
+  // checkout path so pre-PR rows never rely on absent or stale summary fields
+  // and shared paths are inspected once.
   const headOidByPath = new Map<string, string | undefined>();
-  const checkoutByPath = new Map<string, FactoryContinuationWorktreeHead>();
-  const inspect = new Set<string>();
-  for (const { thread, primaryDir, isRemote } of eligibleThreads) {
-    if (!isRemote && thread.prs?.length && !ports.readHeadOid) inspect.add(primaryDir.worktreePath ?? primaryDir.path);
+  const checkoutByPath = new Map<string, FactoryContinuationWorktreeHead | null>();
+  const checkoutIdentityValidByPair = new Map<string, boolean>();
+  const localCheckoutsToRead = new Map<string, string>();
+  const localIdentityPairs = new Map<string, { projectPath: string; checkoutPath: string }>();
+  const validateRealCheckoutIdentity = !ports.git && !ports.readHeadOid;
+  for (const { projectKey, primaryDir, isRemote } of eligibleThreads) {
+    if (isRemote) continue;
+    const checkoutPath = primaryDir.worktreePath ?? primaryDir.path;
+    if (!checkoutPath) continue;
+    const pathKey = canonicalCheckoutPathKey(checkoutPath);
+    if (!localCheckoutsToRead.has(pathKey)) localCheckoutsToRead.set(pathKey, checkoutPath);
+    if (validateRealCheckoutIdentity && projectKey.startsWith("directory:")) {
+      const projectPath = projectKey.slice("directory:".length);
+      const pairKey = `${canonicalCheckoutPathKey(projectPath)}\0${pathKey}`;
+      if (!localIdentityPairs.has(pairKey)) {
+        localIdentityPairs.set(pairKey, { projectPath, checkoutPath });
+      }
+    }
   }
-  const localPathsToRead = [
-    ...new Set(
-      eligibleThreads
-        .filter((entry) => !entry.isRemote && Boolean(entry.primaryDir.path))
-        .map((entry) => entry.primaryDir.worktreePath ?? entry.primaryDir.path),
-    ),
-  ];
-  if (localPathsToRead.length > 0) {
+  const commonDirCache = new Map<string, Promise<string | undefined>>();
+  if (localIdentityPairs.size > 0) {
+    const pairEntries = [...localIdentityPairs.entries()];
+    let pairCursor = 0;
+    const pairWorkers = Math.min(HEAD_READ_CONCURRENCY, pairEntries.length);
+    await Promise.all(
+      Array.from({ length: pairWorkers }, async () => {
+        while (pairCursor < pairEntries.length) {
+          const [pairKey, { projectPath, checkoutPath }] = pairEntries[pairCursor++]!;
+          checkoutIdentityValidByPair.set(
+            pairKey,
+            await verifyLocalCheckoutBelongsToProject(projectPath, checkoutPath, commonDirCache),
+          );
+        }
+      }),
+    );
+  }
+  const localEntries = [...localCheckoutsToRead.entries()];
+  if (localEntries.length > 0) {
     let cursor = 0;
-    const workerCount = Math.min(HEAD_READ_CONCURRENCY, localPathsToRead.length);
+    const workerCount = Math.min(HEAD_READ_CONCURRENCY, localEntries.length);
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
-        while (cursor < localPathsToRead.length) {
-          const checkoutPath = localPathsToRead[cursor++]!;
-          if (inspect.has(checkoutPath)) {
-            const git = ports.git ?? defaultThreadGitRunner;
-            const checkout = await readFactoryContinuationWorktreeHead(checkoutPath,
-              (args) => git(checkoutPath, args, { timeoutMs: HEAD_READ_TIMEOUT_MS }));
-            if (checkout) checkoutByPath.set(checkoutPath, checkout);
-            headOidByPath.set(checkoutPath, checkout?.headOid);
+        while (cursor < localEntries.length) {
+          const [pathKey, checkoutPath] = localEntries[cursor++]!;
+          if (ports.readCheckoutHead) {
+            const preProbed = await ports.readCheckoutHead(checkoutPath);
+            if (preProbed) {
+              checkoutByPath.set(pathKey, preProbed);
+              headOidByPath.set(pathKey, preProbed.headOid);
+              continue;
+            }
+          }
+          if (ports.readHeadOid) {
+            const oid = await readCheckoutHeadOid(checkoutPath, ports);
+            headOidByPath.set(pathKey, oid);
             continue;
           }
-          const oid = await readCheckoutHeadOid(checkoutPath, ports);
-          headOidByPath.set(checkoutPath, oid);
+          const git = ports.git ?? defaultThreadGitRunner;
+          const checkout = await readFactoryContinuationWorktreeHead(
+            checkoutPath,
+            (args) => git(checkoutPath, args, { timeoutMs: HEAD_READ_TIMEOUT_MS }),
+          );
+          checkoutByPath.set(pathKey, checkout ?? null);
+          headOidByPath.set(pathKey, checkout?.headOid);
         }
       }),
     );
@@ -1025,21 +1235,37 @@ export async function collectFactoryLocalItems(
     );
     const autopilotMode = ports.readProjectAutopilotMode(projectKey);
     const gitState = thread.gitWorkingState;
-    const checkout = !isRemote ? checkoutByPath.get(primaryDir.worktreePath ?? primaryDir.path) : undefined;
-    const branch = checkout?.branch
-      || thread.observedGitBranch?.trim()
-      || primaryDir.gitBranch?.trim()
-      || thread.gitBranch?.trim()
-      || undefined;
+    const checkoutPath = primaryDir.worktreePath ?? primaryDir.path;
+    const pathKey = canonicalCheckoutPathKey(checkoutPath);
+    const pairKey = projectKey.startsWith("directory:")
+      ? `${canonicalCheckoutPathKey(projectKey.slice("directory:".length))}\0${pathKey}`
+      : undefined;
+    const checkoutIdentityValid = isRemote
+      || !pairKey
+      || !checkoutIdentityValidByPair.has(pairKey)
+      || checkoutIdentityValidByPair.get(pairKey) === true;
+    const hasObservedCheckout = !isRemote && checkoutByPath.has(pathKey);
+    const observedCheckout = hasObservedCheckout ? checkoutByPath.get(pathKey) : undefined;
+    const checkout = checkoutIdentityValid && observedCheckout ? observedCheckout : undefined;
+    const branch = !checkoutIdentityValid
+      ? undefined
+      : hasObservedCheckout
+        ? (checkout?.branch?.trim() || undefined)
+        : (thread.observedGitBranch?.trim()
+          || primaryDir.gitBranch?.trim()
+          || thread.gitBranch?.trim()
+          || undefined);
     const detached = !branch || branch === "HEAD";
     const localBase = effectiveWorkflow.prMode === "local" ? ports.localBaseRef?.(projectKey) : undefined;
     const baseBranch = localBase?.slice("refs/heads/".length) || ports.readDeliveryBaseBranch?.(projectKey) || gitState?.baseBranch?.trim() || "main";
-    const headOid = !isRemote
-      ? (headOidByPath.get(primaryDir.worktreePath ?? primaryDir.path) ?? gitState?.headCommit)
-      : (gitState?.headCommit
-        ?? (gitState?.baseTipCommit && gitState.baseAheadCommitCount === 0
-          ? gitState.baseTipCommit
-          : review.headOid));
+    const headOid = !checkoutIdentityValid
+      ? undefined
+      : !isRemote
+        ? (hasObservedCheckout ? checkout?.headOid : (headOidByPath.get(pathKey) ?? gitState?.headCommit))
+        : (gitState?.headCommit
+          ?? (gitState?.baseTipCommit && gitState.baseAheadCommitCount === 0
+            ? gitState.baseTipCommit
+            : review.headOid));
 
     if (!isRemote && attached.some((pr) => openOnCheckout(pr, branch, headOid))
       && !ports.reconcilePublication?.(thread)) continue;
@@ -1067,7 +1293,7 @@ export async function collectFactoryLocalItems(
       delete gitSummary.isBehindBase;
       if (headOid) {
         const cwd = primaryDir.worktreePath ?? primaryDir.path;
-        const key = JSON.stringify([projectKey, cwd, baseBranch, headOid]);
+        const key = JSON.stringify([projectKey, canonicalCheckoutPathKey(cwd), baseBranch, headOid]);
         const summary = localGitSummaries.get(key) ?? await readLaunchBase(ports, projectKey, cwd, baseBranch, headOid);
         localGitSummaries.set(key, summary);
         Object.assign(gitSummary, summary);
@@ -1075,7 +1301,7 @@ export async function collectFactoryLocalItems(
     }
     if (localBase && headOid) {
       const cwd = primaryDir.worktreePath ?? primaryDir.path;
-      const checkoutKey = `${cwd}\0${localBase}\0${headOid}`;
+      const checkoutKey = `${canonicalCheckoutPathKey(cwd)}\0${localBase}\0${headOid}`;
       const localSummary = localGitSummaries.get(checkoutKey) ?? await readLocalDeliveryGitSummary(ports.git ?? localDeliveryGit, cwd, localBase, headOid);
       localGitSummaries.set(checkoutKey, localSummary);
       Object.assign(gitSummary, localSummary);
