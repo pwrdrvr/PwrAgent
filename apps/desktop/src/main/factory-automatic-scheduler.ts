@@ -2,13 +2,19 @@ import { factoryVerifyRecovery } from "@pwragent/shared/factory-verify-recovery"
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
-import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryOpenPrAuthority, hasFactoryTurnReceipt } from "@pwragent/shared/factory-workflow";
+import {
+  activeFactoryHandback,
+  BUILTIN_PR_LATE_WORKFLOW_ID,
+  factoryOpenPrAuthority,
+  hasFactoryTurnReceipt,
+} from "@pwragent/shared/factory-workflow";
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
   FactoryLaunchUxActionRequestPayload,
   FactoryLaunchUxActionResultPayload,
   FactoryLaunchUxActionState,
+  FactoryLocalDispatchHold,
   FactoryLocalItem,
   FactoryOpenPrAuthority,
   FactoryProjectAutomation,
@@ -112,6 +118,8 @@ export interface FactoryAutomaticSchedulerPorts {
     compareAndSet(expected: FactoryWorkflowRun | undefined, next: FactoryWorkflowRun): boolean;
   };
   notifyFailure?(notice: NonNullable<ReturnType<typeof factoryLaunchFailureNotice>>): void;
+  /** Reconciles active handbacks against drift/enrollment outside launch discovery. */
+  reconcileHandbacks?(): Promise<void>;
   failed(error: unknown): void;
   now?: () => number;
 }
@@ -132,6 +140,7 @@ function sameWork(left: FactoryWorkflowRun | undefined, right: FactoryWorkflowRu
 
 function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvanceLocalStepRequestPayload) {
   const { git, disposition, run } = item;
+  if (activeFactoryHandback(item)) return;
   if (item.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || item.prMode !== "late"
     || item.peer || item.agentRunning || item.detached || !item.branch || item.branch === item.baseBranch
     || !item.worktreePath || !item.headOid || !git.baseTipCommit || !item.policyKey
@@ -261,7 +270,9 @@ function settle(run: FactoryWorkflowRun, input: FactoryLaunchInput, result: Fact
       if (!waiting && run.running?.uxHold === result.uxHold) return;
       return append({ ...run, running: { ...run.running!, uxHold: result.uxHold } }, step, "note", headOid, at, result.uxHold);
     }
-    if (!result.turnId || run.running?.turnId === result.turnId) return waiting && result.turnId ? run : undefined;
+    const hadUxHold = Boolean(run.running?.uxHold);
+    if (hadUxHold) run = { ...run, running: { ...run.running!, uxHold: undefined } };
+    if (!result.turnId || run.running?.turnId === result.turnId) return waiting || hadUxHold ? run : undefined;
     return append({ ...run, running: { ...run.running!, turnId: result.turnId } }, step, "note", headOid, at,
       result.detail, result.attempt);
   }
@@ -304,9 +315,17 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
   let pending: Promise<void> | undefined;
   const busy = new Set<string>();
   const retries = new Set<Promise<void>>();
-  const denials = new Map<string, string>();
-  const scope = (item: FactoryLocalItem) => JSON.stringify([item.key, item.headOid, item.git.baseTipCommit,
-    item.policyKey, item.disposition.nextStep?.step.id, item.run?.updatedAt]);
+  type DenialEntry = FactoryLocalDispatchHold & { headOid?: string; baseOid?: string; policyKey?: string };
+  const denials = new Map<string, DenialEntry>();
+  const matchingDenial = (item: FactoryLocalItem): FactoryLocalDispatchHold | undefined => {
+    const entry = denials.get(item.key);
+    if (!entry) return undefined;
+    if (entry.headOid !== item.headOid || entry.baseOid !== item.git.baseTipCommit || entry.policyKey !== item.policyKey) {
+      return undefined;
+    }
+    const { stepId, stepLabel, reason, at } = entry;
+    return { stepId, stepLabel, reason, at };
+  };
   /** Rows already checked behind their current stopped turn. A check lists every thread and asks peers and Git. */
   const refusals = new Map<string, { row: string; at: number }>();
   const read = (item: FactoryLocalItem) => store.get(item.backend, item.threadId);
@@ -354,10 +373,18 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
           const reason = retryReason ?? setup.plan.holds[0] ?? setup.ownership.warnings[0] ?? setup.codingBudget?.holdReason
             ?? (setup.automation.paused ? "Automation is paused."
               : "Check the thread, owner, grants and confirmed plan in PR Late setup.");
-          denials.set(scope(item), reason);
+          denials.set(item.key, {
+            headOid: item.headOid,
+            baseOid: item.git.baseTipCommit,
+            policyKey: item.policyKey,
+            stepId: step.id,
+            stepLabel: step.label,
+            reason,
+            at: now(),
+          });
           return approval?.verifyRetry ? { status: "blocked" as const, reason } : undefined;
         }
-        denials.delete(scope(item));
+        denials.delete(item.key);
       }
       if (selection.reconcileOnly && (!setup.tracked || !setup.ownership.complete || setup.automation.mode !== "live"
         || setup.automation.paused || !setup.eligibleThreadRefs.includes(item.threadRef)
@@ -590,6 +617,10 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       requested = false;
       const finish = ports.owner.beginBoardSweep?.();
       try {
+        if (ports.reconcileHandbacks) {
+          try { await ports.reconcileHandbacks(); }
+          catch (error) { ports.failed(error); }
+        }
         const failures = new Set<string>();
         const items = await ports.discover();
         for (const item of items) {
@@ -619,7 +650,9 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
 
   return {
     request,
-    lastDenial: (item: FactoryLocalItem) => denials.get(scope(item)),
+    lastDenial: (item: FactoryLocalItem) => matchingDenial(item)?.reason,
+    lastDispatchHold: (item: FactoryLocalItem) => matchingDenial(item),
+    isBusy: (itemKey: string) => busy.has(itemKey),
     async drain() {
       while (pending || retries.size) await Promise.all([pending, ...retries]);
     },
@@ -631,6 +664,9 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         && entry.backend === payload.backend && entry.threadId === payload.threadId);
       let item = await find();
       if (!item) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
+      if (activeFactoryHandback(item)) {
+        throw new Error("Publication is handed to the thread. Return it to PR Late first.");
+      }
       const stopped = item.disposition.stoppedTurn;
       if (stopped && payload.override === "skip") throw new Error("Resolve the stopped turn before skipping a prompt.");
       const { stoppedTurnId } = payload.approval;

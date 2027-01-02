@@ -1306,6 +1306,7 @@ export const FACTORY_READ_LOCAL_ITEMS_CHANNEL = "factory:readLocalItems";
 export const FACTORY_ADVANCE_LOCAL_STEP_CHANNEL = "factory:advanceLocalStep";
 export const FACTORY_LAUNCH_UX_ACTION_CHANNEL = "factory:launchUxAction";
 export const FACTORY_OPEN_LOCAL_PR_CHANNEL = "factory:openLocalPullRequest";
+export const FACTORY_PUBLICATION_HANDBACK_CHANNEL = "factory:publicationHandback";
 export const FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL = "factory:controlThreadContinuation";
 export const FACTORY_LIST_PROJECT_SKILLS_CHANNEL = "factory:listProjectSkills";
 export const FACTORY_PROJECT_SETUP_CHANNEL = "factory:projectSetup";

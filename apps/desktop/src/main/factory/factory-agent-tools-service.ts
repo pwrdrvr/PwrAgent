@@ -73,6 +73,7 @@ import {
 } from "@pwragent/owner-core/factory-review-coverage";
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
+  activeFactoryHandback,
   allFactoryWorkflows, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, factoryItemBudgetHold, factoryLaunchTurnsPerBranch,
   factoryLocalHold, withCurrentFactoryBudgetHold,
   factoryReceiptStaleReason, normalizeWorkflowSteps, raisesFactoryOpenPrAuthority,
@@ -85,7 +86,7 @@ import {
   explainProjectDispatch, projectSetupSnapshot, selectFactoryModels, setupRevision, type FactorySetupEnvironment, type FactorySetupOrigin,
 } from "./factory-project-setup";
 import { factorySettingsRevision, raisesProjectAutomation } from "../settings/factory-project-automation";
-import { factoryLaunchFailure } from "./factory-launch-failure";
+import { factoryLaunchBlockingSummary, factoryLaunchFailure } from "./factory-launch-failure";
 import { isFactoryProjectTracked } from "./factory-local-authority";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
@@ -1488,10 +1489,29 @@ export function createFactoryAgentToolsHandler(
         || item.git?.rebaseInProgress === true
         || Boolean(item.run?.running?.manualActionId);
       // An operator asking for status can itself put Commit first. Keep the
-      // range-bound failure and any unexpired budget note visible independently.
+      // actual blocking reason, range-bound failure and any unexpired budget note visible independently.
+      const blocking = factoryLaunchBlockingSummary(item);
       const failure = factoryLaunchFailure(item);
-      const reason = failure && (item.agentRunning || next?.step.id === failure.stepId)
-        ? failure.reason : disposition.reasonLine;
+      const reason = blocking && (item.agentRunning || next?.step.id === blocking.stepId)
+        ? blocking.reason
+        : failure && (item.agentRunning || next?.step.id === failure.stepId)
+          ? failure.reason : disposition.reasonLine;
+      const prLateHandback = item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID ? item.run?.handback : undefined;
+      const activeHandback = item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID ? activeFactoryHandback(item) : undefined;
+      const publication = item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID ? {
+        owner: activeHandback ? "thread" as const : "factory" as const,
+        state: activeHandback
+          ? activeHandback.state
+          : prLateHandback?.state === "ended"
+            ? "ended" as const
+            : prLateHandback?.state === "published"
+              ? "published" as const
+              : "factory" as const,
+        ...(activeHandback ? { handbackId: activeHandback.id, headSha: activeHandback.headOid } : {}),
+        ...(!activeHandback && prLateHandback?.state === "ended" && prLateHandback.endReason
+          ? { endedBecause: prLateHandback.endReason }
+          : {}),
+      } : undefined;
       const hold = next ? factoryLocalHold(item.run, now) : undefined;
       const budgetHold = hold && factoryItemBudgetHold(item, holdContext, now);
       if (hold && !activeExecution) queueHeldCount += 1;
@@ -1505,6 +1525,8 @@ export function createFactoryAgentToolsHandler(
         ...(failure && item.agentRunning ? { recovery: { stepId: failure.stepId, waitingForIdle: true, action: failure.operatorAction } } : {}),
         key: item.key, threadRef: item.threadRef, title: item.title, branch: item.branch,
         headSha: item.headOid, reason, agentRunning: item.agentRunning,
+        ...(blocking ? { blocking } : {}),
+        ...(publication ? { publication } : {}),
         ...(failure ? { failure } : {}),
         // The step that starts next. A hold names the step it refused, which can be a later one.
         ...(next ? { nextStep: {

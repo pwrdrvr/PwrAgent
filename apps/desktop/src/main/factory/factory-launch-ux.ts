@@ -1,8 +1,8 @@
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type { ThreadHandoffOrigin } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import {
   BUILTIN_PR_LATE_WORKFLOW_ID,
   FACTORY_UX_MODEL,
-  FACTORY_UX_PLANNING,
   FACTORY_UX_REASONING_EFFORT,
   FACTORY_UX_TITLE,
   type FactoryLaunchUxActionRequestPayload,
@@ -30,9 +30,61 @@ import {
 } from "./factory-launch-ux-action";
 import { localDeliveryGit } from "./factory-local-delivery";
 
+export const FACTORY_UX_MISSING_DESIGN =
+  "Missing upfront UX design. This branch changes UI, and a later UX check can't replace a design made before the edits.";
+export const FACTORY_UX_LATE_DESIGN =
+  "Design followed implementation. UI edits were already on the branch when the design was recorded.";
+
+export function factoryUxCheckNeededMessage(childThreadId: string, headOid: string): string {
+  return `UX check needed at ${headOid.slice(0, 10)}. Resume Claude child ${childThreadId} and end with FACTORY_UX_CLEAR ${headOid}.`;
+}
+
+/**
+ * Identity-based exemption for an idle same-workspace Claude UX handoff child.
+ * Grants NO UX clearance or evidence — only prevents an idle UX child from
+ * masking the owning thread's blocking reason as a competing publisher.
+ */
+export function isIdleSameWorkspaceUxChild(params: {
+  owner: Pick<FactoryLocalItem, "backend" | "threadId" | "worktreePath" | "branch">;
+  candidate: {
+    backend?: string;
+    threadRef?: string;
+    handoffOrigin?: ThreadHandoffOrigin;
+    worktreePath?: string;
+    branches?: readonly string[];
+    branch?: string;
+    idle: boolean;
+    hasRun?: boolean;
+    hasPrs?: boolean;
+  };
+  knownChildRef?: string;
+}): boolean {
+  const { owner, candidate, knownChildRef } = params;
+  if (!candidate.idle || candidate.hasRun || candidate.hasPrs) return false;
+  if (!owner.worktreePath || !owner.branch) return false;
+  const sameWorktree = candidate.worktreePath === owner.worktreePath;
+  const sameBranch = candidate.branch === owner.branch
+    || (candidate.branches?.includes(owner.branch) === true);
+  if (!sameWorktree || !sameBranch) return false;
+  if (knownChildRef && candidate.threadRef === knownChildRef) return true;
+  const origin = candidate.handoffOrigin;
+  if (!origin) return false;
+  return (candidate.backend === "claude" || candidate.threadRef?.includes("backend=claude") === true)
+    && origin.sourceBackend === owner.backend
+    && origin.sourceThreadId === owner.threadId
+    && origin.taskTitle === FACTORY_UX_TITLE
+    && origin.groupingMode === "subthread"
+    && origin.workspace.mode === "same_workspace"
+    && origin.workspace.cwd === owner.worktreePath
+    && origin.workspace.branch === owner.branch;
+}
+
 type Child = UxChild;
 type Workspace = UxWorkspace;
-type Record = UxRecord;
+type Record = UxRecord & {
+  /** Recorded child identity even after refusal (never grants UX evidence). */
+  lastChildThreadId?: string;
+};
 
 function workspace({ origin }: Child): Workspace {
   return {
@@ -104,15 +156,18 @@ export function factoryLaunchUx(
         priorTips: [...new Set([...tips.split("\n").filter(oid => oid !== head), ...(current.preservedTips ?? [])])],
         ...(current.preservedTips?.length ? { preservedTips: current.preservedTips } : {}),
         ...(current.preserved ? { preserved: current.preserved } : {}),
+        lastChildThreadId: threadId,
       });
       handoffPorts?.onUxUpdated?.();
     } else if (clean && design && line === "FACTORY_UX_CLEAR " + head && design.childThreadId === threadId
       && design.designTurnId !== turnId && design.designHeadOid !== head) {
       file.write({ ...current, pending: undefined, completed: undefined, refusal: undefined,
+        lastChildThreadId: threadId,
         review: { ...design, reviewTurnId: turnId, reviewHeadOid: head } });
       handoffPorts?.onUxUpdated?.();
     } else {
       file.write({ ...current, pending: undefined, completed: undefined, review: undefined,
+        lastChildThreadId: threadId,
         refusal: UX_UNCONFIRMED_REFUSAL });
       handoffPorts?.onUxUpdated?.();
     }
@@ -143,10 +198,10 @@ export function factoryLaunchUx(
     const current = file.read();
     if (matches(receipt(threadId).read(), child)) return;
     if (child.model !== FACTORY_UX_MODEL || child.reasoningEffort !== FACTORY_UX_REASONING_EFFORT) {
-      file.write({ ...current, refusal: "Use the Claude provider with opus[1m] and high reasoning." });
+      file.write({ ...current, lastChildThreadId: threadId, refusal: "Use the Claude provider with opus[1m] and high reasoning." });
       return;
     }
-    file.write({ ...current, pending: child, completed: undefined, review: undefined, refusal: undefined });
+    file.write({ ...current, pending: child, completed: undefined, review: undefined, refusal: undefined, lastChildThreadId: threadId });
     receipt(threadId).write(child);
     const key = earlyKey(threadId, turnId);
     const event = early.get(key);
@@ -182,7 +237,7 @@ export function factoryLaunchUx(
 
   function childRef(item: Workspace) {
     const current = state(item).read();
-    const threadId = current?.design?.childThreadId ?? current?.pending?.threadId;
+    const threadId = current?.design?.childThreadId ?? current?.pending?.threadId ?? current?.lastChildThreadId;
     return threadId ? buildThreadUrl({ backend: "claude", threadId }) : undefined;
   }
 
@@ -290,9 +345,12 @@ export function factoryLaunchUx(
     const { design, review, priorTips, preservedTips, refusal } = file.read() ?? {};
     const hasUxChanges = Array.from(changes.keys()).some(uxPath);
     if (policy === "auto" && !design && !hasUxChanges) return;
-    if (!design || !priorTips) throw new Error((refusal ?? "Missing upfront UX design.") + " " + FACTORY_UX_PLANNING
-      + " For an explicit operator exemption, set uxReview to off on the project Investigate step.");
-    const restart = "Design followed implementation. Restart Factory UX design on a clean planning baseline before new work.";
+    if (!design || !priorTips) {
+      throw new Error(refusal && refusal !== UX_UNCONFIRMED_REFUSAL
+        ? `${FACTORY_UX_MISSING_DESIGN} ${refusal}`.slice(0, 240)
+        : FACTORY_UX_MISSING_DESIGN);
+    }
+    const restart = FACTORY_UX_LATE_DESIGN;
     const designFork = await localDeliveryGit(cwd, ["merge-base", design.designHeadOid, fork]);
     const before = await launchDelta(cwd, designFork, design.designHeadOid);
     if (Array.from(before.keys()).some(uxPath) || (policy === "required" && before.size)) throw new Error(restart);
@@ -304,8 +362,8 @@ export function factoryLaunchUx(
     }
     // Under "auto", a recorded design at HEAD with zero UX changes needs no impossible self-HEAD clearance.
     if (policy === "auto" && input.headOid === design.designHeadOid && !hasUxChanges) return;
-    const resume = "Resume Claude child " + design.childThreadId + " with opus[1m] high to check the implementation and fixes. End with FACTORY_UX_CLEAR " + input.headOid + ".";
-    if (!review || refusal) throw new Error([refusal, resume].filter(Boolean).join(" "));
+    const resume = factoryUxCheckNeededMessage(design.childThreadId, input.headOid);
+    if (!review || refusal) throw new Error(refusal ? `${resume} ${refusal}`.slice(0, 240) : resume);
     const reviewedFork = await localDeliveryGit(cwd, ["merge-base", review.reviewHeadOid, input.baseOid]).catch(() => "");
     if (isGitObjectId(reviewedFork) && allPriorTips.length) {
       // Earlier backend work on the planning baseline is not restored implementation.

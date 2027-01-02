@@ -225,3 +225,167 @@
   margin: 2px 0 0;
   accent-color: var(--accent);
 }
+
+.factory-handback-card {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.factory-handback-card :is(h3, p) {
+  margin: 0;
+}
+
+.factory-handback-card h3 {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.factory-handback-card p {
+  color: var(--text-muted);
+}
+
+.factory-handback-card code,
+.factory-handback-dialog code {
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.factory-handback-card__meta,
+.factory-handback__hint {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.factory-handback__confirm {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.factory-handback__confirm-actions,
+.factory-handback-blocking__links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.factory-handback-blocking {
+  display: grid;
+  gap: 6px;
+}
+
+.factory-handback-blocking__control {
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+  padding-top: 4px;
+}
+
+.factory-handback-blocking__control button[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.factory-handback-dialog {
+  max-width: 520px;
+}
+
+.factory-handback-dialog__error {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.factory-handback-dialog__error p {
+  margin: 0;
+}
+
+.factory-handback-dialog__meta {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
+  font-size: 12px;
+}
+
+.factory-handback-dialog__meta > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.factory-handback-dialog__meta dt {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.factory-handback-dialog__meta dd {
+  margin: 0;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.factory-handback-dialog__sha {
+  user-select: all;
+}
+
+.factory-handback-dialog__steps-wrap {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.factory-handback-dialog__steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.factory-handback-dialog__steps li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+}
+
+.factory-handback-dialog__steps li + li {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.factory-handback-dialog__state {
+  color: var(--text-muted);
+}
+
+.factory-handback-dialog__notes {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.factory-handback-dialog__notes p {
+  margin: 0;
+}

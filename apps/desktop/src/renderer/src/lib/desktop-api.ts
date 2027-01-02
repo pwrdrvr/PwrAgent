@@ -1850,6 +1850,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   advanceFactoryLocalStep?: (request: FactoryAdvanceLocalStepRequestPayload) => Promise<FactoryAdvanceLocalStepResultPayload>;
   runFactoryLaunchUxAction?: (request: FactoryLaunchUxActionRequestPayload) => Promise<FactoryLaunchUxActionResultPayload>;
   openFactoryLocalPullRequest?: (request: FactoryOpenLocalPrRequestPayload) => Promise<FactoryOpenLocalPrResultPayload>;
+  factoryPublicationHandback?: (
+    request: import("@pwragent/shared/factory-workflow").FactoryPublicationHandbackRequest,
+  ) => Promise<import("@pwragent/shared/factory-workflow").FactoryPublicationHandbackResponse>;
   controlFactoryThreadContinuation?: (
     request: FactoryControlThreadContinuationRequest,
   ) => Promise<FactoryControlThreadContinuationResult>;
