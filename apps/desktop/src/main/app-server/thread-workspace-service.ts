@@ -3634,10 +3634,12 @@ export class ThreadWorkspaceService {
                 ? "full-access"
                 : acpNativeAccessLevel(actualNativeMode))
             : undefined;
-          const appliedMode = await this.host().resolveHandoffSourceExecutionMode({
-            backend,
-            threadId,
-          });
+          const appliedMode = typeof this.host().resolveHandoffSourceExecutionMode === "function"
+            ? await this.host().resolveHandoffSourceExecutionMode({
+                backend,
+                threadId,
+              })
+            : executionMode;
           const actualAccessMode = actualNativeLevel
             && threadExecutionModeExceeds(actualNativeLevel, appliedMode)
             ? actualNativeLevel

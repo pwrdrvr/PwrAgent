@@ -249,7 +249,19 @@ async function runHandoffProbe(options: {
     },
   ]);
 
-  const sessions = createAcpSessionStoreMock([]);
+  const sessionRecords: Parameters<typeof createAcpSessionStoreMock>[0] = [];
+  const sessions = {
+    ...createAcpSessionStoreMock(sessionRecords),
+    deleteSession: (backendId: string, sessionId: string) => {
+      const index = sessionRecords.findIndex(
+        (record) =>
+          record.backendId === backendId && record.sessionId === sessionId,
+      );
+      if (index !== -1) {
+        sessionRecords.splice(index, 1);
+      }
+    },
+  };
   if (options.sourceBackend === "acp:antigravity") {
     const nativeMode = options.sourceAntigravityNativeMode ?? "default";
     sessions.upsertSession({
@@ -1264,7 +1276,19 @@ describe("cross-provider handoff access matching", () => {
     const parentThreadId = "codex-default-grok-auto-only";
     const grokBase = createKimiAgentRecord("acp:grok");
     const promptCalls: string[] = [];
-    const sessions = createAcpSessionStoreMock([]);
+    const sessionRecords: Parameters<typeof createAcpSessionStoreMock>[0] = [];
+  const sessions = {
+    ...createAcpSessionStoreMock(sessionRecords),
+    deleteSession: (backendId: string, sessionId: string) => {
+      const index = sessionRecords.findIndex(
+        (record) =>
+          record.backendId === backendId && record.sessionId === sessionId,
+      );
+      if (index !== -1) {
+        sessionRecords.splice(index, 1);
+      }
+    },
+  };
     const registry = createDesktopBackendRegistry({
       codexClient: new MockBackendClient({
         initializeResult: { methods: ["turn/start", "thread/resume"] },

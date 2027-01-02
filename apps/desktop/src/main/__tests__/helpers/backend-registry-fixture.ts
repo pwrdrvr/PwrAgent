@@ -2793,15 +2793,6 @@ export function createAcpSessionStoreMock(records: AcpSessionMetadata[]) {
         records[index] = metadata;
       }
     },
-    deleteSession: (backendId: string, sessionId: string) => {
-      const index = records.findIndex(
-        (record) =>
-          record.backendId === backendId && record.sessionId === sessionId,
-      );
-      if (index !== -1) {
-        records.splice(index, 1);
-      }
-    },
   };
 }
 

@@ -3563,13 +3563,16 @@ export class ManagedReviewService {
       // queued review.
       const caller = backend === "acp:antigravity"
         ? this.context.providers.acp.getSession(backend, threadId) : undefined;
-      const agentCallerExecutionMode = typeof this.host().resolveAgentCallerExecutionMode === "function"
-        ? await this.host().resolveAgentCallerExecutionMode({
+      let cachedOverlay: ThreadOverlayState | null | undefined;
+      const readThreadOverlay = async (): Promise<ThreadOverlayState | undefined> => {
+        if (cachedOverlay === undefined) {
+          cachedOverlay = (await this.context.stores.threads.getThreadOverlayState({
             backend,
             threadId,
-            turnId: invokingTurnId,
-          })
-        : undefined;
+          })) ?? null;
+        }
+        return cachedOverlay ?? undefined;
+      };
       const {
         target,
         cwd,
@@ -3681,7 +3684,7 @@ export class ManagedReviewService {
         || requestedFastMode !== undefined;
       const primaryCwd = cwd && (backend === "codex" || backend === "claude")
         ? await this.host().resolveThreadEnvironmentCwd(
-            backend, threadId, await this.context.stores.threads.getThreadOverlayState({ backend, threadId }),
+            backend, threadId, await readThreadOverlay(),
           )
         : undefined;
       const anotherWorkspace = Boolean(
@@ -3753,6 +3756,16 @@ export class ManagedReviewService {
           `${backend} cannot run reviews, and no other installed provider can run one for this thread.`,
         );
       }
+      const agentCallerExecutionMode =
+        reviewBackend === "acp:grok"
+        && typeof this.host().resolveAgentCallerExecutionMode === "function"
+          ? await this.host().resolveAgentCallerExecutionMode({
+              backend,
+              threadId,
+              turnId: invokingTurnId,
+              overlay: await readThreadOverlay(),
+            })
+          : undefined;
       const reviewBackendDiffers = reviewBackend !== backend;
       if ((reviewBackendDiffers || reviewBackend !== "codex") && runMode === "codex-sub-agent") {
         return threadOrchestrationFailure(
