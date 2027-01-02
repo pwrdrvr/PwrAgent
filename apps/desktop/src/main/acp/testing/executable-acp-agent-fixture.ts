@@ -16,8 +16,10 @@ export type ExecutableAcpMarker = {
 
 export type ExecutableAcpProviderFixture = {
   defaultCommand: string;
+  defaultVersion: string;
   markerPath: string;
   overrideCommand: string;
+  overrideVersion: string;
   readMarkers: () => ExecutableAcpMarker[];
 };
 
@@ -38,6 +40,10 @@ export function createExecutableAcpProviderFixture(params: {
     overrideDir,
     `${params.registryId}-absolute-override`,
   );
+  const defaultVersion =
+    params.registryId === "grok" ? "1.0.71-default" : "0.1.0-default";
+  const overrideVersion =
+    params.registryId === "grok" ? "1.0.72-override" : "0.2.0-override";
   mkdirSync(defaultDir, { recursive: true });
   mkdirSync(overrideDir, { recursive: true });
   writeExecutable({
@@ -45,20 +51,22 @@ export function createExecutableAcpProviderFixture(params: {
     id: `${params.registryId}-default${suffix}`,
     markerPath,
     registryId: params.registryId,
-    version: "0.1.0-default",
+    version: defaultVersion,
   });
   writeExecutable({
     command: overrideCommand,
     id: `${params.registryId}-override${suffix}`,
     markerPath,
     registryId: params.registryId,
-    version: "0.2.0-override",
+    version: overrideVersion,
   });
 
   return {
     defaultCommand,
+    defaultVersion,
     markerPath,
     overrideCommand,
+    overrideVersion,
     readMarkers: () => readMarkers(markerPath),
   };
 }
@@ -119,9 +127,32 @@ lines.on("line", (line) => {
   const request = JSON.parse(line);
   if (request.id === undefined) return;
   const result = request.method === "initialize"
-    ? { protocolVersion: 1, agentCapabilities: {} }
+    ? {
+        protocolVersion: 1,
+        ...(registryId === "grok" ? { agentInfo: { name: "grok", version } } : {}),
+        agentCapabilities: {},
+      }
     : request.method === "session/new"
-      ? { sessionId: id + "-session" }
+      ? {
+          sessionId: id + "-session",
+          ...(registryId === "grok"
+            ? {
+                configOptions: [
+                  {
+                    id: "permission_mode",
+                    name: "Permissions",
+                    category: "mode",
+                    type: "select",
+                    currentValue: "default",
+                    options: [
+                      { value: "default", name: "Default" },
+                      { value: "auto", name: "Auto" },
+                    ],
+                  },
+                ],
+              }
+            : {}),
+        }
       : {};
   process.stdout.write(JSON.stringify({
     jsonrpc: "2.0",

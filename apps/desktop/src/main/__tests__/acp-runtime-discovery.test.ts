@@ -369,6 +369,306 @@ describe("discoverAcpRuntimeCapabilities", () => {
       "model=kimi-code/k3",
     ]);
   });
+
+  it("rejects below-floor Grok CLI during initialize before opening a session", async () => {
+    const request = vi.fn(async (method: string): Promise<unknown> => {
+      if (method === "initialize") {
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "grok", version: "1.0.69" },
+        };
+      }
+      return { sessionId: "unexpected" };
+    });
+    const close = vi.fn(async () => undefined);
+    const transport: AcpJsonRpcTransport = {
+      request,
+      close,
+      onNotification: () => () => undefined,
+    };
+
+    await expect(
+      discoverAcpRuntimeCapabilities(buildGrokAgent("1.0.70"), {
+        cwd: "/repo",
+        now: () => 1000,
+        transportFactory: () => transport,
+      }),
+    ).rejects.toThrow(/older than the minimum supported version 1\.0\.70/u);
+    expect(request.mock.calls.map(([method]) => method)).toEqual(["initialize"]);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("rejects at-floor Grok CLI responses that omit permission_mode and only advertise build/plan modes", async () => {
+    const request = vi.fn(async (method: string): Promise<unknown> => {
+      if (method === "initialize") {
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "grok", version: "1.0.70" },
+        };
+      }
+      if (method === "session/new") {
+        return {
+          sessionId: "grok-session",
+          modes: {
+            currentModeId: "build",
+            availableModes: [
+              { id: "build", name: "Build" },
+              { id: "plan", name: "Plan" },
+            ],
+          },
+        };
+      }
+      return {};
+    });
+    const close = vi.fn(async () => undefined);
+    const transport: AcpJsonRpcTransport = {
+      request,
+      close,
+      onNotification: () => () => undefined,
+    };
+
+    await expect(
+      discoverAcpRuntimeCapabilities(buildGrokAgent("1.0.70"), {
+        cwd: "/repo",
+        now: () => 1000,
+        transportFactory: () => transport,
+      }),
+    ).rejects.toThrow(/advertised planning-only ACP modes without the permission_mode config option/u);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("accepts official Grok CLI 1.0.122 responses with model and reasoning_effort and no ACP modes", async () => {
+    const request = vi.fn(async (method: string): Promise<unknown> => {
+      if (method === "initialize") {
+        return {
+          protocolVersion: 1,
+          _meta: { agentVersion: "1.0.122" },
+        };
+      }
+      if (method === "session/new") {
+        return {
+          sessionId: "grok-session",
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "grok-4.20",
+              options: [
+                { value: "grok-4.20", name: "Grok 4.20" },
+              ],
+            },
+            {
+              id: "reasoning_effort",
+              name: "Reasoning Effort",
+              category: "thought_level",
+              type: "select",
+              currentValue: "high",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "high", name: "High" },
+              ],
+            },
+          ],
+        };
+      }
+      return {};
+    });
+    const close = vi.fn(async () => undefined);
+    const transport: AcpJsonRpcTransport = {
+      request,
+      close,
+      onNotification: () => () => undefined,
+    };
+
+    const result = await discoverAcpRuntimeCapabilities(buildGrokAgent("1.0.122"), {
+      cwd: "/repo",
+      now: () => 1000,
+      transportFactory: () => transport,
+    });
+    expect(result.runtimeCapabilities?.models?.availableModels).toEqual([
+      expect.objectContaining({
+        id: "grok-4.20",
+        label: "Grok 4.20",
+        supportsReasoning: true,
+        reasoningEfforts: ["low", "high"],
+        defaultReasoningEffort: "high",
+      }),
+    ]);
+    expect(result.runtimeCapabilities?.modes).toBeUndefined();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("accepts at-floor Grok CLI responses that advertise permission_mode alongside build/plan modes", async () => {
+    const request = vi.fn(async (method: string): Promise<unknown> => {
+      if (method === "initialize") {
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "grok", version: "1.0.70" },
+        };
+      }
+      if (method === "session/new") {
+        return {
+          sessionId: "grok-session",
+          modes: {
+            currentModeId: "build",
+            availableModes: [
+              { id: "build", name: "Build" },
+              { id: "plan", name: "Plan" },
+            ],
+          },
+          configOptions: [
+            {
+              id: "permission_mode",
+              name: "Permissions",
+              category: "mode",
+              type: "select",
+              currentValue: "default",
+              options: [
+                { value: "default", name: "Default" },
+                { value: "auto", name: "Auto" },
+                { value: "yolo", name: "Full Access" },
+              ],
+            },
+          ],
+        };
+      }
+      return {};
+    });
+    const close = vi.fn(async () => undefined);
+    const transport: AcpJsonRpcTransport = {
+      request,
+      close,
+      onNotification: () => () => undefined,
+    };
+
+    const result = await discoverAcpRuntimeCapabilities(buildGrokAgent("1.0.70"), {
+      cwd: "/repo",
+      now: () => 1000,
+      transportFactory: () => transport,
+    });
+    expect(result.runtimeCapabilities?.configOptions).toContainEqual(
+      expect.objectContaining({
+        id: "permission_mode",
+        category: "mode",
+        currentValue: "default",
+      }),
+    );
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("rejects Grok CLI if permission_mode disappears during model capability discovery", async () => {
+    let selectedModel = "grok-a";
+    let switchedOnce = false;
+    const request = vi.fn(
+      async (method: string, params?: Record<string, unknown>): Promise<unknown> => {
+        if (method === "initialize") {
+          return {
+            protocolVersion: 1,
+            agentInfo: { name: "grok", version: "1.0.70 (b06756fd)" },
+          };
+        }
+        if (method === "session/new") {
+          return {
+            sessionId: "grok-session",
+            modes: {
+              currentModeId: "build",
+              availableModes: [
+                { id: "build", name: "Build" },
+                { id: "plan", name: "Plan" },
+              ],
+            },
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: selectedModel,
+                options: [
+                  { value: "grok-a", name: "Grok A" },
+                  { value: "grok-b", name: "Grok B" },
+                ],
+              },
+              {
+                id: "thinking",
+                name: "Thinking",
+                category: "thought_level",
+                type: "select",
+                currentValue: "high",
+                options: [
+                  { value: "low", name: "Low" },
+                  { value: "high", name: "High" },
+                ],
+              },
+              {
+                id: "permission_mode",
+                name: "Permissions",
+                category: "mode",
+                type: "select",
+                currentValue: "default",
+                options: [
+                  { value: "default", name: "Default" },
+                  { value: "auto", name: "Auto" },
+                ],
+              },
+            ],
+          };
+        }
+        if (method === "session/set_config_option") {
+          if (params?.configId === "model") {
+            selectedModel = String(params.value);
+            switchedOnce = true;
+          }
+          // Model restoration omits permission_mode, leaving only model + thinking.
+          return {
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: selectedModel,
+                options: [
+                  { value: "grok-a", name: "Grok A" },
+                  { value: "grok-b", name: "Grok B" },
+                ],
+              },
+              {
+                id: "thinking",
+                name: "Thinking",
+                category: "thought_level",
+                type: "select",
+                currentValue: "high",
+                options: [
+                  { value: "low", name: "Low" },
+                  { value: "high", name: "High" },
+                ],
+              },
+            ],
+          };
+        }
+        return {};
+      },
+    );
+    const close = vi.fn(async () => undefined);
+    const transport: AcpJsonRpcTransport = {
+      request,
+      close,
+      onNotification: () => () => undefined,
+    };
+
+    await expect(
+      discoverAcpRuntimeCapabilities(buildGrokAgent("1.0.70"), {
+        cwd: "/repo",
+        now: () => 1000,
+        transportFactory: () => transport,
+      }),
+    ).rejects.toThrow(/advertised planning-only ACP modes without the permission_mode config option/u);
+    expect(switchedOnce).toBe(true);
+    expect(close).toHaveBeenCalledOnce();
+  });
 });
 
 // Kimi Code 2.0.0 (`~/.kimi-code/bin/kimi acp`) as measured with zero-token
@@ -575,6 +875,32 @@ function buildKimiConfigOptions(selectedModel: string) {
         : [{ value: "on", name: "On" }],
     },
   ];
+}
+
+function buildGrokAgent(version: string | undefined): AcpInstalledAgentRecord {
+  const backendId = "acp:grok" as AcpBackendId;
+  return {
+    backendId,
+    registryId: "grok",
+    name: "Grok",
+    ...(version !== undefined ? { version } : {}),
+    distributionKind: "local",
+    distributionSource: "grok agent stdio",
+    installStatus: "installed",
+    authStatus: "not-required",
+    verificationStatus: "not-applicable",
+    allowlistRuleId: "local-grok-cli",
+    installedAt: 1000,
+    updatedAt: 1000,
+    launchDescriptor: {
+      backendId,
+      registryId: "grok",
+      distributionKind: "local",
+      command: "grok",
+      args: ["agent", "stdio"],
+      env: {},
+    },
+  };
 }
 
 function buildKimiAgent(): AcpInstalledAgentRecord {

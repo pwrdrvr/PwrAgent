@@ -5,7 +5,11 @@ import path from "node:path";
 import { getOptionalOwnerHostServices } from "../owner-host";
 import { resolveActiveProfileDir, resolveActiveProfileName, resolveBootstrapProfileDir } from "../profile";
 import { getAppStateMode } from "../storage/desktop-runtime-storage";
-import { withAntigravityModelCatalog } from "./acp-capability-freshness.js";
+import {
+  hasSupportedCachedGrokCapabilities,
+  installedAcpRecordActionRequiredMessage,
+  withAntigravityModelCatalog,
+} from "./acp-capability-freshness.js";
 import { acpDiscoveryActionRequiredMessage } from "./acp-discovery-error.js";
 import { acpAgentLaunchIdentity } from "./acp-launch-descriptor.js";
 import { getAntigravityBillingDetector } from "./antigravity-billing-singleton.js";
@@ -193,12 +197,18 @@ export async function probeAcpRuntimeCapabilities(
     options?.signal?.throwIfAborted();
     const message = error instanceof Error ? error.message : String(error);
     const actionRequired = acpDiscoveryActionRequiredMessage(record.registryId, message);
-    const previousRestriction = acpDiscoveryActionRequiredMessage(record.registryId, record.lastDiscoveryError);
+    const previousRestriction = installedAcpRecordActionRequiredMessage(record);
+    const preservedPreviousError =
+      acpDiscoveryActionRequiredMessage(record.registryId, record.lastDiscoveryError) !== undefined
+        ? record.lastDiscoveryError
+        : previousRestriction;
     return {
       record: {
         ...record,
-        ...(actionRequired || previousRestriction ? { runtimeCapabilities: undefined } : {}),
-        lastDiscoveryError: previousRestriction && !actionRequired ? record.lastDiscoveryError : message,
+        ...(actionRequired || previousRestriction || !hasSupportedCachedGrokCapabilities(record)
+          ? { runtimeCapabilities: undefined }
+          : {}),
+        lastDiscoveryError: preservedPreviousError && !actionRequired ? preservedPreviousError : message,
         updatedAt: Math.max(record.updatedAt, now),
       },
       error: actionRequired ?? message,

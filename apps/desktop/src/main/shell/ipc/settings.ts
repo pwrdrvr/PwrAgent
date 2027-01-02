@@ -234,7 +234,13 @@ import {
   ensureAcpRuntimeDiscoveryWorkspace,
   probeAcpRuntimeCapabilities,
 } from "../../acp/acp-capability-probe";
-import { retainedManagedAntigravityCatalog, shouldReprobeAcpCapabilities } from "../../acp/acp-capability-freshness";
+import {
+  hasSupportedCachedGrokCapabilities,
+  installedAcpRecordActionRequiredMessage,
+  retainedAcpDiscoveryErrorAfterMerge,
+  retainedManagedAntigravityCatalog,
+  shouldReprobeAcpCapabilities,
+} from "../../acp/acp-capability-freshness";
 import { acpDiscoveryActionRequiredMessage } from "../../acp/acp-discovery-error";
 import { acpAgentLaunchIdentity } from "../../acp/acp-launch-descriptor";
 import { describeDistributionSource } from "../../acp/acp-install-provenance";
@@ -1061,24 +1067,30 @@ async function listInstalledAndLocalAcpAgents(
               || record.registryId === "opencode")
             && acpAgentLaunchIdentity(current) !== acpAgentLaunchIdentity(record));
         const pwrAgentOwnedGrok = isPwrAgentOwnedGrokRuntime(record);
+        const sameRuntime = current !== undefined && !runtimeChanged;
+        const carryCachedCapabilities =
+          sameRuntime && hasSupportedCachedGrokCapabilities(current);
+        const retainedDiscoveryError = retainedAcpDiscoveryErrorAfterMerge({
+          cached: current,
+          sameRuntime,
+          carryCachedCapabilities,
+        });
         const nextRecord = {
           ...record,
-          runtimeCapabilities: runtimeChanged
-            ? retainedManagedAntigravityCatalog(current, record)
-            : current?.runtimeCapabilities,
+          runtimeCapabilities: carryCachedCapabilities
+            ? current?.runtimeCapabilities
+            : retainedManagedAntigravityCatalog(current, record),
           update: pwrAgentOwnedGrok ? undefined : current?.update,
           updateCommand: pwrAgentOwnedGrok
             ? undefined
             : current?.updateCommand,
-          lastDiscoveredAt: runtimeChanged
-            ? undefined
-            : current?.lastDiscoveredAt,
-          providerEnvRevision: runtimeChanged
-            ? undefined
-            : current?.providerEnvRevision,
-          lastDiscoveryError: runtimeChanged
-            ? undefined
-            : current?.lastDiscoveryError,
+          lastDiscoveredAt: carryCachedCapabilities
+            ? current?.lastDiscoveredAt
+            : undefined,
+          providerEnvRevision: carryCachedCapabilities
+            ? current?.providerEnvRevision
+            : undefined,
+          lastDiscoveryError: retainedDiscoveryError,
           installedAt: current?.installedAt ?? record.installedAt,
           updatedAt: Math.max(current?.updatedAt ?? 0, record.updatedAt),
         } satisfies AcpInstalledAgentRecord;
@@ -1114,6 +1126,9 @@ async function listInstalledAndLocalAcpAgents(
       // Probes launch independent agents, so several run at once: one agent
       // that hangs on its request timeout must not hold back the others.
       // Each result is stored and reported the moment its probe finishes.
+      const startedByBackend = new Map(
+        toProbe.map((record) => [record.backendId, record]),
+      );
       const probes = new IterableMapper(
         toProbe,
         (record) =>
@@ -1144,7 +1159,13 @@ async function listInstalledAndLocalAcpAgents(
       for await (const outcome of probes) {
         if (superseded(outcome.record)) continue;
         try {
-          store.upsertInstalledAgent(keepConcurrentAcpDiscovery(store, outcome));
+          store.upsertInstalledAgent(
+            keepConcurrentAcpDiscovery(
+              store,
+              outcome,
+              startedByBackend.get(outcome.record.backendId),
+            ),
+          );
         } catch (error) {
           storeFailure ??= error;
           continue;
@@ -1185,12 +1206,13 @@ async function listInstalledAndLocalAcpAgents(
   ];
 }
 
-function keepConcurrentAcpDiscovery(
-  store: AcpAgentService,
+export function keepConcurrentAcpDiscovery(
+  store: Pick<AcpAgentService, "getInstalledAgent">,
   { record, update }: AcpProbeOutcome,
+  started?: Pick<AcpInstalledAgentRecord, "lastDiscoveredAt">,
 ): AcpInstalledAgentRecord {
   const { registryId } = record;
-  if ((registryId !== "gemini" && registryId !== "antigravity")
+  if ((registryId !== "gemini" && registryId !== "antigravity" && registryId !== "grok")
     || (update.status === "succeeded" && record.runtimeCapabilities?.status !== "stale")
     || acpDiscoveryActionRequiredMessage(registryId, record.lastDiscoveryError)) {
     return record;
@@ -1200,9 +1222,21 @@ function keepConcurrentAcpDiscovery(
     || acpAgentLaunchIdentity(current) !== acpAgentLaunchIdentity(record)) {
     return record;
   }
-  // A live session can learn an account restriction while this probe runs.
+  // A live session or concurrent startup probe can learn an actionable
+  // restriction while this probe runs.
   if (acpDiscoveryActionRequiredMessage(registryId, current.lastDiscoveryError)) {
     return { ...record, lastDiscoveryError: current.lastDiscoveryError, runtimeCapabilities: undefined };
+  }
+  // A late failure or cancellation must not erase a newer successful Grok
+  // discovery completed concurrently for the same runtime.
+  if (
+    registryId === "grok"
+    && current.lastDiscoveredAt !== undefined
+    && current.lastDiscoveredAt !== (started?.lastDiscoveredAt ?? record.lastDiscoveredAt)
+    && current.runtimeCapabilities?.status === "discovered"
+    && hasSupportedCachedGrokCapabilities(current)
+  ) {
+    return current;
   }
   // A late probe with only carried models must not replace a fresh catalog.
   return registryId === "antigravity"
@@ -1292,7 +1326,10 @@ export function installedAcpAgentSettingsEntry(
   // Drop it at the boundary: the runtime in effect owns the update story.
   const pwrAgentOwnedGrok = isPwrAgentOwnedGrokRuntime(record);
   const actionRequired = record.installStatus === "installed"
-    ? acpDiscoveryActionRequiredMessage(record.registryId, record.lastDiscoveryError)
+    ? installedAcpRecordActionRequiredMessage(record)
+    : undefined;
+  const runtimeCapabilities = hasSupportedCachedGrokCapabilities(record)
+    ? record.runtimeCapabilities
     : undefined;
   return {
     backendId: record.backendId,
@@ -1318,7 +1355,7 @@ export function installedAcpAgentSettingsEntry(
     lastDiscoveredAt: record.lastDiscoveredAt,
     lastDiscoveryError: actionRequired ?? record.lastDiscoveryError,
     ...(actionRequired ? { unavailableReason: actionRequired } : {}),
-    runtime: record.runtimeCapabilities,
+    runtime: runtimeCapabilities,
     update: pwrAgentOwnedGrok ? undefined : record.update,
     ...(pwrAgentOwnedGrok ? { pwrAgentManagedRuntime: true } : {}),
     ...(record.instances !== undefined ? { instances: record.instances } : {}),

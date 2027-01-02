@@ -21,7 +21,6 @@ import { stripParentPwrAgentDevAndElectronEnv } from "../child-process-env";
 import { resolveHostSpawnEnv } from "../host-spawn-env";
 import {
   acpRuntimeModeSelector,
-  findAcpPermissionModeConfigOption,
 } from "@pwragent/shared/acp-permission-mode";
 import {
   type AcpBackendId,
@@ -63,7 +62,10 @@ import type { AcpAgentStorage } from "@pwragent/owner-core/acp-storage";
 import { isBannedAcpRegistryId } from "../acp/acp-agent-allowlist";
 import {
   acpAgentCapabilitiesForRegistryId,
+  hasGrokPermissionModeConfigOption,
+  hasUnsupportedGrokModeCatalog,
   isAntigravitySteerableVersion,
+  isSupportedGrokCliVersion,
   type AcpAgentCapabilities,
   usesManagedAcpConnectionGateway,
 } from "../acp/acp-agent-capabilities";
@@ -200,8 +202,11 @@ import {
   type AcpEphemeralPromptResult,
 } from "../acp/acp-ephemeral-prompt";
 import {
+  hasSupportedCachedGrokCapabilities,
+  installedAcpRecordActionRequiredMessage,
   recordWithSessionRuntimeCapabilities,
   retainAntigravityModelCatalog,
+  retainedAcpDiscoveryErrorAfterMerge,
   retainedManagedAntigravityCatalog,
   shouldProbeAcpCapabilitiesAfterRuntimeChange,
   withAntigravityModelCatalog,
@@ -316,12 +321,27 @@ function backendForClientSlot(slot: AcpClientSlot): AcpBackendId {
 }
 
 const openCodeOutpostProcessModes = new WeakMap<AcpInstalledAgentRecord, ThreadExecutionMode>();
+const installedAgentBaseLaunchIdentities = new WeakMap<AcpInstalledAgentRecord, string>();
+
+function installedAgentLaunchIdentity(agent: AcpInstalledAgentRecord): string {
+  return installedAgentBaseLaunchIdentities.get(agent) ?? acpAgentLaunchIdentity(agent);
+}
+
+function preserveInstalledAgentLaunchIdentity(
+  source: AcpInstalledAgentRecord,
+  derived: AcpInstalledAgentRecord,
+): AcpInstalledAgentRecord {
+  if (derived !== source) {
+    installedAgentBaseLaunchIdentities.set(derived, installedAgentLaunchIdentity(source));
+  }
+  return derived;
+}
 
 function withOpenCodeOutpostAccess(
   agent: AcpInstalledAgentRecord,
   mode: ThreadExecutionMode,
 ): AcpInstalledAgentRecord {
-  const copy = { ...agent };
+  const copy = preserveInstalledAgentLaunchIdentity(agent, { ...agent });
   openCodeOutpostProcessModes.set(copy, mode);
   return copy;
 }
@@ -332,7 +352,10 @@ function withAntigravityAccess(agent: AcpInstalledAgentRecord, mode: ThreadExecu
   const args = descriptor.args.filter((arg) => arg !== ANTIGRAVITY_FULL_ACCESS_FLAG
     && !arg.startsWith(`${ANTIGRAVITY_FULL_ACCESS_FLAG}=`));
   if (mode === "full-access") args.push(ANTIGRAVITY_FULL_ACCESS_FLAG);
-  return { ...agent, launchDescriptor: { ...descriptor, args } };
+  return preserveInstalledAgentLaunchIdentity(agent, {
+    ...agent,
+    launchDescriptor: { ...descriptor, args },
+  });
 }
 
 export function withGrokAccess(
@@ -358,7 +381,10 @@ export function withGrokAccess(
       ? [...cleaned.slice(0, agentIndex + 1), GROK_ALWAYS_APPROVE_FLAG, ...cleaned.slice(agentIndex + 1)]
       : [GROK_ALWAYS_APPROVE_FLAG, ...cleaned]
     : [GROK_PERMISSION_MODE_FLAG, mode === "auto" ? "auto" : "default", ...cleaned];
-  return { ...agent, launchDescriptor: { ...descriptor, args } };
+  return preserveInstalledAgentLaunchIdentity(agent, {
+    ...agent,
+    launchDescriptor: { ...descriptor, args },
+  });
 }
 
 export function grokExecutionModeFromArgs(args: readonly string[]): ThreadExecutionMode {
@@ -971,7 +997,7 @@ export function describeInstalledAcpBackend(
   runtimePolicy?: OwnerRuntimePolicy,
 ): BackendSummary {
   const runtimeCapabilities = acpRuntimeCapabilitiesForAgent(agent);
-  const actionRequired = acpDiscoveryActionRequiredMessage(agent.registryId, agent.lastDiscoveryError);
+  const actionRequired = installedAcpRecordActionRequiredMessage(agent);
   const available =
     agent.installStatus === "installed"
     && (agent.authStatus === "not-required" || agent.authStatus === "authenticated")
@@ -1039,7 +1065,13 @@ export function describeInstalledAcpBackend(
       effectiveAcpAgentCapabilities(agent),
       runtimeCapabilities,
     ),
-    executionModes: buildAcpExecutionModes(agent, available, unavailableReason, runtimePolicy),
+    executionModes: buildAcpExecutionModes(
+      agent,
+      runtimeCapabilities,
+      available,
+      unavailableReason,
+      runtimePolicy,
+    ),
     launchpadOptions: buildAcpLaunchpadOptions(
       runtimeCapabilities,
       agent.registryId,
@@ -1086,7 +1118,9 @@ function formatAcpAgentDisplayName(agent: AcpInstalledAgentRecord): string {
 function acpRuntimeCapabilitiesForAgent(
   agent: AcpInstalledAgentRecord,
 ): BackendAcpRuntimeCapabilities | undefined {
-  return agent.runtimeCapabilities;
+  return hasSupportedCachedGrokCapabilities(agent)
+    ? agent.runtimeCapabilities
+    : undefined;
 }
 
 /** These builds fetched and used the HTTP catalog after close/load. See protocol-captures.md. */
@@ -1112,10 +1146,21 @@ function hasConfirmedAntigravityAccess(
 function normalizeInstalledAcpAgent(
   agent: AcpInstalledAgentRecord,
 ): AcpInstalledAgentRecord {
+  const actionRequired = installedAcpRecordActionRequiredMessage(agent);
   const runtimeCapabilities = acpRuntimeCapabilitiesForAgent(agent);
-  return runtimeCapabilities === agent.runtimeCapabilities
-    ? agent
-    : { ...agent, runtimeCapabilities };
+  const preserveRestriction =
+    runtimeCapabilities === undefined
+    && agent.runtimeCapabilities !== undefined
+    && actionRequired !== undefined
+    && acpDiscoveryActionRequiredMessage(agent.registryId, agent.lastDiscoveryError) === undefined;
+  if (runtimeCapabilities === agent.runtimeCapabilities && !preserveRestriction) {
+    return agent;
+  }
+  return {
+    ...agent,
+    runtimeCapabilities,
+    ...(preserveRestriction ? { lastDiscoveryError: actionRequired } : {}),
+  };
 }
 
 function recoverLegacyAntigravitySelection(agent: AcpInstalledAgentRecord): AcpInstalledAgentRecord {
@@ -1199,6 +1244,7 @@ export function acpAdvertisesRuntimeModeSelector(
 
 function buildAcpExecutionModes(
   agent: AcpInstalledAgentRecord,
+  runtimeCapabilities: BackendAcpRuntimeCapabilities | undefined,
   available: boolean,
   unavailableReason: string | undefined,
   runtimePolicy?: OwnerRuntimePolicy,
@@ -1242,8 +1288,8 @@ function buildAcpExecutionModes(
   // Grok's native modes control planning. Only its explicit permission_mode
   // config can replace the slash-driven permission control.
   if (agent.registryId !== "antigravity" && (agent.registryId === "grok"
-    ? (findAcpPermissionModeConfigOption(agent.runtimeCapabilities)?.values.length ?? 0) >= 2
-    : acpAdvertisesRuntimeModeSelector(agent.runtimeCapabilities))) {
+    ? hasGrokPermissionModeConfigOption(runtimeCapabilities)
+    : acpAdvertisesRuntimeModeSelector(runtimeCapabilities))) {
     return [];
   }
   if (agent.registryId === "grok") {
@@ -3775,10 +3821,10 @@ export class AcpBackendAdapter {
       throw new Error(`ACP backend ${agent.backendId} has no launch descriptor`);
     }
     const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
-    const configured: AcpInstalledAgentRecord = {
+    const configured: AcpInstalledAgentRecord = preserveInstalledAgentLaunchIdentity(agent, {
       ...agent,
       launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, shellEnvironment, baseEnv),
-    };
+    });
     const openCodeMode = openCodeOutpostProcessModes.get(agent);
     if (openCodeMode) {
       openCodeOutpostProcessModes.set(configured, openCodeMode);
@@ -4820,6 +4866,12 @@ export class AcpBackendAdapter {
     if (agent.authStatus !== "not-required" && agent.authStatus !== "authenticated") {
       throw new Error(`ACP backend authentication required: ${backend}`);
     }
+    if (agent.registryId === "grok") {
+      const actionRequired = installedAcpRecordActionRequiredMessage(agent);
+      if (actionRequired) {
+        throw new Error(actionRequired);
+      }
+    }
     return recoverLegacyAntigravitySelection(agent);
   }
 
@@ -5207,22 +5259,29 @@ export class AcpBackendAdapter {
     catalogDrift: boolean,
   ): Promise<void> {
     // Settings or a newer runtime can replace the record while discovery runs.
-    const readCurrentRuntime = () => {
+    const readSameRuntime = () => {
       const current = this.acpAgentStore?.getInstalledAgent(agent.backendId);
       return current
         && !this.closed
         && (this.isAcpAgentEnabled?.(agent.registryId) ?? true)
         && this.isRuntimeSelectionCurrent(current)
+        && current.installStatus === "installed"
+        && current.launchDescriptor !== undefined
         && current.version === agent.version
         && current.configDependencyFingerprint === agent.configDependencyFingerprint
         && acpAgentLaunchIdentity(current) === acpAgentLaunchIdentity(agent)
-        && (catalogDrift ? current.installStatus === "installed" && current.launchDescriptor
-          && !acpDiscoveryActionRequiredMessage(current.registryId, current.lastDiscoveryError)
+        ? current : undefined;
+    };
+    const readEligibleRuntime = () => {
+      const current = readSameRuntime();
+      return current
+        && (catalogDrift
+          ? !acpDiscoveryActionRequiredMessage(current.registryId, current.lastDiscoveryError)
           : shouldProbeAcpCapabilitiesAfterRuntimeChange(current, true))
         ? current : undefined;
     };
     try {
-      const before = readCurrentRuntime();
+      const before = readEligibleRuntime();
       if (!before) return;
       const antigravity = agent.backendId === "acp:antigravity";
       const opencode = agent.backendId === "acp:opencode";
@@ -5233,7 +5292,12 @@ export class AcpBackendAdapter {
       const signal = catalogDrift
         ? AbortSignal.any([this.capabilityProbeShutdown.signal, AbortSignal.timeout(ANTIGRAVITY_CATALOG_REPROBE_TIMEOUT_MS)])
         : this.capabilityProbeShutdown.signal;
-      const probed = await probe(before, () => !signal.aborted && readCurrentRuntime() !== undefined, signal);
+      const canPersist = () => {
+        if (signal.aborted) return false;
+        const current = readSameRuntime();
+        return current !== undefined && current.lastDiscoveredAt === before.lastDiscoveredAt;
+      };
+      const probed = await probe(before, canPersist, signal);
       if (antigravity && catalogDrift && (signal.aborted || probed.lastDiscoveryError)) this.lastAntigravityCatalogGap = undefined;
       if (signal.aborted) return;
       if (opencode && openCodeGeneration !== this.openCodeConfigGeneration) {
@@ -5243,9 +5307,25 @@ export class AcpBackendAdapter {
         }
         return;
       }
-      const current = readCurrentRuntime();
-      if (!current || probed === before || current.lastDiscoveredAt !== before.lastDiscoveredAt
-        || current.lastDiscoveryError !== before.lastDiscoveryError) return;
+      const current = readSameRuntime();
+      if (!current || probed === before || current.lastDiscoveredAt !== before.lastDiscoveredAt) return;
+      const definitiveGrokRejection =
+        agent.registryId === "grok"
+        && acpDiscoveryActionRequiredMessage(agent.registryId, probed.lastDiscoveryError) !== undefined;
+      if (current.lastDiscoveryError !== before.lastDiscoveryError) {
+        // Allow a definitive Grok incompatibility rejection to supersede a
+        // concurrent transient failure (e.g. a Settings timeout) for the same
+        // runtime, while never overwriting an already-recorded restriction or
+        // unrelated concurrent state.
+        if (
+          !definitiveGrokRejection
+          || acpDiscoveryActionRequiredMessage(current.registryId, current.lastDiscoveryError) !== undefined
+        ) {
+          return;
+        }
+      } else if (!readEligibleRuntime()) {
+        return;
+      }
       const useCurrentCapabilities = probed.runtimeCapabilities === before.runtimeCapabilities
         && !acpDiscoveryActionRequiredMessage(agent.registryId, probed.lastDiscoveryError);
       let capabilities = useCurrentCapabilities ? current.runtimeCapabilities : probed.runtimeCapabilities;
@@ -5382,9 +5462,7 @@ export class AcpBackendAdapter {
     // back by a snapshot captured before the probe started.
     const installedAgents = (
       this.acpAgentStore?.listInstalledAgents() ?? this.localAgentSnapshot
-    )
-      .map(normalizeInstalledAcpAgent)
-      .filter((agent) => !isBannedAcpRegistryId(agent.registryId));
+    ).filter((agent) => !isBannedAcpRegistryId(agent.registryId));
     const installedByBackendId = new Map(
       installedAgents.map((agent) => [agent.backendId, agent]),
     );
@@ -5395,7 +5473,14 @@ export class AcpBackendAdapter {
         && cached?.installStatus === "installed"
         && cached.version === agent.version
         && acpAgentLaunchIdentity(cached) === acpAgentLaunchIdentity(agent);
-      const runtimeCapabilities = sameRuntime
+      const carryCachedCapabilities =
+        sameRuntime && hasSupportedCachedGrokCapabilities(cached);
+      const retainedDiscoveryError = retainedAcpDiscoveryErrorAfterMerge({
+        cached,
+        sameRuntime,
+        carryCachedCapabilities,
+      });
+      const runtimeCapabilities = carryCachedCapabilities
         ? cached.runtimeCapabilities
         : retainedManagedAntigravityCatalog(cached, agent);
       return {
@@ -5406,13 +5491,13 @@ export class AcpBackendAdapter {
             ? Math.max(agent.updatedAt, cached.updatedAt)
             : agent.updatedAt,
         ...(runtimeCapabilities ? { runtimeCapabilities } : {}),
-        ...(sameRuntime && cached?.lastDiscoveredAt !== undefined
+        ...(carryCachedCapabilities && cached?.lastDiscoveredAt !== undefined
           ? { lastDiscoveredAt: cached.lastDiscoveredAt }
           : {}),
-        ...(sameRuntime && cached?.lastDiscoveryError !== undefined
-          ? { lastDiscoveryError: cached.lastDiscoveryError }
+        ...(retainedDiscoveryError !== undefined
+          ? { lastDiscoveryError: retainedDiscoveryError }
           : {}),
-        ...(sameRuntime && cached?.providerEnvRevision !== undefined
+        ...(carryCachedCapabilities && cached?.providerEnvRevision !== undefined
           ? { providerEnvRevision: cached.providerEnvRevision }
           : {}),
         // A PwrAgent-supplied Grok build follows the verified GitHub release
@@ -5444,9 +5529,9 @@ export class AcpBackendAdapter {
     );
     const merged = [
       ...effectiveDiscoveredAgents,
-      ...installedAgents.filter(
-        (agent) => !discoveredBackendIds.has(agent.backendId),
-      ),
+      ...installedAgents
+        .filter((agent) => !discoveredBackendIds.has(agent.backendId))
+        .map(normalizeInstalledAcpAgent),
     ];
     this.localAgentSnapshot = merged;
     return merged;
@@ -5718,7 +5803,7 @@ export class AcpBackendAdapter {
     if (!restriction || this.closed || !this.acpAgentStore) return;
     const current = this.acpAgentStore.getInstalledAgent(agent.backendId);
     if (current?.installStatus !== "installed" || current.version !== agent.version
-      || acpAgentLaunchIdentity(current) !== acpAgentLaunchIdentity(agent)
+      || acpAgentLaunchIdentity(current) !== installedAgentLaunchIdentity(agent)
       || acpDiscoveryActionRequiredMessage(current.registryId, current.lastDiscoveryError) === restriction) {
       return;
     }
@@ -5817,6 +5902,7 @@ export class AcpBackendAdapter {
     if (!this.acpSessionStore?.upsertSession) {
       throw new Error("ACP session store is unavailable");
     }
+    const baseLaunchIdentity = installedAgentLaunchIdentity(agent);
     const antigravity = agent.backendId === "acp:antigravity";
     const launchDescriptor = workspaceCwd ? {
       ...agent.launchDescriptor,
@@ -6573,16 +6659,43 @@ export class AcpBackendAdapter {
         if (workspaceCwd && !sessionId && runtimeCapabilities?.source === "initialize") return;
         const now = Date.now();
         const current = this.getInstalledAgent(agent.backendId) ?? agent;
+        const grokBlocked =
+          agent.registryId === "grok"
+          && (
+            current.installStatus !== "installed"
+            || current.version !== agent.version
+            || installedAcpRecordActionRequiredMessage(current) !== undefined
+            || acpAgentLaunchIdentity(current) !== baseLaunchIdentity
+            || (runtimeCapabilities.agentInfo?.version !== undefined
+              && !isSupportedGrokCliVersion(runtimeCapabilities.agentInfo.version))
+          );
+        const grokPreservesPermissionMode =
+          agent.registryId === "grok"
+          && !hasGrokPermissionModeConfigOption(runtimeCapabilities)
+          && (runtimeCapabilities.source === "initialize"
+            || runtimeCapabilities.source === "models-update")
+          && hasGrokPermissionModeConfigOption(current.runtimeCapabilities);
+        const effectiveRuntimeCapabilities = grokPreservesPermissionMode
+          ? {
+              ...runtimeCapabilities,
+              configOptions: current.runtimeCapabilities!.configOptions,
+            }
+          : runtimeCapabilities;
+        const grokUnsupportedModeCatalog =
+          agent.registryId === "grok"
+          && hasUnsupportedGrokModeCatalog(effectiveRuntimeCapabilities);
         // A turn still running on an old managed binary must not publish its
         // catalog over the newly selected installation. Its session state is
         // still authoritative for that thread.
-        if (agent.registryId !== "antigravity"
-          || (current.version === agent.version
-            && current.configDependencyFingerprint === agent.configDependencyFingerprint
-            && current.launchDescriptor?.command === agent.launchDescriptor?.command
-            && this.isRuntimeSelectionCurrent(current))) {
+        if (!grokBlocked
+          && !grokUnsupportedModeCatalog
+          && (agent.registryId !== "antigravity"
+            || (current.version === agent.version
+              && current.configDependencyFingerprint === agent.configDependencyFingerprint
+              && current.launchDescriptor?.command === agent.launchDescriptor?.command
+              && this.isRuntimeSelectionCurrent(current)))) {
           const updated = recordWithSessionRuntimeCapabilities(
-            current, runtimeCapabilities, now, reportedModelMenu, launchEnvRevision,
+            current, effectiveRuntimeCapabilities, now, reportedModelMenu, launchEnvRevision,
           );
           this.acpAgentStore?.upsertInstalledAgent(updated);
           if (agent.registryId === "antigravity" && sessionId && reportedModelMenu) {

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AcpAgentInstance, AcpRejectedAgentInstance } from "@pwragent/shared/contracts/backend";
@@ -157,8 +158,8 @@ describe("discoverAcpAgentInstances", () => {
   it("passes overridePath preferences to the kit and picks the override", async () => {
     const discover = vi.fn(async () => [
       group("grok", [
-        instance("/custom/grok", "override", "0.3.0"),
-        instance("/usr/bin/grok", "path", "0.2.0"),
+        instance("/custom/grok", "override", "1.0.92"),
+        instance("/usr/bin/grok", "path", "1.0.90"),
       ]),
     ]);
 
@@ -723,5 +724,198 @@ describe("discoverLocalAcpAgentRecords", () => {
         env: { GROK_INSTALLER: "pwragent", NO_COLOR: "1" },
       },
     });
+  });
+
+  it("ignores a below-floor Grok install when an at-floor install is present", async () => {
+    const legacy = "/usr/local/bin/grok";
+    const supported = "/opt/homebrew/bin/grok";
+    const [record, ...rest] = await discoverLocalAcpAgentRecords({
+      discover: async () => [
+        group("grok", [
+          instance(legacy, "path", "1.0.69"),
+          instance(supported, "fallback", "1.0.70"),
+        ]),
+      ],
+      enabledRegistryIds: ["grok"],
+    });
+
+    expect(rest).toHaveLength(0);
+    expect(record).toMatchObject({
+      backendId: "acp:grok",
+      installStatus: "installed",
+      version: "1.0.70",
+      activeCommand: supported,
+      instances: [expect.objectContaining({ command: supported, version: "1.0.70" })],
+      incompatibleInstances: [expect.objectContaining({ command: legacy, version: "1.0.69" })],
+      launchDescriptor: { command: supported },
+    });
+  });
+
+  it("marks Grok unavailable when only below-floor or prerelease-of-floor installs exist", async () => {
+    for (const version of ["1.0.69", "1.0.70-alpha.1"]) {
+      const legacy = "/usr/local/bin/grok";
+      const [record, ...rest] = await discoverLocalAcpAgentRecords({
+        discover: async () => [
+          group("grok", [instance(legacy, "path", version)]),
+        ],
+        enabledRegistryIds: ["grok"],
+        now: () => 4242,
+      });
+
+      expect(rest).toHaveLength(0);
+      expect(record).toMatchObject({
+        backendId: "acp:grok",
+        installStatus: "unavailable",
+        installedAt: 4242,
+        instances: [],
+        incompatibleInstances: [expect.objectContaining({ command: legacy, version })],
+        lastError: expect.stringContaining("1.0.70"),
+      });
+      expect(record).not.toHaveProperty("launchDescriptor");
+      expect(record).not.toHaveProperty("runtimeCapabilities");
+    }
+  });
+
+  it("rejects malformed raw Grok --version probe outputs instead of accepting lossy upstream extraction", async () => {
+    const badSuffix = "/fixtures/bad-suffix/grok";
+    const badFourthPart = "/fixtures/bad-fourth/grok";
+    const badLeadingZero = "/fixtures/bad-zero/grok";
+    const badBuild = "/fixtures/bad-build/grok";
+    const goodWithMeta = "/fixtures/good/grok";
+    const versionOutputs: Record<string, string> = {
+      [badSuffix]: "grok 1.0.70foo",
+      [badFourthPart]: "grok 1.0.70.1",
+      [badLeadingZero]: "grok 1.0.71-01",
+      [badBuild]: "grok 1.0.70+.",
+      [goodWithMeta]: "grok 1.0.70 (b06756fd)",
+    };
+
+    const [record, ...rest] = await discoverLocalAcpAgentRecords({
+      enabledRegistryIds: ["grok"],
+      fallbackRootDir: "/fixtures/empty",
+      listExecutables: (command) =>
+        command === "grok"
+          ? [badSuffix, badFourthPart, badLeadingZero, badBuild, goodWithMeta]
+          : [],
+      probe: async (command, args) => {
+        if (!(command in versionOutputs)) {
+          throw new Error("ENOENT");
+        }
+        if (args.includes("--version")) {
+          return { stdout: `${versionOutputs[command]}\n` };
+        }
+        return { stdout: "Run the agent over stdio\n" };
+      },
+    });
+
+    expect(rest).toHaveLength(0);
+    expect(record).toMatchObject({
+      backendId: "acp:grok",
+      installStatus: "installed",
+      version: "1.0.70",
+      activeCommand: goodWithMeta,
+      instances: [expect.objectContaining({ command: goodWithMeta, version: "1.0.70" })],
+      incompatibleInstances: [
+        expect.objectContaining({ command: badSuffix, version: "1.0.70foo" }),
+        expect.objectContaining({ command: badFourthPart, version: "1.0.70.1" }),
+        expect.objectContaining({ command: badLeadingZero, version: "1.0.71-01" }),
+        expect.objectContaining({ command: badBuild, version: "1.0.70+." }),
+      ],
+      launchDescriptor: { command: goodWithMeta },
+    });
+
+    // Real executable probe path (no mocked discover/probe/readVersionOutput):
+    // verifies defaultReadVersionOutput rejects malformed tokens end-to-end.
+    if (process.platform !== "win32") {
+      const root = mkdtempSync(path.join(tmpdir(), "pwragent-grok-malformed-"));
+      try {
+        const binDir = path.join(root, "bin");
+        mkdirSync(binDir, { recursive: true });
+        const malformedBin = path.join(binDir, "grok");
+        writeFileSync(
+          malformedBin,
+          `#!/usr/bin/env node
+const argv = process.argv.slice(2);
+if (argv.includes("--version")) {
+  process.stdout.write("grok 1.0.70foo\\n");
+  process.exit(0);
+}
+process.stdout.write("Run the agent over stdio\\n");
+`,
+        );
+        chmodSync(malformedBin, 0o755);
+
+        const [malformedRecord] = await discoverLocalAcpAgentRecords({
+          enabledRegistryIds: ["grok"],
+          fallbackRootDir: path.join(root, "empty-fallback"),
+          listExecutables: (command) => (command === "grok" ? [malformedBin] : []),
+        });
+        expect(malformedRecord).toMatchObject({
+          backendId: "acp:grok",
+          installStatus: "unavailable",
+          instances: [],
+          incompatibleInstances: [
+            expect.objectContaining({ command: malformedBin, version: "1.0.70foo" }),
+          ],
+          lastError: expect.stringContaining("could not be verified"),
+        });
+        expect(malformedRecord?.lastError).toContain("1.0.70");
+        expect(malformedRecord).not.toHaveProperty("launchDescriptor");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("classifies Grok candidates as unverified instead of accepting upstream substrings when raw verification fails, times out, or is empty", async () => {
+    const candidate = "/usr/local/bin/grok";
+    const cases: Array<{
+      name: string;
+      readVersionOutput: () => Promise<string | undefined>;
+    }> = [
+      {
+        name: "throws error",
+        readVersionOutput: async () => {
+          throw new Error("spawn EACCES");
+        },
+      },
+      {
+        name: "times out",
+        readVersionOutput: async () => {
+          const timeoutError = Object.assign(new Error("Command timed out"), {
+            killed: true,
+            code: "ETIMEDOUT",
+          });
+          throw timeoutError;
+        },
+      },
+      {
+        name: "returns undefined",
+        readVersionOutput: async () => undefined,
+      },
+      {
+        name: "returns whitespace",
+        readVersionOutput: async () => "   \n  ",
+      },
+    ];
+
+    for (const testCase of cases) {
+      const [record, ...rest] = await discoverLocalAcpAgentRecords({
+        enabledRegistryIds: ["grok"],
+        discover: async () => [group("grok", [instance(candidate, "path", "1.0.70")])],
+        readVersionOutput: testCase.readVersionOutput,
+      });
+
+      expect(rest, testCase.name).toHaveLength(0);
+      expect(record, testCase.name).toMatchObject({
+        backendId: "acp:grok",
+        installStatus: "unavailable",
+        instances: [],
+        incompatibleInstances: [{ command: candidate, source: "path" }],
+        lastError: expect.stringContaining("could not be verified"),
+      });
+      expect(record?.incompatibleInstances?.[0]?.version, testCase.name).toBeUndefined();
+      expect(record, testCase.name).not.toHaveProperty("launchDescriptor");
+    }
   });
 });

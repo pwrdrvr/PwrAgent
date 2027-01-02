@@ -9,12 +9,17 @@
 // via the shared instance resolver.
 
 import {
+  DEFAULT_ACP_PROBE_TIMEOUT_MS,
   discoverLocalAcpAgentInstances,
   type AcpPathExecutableLister,
   type DiscoveredAcpAgentGroup,
   type LocalAcpDiscoveryOptions,
 } from "@pwrdrvr/agent-acp/discovery";
 import type { AcpAgentStrategy } from "@pwrdrvr/agent-acp/strategies";
+import {
+  createCommandInvocation,
+  prependCommandDirToPath,
+} from "@pwrdrvr/agent-transport";
 import { execFile as execFileCallback } from "node:child_process";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -26,7 +31,13 @@ import type {
 } from "@pwragent/shared/contracts/backend";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 import { resolveActiveAcpInstance } from "./acp-instance-resolver.js";
-import { acpAgentCapabilitiesForRegistryId } from "./acp-agent-capabilities.js";
+import {
+  acpAgentCapabilitiesForRegistryId,
+  compareGrokCliVersionToMinimum,
+  extractRawGrokCliVersionToken,
+  isSupportedGrokCliVersion,
+  MINIMUM_GROK_CLI_VERSION,
+} from "./acp-agent-capabilities.js";
 import { ACP_LOCAL_AGENT_STRATEGIES, ANTIGRAVITY_ACP_STRATEGY } from "./acp-local-strategies.js";
 import {
   isManagedAntigravityCommand,
@@ -111,8 +122,11 @@ export type DiscoverAcpAgentInstancesOptions = {
   discover?: (
     options?: LocalAcpDiscoveryOptions,
   ) => Promise<DiscoveredAcpAgentGroup[]>;
+  /** Injectable command probe forwarded to the kit's discovery (tests). */
+  probe?: NonNullable<LocalAcpDiscoveryOptions["probe"]>;
   /** Injectable raw version-output probe used to distinguish products that
-   *  share one command name (currently legacy Python kimi-cli vs Kimi Code). */
+   *  share one command name (legacy Python kimi-cli vs Kimi Code) and to
+   *  validate raw Grok `--version` tokens before lossy extraction. */
   readVersionOutput?: (
     command: string,
     env: NodeJS.ProcessEnv,
@@ -162,11 +176,16 @@ export async function discoverAcpAgentInstances(
   options?: DiscoverAcpAgentInstancesOptions,
 ): Promise<Map<string, AcpInstanceDiscovery>> {
   const preferences = options?.preferences ?? {};
-  const { groups } = await discoverAcpGroups(options);
+  const { groups, capturedVersionOutputs, managedGrok } = await discoverAcpGroups(options);
 
   const byRegistryId = new Map<string, AcpInstanceDiscovery>();
   for (const group of groups) {
-    const classified = await classifyGroupInstances(group, options);
+    const classified = await classifyGroupInstances(
+      group,
+      options,
+      capturedVersionOutputs,
+      managedGrok?.command,
+    );
     const rejectedInstances = mapRejectedInstances(group);
     if (
       classified.instances.length === 0
@@ -203,12 +222,23 @@ export async function discoverLocalAcpAgentRecords(
   options?: DiscoverAcpAgentInstancesOptions,
 ): Promise<AcpInstalledAgentRecord[]> {
   const preferences = options?.preferences ?? {};
-  const { groups, managedGrok, managedAntigravity, managedOpenCode, now } =
-    await discoverAcpGroups(options);
+  const {
+    groups,
+    capturedVersionOutputs,
+    managedGrok,
+    managedAntigravity,
+    managedOpenCode,
+    now,
+  } = await discoverAcpGroups(options);
 
   const records: AcpInstalledAgentRecord[] = [];
   for (const group of groups) {
-    const classified = await classifyGroupInstances(group, options);
+    const classified = await classifyGroupInstances(
+      group,
+      options,
+      capturedVersionOutputs,
+      managedGrok?.command,
+    );
     const rejectedInstances = mapRejectedInstances(group);
     if (
       classified.instances.length === 0
@@ -228,6 +258,18 @@ export async function discoverLocalAcpAgentRecords(
       ) {
         records.push(
           legacyKimiUnavailableRecord({
+            group,
+            incompatibleInstances: classified.incompatibleInstances,
+            rejectedInstances,
+            now,
+          }),
+        );
+      } else if (
+        group.strategyId === "grok"
+        && classified.incompatibleInstances.length > 0
+      ) {
+        records.push(
+          unsupportedGrokUnavailableRecord({
             group,
             incompatibleInstances: classified.incompatibleInstances,
             rejectedInstances,
@@ -354,8 +396,28 @@ async function discoverAcpGroups(options: DiscoverAcpAgentInstancesOptions | und
     options?.pinnedCommands,
   );
   const discover = options?.discover ?? discoverLocalAcpAgentInstances;
+  const capturedVersionOutputs = new Map<string, string>();
+  const grokVersionArgs = strategyById("grok")?.discoveryProbe.versionArgs ?? ["--version"];
+  const baseProbe = options?.probe;
+  const wrappedProbe: LocalAcpDiscoveryOptions["probe"] = baseProbe
+    ? async (command, args, probeOptions) => {
+        const result = await baseProbe(command, args, probeOptions);
+        if (
+          args.length === grokVersionArgs.length
+          && args.every((arg, index) => arg === grokVersionArgs[index])
+        ) {
+          const text = [result.stdout, result.stderr]
+            .flatMap((value) => (value === undefined ? [] : [value]))
+            .map((value) => (Buffer.isBuffer(value) ? value.toString("utf8") : value))
+            .join("\n")
+            .trim();
+          capturedVersionOutputs.set(command, text);
+        }
+        return result;
+      }
+    : undefined;
   const [discoveredGroups, managedGrok, managedAntigravity, managedOpenCode] = await Promise.all([
-    discover(kitDiscoveryOptions(options, strategies)),
+    discover(kitDiscoveryOptions(options, strategies, wrappedProbe)),
     resolveManagedGrok(options, strategies),
     resolveManagedAntigravity(options, strategies),
     resolveManagedOpenCode(options, strategies),
@@ -368,7 +430,7 @@ async function discoverAcpGroups(options: DiscoverAcpAgentInstancesOptions | und
   if (managedGrok) addManagedGrok(groups, managedGrok, now, options);
   if (managedAntigravity) await addManagedAntigravity(groups, managedAntigravity, now, options);
   if (managedOpenCode) addManagedOpenCode(groups, managedOpenCode, now, options);
-  return { groups, managedGrok, managedAntigravity, managedOpenCode, now };
+  return { groups, capturedVersionOutputs, managedGrok, managedAntigravity, managedOpenCode, now };
 }
 
 async function resolveManagedOpenCode(
@@ -549,6 +611,8 @@ function mapRejectedInstances(
 async function classifyGroupInstances(
   group: DiscoveredAcpAgentGroup,
   options: DiscoverAcpAgentInstancesOptions | undefined,
+  capturedVersionOutputs?: ReadonlyMap<string, string>,
+  managedGrokCommand?: string,
 ): Promise<{
   instances: AcpAgentInstance[];
   incompatibleInstances: AcpAgentInstance[];
@@ -558,6 +622,78 @@ async function classifyGroupInstances(
     ...(instance.version !== undefined ? { version: instance.version } : {}),
     source: instance.source,
   }));
+  if (group.strategyId === "grok") {
+    const env = buildPwrAgentChildProcessEnv(options?.env ?? process.env);
+    const readVersionOutput =
+      options?.readVersionOutput
+      ?? (options?.discover === undefined && options?.probe === undefined
+        ? (command: string, probeEnv: NodeJS.ProcessEnv) =>
+            defaultReadVersionOutput(command, probeEnv, DEFAULT_ACP_PROBE_TIMEOUT_MS)
+        : undefined);
+    const resolvedManagedGrok = managedGrokCommand ? path.resolve(managedGrokCommand) : undefined;
+    const classifications = await Promise.all(
+      mapped.map(async (instance) => {
+        const isManagedGrok =
+          resolvedManagedGrok !== undefined
+          && (instance.command === managedGrokCommand
+            || path.resolve(instance.command) === resolvedManagedGrok);
+        const hasCapturedOutput = capturedVersionOutputs?.has(instance.command) === true;
+        const requiresRawVerification =
+          hasCapturedOutput
+          || (readVersionOutput !== undefined
+            && (!isManagedGrok || options?.readVersionOutput !== undefined));
+        if (!requiresRawVerification) {
+          return {
+            instance,
+            supported: isSupportedGrokCliVersion(instance.version),
+          };
+        }
+        if (
+          !hasCapturedOutput
+          && options?.readVersionOutput === undefined
+          && !isSupportedGrokCliVersion(instance.version)
+        ) {
+          return { instance, supported: false };
+        }
+        let rawOutput = hasCapturedOutput
+          ? capturedVersionOutputs?.get(instance.command)
+          : undefined;
+        if (!hasCapturedOutput && readVersionOutput !== undefined) {
+          try {
+            rawOutput = await readVersionOutput(instance.command, env);
+          } catch {
+            rawOutput = undefined;
+          }
+        }
+        const rawToken = extractRawGrokCliVersionToken(rawOutput);
+        if (!rawToken) {
+          // Do not fall back to the kit's lossy substring extraction when
+          // raw version verification fails, times out, or returns no token.
+          const { version: _unverifiedVersion, ...withoutVersion } = instance;
+          return {
+            instance: withoutVersion,
+            supported: false,
+          };
+        }
+        const supported = isSupportedGrokCliVersion(rawToken);
+        return {
+          instance: {
+            ...instance,
+            version: supported ? rawToken.replace(/^v/i, "") : rawToken,
+          },
+          supported,
+        };
+      }),
+    );
+    return {
+      instances: classifications
+        .filter((entry) => entry.supported)
+        .map((entry) => entry.instance),
+      incompatibleInstances: classifications
+        .filter((entry) => !entry.supported)
+        .map((entry) => entry.instance),
+    };
+  }
   if (group.strategyId !== "kimi") {
     return { instances: mapped, incompatibleInstances: [] };
   }
@@ -617,10 +753,20 @@ export function isLegacyPythonKimiCli(params: {
 async function defaultReadVersionOutput(
   command: string,
   env: NodeJS.ProcessEnv,
+  timeoutMs = ACP_IDENTITY_PROBE_TIMEOUT_MS,
 ): Promise<string | undefined> {
-  const result = await execFile(command, ["--version"], {
-    env,
-    timeout: ACP_IDENTITY_PROBE_TIMEOUT_MS,
+  const launchEnv = prependCommandDirToPath(command, env);
+  const invocation = createCommandInvocation({
+    command,
+    args: ["--version"],
+    env: launchEnv,
+  });
+  const result = await execFile(invocation.command, invocation.args, {
+    env: launchEnv,
+    timeout: timeoutMs,
+    maxBuffer: 1024 * 1024,
+    windowsHide: true,
+    windowsVerbatimArguments: invocation.windowsVerbatimArguments,
   });
   const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`.trim();
   return output || undefined;
@@ -665,6 +811,59 @@ function legacyKimiUnavailableRecord(params: {
     installedAt: params.now,
     updatedAt: params.now,
     lastError: `Legacy Python kimi-cli${versionLabel} was found${commandLabel} and was ignored. PwrAgent requires the current Kimi Code CLI. Install Kimi Code, then refresh discovery.`,
+    capabilities: acpAgentCapabilitiesForRegistryId(params.group.strategyId),
+    registryAgent,
+    instances: [],
+    incompatibleInstances: params.incompatibleInstances,
+    ...(params.rejectedInstances.length > 0
+      ? { rejectedInstances: params.rejectedInstances }
+      : {}),
+  };
+}
+
+function unsupportedGrokUnavailableRecord(params: {
+  group: DiscoveredAcpAgentGroup;
+  incompatibleInstances: AcpAgentInstance[];
+  rejectedInstances: AcpRejectedAgentInstance[];
+  now: number;
+}): AcpInstalledAgentRecord {
+  const active = params.incompatibleInstances[0];
+  const strategy = strategyById(params.group.strategyId);
+  const normalizedVersion = active?.version?.trim().replace(/^v/i, "");
+  const versionLabel = normalizedVersion ? ` v${normalizedVersion}` : "";
+  const commandLabel = active?.command ? ` at ${active.command}` : "";
+  const belowFloor = compareGrokCliVersionToMinimum(active?.version) === -1;
+  const registryAgent: AcpRegistryAgent = {
+    id: params.group.strategyId,
+    backendId: params.group.backendId as AcpBackendId,
+    name: params.group.name,
+    ...(active?.version !== undefined ? { version: active.version } : {}),
+    authors: strategy?.authors ?? [],
+    ...(strategy?.license !== undefined ? { license: strategy.license } : {}),
+    ...(strategy?.repositoryUrl !== undefined
+      ? { repositoryUrl: strategy.repositoryUrl }
+      : {}),
+    distributions: [],
+    distributionKinds: ["local"],
+    auth: { required: false, methods: ["agent-managed"] },
+    raw: { source: "unsupported-local-cli" },
+  };
+  return {
+    backendId: params.group.backendId as AcpBackendId,
+    registryId: params.group.strategyId,
+    name: params.group.name,
+    ...(active?.version !== undefined ? { version: active.version } : {}),
+    distributionKind: "local",
+    distributionSource: `${active?.command ?? "grok"} (unsupported Grok CLI version)`,
+    installStatus: "unavailable",
+    authStatus: "not-required",
+    verificationStatus: "not-applicable",
+    allowlistRuleId: "local-grok-cli",
+    installedAt: params.now,
+    updatedAt: params.now,
+    lastError: belowFloor && versionLabel
+      ? `Grok CLI${versionLabel} was found${commandLabel}, which is older than the minimum supported version ${MINIMUM_GROK_CLI_VERSION}. PwrAgent requires Grok CLI ${MINIMUM_GROK_CLI_VERSION} or later with ACP permission_mode support. Update Grok CLI, then refresh discovery.`
+      : `Grok CLI${normalizedVersion ? ` (${normalizedVersion})` : ""} was found${commandLabel}, but its version could not be verified. PwrAgent requires Grok CLI ${MINIMUM_GROK_CLI_VERSION} or later with ACP permission_mode support. Update Grok CLI, then refresh discovery.`,
     capabilities: acpAgentCapabilitiesForRegistryId(params.group.strategyId),
     registryAgent,
     instances: [],
@@ -742,6 +941,7 @@ function rejectedAcpCandidateMessage(
 function kitDiscoveryOptions(
   options: DiscoverAcpAgentInstancesOptions | undefined,
   strategies: readonly AcpAgentStrategy[],
+  probe?: LocalAcpDiscoveryOptions["probe"],
 ): LocalAcpDiscoveryOptions {
   const pathProbeRootDir = options?.pathProbeRootDir;
   const overrides: Record<string, string> = {};
@@ -777,6 +977,7 @@ function kitDiscoveryOptions(
               },
         ),
     ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
+    ...(probe ? { probe } : {}),
     ...(options?.env ? { env: options.env } : {}),
     ...(options?.now ? { now: options.now } : {}),
     ...(options?.listExecutables

@@ -681,7 +681,25 @@ describe("Grok multi-slot access and steering model", () => {
         name: "Grok Build",
         version: "1.0.92",
         launchDescriptor: { ...base.launchDescriptor!, registryId: "grok", command: "grok", args: ["agent", "stdio"] },
-        runtimeCapabilities: { schemaVersion: 1, status: "discovered", agentCapabilities: { loadSession: true } },
+        runtimeCapabilities: {
+        schemaVersion: 1,
+        status: "discovered",
+        agentCapabilities: { loadSession: true },
+        configOptions: [
+          {
+            id: "permission_mode",
+            label: "Permissions",
+            category: "mode",
+            type: "select",
+            currentValue: "default",
+            values: [
+              { value: "default", label: "Default" },
+              { value: "auto", label: "Auto" },
+              { value: "yolo", label: "Full Access" },
+            ],
+          },
+        ],
+      },
       });
       const spawnedSlots: GrokAccess[] = [];
       const registry = createDesktopBackendRegistry({
@@ -733,7 +751,25 @@ describe("Grok multi-slot access and steering model", () => {
       name: "Grok Build",
       version: "1.0.92",
       launchDescriptor: { ...base.launchDescriptor!, registryId: "grok", command: "grok", args: ["agent", "stdio"] },
-      runtimeCapabilities: { schemaVersion: 1, status: "discovered", agentCapabilities: { loadSession: true } },
+      runtimeCapabilities: {
+        schemaVersion: 1,
+        status: "discovered",
+        agentCapabilities: { loadSession: true },
+        configOptions: [
+          {
+            id: "permission_mode",
+            label: "Permissions",
+            category: "mode",
+            type: "select",
+            currentValue: "default",
+            values: [
+              { value: "default", label: "Default" },
+              { value: "auto", label: "Auto" },
+              { value: "yolo", label: "Full Access" },
+            ],
+          },
+        ],
+      },
     });
     let transportsCreated = 0;
     const registry = createDesktopBackendRegistry({
