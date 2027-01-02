@@ -949,8 +949,6 @@ function normalizeLaunchpadDefaults(
 }
 
 const NAVIGATION_BROWSE_MODE_META_KEY = "navigation_browse_mode";
-/** Retired: older builds used this for the Auto default migration. */
-const LAUNCHPAD_AUTO_ACCESS_MIGRATION_META_KEY = "launchpad_auto_access_migrated";
 /** Retired: superseded by the Full Access default notice. */
 const LAUNCHPAD_AUTO_ACCESS_NOTICE_META_KEY = "launchpad_auto_access_notice";
 /** Set once the Full Access default migration check has run for this profile. */
@@ -13289,11 +13287,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           const stored = Object.fromEntries(
             defaultsRows.map((row) => [row.key, JSON.parse(row.value) as unknown]),
           ) as Partial<NavigationLaunchpadDefaults>;
-          if (stored.executionMode && stored.executionMode !== "full-access") {
+          const topBackend = typeof stored.backend === "string" ? stored.backend : "codex";
+          if (
+            stored.executionMode
+            && stored.executionMode !== "full-access"
+            && resolveDefaultLaunchpadExecutionMode(topBackend) === "full-access"
+          ) {
             hasLowerSavedAccess = true;
           }
-          for (const entry of Object.values(stored.providerSettings ?? {})) {
-            if (entry?.executionMode && entry.executionMode !== "full-access") {
+          for (const [provider, entry] of Object.entries(stored.providerSettings ?? {})) {
+            if (
+              entry?.executionMode
+              && entry.executionMode !== "full-access"
+              && resolveDefaultLaunchpadExecutionMode(provider) === "full-access"
+            ) {
               hasLowerSavedAccess = true;
             }
           }
@@ -13308,12 +13315,21 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         for (const row of rows) {
           try {
             const stored = JSON.parse(row.payload) as Partial<DirectoryLaunchpadOverlayState>;
-            if (stored?.executionMode && stored.executionMode !== "full-access") {
+            const topBackend = typeof stored?.backend === "string" ? stored.backend : "codex";
+            if (
+              stored?.executionMode
+              && stored.executionMode !== "full-access"
+              && resolveDefaultLaunchpadExecutionMode(topBackend) === "full-access"
+            ) {
               hasLowerSavedAccess = true;
               break;
             }
-            for (const entry of Object.values(stored?.providerSettings ?? {})) {
-              if (entry?.executionMode && entry.executionMode !== "full-access") {
+            for (const [provider, entry] of Object.entries(stored?.providerSettings ?? {})) {
+              if (
+                entry?.executionMode
+                && entry.executionMode !== "full-access"
+                && resolveDefaultLaunchpadExecutionMode(provider) === "full-access"
+              ) {
                 hasLowerSavedAccess = true;
                 break;
               }
@@ -13330,7 +13346,6 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       if (this.stateDb.getMeta(LAUNCHPAD_AUTO_ACCESS_NOTICE_META_KEY) === "pending") {
         this.stateDb.setMeta(LAUNCHPAD_AUTO_ACCESS_NOTICE_META_KEY, "dismissed");
       }
-      this.stateDb.setMeta(LAUNCHPAD_AUTO_ACCESS_MIGRATION_META_KEY, "1");
       this.stateDb.setMeta(LAUNCHPAD_FULL_ACCESS_MIGRATION_META_KEY, "1");
     })();
   }

@@ -766,6 +766,13 @@ it.each([false, true])("keeps admission evidence, bounded search variants and ow
   const summary = { id: "t", source: "codex", title: "title", titleSource: "derived", inbox: { inInbox: true }, linkedDirectories: [] };
   const state = { activeTurn: { ...thread, turnId: "busy" }, threadStatus: "active", thread: summary,
     pendingRequest: { method: "approval", params: { threadId: "t", requestId: "r", prompt: "Continue?", turnId: null, midTurnHoldReason: "deletes files" } } };
+  const expectedAdmissionState = {
+    ...state,
+    pendingRequest: {
+      method: "approval",
+      params: { threadId: "t", requestId: "r", prompt: "Continue?", turnId: null, securityWarning: "Still asking: deletes files" },
+    },
+  };
   const search = vi.fn(async (_request: unknown) => ({ threads: [], totalCount: 9, truncated: true }));
   const jump = vi.fn(async (_request: unknown) => ({ results: [summary], incomplete: true, notes: ["warming"] }));
   // A viewer retains rows by content revision, never by the owner's snapshot ID.
@@ -776,7 +783,7 @@ it.each([false, true])("keeps admission evidence, bounded search variants and ow
   const workspace = vi.fn(async (_request: unknown) => page);
   Object.assign(owner.desktop.backend, { resolveThreadAdmissionState: async () => state, searchFederatedThreads: search,
     searchNavigationThreads: jump, getNavigationQueryPage: workspace });
-  expect(await backend.resolveThreadAdmissionState(thread)).toEqual(state);
+  expect(await backend.resolveThreadAdmissionState(thread)).toEqual(expectedAdmissionState);
   expect(await backend.searchNavigationThreads({ query: "term" })).toEqual({
     results: [summary], incomplete: true, notes: ["warming"],
   });

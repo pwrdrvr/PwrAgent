@@ -1832,25 +1832,26 @@ export function describeProviderDefaultsStrip(params: {
         : "Catalog default model",
     );
   }
+  const executionModes = backend?.executionModes ?? [];
   if (
     backend
     && supportsProviderExecutionModeDefault(backend.kind)
     && (
       backend.kind === "codex"
       || backend.kind === "claude"
-      || backend.executionModes.some((mode) => mode.mode === "full-access")
+      || executionModes.some((mode) => mode.mode === "full-access")
     )
   ) {
     const preferred = resolveDefaultLaunchpadExecutionMode(backend.kind, defaults);
-    const offered = backend.executionModes
+    const offered = executionModes
       .filter((mode) => mode.available)
       .map((mode) => mode.mode);
-    const access: ThreadExecutionMode = (backend.executionModes.length === 0
+    const access: ThreadExecutionMode = (executionModes.length === 0
       ? preferred
       : offered.length > 0
         ? highestExecutionModeAtOrBelow(offered, preferred)
         : highestExecutionModeAtOrBelow(
-            backend.executionModes.map((mode) => mode.mode),
+            executionModes.map((mode) => mode.mode),
             preferred,
           )) ?? preferred;
     // "Default Access" and "Full Access" already name themselves.
@@ -2622,7 +2623,7 @@ function ProviderModelDefaultField(props: {
             && (
               props.backend.kind === "codex"
               || props.backend.kind === "claude"
-              || props.backend.executionModes.some((mode) => mode.mode === "full-access")
+              || (props.backend.executionModes ?? []).some((mode) => mode.mode === "full-access")
             ) ? (
             <ProviderAccessDefault
               backend={props.backend}
@@ -2731,16 +2732,17 @@ function ProviderAccessDefault(props: {
     props.backend.kind,
     props.defaults ? { [props.backend.kind]: props.defaults } : undefined,
   );
+  const backendExecutionModes = props.backend.executionModes ?? [];
   const advertisedModes = ACCESS_DEFAULT_MODES.filter((mode) =>
-    props.backend.executionModes.some((candidate) => candidate.mode === mode),
+    backendExecutionModes.some((candidate) => candidate.mode === mode),
   );
   const visibleModes = advertisedModes.length > 0 ? advertisedModes : ACCESS_DEFAULT_MODES;
   const availableVisibleModes = visibleModes.filter((mode) => {
-    const advertised = props.backend.executionModes.find((candidate) => candidate.mode === mode);
+    const advertised = backendExecutionModes.find((candidate) => candidate.mode === mode);
     return advertised ? advertised.available : true;
   });
   const unavailableAuto = preferred === "auto"
-    ? props.backend.executionModes.find(
+    ? backendExecutionModes.find(
       (mode) => mode.mode === "auto" && !mode.available,
     )
     : undefined;
@@ -2755,7 +2757,7 @@ function ProviderAccessDefault(props: {
     ?? "default";
   const options: SelectOption<ThreadExecutionMode>[] = visibleModes.map(
     (mode) => {
-      const advertised = props.backend.executionModes.find(
+      const advertised = backendExecutionModes.find(
         (candidate) => candidate.mode === mode,
       );
       const unavailable = advertised ? !advertised.available : false;

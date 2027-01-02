@@ -440,15 +440,13 @@ describe("bound-reply admission (#5089) & contained-Outpost binding matrices", (
             } as Parameters<MessagingAccessControl["resolveFullAccessRiskForSession"]>[2]);
             riskOutcomes.add(outcome);
 
-            if (alreadyAccepted) {
-              expect(outcome).toBe("accepted");
-              expect(violations).toHaveLength(0);
-            } else if (!allowEscalation) {
+            if (!allowEscalation) {
               expect(outcome).toBe("blocked");
               expect(violations).toHaveLength(1);
               expect(errors).toHaveLength(1);
-            } else if (warningPolicy === "dismissable" && source !== "session") {
+            } else if (alreadyAccepted) {
               expect(outcome).toBe("accepted");
+              expect(violations).toHaveLength(0);
             } else if (warningPolicy === "never") {
               expect(outcome).toBe("accepted");
             } else {

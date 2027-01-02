@@ -1295,8 +1295,7 @@ const admissionState = row({
   threadStatus: summaryFields.threadStatus, thread: opt(navigationSummary),
   pendingRequest: opt(row({ method: id, params: row({
     threadId: id, turnId: opt(id), nullTurn: opt(lit(true)), requestId: id, prompt: opt(body),
-    bypassSandbox: opt(bool), blockedPath: opt(body), securityWarning: opt(body), midTurnHoldReason: opt(body),
-    justification: opt(body),
+    bypassSandbox: opt(bool), blockedPath: opt(body), securityWarning: opt(body), justification: opt(body),
     acpMcpToolName: opt(label), acpMcpToolDetail: opt(body), options: opt(array(body, 100)),
     subAgent: opt(row({ kind: one("codex-native", "claude"), threadId: opt(id), label: opt(label), role: opt(label) })),
   }) })),

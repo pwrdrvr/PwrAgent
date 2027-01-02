@@ -746,13 +746,20 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           || (pendingRequest && pendingRequest.params.threadId !== target.threadId)) throw new CommandError(E.ERR_SCOPE_DENIED);
         const status = threadStatus ?? (activeTurn ? "active" : "idle");
         const params = pendingRequest?.params;
+        const holdWarning = params?.midTurnHoldReason
+          ? `Still asking: ${params.midTurnHoldReason}`
+          : undefined;
+        const projectedSecurityWarning = params?.securityWarning && holdWarning
+          ? (params.securityWarning.includes(holdWarning)
+            ? params.securityWarning
+            : `${params.securityWarning}\n${holdWarning}`)
+          : params?.securityWarning ?? holdWarning;
         const admissionState = omitUndefinedFields({
           activeTurn, threadStatus, factoryBuilderIsolation, thread: thread && projectChildSummary(thread),
           pendingRequest: pendingRequest && params && { method: pendingRequest.method, params: {
             threadId: params.threadId, requestId: params.requestId, prompt: params.prompt, options: params.options,
             ...(params.turnId === null ? { nullTurn: true as const } : { turnId: params.turnId }),
-            bypassSandbox: params.bypassSandbox, blockedPath: params.blockedPath, securityWarning: params.securityWarning,
-            midTurnHoldReason: params.midTurnHoldReason,
+            bypassSandbox: params.bypassSandbox, blockedPath: params.blockedPath, securityWarning: projectedSecurityWarning,
             justification: params.justification, acpMcpToolName: params.acpMcpToolName, acpMcpToolDetail: params.acpMcpToolDetail,
             subAgent: params.subAgent,
           } },

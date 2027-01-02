@@ -285,6 +285,15 @@ describe("SqliteOverlayStore - launchpad defaults", () => {
     expect(stateDb.getMeta("launchpad_full_access_notice")).toBeUndefined();
   });
 
+  it("raises no upgrade notice when only non-Full-Access backends have saved Default Access", async () => {
+    await store.setLaunchpadDefaults({ backend: "acp:kimi", executionMode: "default" });
+
+    store.migrateLegacyLaunchpadExecutionModes();
+
+    expect(store.isLaunchpadAutoAccessNoticePending()).toBe(false);
+    expect(stateDb.getMeta("launchpad_full_access_notice")).toBeUndefined();
+  });
+
   it("persists and clears a thread's selected MCP connections", async () => {
     await store.setThreadMcpConnectionIds({
       backend: "acp:gemini",
