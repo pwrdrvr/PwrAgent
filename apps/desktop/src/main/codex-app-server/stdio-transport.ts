@@ -18,6 +18,7 @@ import {
 import { getMainLogger } from "../log";
 import { prependBundledToolsToPath } from "../bundled-tools";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import { gitShellEnvironment } from "../git-shell-environment";
 import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 import { terminateOwnedProcessTree } from "../process-tree";
 import {
@@ -217,7 +218,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
       }
     });
     const env = prependBundledToolsToPath(
-      buildPwrAgentChildProcessEnv(resolvedEnv),
+      gitShellEnvironment(buildPwrAgentChildProcessEnv(resolvedEnv)),
       {
         ...(this.options.bundledToolsDirectory
           ? { directory: this.options.bundledToolsDirectory }

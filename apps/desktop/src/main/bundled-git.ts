@@ -69,6 +69,8 @@ export function bundledGitEnvironment(
     platform?: NodeJS.Platform;
     /** A downloaded PwrDrvr Git release's payload, in place of the bundle. */
     root?: string;
+    /** The operator explicitly selected the bundle's executable by path. */
+    explicitPath?: boolean;
     worktreeAdd?: boolean;
   } = {},
 ): NodeJS.ProcessEnv {
@@ -112,6 +114,14 @@ export function bundledGitEnvironment(
   // Git puts its exec path first for subcommands; shells and hooks also need
   // the bundled git/git-lfs before any installed versions in PATH.
   const pathEntries = [executableDirectory, helperDirectory, ...(env.PATH ?? "").split(path.delimiter)];
+  if (options.explicitPath && platform !== "win32") {
+    // An explicit POSIX selection keeps its native system config. Undo
+    // Dugite's fallback so inventory can ask Git for its compiled-in path
+    // when the operator hasn't supplied one.
+    if (!clean.GIT_CONFIG_SYSTEM) delete env.GIT_CONFIG_SYSTEM;
+    env.PATH = [...new Set(pathEntries)].join(path.delimiter);
+    return env;
+  }
   const keychainHelper = platform === "darwin"
     ? installedKeychainHelper({
       PATH: operatorSearchPath(inheritedPath, { home: clean.HOME }),

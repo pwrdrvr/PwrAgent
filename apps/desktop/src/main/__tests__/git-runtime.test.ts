@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +11,8 @@ import {
   bundledGitExecutable,
 } from "../bundled-git";
 import { customGitEnvironment, gitRuntimeEnvironment } from "../git-runtime";
+import { gitShellEnvironment } from "../git-shell-environment";
+import { managedGitRoot } from "../managed-git-paths";
 import { resolveGitExecutable, runGitCommand, streamGitCommand } from "../app-server/git-executable";
 import { addManagedWorktree } from "../app-server/managed-worktree";
 
@@ -69,6 +72,71 @@ describe("explicit Git runtime selection", () => {
     const own = path.join(os.tmpdir(), "operator-gitconfig");
     expect(customGitEnvironment({ GIT_CONFIG_SYSTEM: own }, process.execPath).GIT_CONFIG_SYSTEM)
       .toBe(own);
+  });
+
+  it("pairs an explicit bundled executable and isolates its helpers from a restored shell PATH", () => {
+    const host = gitRuntimeEnvironment({ PWRAGENT_GIT_PATH: bundledGitExecutable() });
+    expect(host.GIT_EXEC_PATH).toContain(bundledGitDirectory());
+    const installed = path.join(os.tmpdir(), "other", "git");
+    const captured = { PATH: [path.dirname(installed), host.PATH].join(path.delimiter) };
+    const shell = gitShellEnvironment(captured, host);
+    expect(Object.keys(shell)).toEqual(["PATH"]);
+    expect(shell.PATH?.split(path.delimiter)[0]).toBe(path.dirname(installed));
+    const custom = customGitEnvironment(shell, installed);
+    expect(custom.PATH?.split(path.delimiter)[0]).toBe(path.dirname(installed));
+    expect(custom.PATH).not.toContain(bundledGitConfigDirectory());
+    expect(custom.PATH).not.toContain(bundledGitDirectory());
+    expect(gitShellEnvironment(shell, custom).PATH).toBe(custom.PATH);
+    expect(gitShellEnvironment({ GIT_EXEC_PATH: host.GIT_EXEC_PATH })).toEqual({});
+  });
+
+  it.skipIf(process.platform === "win32")("keeps native system config discovery when the explicit Git path names the bundle", () => {
+    const selected = { PWRAGENT_GIT_PATH: bundledGitExecutable() };
+    const operator = path.join(os.tmpdir(), "operator.gitconfig");
+    const native = gitRuntimeEnvironment(selected);
+    const configured = gitRuntimeEnvironment({ ...selected, GIT_CONFIG_SYSTEM: operator });
+    expect(native.GIT_CONFIG_SYSTEM).toBeUndefined();
+    expect(configured.GIT_CONFIG_SYSTEM).toBe(operator);
+    for (const env of [native, configured]) {
+      expect(env.GIT_EXEC_PATH).toBe(path.join(bundledGitDirectory(), "libexec", "git-core"));
+      expect(env.GIT_TEMPLATE_DIR).toBe(path.join(bundledGitDirectory(), "share", "git-core", "templates"));
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("replaces a captured Git release in place, including its launcher", () => {
+    const release = (version: string) => bundledGitEnvironment({ PATH: "/usr/bin:/bin" }, {
+      root: path.join(managedGitRoot(), "versions", version, "payload"),
+    });
+    const previous = gitShellEnvironment(release("old"));
+    const current = release("current");
+    const captured = { PATH: `/user/bin:${previous.PATH}:/user/last` };
+    const restored = gitShellEnvironment(captured, current);
+    expect(restored.PATH).toBe(`/user/bin:${gitShellEnvironment(current).PATH}:/user/last`);
+    expect(gitShellEnvironment(restored, current)).toEqual(restored);
+    expect(gitShellEnvironment({ PATH: "/user/bin" }, current)).toEqual({ PATH: "/user/bin" });
+  });
+
+  it.skipIf(process.platform === "win32")("lets a command override Git defaults even with an operator config", async () => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "git-command-env-"));
+    try {
+      const config = path.join(cwd, "operator's config");
+      const templates = path.join(cwd, "templates");
+      await writeFile(config, "[fixture]\n  marker = operator\n");
+      await mkdir(templates);
+      await writeFile(path.join(templates, "marker"), "custom");
+      const shell = gitShellEnvironment(bundledGitEnvironment({
+        HOME: cwd, PATH: "/usr/bin:/bin", GIT_CONFIG_SYSTEM: config,
+      }));
+      const git = (env: NodeJS.ProcessEnv, ...args: string[]) =>
+        execFileSync("git", args, { cwd, env: { ...shell, ...env }, encoding: "utf8" }).trim();
+      expect(git({}, "config", "--system", "--includes", "--get", "fixture.marker")).toBe("operator");
+      expect(git({ GIT_CONFIG_SYSTEM: "/dev/null" }, "config", "--system", "--list")).toBe("");
+      expect(git({ GIT_EXEC_PATH: templates }, "--exec-path")).toBe(templates);
+      git({ GIT_TEMPLATE_DIR: templates }, "init", "-q");
+      expect(await readFile(path.join(cwd, ".git", "marker"), "utf8")).toBe("custom");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });
 

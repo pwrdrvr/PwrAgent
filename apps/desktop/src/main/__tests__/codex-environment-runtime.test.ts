@@ -15,11 +15,15 @@ import {
   CODEX_ENVIRONMENT_SETUP_TIMEOUT_MS_ENV,
   CodexEnvironmentStartupError,
   listRunningDetachedCommands,
+  sanitizeLocalEnvironmentCommandEnv,
   startLocalCodexEnvironmentAction,
   stopCodexEnvironmentDetachedCommand,
   waitForCodexEnvironmentDetachedCommandGone,
   wrapPowerShellCommand,
 } from "../app-server/codex-environment-runtime";
+import { bundledGitEnvironment } from "../bundled-git";
+import { gitShellEnvironment } from "../git-shell-environment";
+import { managedGitRoot } from "../managed-git-paths";
 import { collectProcessTreeIds, isProcessIdAlive } from "../process-tree";
 import * as processTree from "../process-tree";
 import { WINDOWS_JOB_OVERALL_READY_TIMEOUT_MS } from "../windows-job-wrapper";
@@ -118,6 +122,33 @@ const DETACHED_ACTION_TEST_TIMEOUT_MS = isWindows ? 30_000 : 15_000;
 describe("codex environment runtime", () => {
   afterEach(() => {
     mainLogEntries.length = 0;
+  });
+
+  it.skipIf(isWindows)("refreshes captured Git launchers for automatic and Run-button actions", async () => {
+    const release = (version: string) => bundledGitEnvironment({ PATH: "/usr/bin:/bin" }, {
+      root: path.join(managedGitRoot(), "versions", version, "payload"),
+    });
+    const stale = gitShellEnvironment(release("pruned"));
+    const host = release("current");
+    const action = { id: "run", name: "Run", command: "git --version" };
+    const paths: Array<string | undefined> = [];
+    const commandRunner = async ({ env, mode }: { env?: NodeJS.ProcessEnv; mode: string }) => {
+      if (mode === "wait") return { shellEnvironment: { PATH: `/user/bin:${stale.PATH}` } };
+      paths.push(sanitizeLocalEnvironmentCommandEnv(env!).PATH);
+      return { exitCode: 0 };
+    };
+    const runtime = await applyLocalCodexEnvironmentSelection({
+      env: host, commandRunner,
+      selection: {
+        environment: { id: "env", name: "Env", sourcePath: "environment.toml", setupScript: "setup", actions: [action] },
+        executionTarget: "local", runSetup: true, action,
+      },
+    });
+    await startLocalCodexEnvironmentAction({
+      env: host, commandRunner, runtime: runtime!, actionId: "run", runId: "again",
+    });
+    const expected = `/user/bin:${gitShellEnvironment(host).PATH}`;
+    expect(paths).toEqual([expected, expected]);
   });
 
   it("routes native environment setup and actions to PowerShell", async () => {

@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { access, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +15,7 @@ import {
 } from "../bundled-git";
 import { resolveGitExecutable, runGitCommand, streamGitCommand } from "../app-server/git-executable";
 import { customGitEnvironment } from "../git-runtime";
+import { gitShellEnvironment } from "../git-shell-environment";
 
 afterEach(() => {
   configureBundledGit();
@@ -129,7 +130,7 @@ describe("bundled Git runtime", () => {
     }
   });
 
-  it("enables LFS for an operator with no LFS setup, and yields to one who opted out", async () => {
+  it.each(["direct", "Codex shell"])("enables LFS by default and honors opt-out (%s)", async (launch) => {
     const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-lfs-defaults-")));
     const repo = path.join(root, "repo");
     // No system LFS, no global filter, no `git lfs install` in the repository.
@@ -140,7 +141,10 @@ describe("bundled Git runtime", () => {
       GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
       GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
     };
-    const git = async (cwd: string, args: string[]) => (await runGitCommand(cwd, args, { env })).stdout.trim();
+    const shell = gitShellEnvironment(bundledGitEnvironment(env));
+    const git = async (cwd: string, args: string[]) => launch === "Codex shell"
+      ? execFileSync("git", args, { cwd, env: shell, encoding: "utf8" }).trim()
+      : (await runGitCommand(cwd, args, { env })).stdout.trim();
     try {
       await writeFile(env.GIT_CONFIG_GLOBAL, "");
       await mkdir(repo);
