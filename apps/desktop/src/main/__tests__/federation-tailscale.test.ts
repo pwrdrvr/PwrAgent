@@ -76,7 +76,21 @@ describe("FederationTailscaleService", () => {
       magicDnsEnabled: true,
       httpsCertificatesEnabled: true,
       funnelAllowed: true,
-      serve: { state: "on", proxyPort: 47_830, funnel: false },
+      serve: {
+        state: "on",
+        proxyPort: 47_830,
+        funnel: false,
+        handlers: [
+          {
+            host: "studio.example.ts.net",
+            port: 443,
+            https: false,
+            funnel: false,
+            proxyPort: 47_830,
+            loopbackTarget: true,
+          },
+        ],
+      },
     });
     expect(runCommand).toHaveBeenCalledWith(
       "/usr/local/bin/tailscale",
@@ -224,7 +238,21 @@ describe("FederationTailscaleService", () => {
     await expect(service.readStatus()).resolves.toMatchObject({
       serveConfigured: true,
       funnelConfigured: false,
-      serve: { state: "on", proxyPort: 47_830, funnel: false },
+      serve: {
+        state: "on",
+        proxyPort: 47_830,
+        funnel: false,
+        handlers: [
+          {
+            host: "studio.example.ts.net",
+            port: 443,
+            https: true,
+            funnel: false,
+            proxyPort: 47_830,
+            loopbackTarget: true,
+          },
+        ],
+      },
     });
   });
 
@@ -261,10 +289,38 @@ describe("FederationTailscaleService", () => {
     });
 
     const before = await service.readStatus();
-    expect(before.serve).toEqual({ state: "stale-port", proxyPort: 47_830, funnel: true });
+    expect(before.serve).toEqual({
+      state: "stale-port",
+      proxyPort: 47_830,
+      funnel: true,
+      handlers: [
+        {
+          host: "studio.example.ts.net",
+          port: 443,
+          https: false,
+          funnel: true,
+          proxyPort: 47_830,
+          loopbackTarget: true,
+        },
+      ],
+    });
 
     const updated = await service.configure({ action: "repoint", listenPort: 48_000 });
-    expect(updated.status.serve).toEqual({ state: "on", proxyPort: 48_000, funnel: true });
+    expect(updated.status.serve).toEqual({
+      state: "on",
+      proxyPort: 48_000,
+      funnel: true,
+      handlers: [
+        {
+          host: "studio.example.ts.net",
+          port: 443,
+          https: false,
+          funnel: true,
+          proxyPort: 48_000,
+          loopbackTarget: true,
+        },
+      ],
+    });
     expect(runCommand).toHaveBeenCalledWith("tailscale", [
       "funnel",
       "--bg",
@@ -730,6 +786,10 @@ describe("FederationTailscaleService", () => {
     expect(
       parseTailscaleServeState(
         {
+          TCP: {
+            "443": { HTTPS: true },
+            "8443": { HTTPS: true },
+          },
           Web: {
             "studio.ts.net:8443": {
               Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: "http://127.0.0.1:9999" } },
@@ -745,13 +805,100 @@ describe("FederationTailscaleService", () => {
         },
         47_830,
       ),
-    ).toEqual({ state: "on", proxyPort: 47_830, funnel: true });
+    ).toEqual({
+      state: "on",
+      proxyPort: 47_830,
+      funnel: true,
+      handlers: [
+        { host: "studio.ts.net", port: 8443, https: true, funnel: false, proxyPort: 9999, loopbackTarget: true },
+        { host: "studio.ts.net", port: 443, https: true, funnel: true, proxyPort: 47_830, loopbackTarget: true },
+      ],
+    });
+
+    // Missing TCP[port].HTTPS marks handler as non-HTTPS; non-loopback or extra-path Proxy fails loopbackTarget.
+    expect(
+      parseTailscaleServeState(
+        {
+          TCP: { "8080": { HTTP: true }, "8443": { HTTPS: true } },
+          Web: {
+            "studio.tail.ts.net:8080": {
+              Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: "http://127.0.0.1:47830" } },
+            },
+            "studio.tail.ts.net:8443": {
+              Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: "http://127.0.0.1:47830/subpath" } },
+            },
+          },
+        },
+        47_830,
+      ),
+    ).toEqual({
+      state: "on",
+      proxyPort: 47_830,
+      funnel: false,
+      handlers: [
+        { host: "studio.tail.ts.net", port: 8080, https: false, funnel: false, proxyPort: 47_830, loopbackTarget: true },
+        { host: "studio.tail.ts.net", port: 8443, https: true, funnel: false, proxyPort: 47_830, loopbackTarget: false },
+      ],
+    });
 
     // Boundary ports 1 and 65535 are accepted; 0 and 65536 are rejected.
     expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:1", 1)).toBe(true);
     expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:65535", 65_535)).toBe(true);
     expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:0", 0)).toBe(false);
     expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:65536", 65_536)).toBe(false);
+  });
+
+  it("uses the configured non-default Serve HTTPS port for gatewayUrl, repoint, and remove", async () => {
+    let removed = false;
+    let proxyPort = 47_830;
+    const commands: string[][] = [];
+    const service = new FederationTailscaleService({
+      platform: "darwin",
+      discoverCommand: async () => ({ command: "/usr/local/bin/tailscale", version: "1.104.7" }),
+      verifyListener: async () => {},
+      readExpectedListenPort: async () => 47_831,
+      runCommand: async (_cmd, args) => {
+        commands.push(args);
+        if (args[0] === "status") {
+          return commandResult(JSON.stringify({
+            BackendState: "Running",
+            Self: { Online: true, DNSName: "studio.tail1234.ts.net.", TailscaleIPs: ["100.64.1.2"] },
+            CurrentTailnet: { Name: "tail1234.ts.net", MagicDNSSuffix: "tail1234.ts.net", MagicDNSEnabled: true },
+          }));
+        }
+        if (args[0] === "serve" && args[1] === "status") {
+          return commandResult(JSON.stringify(removed ? {} : {
+            TCP: { "8443": { HTTPS: true } },
+            Web: {
+              "studio.tail1234.ts.net:8443": {
+                Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: `http://127.0.0.1:${proxyPort}` } },
+              },
+            },
+          }));
+        }
+        if (args[0] === "serve" && args.includes("off")) {
+          removed = true;
+          return commandResult("");
+        }
+        if (args[0] === "serve" && args.includes("--bg")) {
+          proxyPort = 47_831;
+          return commandResult("");
+        }
+        return commandResult("");
+      },
+    });
+
+    const initial = await service.readStatus({ expectedListenPort: 47_830 });
+    expect(initial.gatewayUrl).toBe("wss://studio.tail1234.ts.net:8443/pwragent-federation");
+    expect(initial.serve.handlers).toEqual([
+      { host: "studio.tail1234.ts.net", port: 8443, https: true, funnel: false, proxyPort: 47_830, loopbackTarget: true },
+    ]);
+
+    await service.configure({ action: "repoint", listenPort: 47_831 });
+    expect(commands).toContainEqual(["serve", "--bg", "--yes", "--https=8443", `--set-path=${PWRAGENT_TAILSCALE_PATH}`, "http://127.0.0.1:47831"]);
+
+    await service.configure({ action: "remove", listenPort: 47_831 });
+    expect(commands).toContainEqual(["serve", "--https=8443", `--set-path=${PWRAGENT_TAILSCALE_PATH}`, "off"]);
   });
 
   it("does not expose stale OS interface IPs when daemon is unreachable or CLI fails", async () => {

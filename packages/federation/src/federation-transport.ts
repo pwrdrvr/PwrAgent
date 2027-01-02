@@ -1,4 +1,5 @@
 import { describeIngress, isLoopbackAddress } from "./ingress";
+import { serveHostHeaderMatches } from "@pwragent/shared/contracts/phone-route";
 import { outerSocketAgent } from "./outer-socket-agent";
 import { createConnectRoute, federationSocketPath, type ConnectHostOptions } from "./pwf3-transport/connect-host";
 import type { createRoutes } from "./pwf3-transport/gateway";
@@ -615,6 +616,10 @@ export async function assertNoWildcardListener(host: string, port: number): Prom
   }
 }
 
+export type PhoneIngressPolicy =
+  | { kind: "cloudflare" }
+  | { kind: "tailscale-serve"; port: number; ready: () => Promise<boolean> };
+
 export class FederationGatewayWebSocketServer {
   readonly securityProbes = new CloudflareOriginProbes();
   private readonly envelopeDiagnostics = new FederationEnvelopeDiagnostics();
@@ -624,23 +629,38 @@ export class FederationGatewayWebSocketServer {
   private phone?: ReturnType<typeof createConnectRoute>;
   private phoneRouteKind?: "cloudflare" | "tailscale-serve" | "tailscale-direct";
 
-  attachPhone(hostname: string, options: ConnectHostOptions, tailnetReady?: () => Promise<boolean>) {
+  attachPhone(
+    hostname: string,
+    options: ConnectHostOptions,
+    policy?: PhoneIngressPolicy | (() => Promise<boolean>),
+  ) {
+    const resolved: PhoneIngressPolicy =
+      typeof policy === "function"
+        ? { kind: "tailscale-serve", port: 443, ready: policy }
+        : policy ?? { kind: "cloudflare" };
     const verify = this.options.verifyCloudflareAccessAssertion;
-    if (!this.httpServer || this.stopping || this.phone || (!tailnetReady && (!verify || this.options.cloudflareEnabled?.() === false))) {
+    if (
+      !this.httpServer
+      || this.stopping
+      || this.phone
+      || (resolved.kind === "cloudflare" && (!verify || this.options.cloudflareEnabled?.() === false))
+    ) {
       throw new Error("Protected gateway unavailable");
     }
-    const routeKind = tailnetReady ? "tailscale-serve" : "cloudflare";
     const route = createConnectRoute(options, {
       hostname,
+      matchHost: resolved.kind === "tailscale-serve"
+        ? host => serveHostHeaderMatches(host, hostname, resolved.port)
+        : undefined,
       verify: async request => {
         if (!isLoopbackAddress(request.socket.remoteAddress)) return false;
-        if (tailnetReady) {
+        if (resolved.kind === "tailscale-serve") {
           // Serve adds identity only for tailnet users. Never accept Funnel,
           // a Cloudflare proxy or a bare device upgrade as a Serve connection.
           const login = request.headers["tailscale-user-login"];
           return typeof login === "string" && !!login.trim() && !hasCloudflareIngressHeaders(request)
             && request.headers["tailscale-funnel-request"] === undefined
-            && await tailnetReady() && this.phone === route;
+            && await resolved.ready() && this.phone === route;
         }
         const token = request.headers["cf-access-jwt-assertion"];
         return typeof token === "string" && !!token && !!verify
@@ -649,7 +669,7 @@ export class FederationGatewayWebSocketServer {
       },
     });
     this.phone = route;
-    this.phoneRouteKind = routeKind;
+    this.phoneRouteKind = resolved.kind;
     options.signal.addEventListener("abort", () => {
       if (this.phone === route) {
         this.phone = undefined;

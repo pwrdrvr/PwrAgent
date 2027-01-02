@@ -236,6 +236,7 @@ describe("federation-tailscale properties", () => {
             };
           }
           const serveJson = {
+            TCP: { "443": { HTTPS: true } },
             Web: {
               "host.tail.ts.net:443": { Handlers: handlers },
             },
@@ -250,6 +251,16 @@ describe("federation-tailscale properties", () => {
               state: proxyPort === expectedPort ? "on" : "stale-port",
               proxyPort,
               funnel: allowFunnel,
+              handlers: [
+                {
+                  host: "host.tail.ts.net",
+                  port: 443,
+                  https: true,
+                  funnel: allowFunnel,
+                  proxyPort,
+                  loopbackTarget: true,
+                },
+              ],
             });
           }
         },

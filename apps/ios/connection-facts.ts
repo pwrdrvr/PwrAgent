@@ -49,10 +49,15 @@ export function failure(error: unknown): string {
 }
 
 /** What happened, and what a person can do about it. */
-export function explain(reason: string, name: string): { what: string; todo: string } {
+export function explain(reason: string, name: string, kind: "cloudflare" | "tailscale" | "tailscale-direct" = "cloudflare", port?: number): { what: string; todo: string } {
   const status = /^http-(\d+)$/.exec(reason)?.[1];
   const awake = "Make sure " + name + " is awake and PwrAgent is open on it.";
+  const tailnet = kind === "tailscale" || kind === "tailscale-direct";
   if (status) {
+    if (kind === "tailscale" && Number(status) >= 500) {
+      return { what: "Tailscale Serve couldn’t reach PwrAgent on " + name + ".",
+        todo: "Open PwrAgent there." };
+    }
     // 502 to 504 and 52x to 530 are Cloudflare speaking for a tunnel that is down.
     if (Number(status) >= 500) {
       return { what: "Cloudflare could not reach " + name + " (error " + status + ").",
@@ -64,16 +69,33 @@ export function explain(reason: string, name: string): { what: string; todo: str
   switch (reason) {
     case "no-internet": return { what: "This iPhone was offline.", todo: "Check Wi-Fi or cellular data." };
     case "timeout":
-    case "wire-ERR_DEADLINE_EXCEEDED": return { what: name + " did not answer in time.", todo: awake };
-    case "no-address": return { what: "This iPhone could not look up the address.",
-      todo: "Check your internet connection. If it works, the address may have changed on " + name + "." };
-    case "unreachable": return { what: "The network dropped the connection.", todo: "Try again, or try another network." };
-    case "tls": return { what: "A secure connection could not be made.",
-      todo: "Some networks inspect traffic. Try another one, or turn off a VPN." };
+    case "wire-ERR_DEADLINE_EXCEEDED": return tailnet
+      ? { what: name + " didn’t answer over Tailscale.", todo: "Check that Tailscale is connected on both and " + name + " is awake." }
+      : { what: name + " did not answer in time.", todo: awake };
+    case "no-address": return tailnet
+      ? { what: "This iPhone couldn’t find " + name + " on your tailnet.",
+        todo: "Open Tailscale, connect to the same tailnet and turn on Use Tailscale DNS." }
+      : { what: "This iPhone could not look up the address.",
+        todo: "Check your internet connection. If it works, the address may have changed on " + name + "." };
+    case "unreachable": return tailnet
+      ? { what: name + " didn’t answer over Tailscale.", todo: "Check that Tailscale is connected on both and " + name + " is awake." }
+      : { what: "The network dropped the connection.", todo: "Try again, or try another network." };
+    case "refused": return kind === "tailscale-direct"
+      ? { what: name + " isn’t accepting connections" + (port ? " on port " + port : "") + ".",
+        todo: "Open PwrAgent there and check Settings → Federation → PwrAgent Connect." }
+      : { what: name + " refused the connection.", todo: awake };
+    case "tls": return kind === "tailscale"
+      ? { what: "The HTTPS certificate for " + name + " wasn’t accepted.",
+        todo: "Check HTTPS certificates in your tailnet’s DNS settings." }
+      : { what: "A secure connection could not be made.",
+        todo: "Some networks inspect traffic. Try another one, or turn off a VPN." };
     // Cloudflare let the phone through, and the computer closed the door.
-    case "handshake": return { what: name + " did not answer this iPhone after the sign-in.",
-      todo: "On " + name + ", check that Settings → Federation → PwrAgent Connect says Online and still lists this iPhone."
-        + " If it does, install matching PwrAgent versions on both." };
+    case "handshake": return tailnet
+      ? { what: name + " didn’t accept the connection.",
+        todo: "Check that PwrAgent Connect there says Online and lists this iPhone." }
+      : { what: name + " did not answer this iPhone after the sign-in.",
+        todo: "On " + name + ", check that Settings → Federation → PwrAgent Connect says Online and still lists this iPhone."
+          + " If it does, install matching PwrAgent versions on both." };
     case "sign-in": return { what: "Cloudflare Access asked for a new sign-in.", todo: "Sign in to reconnect." };
     case "cancelled": return { what: "The sign-in was not finished.", todo: "Choose Sign in to try again." };
     case "connect-offline": return { what: name + " is not online at PwrDrvr Connect.", todo: awake };
@@ -84,7 +106,10 @@ export function explain(reason: string, name: string): { what: string; todo: str
       todo: "PwrAgent tries again by itself in a minute or two. Signing in to Cloudflare Access is sooner." };
     case "connect-failed": return { what: "PwrDrvr Connect could not make the connection.",
       todo: "PwrAgent tries again by itself. You can also sign in to Cloudflare Access." };
-    case "failed": return { what: "The connection could not be made.", todo: awake };
+    case "failed": return tailnet
+      ? { what: name + " didn’t accept the connection.",
+        todo: "Check that PwrAgent Connect there says Online and lists this iPhone." }
+      : { what: "The connection could not be made.", todo: awake };
     case "identity": return { what: "This iPhone’s key no longer matches the one " + name + " approved.",
       todo: "Forget " + name + " here, then pair it again." };
     case "storage": return { what: "This iPhone could not read its saved keys.",
@@ -123,7 +148,7 @@ export function when(at: number, now = Date.now()) {
 /** What carries a session now, by the name that Settings and the copied facts use. */
 export function route(way: Way, name = "the computer"): Fact {
   switch (way) {
-    case "tailscale": return { value: "Tailscale", tone: "" };
+    case "tailscale": return { value: "Tailscale Serve", note: "Through Tailscale’s HTTPS address.", tone: "" };
     case "cloudflare": return { value: "Cloudflare", tone: "" };
     case "relay": return { value: "Connect relay", note: "PwrDrvr Connect passes on data that it cannot read.", tone: "" };
     case "direct-lan": return { value: "Direct QUIC", note: "Straight to " + name + " on the same network.", tone: "" };

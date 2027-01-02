@@ -443,14 +443,23 @@ final class Access {
         ? host.range(of: #"^[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.ts\.net$"#, options: .regularExpression) != nil
         : team.range(of: #"^[a-z0-9-]+\.cloudflareaccess\.com$"#, options: .regularExpression) != nil)
     else { throw AccessError.invalid }
+    let tailscale = team == "tailscale"
+    var port: Int?
+    if let rawPort = input["port"] {
+      guard tailscale,
+        rawPort.range(of: #"^[1-9]\d{0,4}$"#, options: .regularExpression) != nil,
+        let parsedPort = Int(rawPort), (1...65535).contains(parsedPort)
+      else { throw AccessError.invalid }
+      port = parsedPort
+    }
     opening.insert(id)
     defer { opening.remove(id) }
     let version = generation
-    let tailscale = team == "tailscale"
     let grant = tailscale ? nil : try await authorize(slot: slot, host: host, team: team, interactive: input["interactive"] == "yes", window: window, version: version)
     guard generation == version, opening.remove(id) != nil else { throw AccessError.cancelled }
     let path = tailscale ? "/pwragent-federation/v3/fed/ws" : "/v3/fed/ws"
-    var request = URLRequest(url: URL(string: "wss://" + host + path)!)
+    let authority = if let port, port != 443 { "\(host):\(port)" } else { host }
+    var request = URLRequest(url: URL(string: "wss://" + authority + path)!)
     if !tailscale {
       guard let grant else { return "sign-in" }
       request.setValue("Bearer " + grant.access, forHTTPHeaderField: "Authorization")

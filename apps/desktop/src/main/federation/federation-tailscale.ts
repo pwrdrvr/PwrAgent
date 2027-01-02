@@ -12,10 +12,12 @@ import type {
   FederationTailscaleDiagnosticCommand,
   FederationTailscaleLinkTarget,
   FederationTailscalePlatform,
+  FederationTailscaleServeHandler,
   FederationTailscaleServeState,
   FederationTailscaleStatus,
 } from "@pwragent/shared/contracts/federation";
 import { isFederationTailscaleAction } from "@pwragent/shared/contracts/federation";
+import { parseCanonicalPort } from "@pwragent/shared/contracts/phone-route";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { discoverCommands } from "../settings/command-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
@@ -210,6 +212,39 @@ export function classifyTailscaleOutput(params: {
   return "command-failed";
 }
 
+function parseServeHostPort(hostPort: string): { host: string; port: number } | undefined {
+  const colon = hostPort.lastIndexOf(":");
+  if (colon <= 0 || colon === hostPort.length - 1) return undefined;
+  const host = hostPort.slice(0, colon).trim().replace(/\.$/, "").toLowerCase();
+  const port = parseCanonicalPort(hostPort.slice(colon + 1).trim());
+  if (!host || port === undefined) return undefined;
+  return { host, port };
+}
+
+function parseServeProxyTarget(proxy: string): { proxyPort?: number; loopbackTarget: boolean } {
+  const trimmed = proxy.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const port = parseCanonicalPort(trimmed);
+    return port !== undefined ? { proxyPort: port, loopbackTarget: true } : { loopbackTarget: false };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return { proxyPort: parseProxyPort(trimmed), loopbackTarget: false };
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "127.0.0.1" || host === "localhost";
+    const port = parsed.port ? parseCanonicalPort(parsed.port) : undefined;
+    const noExtraPath = parsed.pathname === "" || parsed.pathname === "/";
+    return {
+      ...(port !== undefined ? { proxyPort: port } : {}),
+      loopbackTarget: isLoopback && port !== undefined && noExtraPath,
+    };
+  } catch {
+    return { proxyPort: parseProxyPort(trimmed), loopbackTarget: false };
+  }
+}
+
 /**
  * Parse the `/pwragent-federation` Serve/Funnel handler state from
  * `tailscale serve status --json`. Unrelated handlers on other paths are
@@ -223,32 +258,47 @@ export function parseTailscaleServeState(
   if (!web) {
     return { state: "off", funnel: false };
   }
+  const tcp = readObject(serveConfig.TCP);
   const allowFunnel = readObject(serveConfig.AllowFunnel);
-  const matched: Array<{ hostPort: string; proxyPort?: number }> = [];
+  const matched: Array<{ hostPort: string; handler: FederationTailscaleServeHandler }> = [];
   for (const [hostPort, value] of Object.entries(web)) {
     const handlers = readObject(readObject(value)?.Handlers);
     const handler = readObject(handlers?.[PWRAGENT_TAILSCALE_PATH]);
     if (!handler) continue;
+    const parsedHostPort = parseServeHostPort(hostPort);
     const proxy = readString(handler.Proxy);
+    const target = proxy ? parseServeProxyTarget(proxy) : { loopbackTarget: false };
+    const port = parsedHostPort?.port ?? 0;
+    const tcpEntry = parsedHostPort ? readObject(tcp?.[String(port)]) : undefined;
+    const https = tcpEntry?.HTTPS === true;
+    const funnel = allowFunnel?.[hostPort] === true;
     matched.push({
       hostPort,
-      proxyPort: proxy ? parseProxyPort(proxy) : undefined,
+      handler: {
+        host: parsedHostPort?.host ?? hostPort.toLowerCase(),
+        port,
+        https,
+        funnel,
+        ...(target.proxyPort !== undefined ? { proxyPort: target.proxyPort } : {}),
+        loopbackTarget: target.loopbackTarget,
+      },
     });
   }
   if (matched.length === 0) {
     return { state: "off", funnel: false };
   }
-  const funnel = matched.some(({ hostPort }) => allowFunnel?.[hostPort] === true);
+  const funnel = matched.some(({ handler }) => handler.funnel);
   const exactPort = Number.isInteger(expectedPort) && expectedPort! >= 1 && expectedPort! <= 65_535
     ? expectedPort
     : undefined;
   const preferred = matched.find(({ hostPort }) => hostPort.endsWith(":443")) ?? matched[0];
-  const proxyPort = preferred.proxyPort;
+  const proxyPort = preferred.handler.proxyPort;
   const isStale = exactPort !== undefined && proxyPort !== exactPort;
   return {
     state: isStale ? "stale-port" : "on",
     ...(proxyPort !== undefined ? { proxyPort } : {}),
     funnel,
+    handlers: matched.map(({ handler }) => handler),
   };
 }
 
@@ -517,6 +567,9 @@ export class FederationTailscaleService {
 
     const serveConfigured = serve.state !== "off";
     const funnelConfigured = serve.state !== "off" && serve.funnel;
+    const preferredServePort =
+      serve.handlers?.find((entry) => entry.port === 443)?.port
+      ?? serve.handlers?.find((entry) => entry.https && entry.port > 0)?.port;
 
     return {
       installed: true,
@@ -529,7 +582,7 @@ export class FederationTailscaleService {
       ...(magicDnsSuffix ? { magicDnsSuffix } : {}),
       serveConfigured,
       funnelConfigured,
-      ...(dnsName ? { gatewayUrl: buildGatewayUrl(dnsName) } : {}),
+      ...(dnsName ? { gatewayUrl: buildGatewayUrl(dnsName, preferredServePort) } : {}),
       unavailableReason: unavailableReasonFor(deviceState),
       deviceState,
       platform: this.platform,
@@ -589,6 +642,15 @@ export class FederationTailscaleService {
         ? "funnel"
         : "serve";
 
+    const activeServePorts = Array.from(new Set(
+      (before.serve.handlers ?? [])
+        .filter((entry) => entry.port >= 1 && entry.port <= 65_535)
+        .map((entry) => entry.port),
+    ));
+    const primaryServePort = activeServePorts.includes(443)
+      ? 443
+      : activeServePorts.sort((a, b) => a - b)[0] ?? 443;
+
     try {
       if (action === "serve-on") {
         activeCommand = "serve";
@@ -601,66 +663,83 @@ export class FederationTailscaleService {
         ]);
       } else if (action === "repoint") {
         activeCommand = before.serve.funnel ? "funnel" : "serve";
-        await this.runCommand(discovered.command, [
+        const repointArgs = [
           activeCommand,
           "--bg",
           "--yes",
+          ...(primaryServePort !== 443 ? [`--https=${primaryServePort}`] : []),
           `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
           targetUrl,
-        ]);
+        ];
+        await this.runCommand(discovered.command, repointArgs);
       } else if (action === "funnel-on") {
         activeCommand = "funnel";
         await this.runCommand(discovered.command, [
           "funnel",
           "--bg",
           "--yes",
+          ...(primaryServePort !== 443 ? [`--https=${primaryServePort}`] : []),
           `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
           targetUrl,
         ]);
       } else if (action === "funnel-off") {
+        const funnelPorts = Array.from(new Set(
+          (before.serve.handlers ?? [])
+            .filter((entry) => entry.funnel && entry.port >= 1 && entry.port <= 65_535)
+            .map((entry) => entry.port),
+        ));
+        const offPorts = funnelPorts.length > 0 ? funnelPorts : [primaryServePort];
         activeCommand = "funnel";
-        await this.runCommand(discovered.command, [
-          "funnel",
-          "--https=443",
-          `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
-          "off",
-        ]);
+        for (const port of offPorts) {
+          await this.runCommand(discovered.command, [
+            "funnel",
+            `--https=${port}`,
+            `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
+            "off",
+          ]);
+        }
         activeCommand = "serve";
         await this.runCommand(discovered.command, [
           "serve",
           "--bg",
           "--yes",
+          ...(primaryServePort !== 443 ? [`--https=${primaryServePort}`] : []),
           `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
           targetUrl,
         ]);
       } else if (action === "remove") {
+        const removePorts = activeServePorts.length > 0 ? activeServePorts : [443];
         if (before.serve.funnel) {
           activeCommand = "funnel";
-          await this.runCommand(discovered.command, [
-            "funnel",
-            "--https=443",
-            `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
-            "off",
-          ]);
+          for (const port of removePorts) {
+            await this.runCommand(discovered.command, [
+              "funnel",
+              `--https=${port}`,
+              `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
+              "off",
+            ]);
+          }
         }
-        try {
-          activeCommand = "serve";
-          await this.runCommand(discovered.command, [
-            "serve",
-            "--https=443",
-            `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
-            "off",
-          ]);
-        } catch (error) {
-          const failure = extractExecFailure(error);
-          // Turning Funnel off can already remove the path handler on newer CLIs.
-          if (
-            !(
-              before.serve.funnel
-              && /handler does not exist/i.test(`${failure.stdout}\n${failure.stderr}\n${failure.message}`)
-            )
-          ) {
-            throw error;
+        for (const port of removePorts) {
+          try {
+            activeCommand = "serve";
+            await this.runCommand(discovered.command, [
+              "serve",
+              `--https=${port}`,
+              `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
+              "off",
+            ]);
+          } catch (error) {
+            const failure = extractExecFailure(error);
+            // Turning Funnel off can already remove the path handler on newer CLIs.
+            if (
+              !(
+                before.serve.funnel
+                && /handler does not exist/i.test(`${failure.stdout}\n${failure.stderr}\n${failure.message}`)
+              )
+            ) {
+              throw error;
+            }
           }
         }
       }
@@ -1187,8 +1266,9 @@ function parseProxyPort(proxy: string): number | undefined {
   return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : undefined;
 }
 
-function buildGatewayUrl(dnsName: string): string {
-  return `wss://${dnsName}${PWRAGENT_TAILSCALE_PATH}`;
+function buildGatewayUrl(dnsName: string, port?: number): string {
+  const authority = port !== undefined && port !== 443 ? `${dnsName}:${port}` : dnsName;
+  return `wss://${authority}${PWRAGENT_TAILSCALE_PATH}`;
 }
 
 function extractExecFailure(error: unknown): TailscaleExecFailure {

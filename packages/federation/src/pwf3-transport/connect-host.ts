@@ -119,6 +119,7 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
 
 type Access = {
   hostname: string;
+  matchHost?: (host: string | undefined) => boolean;
   verify: (request: IncomingMessage) => Promise<boolean>;
 };
 
@@ -173,7 +174,10 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
     const pairing = !!options.local?.pairing();
     const authorize = async () => {
       if (access) {
-        if (request.headers.host !== access.hostname || !await access.verify(request)) {
+        const hostMatches = access.matchHost
+          ? access.matchHost(request.headers.host)
+          : request.headers.host === access.hostname;
+        if (!hostMatches || !await access.verify(request)) {
           socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", () => socket.destroy());
           return;
         }

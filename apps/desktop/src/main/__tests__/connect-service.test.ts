@@ -22,6 +22,9 @@ import { phoneGatewayTag } from "@pwragent/federation/pwr-connect/phone";
 
 const tailHost = "studio.example.ts.net";
 const tailHeaders = { host: tailHost, "tailscale-user-login": "operator@example.com" };
+const defaultServeHandler = {
+  host: tailHost, port: 443, https: true, funnel: false, proxyPort: 12345, loopbackTarget: true,
+};
 const serve = vi.hoisted(() => vi.fn<() => Promise<{
   connected: boolean;
   dnsName?: string;
@@ -32,7 +35,9 @@ const serve = vi.hoisted(() => vi.fn<() => Promise<{
   diagnostic?: { code: string; command: string; checkedAt: string };
   serve: { state: string; proxyPort?: number; funnel: boolean; handlers?: Array<{ host: string; port: number; https: boolean; funnel: boolean; proxyPort?: number; loopbackTarget: boolean }> };
 }>>(async () => ({
-  connected: true, dnsName: "studio.example.ts.net", serve: { state: "on", proxyPort: 12345, funnel: false },
+  connected: true, dnsName: "studio.example.ts.net", serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [
+    { host: "studio.example.ts.net", port: 443, https: true, funnel: false, proxyPort: 12345, loopbackTarget: true },
+  ] },
 })));
 vi.mock("../federation/federation-tailscale", () => ({ getFederationTailscaleService: () => ({ readStatus: serve }) }));
 
@@ -459,6 +464,114 @@ it.each([false, true])("refuses a stale listener or Funnel (funnel=%s)", async f
   expect(state.saved).toBeUndefined();
 });
 
+it("supports non-default Serve HTTPS port end to end and rejects mismatched Serve host or HTTP-only handler before QR", async () => {
+  await prepare();
+  // Mismatched Serve hostname must be rejected before issuing a QR.
+  serve.mockResolvedValueOnce({
+    connected: true, dnsName: tailHost,
+    serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [
+      { host: "other.example.ts.net", port: 443, https: true, funnel: false, proxyPort: 12345, loopbackTarget: true },
+    ] },
+  });
+  await getManagedConnect().run({ action: "connect-tailscale" });
+  expect(getManagedConnect().status.state).toBe("failed");
+  expect(getManagedConnect().status.detail).toMatch(/other\.example\.ts\.net/);
+  expect(state.saved).toBeUndefined();
+
+  // HTTP-only Serve handler must be rejected before issuing a QR.
+  serve.mockResolvedValueOnce({
+    connected: true, dnsName: tailHost,
+    serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [
+      { host: tailHost, port: 8080, https: false, funnel: false, proxyPort: 12345, loopbackTarget: true },
+    ] },
+  });
+  await getManagedConnect().run({ action: "connect-tailscale" });
+  expect(getManagedConnect().status.state).toBe("failed");
+  expect(getManagedConnect().status.detail).toMatch(/HTTP.*8080/);
+  expect(state.saved).toBeUndefined();
+
+  // Alternate HTTPS port 8443 works end to end and requires matching Host: host:8443.
+  serve.mockImplementation(async () => ({
+    connected: true, dnsName: tailHost,
+    serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [
+      { host: tailHost, port: 8443, https: true, funnel: false, proxyPort: 12345, loopbackTarget: true },
+    ] },
+  }));
+  try {
+    const service = getManagedConnect();
+    await service.run({ action: "connect-tailscale" });
+    expect(service.status.state).toBe("online");
+    expect(service.status.port).toBe(8443);
+    expect(state.saved?.port).toBe(8443);
+    await service.run({ action: "connect-pair" });
+    const params = new URL(service.status.invite!.url).searchParams;
+    expect(params.get("access")).toBe("tailscale");
+    expect(params.get("host")).toBe(tailHost);
+    expect(params.get("port")).toBe("8443");
+
+    // Host without :8443 is rejected; Host with :8443 is admitted.
+    const wrongHost = new WebSocket(endpoint, subprotocol, { headers: { ...deviceHeaders, ...tailHeaders } });
+    await expect(once(wrongHost, "open")).rejects.toThrow("403");
+    const rightHost = new WebSocket(endpoint, subprotocol, { headers: { ...deviceHeaders, ...tailHeaders, host: `${tailHost}:8443` } });
+    await once(rightHost, "open");
+    rightHost.close();
+  } finally {
+    serve.mockImplementation(async () => ({
+      connected: true, dnsName: tailHost,
+      serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] },
+    }));
+  }
+});
+
+it("property: Serve QR is issued only when a handler matches dnsName, HTTPS, loopback target, Funnel off, and listen port", async () => {
+  await prepare();
+  try {
+    await fc.assert(fc.asyncProperty(
+      fc.record({
+        host: fc.constantFrom(tailHost, "other.example.ts.net"),
+        port: fc.constantFrom(443, 8443, 10000),
+        https: fc.boolean(),
+        funnel: fc.boolean(),
+        loopbackTarget: fc.boolean(),
+        proxyPort: fc.constantFrom(12345, 9999),
+      }),
+      async handler => {
+        await disposeManagedConnect();
+        state.saved = undefined;
+        serve.mockResolvedValue({
+          connected: true,
+          dnsName: tailHost,
+          serve: {
+            state: handler.proxyPort === 12345 ? "on" : "stale-port",
+            proxyPort: handler.proxyPort,
+            funnel: handler.funnel,
+            handlers: [handler],
+          },
+        });
+        const service = getManagedConnect();
+        await service.run({ action: "connect-tailscale" });
+        const valid = handler.host === tailHost && handler.https && !handler.funnel
+          && handler.loopbackTarget && handler.proxyPort === 12345;
+        expect(service.status.state).toBe(valid ? "online" : "failed");
+        if (valid) {
+          await service.run({ action: "connect-pair" });
+          const url = new URL(service.status.invite!.url);
+          expect(url.searchParams.get("host")).toBe(tailHost);
+          expect(url.searchParams.get("port")).toBe(handler.port === 443 ? null : String(handler.port));
+        } else {
+          expect(state.saved).toBeUndefined();
+          await expect(service.run({ action: "connect-pair" })).rejects.toThrow("offline");
+        }
+      },
+    ), { numRuns: 24 });
+  } finally {
+    serve.mockImplementation(async () => ({
+      connected: true, dnsName: tailHost,
+      serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] },
+    }));
+  }
+});
+
 it.each([[false, false], [true, false], [false, true], [true, true]])("restores only explicitly approved phone keys and persists revocation (send=%s, tailscale=%s)", async (send, tailscale) => {
   await prepare();
   const ingress = vi.spyOn(connectBridge, "phone");
@@ -570,7 +683,7 @@ it("restores saved Tailscale Serve phones on offline cold start and allows durab
   expect(restarted.status.devices).toEqual([{ key: phoneA, send: true, permissions: ["git"] }]);
   expect(attach).not.toHaveBeenCalled();
 
-  serve.mockResolvedValue({ connected: true, dnsName: tailHost, serve: { state: "on", proxyPort: 12345, funnel: false } });
+  serve.mockResolvedValue({ connected: true, dnsName: tailHost, serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] } });
   await restarted.run({ action: "connect-retry" });
   expect(restarted.status.state).toBe("online");
   expect(attach).toHaveBeenCalledTimes(1);
@@ -598,7 +711,7 @@ it("model: offline restore, revoke, permission withdrawal and restart never re-e
       attach.mockClear();
       let serveOnline = false;
       serve.mockImplementation(async () => serveOnline
-        ? { connected: true, dnsName: tailHost, serve: { state: "on", proxyPort: 12345, funnel: false } }
+        ? { connected: true, dnsName: tailHost, serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] } }
         : { connected: true, dnsName: tailHost, serve: { state: "off", funnel: false } });
       state.saved = {
         host: randomUUID(),
@@ -657,7 +770,7 @@ it("model: offline restore, revoke, permission withdrawal and restart never re-e
   ), { numRuns: 12 });
   } finally {
     serve.mockImplementation(async () => ({
-      connected: true, dnsName: "studio.example.ts.net", serve: { state: "on", proxyPort: 12345, funnel: false },
+      connected: true, dnsName: tailHost, serve: { state: "on", proxyPort: 12345, funnel: false, handlers: [defaultServeHandler] },
     }));
   }
 });

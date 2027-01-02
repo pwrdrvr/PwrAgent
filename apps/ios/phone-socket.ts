@@ -84,13 +84,14 @@ export class PhoneSocket extends EventTarget implements ViewerSocket {
 
   /** One race of both ways, for as long as this ID is the socket's. */
   private async race(interactive: boolean, pairing: boolean) {
-    const { id: computer, key, hostname, team } = this.host, { id } = this;
+    const { id: computer, key, hostname, team, port } = this.host, { id } = this;
     const stopped = () => this.closed || id !== this.id;
     let direct = false;
     const opened = await openCarrier(async carrier => {
       this.opening.add(carrier);
       const state = await this.call("open", carrier === "connect" ? { key }
-        : { host: hostname, team, interactive: interactive ? "yes" : "no" }, carrier).finally(() => { if (id === this.id) this.opening.delete(carrier); });
+        : { host: hostname, team, ...(port !== undefined && { port: String(port) }), interactive: interactive ? "yes" : "no" }, carrier)
+        .finally(() => { if (id === this.id) this.opening.delete(carrier); });
       if (carrier === "connect") direct = state === "ready:direct";
       return state === "ready:direct" ? "ready" : state;
     }, carrier => { void this.call("close", {}, carrier, id).catch(() => {}); }, { interactive: interactive || team === "tailscale", computer, ways, pairing, stopped });

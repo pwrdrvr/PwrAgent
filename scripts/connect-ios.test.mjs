@@ -405,7 +405,7 @@ it.each(["studio.example.ts.net", "studio.example.com", "studio.example.ts.net.e
       id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access: "tailscale",
       host, expires: String(Date.now() + 60000),
     }));
-    const pair = [...detail.querySelectorAll("button")].find(button => button.textContent === "Pair over Tailscale");
+    const pair = [...detail.querySelectorAll("button")].find(button => button.textContent === "Pair over Tailscale Serve");
     if (host !== "studio.example.ts.net") {
       expect(pair).toBeUndefined();
       expect(document.getElementById("status").textContent).toContain("Scan a new code");
@@ -418,6 +418,36 @@ it.each(["studio.example.ts.net", "studio.example.com", "studio.example.ts.net.e
       expect.objectContaining({ action: "open", host, team: "tailscale" }));
   },
 );
+
+it("supports non-default Tailscale Serve HTTPS ports and rejects invalid or Cloudflare ports", async () => {
+  const { detail, tick } = await phone();
+  // Cloudflare invitation with port is rejected.
+  await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+    id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access: "oauth",
+    team: "team.cloudflareaccess.com", host: "gateway.example.com", port: "8443", expires: String(Date.now() + 60000),
+  }));
+  expect(document.getElementById("status").textContent).toContain("Scan a new code");
+
+  // Non-canonical Serve port is rejected.
+  await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+    id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access: "tailscale",
+    host: "studio.example.ts.net", port: "08443", expires: String(Date.now() + 60000),
+  }));
+  expect(document.getElementById("status").textContent).toContain("Scan a new code");
+
+  // Valid alternate Serve port 8443 shows host:8443 and forwards port to Swift.
+  await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+    id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access: "tailscale",
+    host: "studio.example.ts.net", port: "8443", expires: String(Date.now() + 60000),
+  }));
+  expect(detail.querySelector("h1")?.textContent).toBe("studio.example.ts.net:8443");
+  const pair = [...detail.querySelectorAll("button")].find(button => button.textContent === "Pair over Tailscale Serve");
+  expect(pair).toBeDefined();
+  pair.click();
+  await tick();
+  expect(window.webkit.messageHandlers.phone.postMessage).toHaveBeenCalledWith(
+    expect.objectContaining({ action: "open", host: "studio.example.ts.net", team: "tailscale", port: "8443" }));
+});
 
 it.each([false, true])("checks a queued pairing link after recovery and keeps the result visible (expired %s)", async expired => {
   const gate = Promise.withResolvers();

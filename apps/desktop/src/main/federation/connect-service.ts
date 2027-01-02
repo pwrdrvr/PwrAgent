@@ -8,6 +8,7 @@ import { phoneGatewayTag } from "@pwragent/federation/pwr-connect/phone";
 import type {
   CloudflareSetupRequest, CloudflareSetupStatus, ConnectGatewayReadiness, PhoneRoute,
 } from "@pwragent/shared/contracts/federation-cloudflare";
+import { servePhoneAddress } from "@pwragent/shared/contracts/phone-route";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { deviceScopes, pairedDevice, phonePermissions, phoneScope, phoneScopePermissions } from "@pwragent/shared/contracts/pwf3-phone";
 import { FALLBACK_LOCAL_MACHINE_LABEL, sanitizeMachineDisplayName } from "@pwragent/shared/connect-display-labels";
@@ -141,28 +142,41 @@ async function protectedGateway(saved: Awaited<ReturnType<typeof savedGateway>>,
   return { gateway, active, hostname, version, policy };
 }
 
-async function tailnetGateway(savedHost: string | undefined, signal: AbortSignal, claim: () => void) {
+async function tailnetGateway(record: ConnectRegistration | undefined, signal: AbortSignal, claim: () => void) {
   const read = () => getFederationTailscaleService().readStatus();
-  const { dnsName, serve, connected, diagnostic } = await read();
+  const status = await read();
   signal.throwIfAborted();
-  if (!connected) throw new TailnetPending("Tailscale isn’t connected on this computer.");
-  if (diagnostic?.command === "serve-status") throw new TailnetPending("Tailscale didn’t report its Serve settings.");
-  const port = serve?.proxyPort;
-  if (!dnsName?.endsWith(".ts.net") || !port || serve?.state !== "on" || serve.funnel) {
-    throw new SetupFailure("Enable Tailscale Serve for the Federation listener with Funnel off, then retry.");
+  const owner = getConnectOwner();
+  const expectedListenPort = owner.loopbackListenPort?.();
+  const savedPort = record ? (record.port ?? 443) : undefined;
+  const resolved = servePhoneAddress({
+    status,
+    expectedListenPort,
+    savedHost: record?.hostname,
+    savedPort,
+  });
+  if (!resolved.ok) {
+    if (resolved.transient) throw new TailnetPending(resolved.detail);
+    throw new SetupFailure(resolved.detail);
   }
-  if (savedHost && savedHost !== dnsName) throw new SetupFailure("Tailscale address changed. Unlink and pair again.");
-  const current = () => getConnectOwner().connectGateway(port, true);
+  const current = () => getConnectOwner().connectGateway(resolved.proxyPort, true);
   const gateway = current();
-  if (!gateway) throw new TailnetPending("Start the Federation listener on the port used by Tailscale Serve.");
+  if (!gateway) throw new TailnetPending("The Federation listener isn’t running.");
   claim();
   const active = () => !signal.aborted && current() === gateway;
   const tailnetReady = async () => {
+    if (!active()) return false;
     const next = await read();
-    return active() && next.connected && next.dnsName === dnsName && next.serve?.state === "on"
-      && !next.serve.funnel && next.serve.proxyPort === port;
+    const check = servePhoneAddress({
+      status: next,
+      expectedListenPort: getConnectOwner().loopbackListenPort?.() ?? resolved.proxyPort,
+      savedHost: resolved.hostname,
+      savedPort: resolved.port,
+    });
+    return active() && check.ok && check.hostname === resolved.hostname
+      && check.port === resolved.port && check.proxyPort === resolved.proxyPort;
   };
-  return { hostname: dnsName, gateway, active, tailnetReady };
+  return { hostname: resolved.hostname, port: resolved.port, gateway, active, tailnetReady };
 }
 
 /** How many removed phones a gateway remembers, so that each can still learn of it. */
@@ -582,10 +596,16 @@ class ManagedConnect {
       if (!automatic || this.state.state === "online") this.state = { linked, state: "starting" };
       if (recordRoute === "tailscale-serve" || (!record && action === "connect-tailscale")) {
         if (record && recordRoute !== "tailscale-serve") throw new SetupFailure("Unlink the existing gateway first.");
-        const target = await tailnetGateway(record?.hostname, signal, this.claim);
+        const target = await tailnetGateway(record, signal, this.claim);
         if (!record) {
-          record = { host: randomUUID(), hostname: target.hostname, tailscale: true,
-            privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem, devices: [] };
+          record = {
+            host: randomUUID(),
+            hostname: target.hostname,
+            tailscale: true,
+            ...(target.port !== 443 && { port: target.port }),
+            privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+            devices: [],
+          };
           await saveConnectRegistration(record);
           this.saved = record;
           linked = true;
@@ -766,7 +786,9 @@ class ManagedConnect {
         },
         subscribe: this.subscribe,
       },
-    }, "tailnetReady" in target ? target.tailnetReady : undefined);
+    }, "tailnetReady" in target
+      ? { kind: "tailscale-serve", port: target.port, ready: target.tailnetReady }
+      : { kind: "cloudflare" });
     const timer = setInterval(() => {
       if (this.active?.()) return;
       this.cancel();

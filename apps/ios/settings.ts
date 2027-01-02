@@ -10,12 +10,18 @@ export type SettingsComputer = {
   id: string;
   name: string;
   hostname: string;
+  port?: number;
   team: string;
   /** The start of this phone's ID, as the computer's own list names it. */
   phone: string;
   key: string;
   connection: Connection;
 };
+
+function formatComputerAddress({ hostname, port, team }: Pick<SettingsComputer, "hostname" | "port" | "team">): string {
+  if (team === "tailscale" && port !== undefined && port !== 443) return `${hostname}:${port}`;
+  return hostname;
+}
 
 /** Computers behind a paired one. */
 export type SettingsOthers = readonly { id: string; name: string; paired: boolean; owner: RemoteOwner }[];
@@ -248,6 +254,7 @@ export function forgets(name: string, { drafts, replies, watched }: Kept, tailsc
     watched ? "The star on " + counted(watched, "watched thread") : "",
     "Recent model choices made for " + name,
     "Threads and lists saved here from " + name + " and the computers behind it",
+    tailscale ? "Tailscale isn’t changed" : "",
   ].filter(Boolean);
 }
 
@@ -259,15 +266,21 @@ export function diagnostics(app: AppFacts, computers: readonly SettingsComputer[
   const lines = ["PwrAgent Mobile " + app.version, "Source commit " + app.commit + (app.configuration ? " · " + app.configuration : ""),
     app.system ? "iOS " + app.system : "", new Date(now).toISOString()].filter(Boolean);
   if (!computers.length) lines.push("", "No paired computers");
-  for (const { id, name, hostname, team, phone, key, connection } of computers) {
+  for (const computer of computers) {
+    const { id, name, team, phone, key, connection } = computer;
+    const address = formatComputerAddress(computer);
     const { session, problem, until } = connection;
     lines.push("", name, "  Status: " + status(connection, name).value + " (" + connection.state + ")");
     if (session) {
       lines.push("  Connected since: " + new Date(session.since).toISOString(), "  Route: " + route(session.way).value + " (" + session.way + ")", "  Access: " + (grant(session.scopes) || "None") + " (" + session.scopes + ")",
         "  Protocol: CONNECT " + session.connect + ", NAVIGATION " + session.navigation);
     } else if (until) lines.push("  Last connected: " + new Date(until).toISOString());
-    lines.push(team === "tailscale" ? "  Tailscale Serve" : "  Cloudflare Access: " + signedIn(connection).value, "  Address: " + hostname, "  Team: " + team,
-      "  Phone " + phone + ", computer key " + key);
+    if (team === "tailscale") {
+      lines.push("  Tailscale Serve", "  Address: " + address);
+    } else {
+      lines.push("  Cloudflare Access: " + signedIn(connection).value, "  Address: " + address, "  Team: " + team);
+    }
+    lines.push("  Phone " + phone + ", computer key " + key);
     if (problem) lines.push("  Last problem: " + problem.reason + " at " + new Date(problem.at).toISOString());
     for (const other of behind(id) ?? []) {
       lines.push("  Through it: " + other.name + " (" + (session ? other.owner.state : "not known now") + ", access " + (other.owner.access ?? "none")
@@ -581,8 +594,10 @@ export class SettingsScreen {
 
   private computer(computer: SettingsComputer): Section[] {
     const { port, hero } = this, { id, name, connection } = computer, others = port.others(id), { state, session, problem } = connection;
+    const address = formatComputerAddress(computer);
+    const kind = computer.team === "tailscale" ? "tailscale" : "cloudflare";
     const now = status(connection, name), access = signedIn(connection), needs = missing(session);
-    const why = problem && explain(problem.reason, name);
+    const why = problem && explain(problem.reason, name, kind, computer.port);
     if (hero) {
       put(hero.name, name);
       put(hero.state, now.value);
@@ -593,8 +608,8 @@ export class SettingsScreen {
     const confirming = this.confirming === "forget";
     const protection: Section = computer.team === "tailscale" ? {
       key: "access", title: "Tailscale Serve",
-      foot: "Keep Tailscale connected to this computer’s tailnet.",
-      rows: [["host", { kind: "fact", label: "Address", value: computer.hostname }]],
+      foot: "Keep Tailscale connected on this iPhone and " + name + ". Cloudflare and PwrDrvr Connect aren’t used.",
+      rows: [["host", { kind: "fact", label: "Address", value: address }]],
     } : {
       key: "access", title: "Cloudflare Access",
       foot: "Cloudflare decides when you sign in again and does not tell this iPhone."
@@ -622,7 +637,7 @@ export class SettingsScreen {
         why && session && ["last", { kind: "fact", label: "Last problem", value: when(problem.at), note: why.what }],
         // What it really uses now, which can change without a new connection.
         session && ["route", { kind: "fact", label: "Route", ...route(session.way, name) }],
-        ["address", { kind: "fact", label: "Address", value: computer.hostname }],
+        ["address", { kind: "fact", label: "Address", value: address }],
         ["ids", { kind: "fact", label: "This iPhone’s ID", value: computer.phone, note: "Computer key " + computer.key }],
         // Signing in is the way back in when Access asks for it.
         state !== "Sign in" && ["reconnect", { kind: "action", label: connecting ? "Connecting…" : session ? "Reconnect" : "Try now",

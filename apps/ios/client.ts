@@ -2542,9 +2542,10 @@ function openDashboard(returnTo?: ReviewReturn) {
     behind: () => tab === "Inbox" && board.active ? "Factory" : tab,
     voiceHostChanged,
     computers: () => owners.map(owner => {
-      const { host, viewer } = owner, { since, until, problem, way = "cloudflare" } = connectionOf(host);
+      const { host, viewer } = owner, { since, until, problem, way = host.team === "tailscale" ? "tailscale" : "cloudflare" } = connectionOf(host);
       return {
         id: host.id, name: displayName(host), hostname: host.hostname, team: host.team,
+        ...(host.port !== undefined && { port: host.port }),
         phone: host.device.slice(0, 8), key: host.key.slice(0, 6),
         connection: {
           state: owner.state, until, problem,
@@ -4428,6 +4429,11 @@ function storageFailure() {
 const accessTeam = /^[a-z0-9-]+\.cloudflareaccess\.com$/;
 const tailnetHost = (name: string) => name.length <= 253 && /^[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.ts\.net$/.test(name);
 const accessHost = (name: string) => name.length <= 253 && /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(name);
+const canonicalPort = (value: string): number | undefined => {
+  if (!/^[1-9]\d{0,4}$/.test(value)) return undefined;
+  const port = Number(value);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : undefined;
+};
 
 function savedComputers(value: string): Computer[] {
   if (value === "") return []; // The bridge found no hosts item.
@@ -4442,8 +4448,14 @@ function savedComputers(value: string): Computer[] {
       && host.protocol === 3 && host.provisioned === true && typeof host.label === "string"
       && typeof host.hostname === "string" && typeof host.team === "string");
     ids.add(host.id);
-    if (host.hostname) check(host.team === "tailscale" ? tailnetHost(host.hostname) : accessHost(host.hostname) && accessTeam.test(host.team));
-    else check(host.team === "" && host.via);
+    if (host.hostname) {
+      if (host.team === "tailscale") {
+        check(tailnetHost(host.hostname));
+        check(host.port === undefined || (typeof host.port === "number" && Number.isInteger(host.port) && host.port >= 1 && host.port <= 65535));
+      } else {
+        check(accessHost(host.hostname) && accessTeam.test(host.team) && host.port === undefined);
+      }
+    } else check(host.team === "" && host.via);
   }
   // Builds 1.6.32 to 1.6.35 could save a computer reached only through
   // another one. That gateway now lists its threads. Leave the stored drafts
@@ -4578,19 +4590,36 @@ function reviewLink(link: string, initial = false) {
   try {
     const url = new URL(link);
     check(link.length <= 2048 && url.protocol === "pwragent-mobile:" && url.host === "pair");
-    const get = (name: string) => url.searchParams.get(name) ?? "";
+    const get = (name: string) => {
+      const all = url.searchParams.getAll(name);
+      check(all.length <= 1);
+      return all[0] ?? "";
+    };
     const id = get("id"), key = get("key"), nonce = get("nonce"), hostname = get("host");
     const expires = Number(get("expires"));
+    const access = get("access");
+    const rawPort = get("port");
     check(hostId.test(id) && connectKey.test(key) && /^[\w-]{32}$/.test(nonce));
-    const tailscale = get("access") === "tailscale";
+    const tailscale = access === "tailscale";
     const team = tailscale ? "tailscale" : get("team");
-    check(tailscale ? !url.searchParams.has("team") && tailnetHost(hostname)
-      : get("access") === "oauth" && accessTeam.test(team) && accessHost(hostname));
+    let port: number | undefined;
+    if (tailscale) {
+      check(!url.searchParams.has("team") && tailnetHost(hostname));
+      if (url.searchParams.has("port")) {
+        const parsed = canonicalPort(rawPort);
+        check(parsed !== undefined);
+        if (parsed !== 443) port = parsed;
+      }
+    } else {
+      check(access === "oauth" && !url.searchParams.has("port") && accessTeam.test(team) && accessHost(hostname));
+    }
     check(expires > Date.now() && expires <= Date.now() + 600000);
     const previous = computers.find(item => item.id === id);
-    if (previous && (previous.key !== key || (previous.hostname && (previous.hostname !== hostname || previous.team !== team)))) {
+    if (previous && (previous.key !== key || (previous.hostname && (
+      previous.hostname !== hostname || previous.team !== team || (previous.port ?? undefined) !== port
+    )))) {
       pushView("Identity changed", close);
-      detailContent.append(element("h1", displayName(previous)), element("p", "The saved key or Access address differs. Verify this change on the computer before forgetting it and pairing again."));
+      detailContent.append(element("h1", displayName(previous)), element("p", "The saved key or address differs. Verify this change on the computer before forgetting it and pairing again."));
       return;
     }
     check(!!previous || computers.length < 32);
@@ -4607,13 +4636,14 @@ function reviewLink(link: string, initial = false) {
         new TextEncoder().encode("PwrAgent pairing v3/" + nonce + "/" + device));
       const code = Array.from(new Uint8Array(digest).slice(0, 4), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
       if (signal.aborted) return;
-      const host = { id, key, hostname, team, device, label, protocol: 3, provisioned: true };
+      const host: Computer = { id, key, hostname, team, ...(port !== undefined && { port }), device, label, protocol: 3, provisioned: true };
       connect(host, undefined, { expires, nonce, code });
     };
-    detailContent.append(element("h1", hostname), element("p", "Pairing with " + label),
-      element("p", tailscale ? "Connect to Tailscale and compare the code on both screens."
+    const shownHost = port !== undefined ? `${hostname}:${port}` : hostname;
+    detailContent.append(element("h1", shownHost), element("p", "Pairing with " + label),
+      element("p", tailscale ? "Turn on Tailscale on this iPhone, then compare the code on both screens."
         : "Sign in through Cloudflare Access, then compare the code on both screens."),
-      button(tailscale ? "Pair over Tailscale" : "Sign in and pair", () => void pair().catch(storageFailure), "primary"));
+      button(tailscale ? "Pair over Tailscale Serve" : "Sign in and pair", () => void pair().catch(storageFailure), "primary"));
   } catch {
     const error = "Invalid, expired or changed link. Scan a new code on your computer.";
     if (initial) {

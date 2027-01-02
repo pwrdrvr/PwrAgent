@@ -1236,10 +1236,20 @@ export type FederationTailscalePlatform = "darwin" | "linux" | "win32" | "other"
 
 export type FederationTailscaleAppVariant = "app-store" | "standalone" | "unknown";
 
+export type FederationTailscaleServeHandler = {
+  host: string;
+  port: number;
+  https: boolean;
+  funnel: boolean;
+  proxyPort?: number;
+  loopbackTarget: boolean;
+};
+
 export type FederationTailscaleServeState = {
   state: "off" | "on" | "stale-port";
   proxyPort?: number;
   funnel: boolean;
+  handlers?: FederationTailscaleServeHandler[];
 };
 
 export type FederationTailscaleDiagnostic = {

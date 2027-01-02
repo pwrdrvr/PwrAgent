@@ -2,7 +2,7 @@ import { fields, type Machine } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { sanitizeProjectDisplayName } from "../../packages/shared/src/connect-display-labels";
 
-export type Computer = Machine & { device: string; team: string };
+export type Computer = Machine & { device: string; team: string; port?: number };
 // remote is the owner behind this computer's gateway, and machine its label.
 export type Thread = { id: string; backend: string; title: string; remote?: string; machine?: string };
 export type Review = {
