@@ -1,3 +1,4 @@
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { latestRecordedFailure, latestReplayError, recordedTurnError, threadTurnError, type ThreadTurnError } from "@pwragent/shared/turn-error";
 import { ThreadMessageCursors } from "./thread-message-cursors";
 import { exportThreadMessage, type ThreadMessageExportHost } from "./thread-message-export";
@@ -3310,14 +3311,21 @@ export class ThreadInspectionTools {
     let localError: unknown;
     if (!instanceId) {
       try {
-        response = await this.host().readThread({
-          backend: args.backend,
-          threadId,
-          includeTurns: true,
-          includeAccounting,
-          ...(before ? { before } : {}),
-          limit,
-        });
+        response = await withAcpReplayReadScope(
+          {
+            caller: request.operation === "export_thread_message" ? "internal-export" : "internal-agent-tool",
+            resource: "data",
+          },
+          () => this.host().readThread({
+            backend: args.backend,
+            threadId,
+            includeTurns: true,
+            includeAccounting,
+            ...(before ? { before } : {}),
+            limit,
+          }),
+          { overrideCaller: true },
+        );
       } catch (error) {
         localError = error;
       }

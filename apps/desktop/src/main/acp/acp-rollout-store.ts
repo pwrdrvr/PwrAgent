@@ -100,6 +100,13 @@ export function retainAntigravityHistoryUpdate(update: Record<string, unknown>):
   }
 }
 
+export type AcpRolloutOverlayCut = {
+  /** Content-free cut combining file stat, overlay count, and pending chunk revision. */
+  cut: string;
+  overlays: AcpRolloutRecord[];
+  hasProviderOnlyHistory: boolean;
+};
+
 type RolloutStat = {
   ino: bigint;
   size: bigint;
@@ -162,6 +169,7 @@ export const ACP_ROLLOUT_READ_CHUNK_BYTES = 256 * 1024;
 
 export class AcpRolloutStore {
   private readonly chunkBuffersBySession = new Map<string, Map<string, ChunkBuffer>>();
+  private pendingChunkRevision = 0;
   private readonly lastFingerprintsBySession = new Map<string, Map<string, string>>();
   private readonly knownRolloutPaths = new Set<string>();
   private readonly recordCache = new Map<string, CachedRolloutRecords>();
@@ -353,6 +361,77 @@ export class AcpRolloutStore {
     return cached && sameRolloutStat(cached, stat) ? cached.records : undefined;
   }
 
+  private formatOverlayCut(
+    stat: RolloutStat | undefined,
+    overlayCount: number,
+    pendingOverlayCount: number,
+  ): string {
+    const statPart = stat
+      ? `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+      : "none";
+    const pendingPart = pendingOverlayCount > 0
+      ? `p${this.pendingChunkRevision}:${pendingOverlayCount}`
+      : "p0";
+    return `${statPart}|o${overlayCount}|${pendingPart}`;
+  }
+
+  /**
+   * Returns only rollout overlays (workspace handoff + synthetic records) and
+   * a content-free cut token validated against the rollout file's current stat
+   * and any buffered chunks. Avoids copying or scanning full rollout records
+   * on repeated warm reads when the file stat is unchanged.
+   */
+  readOverlayCut(params: {
+    backendId: AcpBackendId;
+    sessionId: string;
+  }): AcpRolloutOverlayCut {
+    const { backendId, sessionId } = params;
+    const file = this.rolloutPath(backendId, sessionId, true);
+    const stat = statRolloutFile(file);
+    const buffers = this.chunkBuffersBySession.get(rolloutSessionKey(backendId, sessionId));
+    const pending: AcpRolloutRecord[] = [];
+    for (const buffer of buffers?.values() ?? []) {
+      pending.push({
+        type: "update",
+        receivedAt: buffer.receivedAt,
+        update: compactAcpRolloutUpdate(
+          backendId,
+          sanitizePersistedUpdate(updateWithText(buffer.update, buffer.text)),
+        ),
+      });
+    }
+    const pendingOverlays = pending.filter(isOverlay);
+    let cached = this.recordCache.get(file);
+    if (!stat) {
+      this.recordCache.delete(file);
+      this.knownRolloutPaths.delete(file);
+      return {
+        cut: this.formatOverlayCut(undefined, pendingOverlays.length, pendingOverlays.length),
+        overlays: pendingOverlays,
+        hasProviderOnlyHistory: pending.some(isAntigravityProviderHistoryRecord),
+      };
+    }
+    if (!cached || !sameRolloutStat(cached, stat)) {
+      const records = readRolloutRecords(file, backendId);
+      cached = {
+        ...stat,
+        records,
+        overlays: records.filter(isOverlay),
+        hasProviderOnlyHistory: records.some(isAntigravityProviderHistoryRecord),
+      };
+      this.setCachedRecords(file, cached);
+    }
+    const baseOverlays = cached.overlays ?? (cached.overlays = cached.records.filter(isOverlay));
+    const baseProviderOnly = cached.hasProviderOnlyHistory
+      ?? (cached.hasProviderOnlyHistory = cached.records.some(isAntigravityProviderHistoryRecord));
+    const overlays = pendingOverlays.length > 0 ? baseOverlays.concat(pendingOverlays) : baseOverlays;
+    return {
+      cut: this.formatOverlayCut(stat, overlays.length, pendingOverlays.length),
+      overlays,
+      hasProviderOnlyHistory: baseProviderOnly || pending.some(isAntigravityProviderHistoryRecord),
+    };
+  }
+
   readReplay(params: RolloutReplayParams): AppServerThreadReplay {
     return this.normalizeReplay(params, this.readUpdates(params));
   }
@@ -389,8 +468,11 @@ export class AcpRolloutStore {
     const hasProviderOnlyHistory = cached?.hasProviderOnlyHistory
       ?? records.some(isAntigravityProviderHistoryRecord);
     if (cached) cached.hasProviderOnlyHistory = hasProviderOnlyHistory;
+    const pendingOverlays = pending.filter(isOverlay);
+    const combinedOverlays = pendingOverlays.length > 0 ? overlays.concat(pendingOverlays) : overlays;
     return {
-      overlays: overlays.concat(pending.filter(isOverlay)),
+      overlayCut: this.formatOverlayCut(stat, combinedOverlays.length, pendingOverlays.length),
+      overlays: combinedOverlays,
       hasProviderOnlyHistory: hasProviderOnlyHistory || pending.some(isAntigravityProviderHistoryRecord),
       replay: () => {
         signal.throwIfAborted();
@@ -534,6 +616,7 @@ export class AcpRolloutStore {
     const sessionBuffers = this.chunkBuffersBySession.get(sessionKey);
     const existing = sessionBuffers?.get(chunkKey);
     if (existing) {
+      this.pendingChunkRevision += 1;
       const kind = readKind(params.update);
       existing.text = appendAcpTranscriptChunk(
         existing.text,
@@ -563,6 +646,7 @@ export class AcpRolloutStore {
       update: params.update,
       text,
     });
+    this.pendingChunkRevision += 1;
     if (text.length >= CHUNK_FLUSH_TEXT_LENGTH) {
       this.flushChunk(sessionKey, chunkKey);
     }
@@ -589,6 +673,7 @@ export class AcpRolloutStore {
       return;
     }
     sessionBuffers.delete(chunkKey);
+    this.pendingChunkRevision += 1;
     if (sessionBuffers.size === 0) {
       this.chunkBuffersBySession.delete(sessionKey);
     }

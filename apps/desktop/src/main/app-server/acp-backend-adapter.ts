@@ -80,6 +80,7 @@ import {
   AcpAgentClient,
   AcpSessionTransferBusyError,
   mergeMcpServerRegistrations,
+  type AcpClientReplayRevision,
   type AcpJsonRpcTransport,
   type AcpMcpServerRegistration,
   type AcpPromptContentBlock,
@@ -143,6 +144,7 @@ import {
 } from "../acp/acp-usage.js";
 import {
   AcpRolloutStore,
+  type AcpRolloutOverlayCut,
   type AcpRolloutRecord,
   isPwrAgentSyntheticAcpUpdate,
   usesAntigravityProviderHistory,
@@ -230,6 +232,14 @@ import {
   shouldCheckGrokCliUpdate,
 } from "../acp/grok-cli-update";
 import { getMainLogger } from "../log";
+import {
+  acpReplayDiagnostics,
+  currentAcpReplayReadScope,
+  withAcpReplayReadScope,
+  type AcpReplayPassiveOutcome,
+  type AcpReplayProjectionMode,
+  type AcpReplayWakeDisposition,
+} from "../diagnostics/acp-replay-diagnostics";
 import { isAgentToolAdvertisedLocally, localMemberRole } from "../member-containment";
 import {
   getAppStateMode,
@@ -275,11 +285,54 @@ type AcpClientSlot =
 
 /** A transcript read at least this slow logs where its time went. */
 const SLOW_ACP_REPLAY_READ_MS = 250;
+const MAX_CACHED_PROJECTED_REPLAYS = 16;
 
 type PassiveTail = {
   source?: Awaited<ReturnType<AcpRolloutStore["passiveSource"]>>;
   headItems?: number;
   usedRollout?: boolean;
+};
+
+type CachedProjectedReplay = {
+  clientInstanceId: number;
+  ownerId: number;
+  sessionGeneration: number;
+  normalizerRevision: number;
+  cancelDelivered: boolean;
+  cwd: string | undefined;
+  executionMode: ThreadExecutionMode;
+  hidden: boolean;
+  archivedAt: number | undefined;
+  workspaceAgentSessionId: string | undefined;
+  sessionStatus: AcpSessionMetadata["status"];
+  overlayCut: string;
+  rawEntriesRef: AppServerThreadReplay["entries"];
+  rawMessagesRef: AppServerThreadReplay["messages"];
+  rawThreadStatus: AppServerThreadReplay["threadStatus"];
+  rawContextWindow: AppServerThreadReplay["contextWindow"];
+  rawLastUserMessage: AppServerThreadReplay["lastUserMessage"];
+  rawLastAssistantMessage: AppServerThreadReplay["lastAssistantMessage"];
+  projected: AppServerThreadReplay;
+};
+
+type AcpReplayReadObservation = {
+  route: "passive-tail" | "full-read";
+  allowProviderWake: boolean;
+  wakeDisposition: AcpReplayWakeDisposition;
+  source: string;
+  ownerId?: number;
+  sessionGeneration?: number;
+  normalizerRevision?: number;
+  cancelDelivered?: boolean;
+  overlayCut: string;
+  overlayCount: number;
+  projectionMode: AcpReplayProjectionMode;
+  projectionReused: boolean;
+  projectionElapsedMs: number;
+  projectionVisits: number;
+  entries: number;
+  messages: number;
+  passiveOutcome?: AcpReplayPassiveOutcome;
 };
 
 type AcpReplayReadTiming = {
@@ -441,6 +494,7 @@ export type AcpRuntimeClient = Pick<
       | "isSessionCompacting"
       | "isSessionLoading"
       | "readLastTurnError"
+      | "readReplayRevision"
       | "offersThoughtLevel"
       | "ownsSession"
       | "readProviderStatus"
@@ -640,7 +694,7 @@ export type AcpBackendAdapterOptions = {
   > | null;
   acpRolloutStore?: (Pick<AcpRolloutStore, "appendUpdate" | "readReplay" | "readUpdates">
     & Partial<Pick<AcpRolloutStore, "deleteSession" | "readUpdatesAsync" | "hasArchiveReplay" | "readArchiveReplay"
-      | "writeArchiveReplay" | "deleteArchiveReplay" | "passiveSource">>) | null;
+      | "writeArchiveReplay" | "deleteArchiveReplay" | "passiveSource" | "readOverlayCut">>) | null;
   acpSessionStore?: AcpSessionStoreLike | null;
   captureStores: ProtocolCaptureStore[];
   /** Registry-owned endpoint shared with Codex and Claude. */
@@ -1895,6 +1949,9 @@ export class AcpBackendAdapter {
   private readonly multiSlotTransfers = new Set<string>();
   // Includes clients still initializing and clients whose disposal failed.
   private readonly ownedAcpClients = new Map<AcpClientEntry, AcpBackendId>();
+  private readonly clientOwnerIds = new WeakMap<AcpRuntimeClient, number>();
+  private nextClientOwnerId = 0;
+  private readonly projectedReplayCache = new Map<string, CachedProjectedReplay>();
   private readonly ephemeralRuns = new Set<AcpEphemeralRun>();
   private readonly environmentClients = new Map<string, AcpEnvironmentClient>();
   // Antigravity and Grok sessions whose launch (access, command and setup
@@ -2577,6 +2634,7 @@ export class AcpBackendAdapter {
 
   /** Best-effort local cleanup when a newly started session fails setup before use. */
   discardFailedSession(backendId: AcpBackendId, sessionId: string): void {
+    this.evictProjectedReplay(backendId, sessionId);
     this.acpRolloutStore?.deleteSession?.(backendId, sessionId);
     this.acpSessionStore?.deleteSession?.(backendId, sessionId);
     this.setEnvironmentClient(backendId, sessionId);
@@ -2596,6 +2654,7 @@ export class AcpBackendAdapter {
     if (!this.acpSessionStore?.deleteSession || !this.acpRolloutStore?.deleteSession) {
       throw new Error("This ACP provider does not support permanent PwrAgent history deletion.");
     }
+    this.evictProjectedReplay(backendId, sessionId);
     this.acpRolloutStore.deleteSession(backendId, sessionId);
     this.acpSessionStore.deleteSession(backendId, sessionId);
     this.setEnvironmentClient(backendId, sessionId);
@@ -2766,6 +2825,7 @@ export class AcpBackendAdapter {
   }
 
   upsertSession(session: AcpSessionMetadata): void {
+    this.evictProjectedReplay(session.backendId, session.sessionId);
     this.acpSessionStore?.upsertSession?.(session);
   }
 
@@ -2865,7 +2925,10 @@ export class AcpBackendAdapter {
       if (client !== this.findSessionOwner("acp:antigravity", session.sessionId)?.client || !client.rebindAntigravityWorkspace) {
         throw new Error("Couldn't open Antigravity in the destination workspace. Try sending the prompt again.");
       }
-      return await client.rebindAntigravityWorkspace(session);
+      this.evictProjectedReplay(session.backendId, session.sessionId);
+      const rebound = await client.rebindAntigravityWorkspace(session);
+      this.evictProjectedReplay(session.backendId, session.sessionId);
+      return rebound;
     });
   }
 
@@ -2940,7 +3003,11 @@ export class AcpBackendAdapter {
     if (session.status !== "idle" && session.status !== "failed") {
       throw new Error("Wait for the Antigravity turn to settle before archiving its history.");
     }
-    const replay = await this.readReplay(session.backendId, session.sessionId);
+    const replay = await withAcpReplayReadScope(
+      { caller: "internal-archive", resource: "replay" },
+      () => this.readReplay(session.backendId, session.sessionId),
+      { overrideCaller: true },
+    );
     const replies = new Set(replay.entries.flatMap((entry) =>
       entry.type === "message" && entry.role === "assistant" && entry.turn?.id ? [entry.turn.id] : [],
     ));
@@ -3291,10 +3358,41 @@ export class AcpBackendAdapter {
   async readHistoryTail(backend: AcpBackendId, request: TailRequest): Promise<TailResult> {
     const { threadId, signal } = request;
     signal.throwIfAborted();
+    const observation: AcpReplayReadObservation = {
+      route: "passive-tail",
+      allowProviderWake: false,
+      wakeDisposition: "empty-no-session",
+      source: "empty-no-session",
+      overlayCut: "none",
+      overlayCount: 0,
+      projectionMode: "none",
+      projectionReused: false,
+      projectionElapsedMs: 0,
+      projectionVisits: 0,
+      entries: 0,
+      messages: 0,
+    };
+    const finish = (result: TailResult, outcome?: AcpReplayPassiveOutcome): TailResult => {
+      observation.passiveOutcome = outcome ?? (
+        result.kind === "page"
+          ? "page"
+          : result.reason === "denied"
+            ? "unavailable-denied"
+            : result.reason === "changed"
+              ? "unavailable-changed"
+              : "unavailable-unsupported"
+      );
+      this.recordReplayDiagnostic(backend, threadId, observation);
+      return result;
+    };
     const session = this.getSession(backend, threadId);
-    if (!session || session.hidden || request.backend !== backend) return { kind: "unavailable", reason: "denied" };
+    if (!session || session.hidden || request.backend !== backend) {
+      return finish({ kind: "unavailable", reason: "denied" }, "unavailable-denied");
+    }
     const store = this.acpRolloutStore;
-    if (store && !store.passiveSource) return { kind: "unavailable", reason: "unsupported" };
+    if (store && !store.passiveSource) {
+      return finish({ kind: "unavailable", reason: "unsupported" }, "unavailable-unsupported");
+    }
     const workspaceAgentSessionId = antigravityWorkspaceAgentSessionId(session);
     const { cwd, archivedAt } = session;
     const check = (): TailResult | undefined => {
@@ -3309,32 +3407,36 @@ export class AcpBackendAdapter {
     if (!this.replayKit) {
       this.replayKit = await loadAcpReplayKit();
       const lost = check();
-      if (lost) return lost;
+      if (lost) return finish(lost);
     }
     const source = await store?.passiveSource?.({
       backendId: backend, sessionId: threadId, cwd, workspaceAgentSessionId, replayKit: this.replayKit,
     }, signal);
     const invalid = check();
-    if (invalid) return invalid;
-    if (store && !source) return { kind: "unavailable", reason: "changed" };
+    if (invalid) return finish(invalid);
+    if (store && !source) return finish({ kind: "unavailable", reason: "changed" }, "unavailable-changed");
     const tail: PassiveTail = { source, headItems: request.before || request.at ? undefined : request.items };
     const replay = await this.readReplayFromClient(backend, threadId, {
       allowProviderWake: false,
       tail,
+      observation,
     });
     const after = check();
-    if (after) return after;
+    if (after) return finish(after);
     // Antigravity strips provider-owned assistant messages from rollout.jsonl.
     // When a passive read falls back to rollout instead of warm memory or an
     // archive snapshot, refuse the window so callers fall back to thread.history
     // instead of displaying an assistant-less transcript.
     if (backend === "acp:antigravity" && tail.usedRollout
       && (acpSessionHasConversationHistory(session) || source?.hasProviderOnlyHistory)) {
-      return { kind: "unavailable", reason: "unsupported" };
+      observation.wakeDisposition = "passive-rollout-refused";
+      return finish({ kind: "unavailable", reason: "unsupported" }, "unavailable-unsupported");
     }
-    return replay.pagination.hasPreviousPage
-      ? { kind: "unavailable", reason: "unsupported" }
-      : replayTail(request, replay.entries);
+    return finish(
+      replay.pagination.hasPreviousPage
+        ? { kind: "unavailable", reason: "unsupported" }
+        : replayTail(request, replay.entries),
+    );
   }
 
   async readReplay(
@@ -3345,9 +3447,31 @@ export class AcpBackendAdapter {
     const includeTurns = options?.includeTurns !== false;
     const allowProviderWake = options?.allowProviderWake !== false && includeTurns;
     const timing: AcpReplayReadTiming = { startedAt: performance.now() };
+    const observation: AcpReplayReadObservation = {
+      route: "full-read",
+      allowProviderWake,
+      wakeDisposition: includeTurns ? "empty-no-session" : "metadata-only",
+      source: includeTurns ? "empty-no-session" : "metadata-only",
+      overlayCut: "none",
+      overlayCount: 0,
+      projectionMode: "none",
+      projectionReused: false,
+      projectionElapsedMs: 0,
+      projectionVisits: 0,
+      entries: 0,
+      messages: 0,
+    };
     try {
-      return await this.readReplayTimed(backend, sessionId, timing, allowProviderWake, includeTurns);
+      return await this.readReplayTimed(
+        backend,
+        sessionId,
+        timing,
+        allowProviderWake,
+        includeTurns,
+        observation,
+      );
     } finally {
+      this.recordReplayDiagnostic(backend, sessionId, observation);
       // The adjacent acp_session_replay_source line names where the replay
       // came from; a provider load also logs acp_session_load_timing.
       const elapsedMs = Math.round(performance.now() - timing.startedAt);
@@ -3370,12 +3494,15 @@ export class AcpBackendAdapter {
     timing: AcpReplayReadTiming,
     allowProviderWake = true,
     includeTurns = true,
+    observation?: AcpReplayReadObservation,
   ): Promise<AppServerThreadReplay> {
     if (!allowProviderWake) {
       if (includeTurns) {
         this.replayKit ??= await loadAcpReplayKit();
       }
-      return await this.readReplayFromClient(backend, sessionId, { timing, allowProviderWake, includeTurns });
+      return await this.readReplayFromClient(backend, sessionId, {
+        timing, allowProviderWake, includeTurns, observation,
+      });
     }
     this.replayKit ??= await loadAcpReplayKit();
     if (usesMultiSlotAccess(backend, this.options.runtimePolicy)) {
@@ -3384,7 +3511,9 @@ export class AcpBackendAdapter {
         timing.lockWaitMs = Math.round(performance.now() - lockRequestedAt);
         const session = this.getSession(backend, sessionId);
         if (!session || session.archivedAt) {
-          return await this.readReplayFromClient(backend, sessionId, { timing, allowProviderWake, includeTurns });
+          return await this.readReplayFromClient(backend, sessionId, {
+            timing, allowProviderWake, includeTurns, observation,
+          });
         }
         try {
           const owner = this.findSessionOwner(backend, sessionId);
@@ -3393,14 +3522,16 @@ export class AcpBackendAdapter {
           const { client } = lease;
           timing.clientMs = Math.round(performance.now() - clientStartedAt);
           return await this.readReplayFromClient(backend, sessionId, {
-            selectedClient: client, cold: owner?.client !== client, timing, allowProviderWake, includeTurns,
+            selectedClient: client, cold: owner?.client !== client, timing, allowProviderWake, includeTurns, observation,
           });
         } catch (error) {
-          return this.loadFailureReplayOrRolloutFallback({ backend, error, session });
+          return this.loadFailureReplayOrRolloutFallback({ backend, error, session, observation });
         }
       });
     }
-    return await this.readReplayFromClient(backend, sessionId, { timing, allowProviderWake, includeTurns });
+    return await this.readReplayFromClient(backend, sessionId, {
+      timing, allowProviderWake, includeTurns, observation,
+    });
   }
 
   private async readReplayFromClient(
@@ -3413,9 +3544,10 @@ export class AcpBackendAdapter {
       allowProviderWake: boolean;
       includeTurns?: boolean;
       tail?: PassiveTail;
+      observation?: AcpReplayReadObservation;
     },
   ): Promise<AppServerThreadReplay> {
-    const { selectedClient, cold, timing, allowProviderWake, includeTurns = true, tail } = options;
+    const { selectedClient, cold, timing, allowProviderWake, includeTurns = true, tail, observation } = options;
     const session = this.getSession(backend, sessionId);
     if (!includeTurns) {
       const ownerEntry = this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend);
@@ -3425,10 +3557,21 @@ export class AcpBackendAdapter {
           : undefined
       );
       if (warmClient && warmClient.isSessionLoading?.(sessionId) !== true) {
+        this.applyClientObservation(observation, warmClient, sessionId);
         const replay = warmClient.readReplay(sessionId);
         if (replay.entries.length > 0 || warmClient.ownsSession?.(sessionId) === true) {
+          if (observation) {
+            observation.wakeDisposition = "metadata-only";
+            observation.source = "metadata-only";
+            observation.entries = replay.entries.length;
+            observation.messages = replay.messages.length;
+          }
           return replay;
         }
+      }
+      if (observation) {
+        observation.wakeDisposition = "metadata-only";
+        observation.source = "metadata-only";
       }
       return {
         entries: [],
@@ -3440,9 +3583,22 @@ export class AcpBackendAdapter {
     if (session?.backendId === "acp:antigravity" && session.archivedAt) {
       const snapshot = await this.acpRolloutStore?.readArchiveReplay?.({ ...session, archivedAt: session.archivedAt }, !!tail);
       if (snapshot) {
+        const projectionStartedAt = performance.now();
         const records = tail?.source?.overlays ?? await (this.acpRolloutStore?.readUpdatesAsync?.(session)
           ?? this.acpRolloutStore?.readUpdates(session) ?? []);
-        return this.appendArchivedSyntheticHistory(snapshot, this.readSyntheticHistory(session, records).replay);
+        const merged = this.appendArchivedSyntheticHistory(snapshot, this.readSyntheticHistory(session, records).replay);
+        if (observation) {
+          observation.wakeDisposition = "archive-snapshot";
+          observation.source = "archive-snapshot";
+          observation.overlayCut = tail?.source?.overlayCut ?? `archive:${session.archivedAt}`;
+          observation.overlayCount = records.length;
+          observation.projectionMode = records.length > 0 ? "archive-merge" : "none";
+          observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+          observation.projectionVisits = records.length > 0 ? merged.entries.length : 0;
+          observation.entries = merged.entries.length;
+          observation.messages = merged.messages.length;
+        }
+        return merged;
       }
     }
     const clientStartedAt = performance.now();
@@ -3459,28 +3615,39 @@ export class AcpBackendAdapter {
     if (timing && !selectedClient) {
       timing.clientMs = Math.round(performance.now() - clientStartedAt);
     }
+    let waitedForLoad = false;
     if (allowProviderWake) {
       // A prompt or refresh may be loading this session. Its transcript is
       // partial until that load settles.
+      waitedForLoad = cachedClient?.isSessionLoading?.(sessionId) === true;
       const loadWaitStartedAt = performance.now();
       await cachedClient?.waitForSessionLoad?.(sessionId);
       if (timing && cachedClient?.waitForSessionLoad) {
         timing.loadWaitMs = Math.round(performance.now() - loadWaitStartedAt);
       }
     } else if (cachedClient?.isSessionLoading?.(sessionId) === true) {
+      this.applyClientObservation(observation, cachedClient, sessionId);
       // Passive reads never stall behind an in-flight session/load (which may
       // wait on slow MCP startup or interactive folder-trust prompts) and must
       // not expose a partially populated in-memory normalizer.
       return session
-        ? this.readRolloutReplay(session, "rollout-passive-no-wake", tail)
+        ? this.readRolloutReplay(session, "rollout-passive-no-wake", tail, observation, "passive-loading-rollout")
         : new AcpSessionReplayNormalizer().replay();
     }
     if (session?.archivedAt) {
+      this.applyClientObservation(observation, cachedClient, sessionId);
       const replay = cachedClient?.readReplay(sessionId);
-      return replay?.entries.length ? this.mergeReplayWithSyntheticHistory(session, replay, tail)
-        : this.readRolloutReplay(session, "archived-rollout", tail);
+      if (replay?.entries.length) {
+        if (observation) {
+          observation.wakeDisposition = waitedForLoad ? "provider-load-waited" : "warm-memory";
+          observation.source = "memory";
+        }
+        return this.mergeReplayWithSyntheticHistory(session, replay, tail, cachedClient, observation);
+      }
+      return this.readRolloutReplay(session, "archived-rollout", tail, observation, "archive-snapshot");
     }
     if (cachedClient) {
+      this.applyClientObservation(observation, cachedClient, sessionId);
       const replay = cachedClient.readReplay(sessionId);
       const advertisedLoad = acpRuntimeSupportsSessionLoad(this.getInstalledAgent(backend)?.runtimeCapabilities);
       const canLoad = backend === "acp:antigravity"
@@ -3494,15 +3661,18 @@ export class AcpBackendAdapter {
         canLoad
       ) {
         if (!allowProviderWake) {
-          return this.readRolloutReplay(session, "rollout-passive-no-wake", tail);
+          return this.readRolloutReplay(session, "rollout-passive-no-wake", tail, observation, "passive-no-wake-rollout");
         }
         try {
-          const replay = await cachedClient.loadSession(session);
+          const loadedReplay = await cachedClient.loadSession(session);
+          this.applyClientObservation(observation, cachedClient, sessionId);
           return this.providerReplayOrRolloutFallback({
             backend,
+            client: cachedClient,
+            observation,
             observedSessionHistoryReplay:
               observedAcpSessionHistoryReplay(cachedClient, session.sessionId),
-            replay,
+            replay: loadedReplay,
             session,
           });
         } catch (error) {
@@ -3514,6 +3684,7 @@ export class AcpBackendAdapter {
           return this.loadFailureReplayOrRolloutFallback({
             backend,
             error,
+            observation,
             session,
           });
         }
@@ -3523,29 +3694,43 @@ export class AcpBackendAdapter {
         replay.entries.length === 0 &&
         !canLoad
       ) {
-        return this.readRolloutReplay(session, "rollout-session-load-unsupported", tail);
+        return this.readRolloutReplay(session, "rollout-session-load-unsupported", tail, observation, "load-unsupported-rollout");
+      }
+      if (observation) {
+        observation.wakeDisposition = waitedForLoad ? "provider-load-waited" : "warm-memory";
+        observation.source = "memory";
       }
       const replayWithSyntheticHistory = session
-        ? this.mergeReplayWithSyntheticHistory(session, replay, tail)
+        ? this.mergeReplayWithSyntheticHistory(session, replay, tail, cachedClient, observation)
         : replay;
+      if (observation && !session) {
+        observation.entries = replayWithSyntheticHistory.entries.length;
+        observation.messages = replayWithSyntheticHistory.messages.length;
+      }
       this.logSessionReplaySource({
         backend,
         entries: replayWithSyntheticHistory.entries.length,
         messages: replayWithSyntheticHistory.messages.length,
         sessionId,
         source: "memory",
+        observation,
       });
       return replayWithSyntheticHistory;
     }
 
     if (!session) {
       const replay = new AcpSessionReplayNormalizer().replay();
+      if (observation) {
+        observation.wakeDisposition = "empty-no-session";
+        observation.source = "empty-no-session";
+      }
       this.logSessionReplaySource({
         backend,
         entries: 0,
         messages: 0,
         sessionId,
         source: "empty-no-session",
+        observation,
       });
       return replay;
     }
@@ -3555,10 +3740,10 @@ export class AcpBackendAdapter {
         this.getInstalledAgent(backend)?.runtimeCapabilities,
       )
     ) {
-      return this.readRolloutReplay(session, "rollout-session-load-unsupported", tail);
+      return this.readRolloutReplay(session, "rollout-session-load-unsupported", tail, observation, "load-unsupported-rollout");
     }
     if (!allowProviderWake) {
-      return this.readRolloutReplay(session, "rollout-passive-no-wake", tail);
+      return this.readRolloutReplay(session, "rollout-passive-no-wake", tail, observation, "passive-no-wake-rollout");
     }
     const spawnStartedAt = performance.now();
     const client = await this.getClient(backend, session.executionMode);
@@ -3567,6 +3752,7 @@ export class AcpBackendAdapter {
     }
     try {
       const replay = await client.loadSession(session);
+      this.applyClientObservation(observation, client, sessionId);
       void client.refreshSession(session).catch((error) => {
         acpBackendAdapterLog.warn("acp_session_load_failed", {
           backend,
@@ -3576,6 +3762,8 @@ export class AcpBackendAdapter {
       });
       return this.providerReplayOrRolloutFallback({
         backend,
+        client,
+        observation,
         observedSessionHistoryReplay:
           observedAcpSessionHistoryReplay(client, session.sessionId),
         replay,
@@ -3590,6 +3778,7 @@ export class AcpBackendAdapter {
       return this.loadFailureReplayOrRolloutFallback({
         backend,
         error,
+        observation,
         session,
       });
     }
@@ -3618,7 +3807,11 @@ export class AcpBackendAdapter {
       throw new Error("Installed Grok Build does not support conversation rewind");
     }
     await client.ensureSession(session);
-    const replay = await this.readReplay(params.backend, params.sessionId);
+    const replay = await withAcpReplayReadScope(
+      { caller: "internal-rewind", resource: "replay" },
+      () => this.readReplay(params.backend, params.sessionId),
+      { overrideCaller: true },
+    );
     const userMessages = replay.entries.filter(
       (entry) => entry.type === "message" && entry.role === "user",
     );
@@ -4542,12 +4735,206 @@ export class AcpBackendAdapter {
     return await entry.promise;
   }
 
+  private ownerIdForClient(client: AcpRuntimeClient | undefined): number | undefined {
+    if (!client) return undefined;
+    let id = this.clientOwnerIds.get(client);
+    if (id === undefined) {
+      id = ++this.nextClientOwnerId;
+      this.clientOwnerIds.set(client, id);
+    }
+    return id;
+  }
+
+  private evictProjectedReplay(backend: AcpBackendId, sessionId: string): void {
+    this.projectedReplayCache.delete(JSON.stringify([backend, sessionId]));
+  }
+
+  private applyClientObservation(
+    observation: AcpReplayReadObservation | undefined,
+    client: AcpRuntimeClient | undefined,
+    sessionId: string,
+  ): AcpClientReplayRevision | undefined {
+    if (!client) return undefined;
+    const ownerId = this.ownerIdForClient(client);
+    const revision = client.readReplayRevision?.(sessionId);
+    if (observation) {
+      observation.ownerId = ownerId;
+      if (revision) {
+        observation.sessionGeneration = revision.sessionGeneration;
+        observation.normalizerRevision = revision.normalizerRevision;
+        observation.cancelDelivered = revision.cancelDelivered;
+      }
+    }
+    return revision;
+  }
+
+  private recordReplayDiagnostic(
+    backend: AcpBackendId,
+    sessionId: string,
+    observation: AcpReplayReadObservation,
+  ): void {
+    acpReplayDiagnostics.record({
+      backend,
+      sessionId,
+      route: observation.route,
+      allowProviderWake: observation.allowProviderWake,
+      wakeDisposition: observation.wakeDisposition,
+      source: observation.source,
+      ...(observation.ownerId !== undefined ? { ownerId: observation.ownerId } : {}),
+      ...(observation.sessionGeneration !== undefined ? { sessionGeneration: observation.sessionGeneration } : {}),
+      ...(observation.normalizerRevision !== undefined ? { normalizerRevision: observation.normalizerRevision } : {}),
+      ...(observation.cancelDelivered !== undefined ? { cancelDelivered: observation.cancelDelivered } : {}),
+      overlayCut: observation.overlayCut,
+      overlayCount: observation.overlayCount,
+      projectionMode: observation.projectionMode,
+      projectionReused: observation.projectionReused,
+      projectionElapsedMs: observation.projectionElapsedMs,
+      projectionVisits: observation.projectionVisits,
+      entries: observation.entries,
+      messages: observation.messages,
+      ...(observation.passiveOutcome ? { passiveOutcome: observation.passiveOutcome } : {}),
+    });
+  }
+
+  private resolveOverlayCut(
+    session: AcpSessionMetadata,
+    tail?: PassiveTail,
+  ): { overlays: AcpRolloutRecord[]; overlayCut: string; overlayCount: number; cacheable: boolean } {
+    const workspaceAgentSessionId = antigravityWorkspaceAgentSessionId(session);
+    const suffix = `|w:${workspaceAgentSessionId ? acpReplayDiagnostics.shortHash(workspaceAgentSessionId) : "0"}|a:${session.archivedAt ?? 0}`;
+    if (tail?.source) {
+      const overlays = tail.source.overlays;
+      const baseCut = tail.source.overlayCut;
+      return {
+        overlays,
+        overlayCut: `${baseCut ?? "passive-unversioned"}${suffix}`,
+        overlayCount: overlays.length,
+        cacheable: baseCut !== undefined,
+      };
+    }
+    const store = this.acpRolloutStore;
+    if (!store) {
+      return { overlays: [], overlayCut: `no-store${suffix}`, overlayCount: 0, cacheable: true };
+    }
+    if (store.readOverlayCut) {
+      const cut: AcpRolloutOverlayCut = store.readOverlayCut({
+        backendId: session.backendId,
+        sessionId: session.sessionId,
+      });
+      return {
+        overlays: cut.overlays,
+        overlayCut: `${cut.cut}${suffix}`,
+        overlayCount: cut.overlays.length,
+        cacheable: true,
+      };
+    }
+    const records = store.readUpdates(session);
+    return {
+      overlays: records,
+      overlayCut: `unversioned-store${suffix}`,
+      overlayCount: records.length,
+      cacheable: false,
+    };
+  }
+
+  private readCachedProjectedReplay(params: {
+    session: AcpSessionMetadata;
+    replay: AppServerThreadReplay;
+    revision: AcpClientReplayRevision;
+    ownerId: number;
+    overlayCut: string;
+  }): AppServerThreadReplay | undefined {
+    const key = JSON.stringify([params.session.backendId, params.session.sessionId]);
+    const cached = this.projectedReplayCache.get(key);
+    if (!cached) return undefined;
+    const workspaceAgentSessionId = antigravityWorkspaceAgentSessionId(params.session);
+    if (
+      cached.clientInstanceId !== params.revision.clientInstanceId
+      || cached.ownerId !== params.ownerId
+      || cached.sessionGeneration !== params.revision.sessionGeneration
+      || cached.normalizerRevision !== params.revision.normalizerRevision
+      || cached.cancelDelivered !== params.revision.cancelDelivered
+      || cached.cwd !== params.session.cwd
+      || cached.executionMode !== params.session.executionMode
+      || cached.hidden !== Boolean(params.session.hidden)
+      || cached.archivedAt !== params.session.archivedAt
+      || cached.workspaceAgentSessionId !== workspaceAgentSessionId
+      || cached.sessionStatus !== params.session.status
+      || cached.overlayCut !== params.overlayCut
+      || cached.rawEntriesRef !== params.replay.entries
+      || cached.rawMessagesRef !== params.replay.messages
+      || cached.rawThreadStatus !== params.replay.threadStatus
+      || cached.rawContextWindow !== params.replay.contextWindow
+      || cached.rawLastUserMessage !== params.replay.lastUserMessage
+      || cached.rawLastAssistantMessage !== params.replay.lastAssistantMessage
+    ) {
+      return undefined;
+    }
+    this.projectedReplayCache.delete(key);
+    this.projectedReplayCache.set(key, cached);
+    return cached.projected;
+  }
+
+  private storeCachedProjectedReplay(params: {
+    session: AcpSessionMetadata;
+    replay: AppServerThreadReplay;
+    projected: AppServerThreadReplay;
+    revision: AcpClientReplayRevision;
+    ownerId: number;
+    overlayCut: string;
+  }): AppServerThreadReplay {
+    const { session, replay, projected, revision, ownerId, overlayCut } = params;
+    // Never freeze arrays still owned by the live AcpSessionReplayNormalizer.
+    const frozenEntries = Object.freeze(
+      projected.entries === replay.entries ? [...projected.entries] : projected.entries,
+    ) as AppServerThreadReplay["entries"];
+    const frozenMessages = Object.freeze(
+      projected.messages === replay.messages ? [...projected.messages] : projected.messages,
+    ) as AppServerThreadReplay["messages"];
+    const frozenProjected: AppServerThreadReplay = Object.freeze({
+      ...projected,
+      entries: frozenEntries,
+      messages: frozenMessages,
+    });
+    const key = JSON.stringify([session.backendId, session.sessionId]);
+    this.projectedReplayCache.delete(key);
+    this.projectedReplayCache.set(key, {
+      clientInstanceId: revision.clientInstanceId,
+      ownerId,
+      sessionGeneration: revision.sessionGeneration,
+      normalizerRevision: revision.normalizerRevision,
+      cancelDelivered: revision.cancelDelivered,
+      cwd: session.cwd,
+      executionMode: session.executionMode,
+      hidden: Boolean(session.hidden),
+      archivedAt: session.archivedAt,
+      workspaceAgentSessionId: antigravityWorkspaceAgentSessionId(session),
+      sessionStatus: session.status,
+      overlayCut,
+      rawEntriesRef: replay.entries,
+      rawMessagesRef: replay.messages,
+      rawThreadStatus: replay.threadStatus,
+      rawContextWindow: replay.contextWindow,
+      rawLastUserMessage: replay.lastUserMessage,
+      rawLastAssistantMessage: replay.lastAssistantMessage,
+      projected: frozenProjected,
+    });
+    if (this.projectedReplayCache.size > MAX_CACHED_PROJECTED_REPLAYS) {
+      const oldest = this.projectedReplayCache.keys().next().value;
+      if (oldest !== undefined) this.projectedReplayCache.delete(oldest);
+    }
+    return frozenProjected;
+  }
+
   private readRolloutReplay(
     session: AcpSessionMetadata,
     source: string,
     tail?: PassiveTail,
+    observation?: AcpReplayReadObservation,
+    wakeDisposition: AcpReplayWakeDisposition = "passive-no-wake-rollout",
   ): AppServerThreadReplay {
     if (tail) tail.usedRollout = true;
+    const projectionStartedAt = performance.now();
     const replay = tail?.source?.replay() ??
       this.acpRolloutStore?.readReplay({
         backendId: session.backendId,
@@ -4556,12 +4943,25 @@ export class AcpBackendAdapter {
         workspaceAgentSessionId: antigravityWorkspaceAgentSessionId(session),
         replayKit: this.replayKit,
       }) ?? new AcpSessionReplayNormalizer().replay();
+    if (observation) {
+      observation.wakeDisposition = wakeDisposition;
+      observation.source = source;
+      observation.overlayCut = tail?.source?.overlayCut ?? "rollout";
+      observation.overlayCount = tail?.source?.overlays.length ?? 0;
+      observation.projectionMode = "rollout";
+      observation.projectionReused = false;
+      observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+      observation.projectionVisits = replay.entries.length;
+      observation.entries = replay.entries.length;
+      observation.messages = replay.messages.length;
+    }
     this.logSessionReplaySource({
       backend: session.backendId,
       entries: replay.entries.length,
       messages: replay.messages.length,
       sessionId: session.sessionId,
       source,
+      observation,
     });
     return {
       ...replay,
@@ -4628,39 +5028,136 @@ export class AcpBackendAdapter {
     session: AcpSessionMetadata,
     replay: AppServerThreadReplay,
     tail?: PassiveTail,
+    client?: AcpRuntimeClient,
+    observation?: AcpReplayReadObservation,
   ): AppServerThreadReplay {
-    const store = this.acpRolloutStore;
-    const records = tail?.source?.overlays ?? store?.readUpdates(session) ?? [];
-    if (!records.length) {
+    const projectionStartedAt = performance.now();
+    const { overlays, overlayCut, overlayCount, cacheable } = this.resolveOverlayCut(session, tail);
+    const ownerId = this.ownerIdForClient(client);
+    const revision = client?.readReplayRevision?.(session.sessionId);
+    const canUseCache = Boolean(
+      cacheable
+      && ownerId !== undefined
+      && revision !== undefined
+      && !revision.loading,
+    );
+    if (canUseCache && revision && ownerId !== undefined) {
+      const cached = this.readCachedProjectedReplay({
+        session,
+        replay,
+        revision,
+        ownerId,
+        overlayCut,
+      });
+      if (cached) {
+        if (observation) {
+          observation.overlayCut = overlayCut;
+          observation.overlayCount = overlayCount;
+          observation.projectionMode = "cache-hit";
+          observation.projectionReused = true;
+          observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+          observation.projectionVisits = 0;
+          observation.entries = cached.entries.length;
+          observation.messages = cached.messages.length;
+        }
+        return cached;
+      }
+    }
+
+    if (!overlays.length) {
       // Turn inference leaves explicit turns alone. Its backward timestamp
       // clamp cannot affect a monotone suffix. Only a head read may skip
       // the prefix, and only the selected rows leave this adapter.
       if (tail?.headItems) {
         let next = Infinity;
         const start = Math.max(0, replay.entries.length - tail.headItems);
+        let visited = 0;
+        let needsFullInfer = false;
         for (let i = replay.entries.length - 1; i >= start; i--) {
+          visited += 1;
           const entry = replay.entries[i];
-          if (!entry.turn || (entry.createdAt !== undefined && entry.createdAt > next)) return inferAcpReplayTurns(replay);
+          if (!entry.turn || (entry.createdAt !== undefined && entry.createdAt > next)) {
+            needsFullInfer = true;
+            break;
+          }
           next = entry.createdAt ?? next;
         }
-        return replay;
+        if (!needsFullInfer) {
+          if (observation) {
+            observation.overlayCut = overlayCut;
+            observation.overlayCount = overlayCount;
+            observation.projectionMode = "passive-tail-fast";
+            observation.projectionReused = false;
+            observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+            observation.projectionVisits = visited;
+            observation.entries = replay.entries.length;
+            observation.messages = replay.messages.length;
+          }
+          return replay;
+        }
       }
-      return inferAcpReplayTurns(replay);
+      const inferred = inferAcpReplayTurns(replay);
+      const result = canUseCache && revision && ownerId !== undefined
+        ? this.storeCachedProjectedReplay({
+            session,
+            replay,
+            projected: inferred,
+            revision,
+            ownerId,
+            overlayCut,
+          })
+        : inferred;
+      if (observation) {
+        observation.overlayCut = overlayCut;
+        observation.overlayCount = overlayCount;
+        observation.projectionMode = "full-infer";
+        observation.projectionReused = false;
+        observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+        observation.projectionVisits = replay.entries.length;
+        observation.entries = result.entries.length;
+        observation.messages = result.messages.length;
+      }
+      return result;
     }
-    const { previous } = acpWorkspaceHistory(records, antigravityWorkspaceAgentSessionId(session));
-    const synthetic = this.readSyntheticHistory(session, records);
-    return inferAcpReplayTurns(mergeAcpSyntheticHistory(
+
+    const { previous } = acpWorkspaceHistory(overlays, antigravityWorkspaceAgentSessionId(session));
+    const synthetic = this.readSyntheticHistory(session, overlays);
+    const combined = mergeAcpSyntheticHistory(
       prependAcpWorkspaceHistory(previous, replay), synthetic.replay, synthetic.positions,
-    ));
+    );
+    const inferred = inferAcpReplayTurns(combined);
+    const result = canUseCache && revision && ownerId !== undefined
+      ? this.storeCachedProjectedReplay({
+          session,
+          replay,
+          projected: inferred,
+          revision,
+          ownerId,
+          overlayCut,
+        })
+      : inferred;
+    if (observation) {
+      observation.overlayCut = overlayCut;
+      observation.overlayCount = overlayCount;
+      observation.projectionMode = "overlay-merge";
+      observation.projectionReused = false;
+      observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+      observation.projectionVisits = combined.entries.length;
+      observation.entries = result.entries.length;
+      observation.messages = result.messages.length;
+    }
+    return result;
   }
 
   private providerReplayOrRolloutFallback(params: {
     backend: AcpBackendId;
+    client?: AcpRuntimeClient;
+    observation?: AcpReplayReadObservation;
     observedSessionHistoryReplay?: boolean;
     replay: AppServerThreadReplay;
     session: AcpSessionMetadata;
   }): AppServerThreadReplay {
-    const { backend, replay, session } = params;
+    const { backend, client, observation, replay, session } = params;
 
     // ACP agents commonly replay the transcript as session/update
     // notifications during session/load rather than advertising
@@ -4673,6 +5170,7 @@ export class AcpBackendAdapter {
         this.getInstalledAgent(backend)?.runtimeCapabilities,
       );
     if (!supportsHistoryReplay) {
+      const projectionStartedAt = performance.now();
       const rolloutReplay =
         this.acpRolloutStore?.readReplay({
           backendId: session.backendId,
@@ -4682,6 +5180,15 @@ export class AcpBackendAdapter {
           replayKit: this.replayKit,
         }) ?? new AcpSessionReplayNormalizer().replay();
       if (rolloutReplay.entries.length > 0) {
+        if (observation) {
+          observation.wakeDisposition = "provider-load";
+          observation.source = "rollout-preferred-no-history-replay";
+          observation.projectionMode = "rollout";
+          observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+          observation.projectionVisits = rolloutReplay.entries.length;
+          observation.entries = rolloutReplay.entries.length;
+          observation.messages = rolloutReplay.messages.length;
+        }
         this.logSessionReplaySource({
           backend,
           entries: rolloutReplay.entries.length,
@@ -4690,6 +5197,7 @@ export class AcpBackendAdapter {
           providerMessages: replay.messages.length,
           sessionId: session.sessionId,
           source: "rollout-preferred-no-history-replay",
+          observation,
         });
         return {
           ...rolloutReplay,
@@ -4698,30 +5206,45 @@ export class AcpBackendAdapter {
       }
       // No rollout yet (e.g. a brand-new session opened before any turn
       // persisted) — fall back to whatever the provider gave us.
+      if (observation) {
+        observation.wakeDisposition = "provider-load";
+        observation.source = "provider-no-rollout-no-history-replay";
+        observation.entries = replay.entries.length;
+        observation.messages = replay.messages.length;
+      }
       this.logSessionReplaySource({
         backend,
         entries: replay.entries.length,
         messages: replay.messages.length,
         sessionId: session.sessionId,
         source: "provider-no-rollout-no-history-replay",
+        observation,
       });
       return replay;
     }
 
     if (replay.entries.length > 0 || !acpSessionHasConversationHistory(session)) {
+      const source =
+        replay.entries.length > 0
+          ? "provider-session-load"
+          : "provider-session-load-empty";
+      if (observation) {
+        observation.wakeDisposition = "provider-load";
+        observation.source = source;
+      }
+      const merged = this.mergeReplayWithSyntheticHistory(session, replay, undefined, client, observation);
       this.logSessionReplaySource({
         backend,
-        entries: replay.entries.length,
-        messages: replay.messages.length,
+        entries: merged.entries.length,
+        messages: merged.messages.length,
         sessionId: session.sessionId,
-        source:
-          replay.entries.length > 0
-            ? "provider-session-load"
-            : "provider-session-load-empty",
+        source,
+        observation,
       });
-      return this.mergeReplayWithSyntheticHistory(session, replay);
+      return merged;
     }
 
+    const projectionStartedAt = performance.now();
     const rolloutReplay =
       this.acpRolloutStore?.readReplay({
         backendId: session.backendId,
@@ -4731,16 +5254,31 @@ export class AcpBackendAdapter {
         replayKit: this.replayKit,
       }) ?? new AcpSessionReplayNormalizer().replay();
     if (rolloutReplay.entries.length === 0) {
+      if (observation) {
+        observation.wakeDisposition = "provider-load";
+        observation.source = "provider-session-load-empty-no-rollout";
+      }
+      const merged = this.mergeReplayWithSyntheticHistory(session, replay, undefined, client, observation);
       this.logSessionReplaySource({
         backend,
-        entries: replay.entries.length,
-        messages: replay.messages.length,
+        entries: merged.entries.length,
+        messages: merged.messages.length,
         sessionId: session.sessionId,
         source: "provider-session-load-empty-no-rollout",
+        observation,
       });
-      return this.mergeReplayWithSyntheticHistory(session, replay);
+      return merged;
     }
 
+    if (observation) {
+      observation.wakeDisposition = "provider-load";
+      observation.source = "rollout-provider-empty";
+      observation.projectionMode = "rollout";
+      observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+      observation.projectionVisits = rolloutReplay.entries.length;
+      observation.entries = rolloutReplay.entries.length;
+      observation.messages = rolloutReplay.messages.length;
+    }
     this.logSessionReplaySource({
       backend,
       entries: rolloutReplay.entries.length,
@@ -4749,6 +5287,7 @@ export class AcpBackendAdapter {
       providerMessages: replay.messages.length,
       sessionId: session.sessionId,
       source: "rollout-provider-empty",
+      observation,
     });
     return {
       ...rolloutReplay,
@@ -4759,8 +5298,10 @@ export class AcpBackendAdapter {
   private loadFailureReplayOrRolloutFallback(params: {
     backend: AcpBackendId;
     error: unknown;
+    observation?: AcpReplayReadObservation;
     session: AcpSessionMetadata;
   }): AppServerThreadReplay {
+    const projectionStartedAt = performance.now();
     const rolloutReplay =
       this.acpRolloutStore?.readReplay({
         backendId: params.session.backendId,
@@ -4770,12 +5311,22 @@ export class AcpBackendAdapter {
         replayKit: this.replayKit,
       }) ?? new AcpSessionReplayNormalizer().replay();
     if (rolloutReplay.entries.length > 0) {
+      if (params.observation) {
+        params.observation.wakeDisposition = "load-failed-rollout";
+        params.observation.source = "rollout-session-load-failed";
+        params.observation.projectionMode = "rollout";
+        params.observation.projectionElapsedMs = performance.now() - projectionStartedAt;
+        params.observation.projectionVisits = rolloutReplay.entries.length;
+        params.observation.entries = rolloutReplay.entries.length;
+        params.observation.messages = rolloutReplay.messages.length;
+      }
       this.logSessionReplaySource({
         backend: params.backend,
         entries: rolloutReplay.entries.length,
         messages: rolloutReplay.messages.length,
         sessionId: params.session.sessionId,
         source: "rollout-session-load-failed",
+        observation: params.observation,
       });
       return {
         ...rolloutReplay,
@@ -4784,12 +5335,19 @@ export class AcpBackendAdapter {
     }
 
     const replay = acpSessionLoadFallbackReplay(params.session, params.error);
+    if (params.observation) {
+      params.observation.wakeDisposition = "load-failed-rollout";
+      params.observation.source = "session-load-failed";
+      params.observation.entries = replay.entries.length;
+      params.observation.messages = replay.messages.length;
+    }
     this.logSessionReplaySource({
       backend: params.backend,
       entries: replay.entries.length,
       messages: replay.messages.length,
       sessionId: params.session.sessionId,
       source: "session-load-failed",
+      observation: params.observation,
     });
     return replay;
   }
@@ -4802,8 +5360,33 @@ export class AcpBackendAdapter {
     providerMessages?: number;
     sessionId: string;
     source: string;
+    observation?: AcpReplayReadObservation;
   }): void {
-    acpBackendAdapterLog.info("acp_session_replay_source", params);
+    const { observation, ...base } = params;
+    const scope = currentAcpReplayReadScope();
+    acpBackendAdapterLog.info("acp_session_replay_source", {
+      ...base,
+      ...(scope ? {
+        caller: scope.caller,
+        ...(scope.resource ? { resource: scope.resource } : {}),
+        ...(scope.hasLimit ? { hasLimit: true } : {}),
+        ...(scope.hasBefore ? { hasBefore: true } : {}),
+        ...(scope.hasAt ? { hasAt: true } : {}),
+      } : {}),
+      ...(observation ? {
+        route: observation.route,
+        allowProviderWake: observation.allowProviderWake,
+        wakeDisposition: observation.wakeDisposition,
+        ...(observation.ownerId !== undefined ? { ownerId: observation.ownerId } : {}),
+        ...(observation.sessionGeneration !== undefined ? { sessionGeneration: observation.sessionGeneration } : {}),
+        ...(observation.normalizerRevision !== undefined ? { normalizerRevision: observation.normalizerRevision } : {}),
+        overlayCut: observation.overlayCut,
+        projectionMode: observation.projectionMode,
+        projectionReused: observation.projectionReused,
+        projectionElapsedMs: Math.round(observation.projectionElapsedMs * 1_000) / 1_000,
+        projectionVisits: observation.projectionVisits,
+      } : {}),
+    });
   }
 
   async resolveInstalledAgent(
@@ -4962,7 +5545,11 @@ export class AcpBackendAdapter {
         ownerLink: async role => {
           // Warm owners already hold the launch evidence. Cold history belongs
           // to the regular owner too, never to a second transcript process.
-          await this.readReplay(backend, parentThreadId);
+          await withAcpReplayReadScope(
+            { caller: "internal-subagent", resource: "replay" },
+            () => this.readReplay(backend, parentThreadId),
+            { overrideCaller: true },
+          );
           return await whenIdle(() => owner()?.client.antigravityLaunchLink?.(parentThreadId, launch, role));
         },
         role: card.agentName,
@@ -5535,6 +6122,7 @@ export class AcpBackendAdapter {
       ([entry, backend]): [AcpBackendId, AcpClientEntry] => [backend, entry],
     );
     this.acpClients.clear();
+    this.projectedReplayCache.clear();
     this.multiSlotSessionOwners.clear();
     this.environmentClients.clear();
     this.environmentFronts.clear();

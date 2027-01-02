@@ -1,3 +1,4 @@
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import { ownerHistory } from "../app-server/owner-capabilities";
 import type {
   AppServerBackendKind,
@@ -103,11 +104,19 @@ export async function readThreadForPeer(
 ): Promise<FederationThreadReadData> {
   const backend = request.backend ?? "codex";
   const includeAccounting = request.includeEvaluation === true ? true : request.includeAccounting;
-  const response = await ownerHistory(registry).readThread({
-    ...pickRegistryReadThreadRequest(request),
-    backend,
-    ...(includeAccounting !== undefined ? { includeAccounting } : {}),
-  });
+  const response = await withAcpReplayReadScope(
+    {
+      caller: "federation-peer",
+      resource: request.display?.resource ?? "data",
+      readReason: request.readReason,
+    },
+    () => ownerHistory(registry).readThread({
+      ...pickRegistryReadThreadRequest(request),
+      backend,
+      ...(includeAccounting !== undefined ? { includeAccounting } : {}),
+    }),
+    { overrideCaller: true },
+  );
   const read = await materializeTranscriptImagesForPeer(
     registry,
     { backend, threadId: request.threadId },
@@ -146,13 +155,17 @@ export async function readTurnAssistantReplyForPeer(
       turnId: request.turnId,
     });
   }
-  replay ??= (await registry.readThread({
-    backend: request.backend,
-    includeAccounting: false,
-    limit: 20,
-    threadId: request.threadId,
-    viewOnly: true,
-  })).replay;
+  replay ??= (await withAcpReplayReadScope(
+    { caller: "federation-reply", resource: "data" },
+    () => registry.readThread({
+      backend: request.backend,
+      includeAccounting: false,
+      limit: 20,
+      threadId: request.threadId,
+      viewOnly: true,
+    }),
+    { overrideCaller: true },
+  )).replay;
   // The text only picks among this turn's own messages. Materializing the
   // peer's text instead would let it name files on this machine.
   const found = findAssistantMessageForText(

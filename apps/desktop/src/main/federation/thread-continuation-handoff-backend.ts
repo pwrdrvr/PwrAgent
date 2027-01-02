@@ -1,4 +1,5 @@
 import path from "node:path";
+import { withAcpReplayReadScope } from "../diagnostics/acp-replay-diagnostics";
 import {
   THREAD_HANDOFF_STOP_NOW_EVENT,
   type ContinuationHandoffBackend,
@@ -70,7 +71,11 @@ export function createContinuationHandoffBackend(deps: {
   const summaryTimeoutMs = deps.summaryTimeoutMs ?? HANDOFF_SUMMARY_TIMEOUT_MS;
 
   const readReplay = async (backend: AppServerBackendKind, threadId: string) =>
-    (await deps.registry().readThread({ backend, threadId })).replay;
+    (await withAcpReplayReadScope(
+      { caller: "federation-handoff", resource: "data" },
+      () => deps.registry().readThread({ backend, threadId }),
+      { overrideCaller: true },
+    )).replay;
   const lastAssistant = (replay: AppServerThreadReplay) =>
     replay.messages.findLast((message) => message.role === "assistant");
 

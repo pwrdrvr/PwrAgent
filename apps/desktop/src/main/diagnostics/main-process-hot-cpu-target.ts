@@ -7,6 +7,7 @@
 // sendCommand() posts CDP methods to it, and Profiler.stop returns a
 // .cpuprofile-shaped object for the main thread.
 
+import { acpReplayDiagnostics } from "./acp-replay-diagnostics";
 import { listingDiagnostics } from "./listing-diagnostics";
 import { Session } from "node:inspector";
 import { directoryEnrichmentDiagnostics } from "./directory-enrichment-diagnostics";
@@ -60,7 +61,12 @@ export function createMainProcessHotCpuTarget(): HotCpuTarget {
     },
     getOSProcessId: () => process.pid,
     setListingDiagnosticsEnabled: (enabled) => listingDiagnostics.setEnabled(enabled),
-    readDiagnostics: () => ({ directoryEnrichment: directoryEnrichmentDiagnostics.snapshot(), listings: listingDiagnostics.snapshot(), gitSubprocesses: gitSubprocessDiagnostics.snapshot() }),
+    readDiagnostics: () => ({
+      acpReplay: acpReplayDiagnostics.snapshot(),
+      directoryEnrichment: directoryEnrichmentDiagnostics.snapshot(),
+      listings: listingDiagnostics.snapshot(),
+      gitSubprocesses: gitSubprocessDiagnostics.snapshot(),
+    }),
     readHeapUsage: () => {
       const { heapUsed, heapTotal, external, arrayBuffers } = process.memoryUsage();
       return { heapUsed, heapTotal, external, arrayBuffers };
