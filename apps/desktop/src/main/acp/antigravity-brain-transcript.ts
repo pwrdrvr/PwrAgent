@@ -1,8 +1,9 @@
+import { realpathSync } from "node:fs";
 import { realpath, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { replayTail, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
+import { replayTail, tailDigest, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
 import type {
   AppServerThreadEntry,
   AppServerThreadReplay,
@@ -129,13 +130,19 @@ export type AntigravityBrainPageResult = {
   stats: AntigravityBrainReadStats;
 };
 
+export type AntigravityTerminalSnapshot = {
+  toolCallId: string;
+  receivedAt: number;
+  update: Record<string, unknown>;
+};
+
 export type AntigravityRolloutOverlayState = {
   currentRecords: AcpRolloutRecord[];
   previousWorkspace?: AppServerThreadReplay;
   replayPrompts: AcpReplayPromptIdentity[];
   localUpdates: AcpRolloutRecord[];
   turnOutcomes: Map<string, AcpReplayTurnOutcome>;
-  terminalSnapshots: Map<string, Record<string, unknown>>;
+  terminalSnapshots: AntigravityTerminalSnapshot[];
   syntheticRecords: AcpRolloutRecord[];
   hasProviderOnlyTurns: boolean;
   hasMetadataOnlyPromptRecords: boolean;
@@ -177,6 +184,8 @@ type CachedTailSlice = {
   endOffset: number;
   entries: AppServerThreadEntry[];
   hasEarlierBytes: boolean;
+  hasPreviousWorkspacePage: boolean;
+  firstProviderCreatedAt?: number;
   fileSizeBytes: number;
 };
 
@@ -187,8 +196,15 @@ type CachedBrainSession = {
   workspaceAgentSessionId?: string;
   cursorToOffset: Map<string, CursorOffsetAnchor>;
   pages: Map<string, CachedBrainPage>;
-  tailSlices: Map<number, CachedTailSlice>;
+  tailSlices: Map<string, CachedTailSlice>;
   fullReplay?: AppServerThreadReplay;
+};
+
+type InFlightBrainPage = {
+  controller: AbortController;
+  promise: Promise<AntigravityBrainPageResult | undefined>;
+  readers: number;
+  settled: boolean;
 };
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -667,11 +683,16 @@ function safeBrainMediaUrl(
   canonicalConversationDir: string | undefined,
 ): string | undefined {
   if (!canonicalConversationDir) return undefined;
-  const resolved = path.resolve(uri);
-  if (!isInsideCanonicalRoot(resolved, canonicalConversationDir)) {
+  let canonicalTarget: string;
+  try {
+    canonicalTarget = realpathSync(uri);
+  } catch {
     return undefined;
   }
-  return `pwragent-image://file/${encodeURIComponent(pathToFileURL(resolved).href)}`;
+  if (!isInsideCanonicalRoot(canonicalTarget, canonicalConversationDir)) {
+    return undefined;
+  }
+  return `pwragent-image://file/${encodeURIComponent(pathToFileURL(canonicalTarget).href)}`;
 }
 
 /**
@@ -690,7 +711,7 @@ export function analyzeAntigravityRolloutRecords(
   const replayPrompts: AcpReplayPromptIdentity[] = [];
   const localUpdates: AcpRolloutRecord[] = [];
   const turnOutcomes = new Map<string, AcpReplayTurnOutcome>();
-  const terminalSnapshots = new Map<string, Record<string, unknown>>();
+  const terminalSnapshotsById = new Map<string, AntigravityTerminalSnapshot>();
   const syntheticRecords: AcpRolloutRecord[] = [];
   const steerDigests = new Set<string>();
   let hasProviderOnlyTurns = false;
@@ -711,7 +732,11 @@ export function analyzeAntigravityRolloutRecords(
     if (isAcpClientTerminalSnapshot(record)) {
       const toolCallId = readAcpToolCallId(record.update);
       if (toolCallId) {
-        terminalSnapshots.set(toolCallId, record.update);
+        terminalSnapshotsById.set(toolCallId, {
+          toolCallId,
+          receivedAt: record.receivedAt,
+          update: record.update,
+        });
       }
       continue;
     }
@@ -771,7 +796,7 @@ export function analyzeAntigravityRolloutRecords(
     replayPrompts,
     localUpdates,
     turnOutcomes,
-    terminalSnapshots,
+    terminalSnapshots: [...terminalSnapshotsById.values()],
     syntheticRecords,
     hasProviderOnlyTurns,
     hasMetadataOnlyPromptRecords,
@@ -802,37 +827,104 @@ function alignSliceStartPromptIndex(
   if (replayPrompts.length === 0 || sliceUsers.length === 0) {
     return 0;
   }
-  const first = sliceUsers[0]!;
-  let bestIndex = -1;
-  let bestScore = Number.NEGATIVE_INFINITY;
-  for (let index = 0; index < replayPrompts.length; index += 1) {
-    const prompt = replayPrompts[index]!;
-    if (prompt.steerMessageId || prompt.textDigest !== first.textDigest) {
-      continue;
-    }
-    let score = 0;
-    for (let lookahead = 1; lookahead < Math.min(4, sliceUsers.length); lookahead += 1) {
-      const nextPrompt = replayPrompts[index + lookahead];
-      if (nextPrompt && nextPrompt.textDigest === sliceUsers[lookahead]!.textDigest) {
-        score += 1_000;
-      } else {
-        break;
+  const matchAtSlicePosition = (slicePos: number): number => {
+    const target = sliceUsers[slicePos]!;
+    let bestIndex = -1;
+    let bestScore = Number.NEGATIVE_INFINITY;
+    for (let index = 0; index < replayPrompts.length; index += 1) {
+      const prompt = replayPrompts[index]!;
+      if (prompt.steerMessageId || prompt.textDigest !== target.textDigest) {
+        continue;
+      }
+      let score = 0;
+      for (let lookahead = 1; lookahead < Math.min(4, sliceUsers.length - slicePos); lookahead += 1) {
+        const nextPrompt = replayPrompts[index + lookahead];
+        if (nextPrompt && nextPrompt.textDigest === sliceUsers[slicePos + lookahead]!.textDigest) {
+          score += 1_000;
+        } else {
+          break;
+        }
+      }
+      if (target.createdAt !== undefined) {
+        const delta = Math.abs(prompt.receivedAt - target.createdAt);
+        if (delta <= MAX_PROMPT_ALIGNMENT_TIME_DIFF_MS) {
+          score += 500 - delta / 100;
+        } else {
+          score -= Math.min(400, delta / 10_000);
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestIndex = index;
       }
     }
-    if (first.createdAt !== undefined) {
-      const delta = Math.abs(prompt.receivedAt - first.createdAt);
-      if (delta <= MAX_PROMPT_ALIGNMENT_TIME_DIFF_MS) {
-        score += 500 - delta / 100;
-      } else {
-        score -= Math.min(400, delta / 10_000);
-      }
-    }
-    if (score > bestScore) {
-      bestScore = score;
-      bestIndex = index;
+    return bestIndex;
+  };
+
+  for (let slicePos = 0; slicePos < sliceUsers.length; slicePos += 1) {
+    const matched = matchAtSlicePosition(slicePos);
+    if (matched >= 0) {
+      return matched;
     }
   }
-  return bestIndex >= 0 ? bestIndex : 0;
+
+  // No prompt digest in this slice matched `replayPrompts` (for example, turns
+  // sent via `agy` CLI outside PwrAgent). Fall back to timestamp lower-bound
+  // alignment rather than index 0 so earlier local turns never leak into this slice.
+  const firstSliceCreatedAt = sliceUsers.find((user) => user.createdAt !== undefined)?.createdAt;
+  if (firstSliceCreatedAt === undefined) {
+    return replayPrompts.length;
+  }
+  const threshold = firstSliceCreatedAt - MAX_PROMPT_ALIGNMENT_TIME_DIFF_MS;
+  for (let index = 0; index < replayPrompts.length; index += 1) {
+    if (replayPrompts[index]!.receivedAt >= threshold) {
+      return index;
+    }
+  }
+  return replayPrompts.length;
+}
+
+function hasNonEmptyPreviousWorkspace(
+  overlay: AntigravityRolloutOverlayState,
+): overlay is AntigravityRolloutOverlayState & { previousWorkspace: AppServerThreadReplay } {
+  return Boolean(overlay.previousWorkspace && overlay.previousWorkspace.entries.length > 0);
+}
+
+function mergePreviousWorkspaceWithSynthetics(params: {
+  sessionId: string;
+  cwd?: string;
+  threadStatus: AppServerThreadStatus;
+  previousWorkspace: AppServerThreadReplay;
+  syntheticRecords: readonly AcpRolloutRecord[];
+  nextPageFirstCreatedAt?: number;
+}): AppServerThreadReplay {
+  const {
+    sessionId,
+    cwd,
+    threadStatus,
+    previousWorkspace,
+    syntheticRecords,
+    nextPageFirstCreatedAt,
+  } = params;
+  let replay: AppServerThreadReplay = {
+    ...previousWorkspace,
+    threadStatus,
+  };
+  if (syntheticRecords.length > 0) {
+    const synthetic = buildSyntheticReplay(sessionId, cwd, syntheticRecords);
+    const windowed = filterSyntheticReplayForWindow({
+      synthetic: synthetic.replay,
+      positions: synthetic.positions,
+      providerEntries: replay.entries,
+      includesStartOfFile: true,
+      includesEndOfFile: false,
+      nextPageFirstCreatedAt,
+    });
+    if (windowed.replay.entries.length > 0 || windowed.replay.messages.length > 0) {
+      replay = mergeAcpSyntheticHistory(replay, windowed.replay, windowed.positions);
+    }
+  }
+  return inferAcpReplayTurns(replay);
 }
 
 function buildSyntheticReplay(
@@ -993,7 +1085,7 @@ export function normalizeAntigravityBrainSteps(params: {
   };
   let pendingTools: PendingTool[] = [];
   let lastAppliedAt = 0;
-  const userStepByteOffsets: number[] = [];
+  const bufferedUserStepByteOffsets: number[] = [];
 
   const nextTimestamp = (candidate: number | undefined): number => {
     const value = candidate ?? (lastAppliedAt || Date.now());
@@ -1029,7 +1121,6 @@ export function normalizeAntigravityBrainSteps(params: {
     }
 
     if (step.type === "USER_INPUT") {
-      userStepByteOffsets.push(step.byteOffset);
       if (pendingTools.length > 0) {
         settlePendingTools(lastAppliedAt || step.createdAt || Date.now());
       }
@@ -1037,7 +1128,10 @@ export function normalizeAntigravityBrainSteps(params: {
       const stepTime = nextTimestamp(step.createdAt);
       const userMessageId = `agy-brain-user:${anchor}`;
       const entriesBeforeCount = normalizer.replay().entries.length;
+      let fedNormalizer = false;
+      let recordedEntry = false;
       if (primaryText) {
+        fedNormalizer = true;
         normalizer.apply({
           sessionId,
           receivedAt: stepTime,
@@ -1049,6 +1143,7 @@ export function normalizeAntigravityBrainSteps(params: {
         });
       }
       for (const annotation of annotations) {
+        fedNormalizer = true;
         normalizer.apply({
           sessionId,
           receivedAt: stepTime,
@@ -1074,6 +1169,7 @@ export function normalizeAntigravityBrainSteps(params: {
           byteOffset: step.byteOffset,
           createdAt: latestEntry.createdAt,
         });
+        recordedEntry = true;
       }
       // Attach `.user_uploaded/` media only when the user message does not
       // already carry retained attachment image parts from `rollout.jsonl`.
@@ -1087,6 +1183,7 @@ export function normalizeAntigravityBrainSteps(params: {
           for (const item of step.media) {
             const url = safeBrainMediaUrl(item.uri, canonicalConversationDir);
             if (!url) continue;
+            fedNormalizer = true;
             normalizer.apply({
               sessionId,
               receivedAt: lastAppliedAt || stepTime,
@@ -1111,8 +1208,12 @@ export function normalizeAntigravityBrainSteps(params: {
               byteOffset: step.byteOffset,
               createdAt: updatedLatest.createdAt,
             });
+            recordedEntry = true;
           }
         }
+      }
+      if (fedNormalizer && !recordedEntry) {
+        bufferedUserStepByteOffsets.push(step.byteOffset);
       }
       continue;
     }
@@ -1187,29 +1288,31 @@ export function normalizeAntigravityBrainSteps(params: {
   }
 
   // Backfill byte offsets for any user messages that were buffered in
-  // `pendingText` until `endProviderPromptReplay` flushed them.
-  const currentUserEntries = normalizer.replay().entries.filter(
-    (entry) => entry.type === "message" && entry.role === "user",
+  // `pendingText` until `endProviderPromptReplay` flushed them. Only steps
+  // that actually fed content without immediately emitting an entry are queued
+  // in `bufferedUserStepByteOffsets`, so skipped/empty USER_INPUT steps never
+  // break backfill for buffered entries.
+  const unmappedUserEntries = normalizer.replay().entries.filter(
+    (entry) => entry.type === "message" && entry.role === "user" && !entryOffsetById.has(entry.id),
   );
-  if (currentUserEntries.length === userStepByteOffsets.length) {
-    for (let index = 0; index < currentUserEntries.length; index += 1) {
-      const entry = currentUserEntries[index]!;
-      if (!entryOffsetById.has(entry.id)) {
-        entryOffsetById.set(entry.id, {
-          byteOffset: userStepByteOffsets[index]!,
-          createdAt: entry.createdAt,
-        });
-      }
-    }
+  const backfillCount = Math.min(unmappedUserEntries.length, bufferedUserStepByteOffsets.length);
+  for (let index = 0; index < backfillCount; index += 1) {
+    const entry = unmappedUserEntries[index]!;
+    entryOffsetById.set(entry.id, {
+      byteOffset: bufferedUserStepByteOffsets[index]!,
+      createdAt: entry.createdAt,
+    });
   }
 
   // Merge local rollout history (failed turns, local-only prompts, turn outcomes)
   // scoped to this slice's time/prompt window so earlier failed turns stay on
   // earlier pages.
-  const sliceMinPromptAt =
-    !includesStartOfFile && startPromptIndex < overlay.replayPrompts.length
+  const firstSliceUserCreatedAt = sliceUsers.find((user) => user.createdAt !== undefined)?.createdAt;
+  const sliceMinPromptAt = !includesStartOfFile
+    ? (startPromptIndex < overlay.replayPrompts.length
       ? overlay.replayPrompts[startPromptIndex]!.receivedAt
-      : undefined;
+      : firstSliceUserCreatedAt)
+    : undefined;
   const localUpdatesForSlice = overlay.localUpdates.filter((record) => {
     if (!includesStartOfFile && sliceMinPromptAt !== undefined && record.receivedAt < sliceMinPromptAt) {
       return false;
@@ -1220,7 +1323,7 @@ export function normalizeAntigravityBrainSteps(params: {
     return true;
   });
 
-  if (localUpdatesForSlice.length > 0 && overlay.turnOutcomes.size > 0) {
+  if (localUpdatesForSlice.length > 0 && (overlay.hasProviderOnlyTurns || overlay.turnOutcomes.size > 0)) {
     const localNormalizer = new AcpSessionReplayNormalizer(normalizerOptions);
     for (const record of localUpdatesForSlice) {
       localNormalizer.apply({
@@ -1232,9 +1335,56 @@ export function normalizeAntigravityBrainSteps(params: {
     normalizer.mergeLocalAntigravityHistory(localNormalizer.replay(), overlay.turnOutcomes);
   }
 
-  // Overlay any client-owned terminal snapshots when matching tool calls exist.
-  for (const [toolCallId, snapshot] of overlay.terminalSnapshots) {
-    normalizer.overlayClientTerminalSnapshot(toolCallId, snapshot);
+  // Overlay any client-owned terminal snapshots belonging to this slice.
+  // Because `transcript_full.jsonl` synthesizes `agy-brain-tool:*` IDs rather
+  // than ACP runtime `toolCallId`s, try direct ID lookup first and then match
+  // remaining snapshots against unmatched brain-hydrated command activities by
+  // command text and closest timestamp.
+  if (overlay.terminalSnapshots.length > 0) {
+    const matchedActivityIds = new Set<string>();
+    const currentEntries = normalizer.replay().entries;
+    const directActivityIds = new Set(
+      currentEntries
+        .filter((entry) => entry.type === "activity")
+        .map((entry) => entry.id),
+    );
+    for (const snapshot of overlay.terminalSnapshots) {
+      if (!includesStartOfFile && sliceMinPromptAt !== undefined && snapshot.receivedAt < sliceMinPromptAt) {
+        continue;
+      }
+      if (!includesEndOfFile && nextPageFirstCreatedAt !== undefined && snapshot.receivedAt >= nextPageFirstCreatedAt) {
+        continue;
+      }
+      if (directActivityIds.has(snapshot.toolCallId)) {
+        normalizer.overlayClientTerminalSnapshot(snapshot.toolCallId, snapshot.update);
+        matchedActivityIds.add(snapshot.toolCallId);
+        continue;
+      }
+      const snapshotCommand = readTrimmedString(snapshot.update.command);
+      if (!snapshotCommand) continue;
+      let bestMatchId: string | undefined;
+      let bestDelta = Number.POSITIVE_INFINITY;
+      for (const entry of currentEntries) {
+        if (entry.type !== "activity" || matchedActivityIds.has(entry.id)) continue;
+        const detail = entry.details[0];
+        if (detail?.kind !== "command") continue;
+        const candidateCommand = readTrimmedString(
+          detail.command?.rawCommand ?? detail.command?.displayCommand,
+        );
+        if (candidateCommand !== snapshotCommand) continue;
+        const delta = typeof entry.createdAt === "number"
+          ? Math.abs(entry.createdAt - snapshot.receivedAt)
+          : 0;
+        if (delta < bestDelta) {
+          bestDelta = delta;
+          bestMatchId = entry.id;
+        }
+      }
+      if (bestMatchId) {
+        normalizer.overlayClientTerminalSnapshot(bestMatchId, snapshot.update);
+        matchedActivityIds.add(bestMatchId);
+      }
+    }
   }
 
   let replay: AppServerThreadReplay = {
@@ -1245,21 +1395,25 @@ export function normalizeAntigravityBrainSteps(params: {
     (entry) => typeof entry.createdAt === "number",
   )?.createdAt;
 
+  const hasPrevious = hasNonEmptyPreviousWorkspace(overlay);
+
   // Prepend prior workspace history when this slice reaches byte 0 and the
   // caller did not defer prior-workspace paging to the `endOffset === 0` page.
-  if (includesStartOfFile && includePreviousWorkspace && overlay.previousWorkspace) {
+  if (includesStartOfFile && includePreviousWorkspace && hasPrevious) {
     replay = prependAcpWorkspaceHistory(overlay.previousWorkspace, replay);
   }
 
   // Merge synthetic overlays (Job Monitor completions, reviews, archive positions)
-  // belonging to this window.
+  // belonging to this window. When `previousWorkspace` is deferred to the
+  // `endOffset === 0` page, keep pre-handoff timed/anchored synthetics for that
+  // prior-workspace page so bounded pagination preserves chronological parity.
   if (overlay.syntheticRecords.length > 0) {
     const synthetic = buildSyntheticReplay(sessionId, cwd, overlay.syntheticRecords);
     const windowed = filterSyntheticReplayForWindow({
       synthetic: synthetic.replay,
       positions: synthetic.positions,
       providerEntries: replay.entries,
-      includesStartOfFile,
+      includesStartOfFile: includesStartOfFile && (includePreviousWorkspace || !hasPrevious),
       includesEndOfFile,
       nextPageFirstCreatedAt,
     });
@@ -1305,6 +1459,14 @@ async function scanBrainUserBoundariesBackward(params: {
   bytesScanned: number;
 }> {
   const { handle, endOffset, targetRootTurns, steerDigests, signal } = params;
+  if (targetRootTurns <= 0) {
+    return {
+      sliceStartOffset: endOffset,
+      hasEarlierBytes: endOffset > 0,
+      boundaries: [],
+      bytesScanned: 0,
+    };
+  }
   const boundariesDesc: UserBoundaryRecord[] = [];
   let rootTurnsFound = 0;
   let cursor = endOffset;
@@ -1556,25 +1718,47 @@ function isAntigravityProviderCursorEntry(entry: AppServerThreadEntry): boolean 
   return !isOverlayOwnedTranscriptEntry(entry, "acp:antigravity");
 }
 
+function formatBrainTailPageToken(
+  ino: bigint,
+  endOffset: number,
+  nextPageFirstCreatedAt?: number,
+): string {
+  const createdAtPart =
+    nextPageFirstCreatedAt !== undefined && Number.isSafeInteger(nextPageFirstCreatedAt)
+      ? String(nextPageFirstCreatedAt)
+      : "-";
+  return `${BRAIN_TAIL_PAGE_PREFIX}${ino}:${endOffset}:${createdAtPart}`;
+}
+
 function parseBrainTailPageToken(
   token: string | undefined,
-): { ino: bigint; endOffset: number } | undefined {
+): { ino: bigint; endOffset: number; nextPageFirstCreatedAt?: number } | undefined {
   if (!token?.startsWith(BRAIN_TAIL_PAGE_PREFIX)) return undefined;
   const parts = token.slice(BRAIN_TAIL_PAGE_PREFIX.length).split(":");
-  if (parts.length !== 2) return undefined;
+  if (parts.length !== 3) return undefined;
   try {
     const ino = BigInt(parts[0]!);
     const endOffset = Number.parseInt(parts[1]!, 10);
     if (!Number.isSafeInteger(endOffset) || endOffset < 0) return undefined;
-    return { ino, endOffset };
+    const rawCreatedAt = parts[2]!;
+    if (rawCreatedAt === "-") {
+      return { ino, endOffset };
+    }
+    const nextPageFirstCreatedAt = Number.parseInt(rawCreatedAt, 10);
+    if (!Number.isSafeInteger(nextPageFirstCreatedAt)) return undefined;
+    return { ino, endOffset, nextPageFirstCreatedAt };
   } catch {
     return undefined;
   }
 }
 
+function brainTailEntryBoundary(entry: AppServerThreadEntry): string {
+  return tailDigest(JSON.stringify([entry.id, entry.turn?.id ?? entry.id, entry.turn?.rootTurnId]));
+}
+
 export class AntigravityBrainTranscriptReader {
   private readonly sessionCache = new Map<string, CachedBrainSession>();
-  private readonly inFlightPages = new Map<string, Promise<AntigravityBrainPageResult | undefined>>();
+  private readonly inFlightPages = new Map<string, InFlightBrainPage>();
 
   async readPage(params: {
     sessionId: string;
@@ -1651,76 +1835,34 @@ export class AntigravityBrainTranscriptReader {
       };
     }
 
-    const existingFlight = this.inFlightPages.get(flightKey);
-    if (existingFlight) {
+    const candidateFlight = this.inFlightPages.get(flightKey);
+    let flight = candidateFlight && !candidateFlight.controller.signal.aborted
+      ? candidateFlight
+      : undefined;
+    if (flight) {
       await handle.close();
-      return await existingFlight;
-    }
+    } else {
+      const controller = new AbortController();
+      const flightSignal = controller.signal;
+      const promise = (async (): Promise<AntigravityBrainPageResult | undefined> => {
+        try {
+          const sessionCacheEntry = this.ensureCachedSession({
+            transcriptPath,
+            stat,
+            overlayCut,
+            cwd,
+            workspaceAgentSessionId,
+          });
+          const overlay = analyzeAntigravityRolloutRecords(rolloutRecords, workspaceAgentSessionId);
+          const hasPrevious = hasNonEmptyPreviousWorkspace(overlay);
 
-    const work = (async (): Promise<AntigravityBrainPageResult | undefined> => {
-      try {
-        const sessionCacheEntry = this.ensureCachedSession({
-          transcriptPath,
-          stat,
-          overlayCut,
-          cwd,
-          workspaceAgentSessionId,
-        });
-        const overlay = analyzeAntigravityRolloutRecords(rolloutRecords, workspaceAgentSessionId);
+          // Fast bounded reverse-scan path: initial open (`limit` set, no `before`)
+          // OR scroll-back (`before` matches a previously recorded turn byte offset).
+          const beforeAnchor = before !== undefined
+            ? sessionCacheEntry.cursorToOffset.get(before)
+            : undefined;
 
-        if (normalizedLimit === 0 && before === undefined) {
-          const emptyReplay: AppServerThreadReplay = {
-            entries: [],
-            messages: [],
-            pagination: { supportsPagination: true, hasPreviousPage: false },
-            threadStatus,
-          };
-          return {
-            replay: emptyReplay,
-            stats: {
-              fileSizeBytes,
-              bytesRead: 0,
-              stepsParsed: 0,
-              cacheHit: false,
-              sliced: true,
-            },
-          };
-        }
-
-        // Fast bounded reverse-scan path: initial open (`limit` set, no `before`)
-        // OR scroll-back (`before` matches a previously recorded turn byte offset).
-        const beforeAnchor = before !== undefined
-          ? sessionCacheEntry.cursorToOffset.get(before)
-          : undefined;
-        const canUseBoundedSlice =
-          normalizedLimit !== undefined
-          && (before === undefined || beforeAnchor !== undefined);
-
-        if (canUseBoundedSlice) {
-          const endOffset = beforeAnchor ? beforeAnchor.byteOffset : fileSizeBytes;
-          if (endOffset === 0) {
-            // Reached the start of the current brain transcript; if a prior
-            // workspace handoff snapshot exists, page from it.
-            if (overlay.previousWorkspace) {
-              const previousPaged = pageThreadReplay(
-                { ...overlay.previousWorkspace, threadStatus },
-                { limit: normalizedLimit },
-                { isCursorEntry: isAntigravityProviderCursorEntry },
-              );
-              const result: AntigravityBrainPageResult = {
-                replay: previousPaged,
-                ...(beforeAnchor?.nextTurn ? { followingTurn: beforeAnchor.nextTurn } : {}),
-                stats: {
-                  fileSizeBytes,
-                  bytesRead: 0,
-                  stepsParsed: 0,
-                  cacheHit: false,
-                  sliced: true,
-                },
-              };
-              this.storeCachedPage(sessionCacheEntry, pageKey, result);
-              return result;
-            }
+          if (normalizedLimit === 0 && (before === undefined || beforeAnchor !== undefined)) {
             const emptyReplay: AppServerThreadReplay = {
               entries: [],
               messages: [],
@@ -1740,198 +1882,306 @@ export class AntigravityBrainTranscriptReader {
             };
           }
 
-          const scan = await scanBrainUserBoundariesBackward({
-            handle,
-            endOffset,
-            targetRootTurns: normalizedLimit,
-            steerDigests: overlay.steerDigests,
-            signal,
-          });
-          const read = await readBrainStepsRange({
-            handle,
-            startOffset: scan.sliceStartOffset,
-            endOffset,
-            signal,
-          });
-          const includesStartOfFile = scan.sliceStartOffset === 0;
-          const includesEndOfFile = endOffset === fileSizeBytes;
-          const normalized = normalizeAntigravityBrainSteps({
-            sessionId,
-            steps: read.steps,
-            overlay,
-            cwd,
-            workspaceAgentSessionId,
-            threadStatus,
-            replayKit,
-            canonicalConversationDir,
-            includesStartOfFile,
-            includesEndOfFile,
-            // Defer prior-workspace history to the `endOffset === 0` page so
-            // bounded slices stay an exact disjoint partition of the transcript.
-            includePreviousWorkspace: false,
-            nextPageFirstCreatedAt: beforeAnchor?.firstCreatedAt,
-          });
+          const canUseBoundedSlice =
+            normalizedLimit !== undefined
+            && (before === undefined || beforeAnchor !== undefined);
 
-          if (!passesBrainCompletenessCheck({
-            recognizedSteps: read.recognizedSteps,
-            replay: normalized.replay,
-            overlay,
-            includesStartOfFile,
-            includesEndOfFile,
-          })) {
-            return undefined;
+          if (canUseBoundedSlice) {
+            const endOffset = beforeAnchor ? beforeAnchor.byteOffset : fileSizeBytes;
+            if (endOffset === 0) {
+              // Reached the start of the current brain transcript; if a prior
+              // workspace handoff snapshot exists, merge its synthetic window
+              // and page from it.
+              if (hasPrevious) {
+                const previousMerged = mergePreviousWorkspaceWithSynthetics({
+                  sessionId,
+                  cwd,
+                  threadStatus,
+                  previousWorkspace: overlay.previousWorkspace,
+                  syntheticRecords: overlay.syntheticRecords,
+                  nextPageFirstCreatedAt: beforeAnchor?.firstCreatedAt,
+                });
+                const previousPaged = pageThreadReplay(
+                  previousMerged,
+                  { limit: normalizedLimit },
+                  { isCursorEntry: isAntigravityProviderCursorEntry },
+                );
+                const result: AntigravityBrainPageResult = {
+                  replay: previousPaged,
+                  ...(beforeAnchor?.nextTurn ? { followingTurn: beforeAnchor.nextTurn } : {}),
+                  stats: {
+                    fileSizeBytes,
+                    bytesRead: 0,
+                    stepsParsed: 0,
+                    cacheHit: false,
+                    sliced: true,
+                  },
+                };
+                this.storeCachedPage(sessionCacheEntry, pageKey, result);
+                return result;
+              }
+              const emptyReplay: AppServerThreadReplay = {
+                entries: [],
+                messages: [],
+                pagination: { supportsPagination: true, hasPreviousPage: false },
+                threadStatus,
+              };
+              return {
+                replay: emptyReplay,
+                ...(beforeAnchor?.nextTurn ? { followingTurn: beforeAnchor.nextTurn } : {}),
+                stats: {
+                  fileSizeBytes,
+                  bytesRead: 0,
+                  stepsParsed: 0,
+                  cacheHit: false,
+                  sliced: true,
+                },
+              };
+            }
+
+            const scan = await scanBrainUserBoundariesBackward({
+              handle,
+              endOffset,
+              targetRootTurns: normalizedLimit,
+              steerDigests: overlay.steerDigests,
+              signal: flightSignal,
+            });
+            const read = await readBrainStepsRange({
+              handle,
+              startOffset: scan.sliceStartOffset,
+              endOffset,
+              signal: flightSignal,
+            });
+            const includesStartOfFile = scan.sliceStartOffset === 0;
+            const includesEndOfFile = endOffset === fileSizeBytes;
+            const normalized = normalizeAntigravityBrainSteps({
+              sessionId,
+              steps: read.steps,
+              overlay,
+              cwd,
+              workspaceAgentSessionId,
+              threadStatus,
+              replayKit,
+              canonicalConversationDir,
+              includesStartOfFile,
+              includesEndOfFile,
+              // Defer prior-workspace history to the `endOffset === 0` page so
+              // bounded slices stay an exact disjoint partition of the transcript.
+              includePreviousWorkspace: false,
+              nextPageFirstCreatedAt: beforeAnchor?.firstCreatedAt,
+            });
+
+            if (!passesBrainCompletenessCheck({
+              recognizedSteps: read.recognizedSteps,
+              replay: normalized.replay,
+              overlay,
+              includesStartOfFile,
+              includesEndOfFile,
+            })) {
+              return undefined;
+            }
+
+            // The backward scan already bounded this slice to at most
+            // `normalizedLimit` root turns starting at `scan.sliceStartOffset`.
+            // Do not run entry-count `pageThreadReplay` over it (turnless
+            // synthetic overlays would cause entry-count truncation and drop
+            // earlier entries in the slice when the cursor maps to
+            // `scan.sliceStartOffset`).
+            const hasEarlier =
+              scan.hasEarlierBytes
+              || (includesStartOfFile && hasPrevious);
+            const pagination = mintEntryCursorPagination(
+              normalized.replay.entries,
+              hasEarlier,
+              isAntigravityProviderCursorEntry,
+            );
+            const pagedReplay: AppServerThreadReplay = {
+              ...normalized.replay,
+              pagination,
+            };
+
+            // Record exact byte offsets for every user boundary in this slice,
+            // including the minted `previousCursor`, so scroll-back stays O(page).
+            const turnByEntryId = new Map<string, AppServerThreadTurnMetadata | undefined>();
+            for (const entry of pagedReplay.entries) {
+              if (normalized.entryOffsetById.has(entry.id) || entry.id === pagination.previousCursor) {
+                turnByEntryId.set(entry.id, entry.turn);
+              }
+            }
+            for (const [entryId, anchor] of normalized.entryOffsetById) {
+              sessionCacheEntry.cursorToOffset.set(entryId, {
+                byteOffset: anchor.byteOffset,
+                firstCreatedAt: anchor.createdAt,
+                nextTurn: turnByEntryId.get(entryId),
+              });
+            }
+            if (pagination.previousCursor) {
+              // Pin the page's exact lower bound (`scan.sliceStartOffset` and
+              // `firstProviderCreatedAt`) so the next page's upper bound forms a
+              // provably disjoint partition for both brain bytes and synthetics.
+              sessionCacheEntry.cursorToOffset.set(pagination.previousCursor, {
+                byteOffset: scan.sliceStartOffset,
+                firstCreatedAt: normalized.firstProviderCreatedAt,
+                nextTurn: turnByEntryId.get(pagination.previousCursor),
+              });
+            }
+
+            const result: AntigravityBrainPageResult = {
+              replay: pagedReplay,
+              ...(beforeAnchor?.nextTurn ? { followingTurn: beforeAnchor.nextTurn } : {}),
+              stats: {
+                fileSizeBytes,
+                bytesRead: scan.bytesScanned + read.bytesRead,
+                stepsParsed: read.recognizedSteps,
+                cacheHit: false,
+                sliced: !includesStartOfFile || !includesEndOfFile,
+              },
+            };
+            this.storeCachedPage(sessionCacheEntry, pageKey, result);
+            return result;
           }
 
-          // The backward scan already bounded this slice to at most
-          // `normalizedLimit` root turns starting at `scan.sliceStartOffset`.
-          // Do not run entry-count `pageThreadReplay` over it (turnless
-          // synthetic overlays would cause entry-count truncation and drop
-          // earlier entries in the slice when the cursor maps to
-          // `scan.sliceStartOffset`).
-          const hasEarlier =
-            scan.hasEarlierBytes
-            || (includesStartOfFile && Boolean(overlay.previousWorkspace));
-          const pagination = mintEntryCursorPagination(
-            normalized.replay.entries,
-            hasEarlier,
-            isAntigravityProviderCursorEntry,
-          );
-          const pagedReplay: AppServerThreadReplay = {
-            ...normalized.replay,
-            pagination,
-          };
-
-          // Record exact byte offsets for every user boundary in this slice,
-          // including the minted `previousCursor`, so scroll-back stays O(page).
-          const turnByEntryId = new Map<string, AppServerThreadTurnMetadata | undefined>();
-          for (const entry of pagedReplay.entries) {
-            if (normalized.entryOffsetById.has(entry.id) || entry.id === pagination.previousCursor) {
-              turnByEntryId.set(entry.id, entry.turn);
+          // Full read or uncached/arbitrary `before` cursor: stream the whole file
+          // asynchronously in bounded chunks and apply standard paging.
+          let fullReplay =
+            sessionCacheEntry.fullReplay?.threadStatus === threadStatus
+              ? sessionCacheEntry.fullReplay
+              : undefined;
+          let bytesRead = 0;
+          let stepsParsed = 0;
+          if (!fullReplay) {
+            const read = await readBrainStepsRange({
+              handle,
+              startOffset: 0,
+              endOffset: fileSizeBytes,
+              signal: flightSignal,
+            });
+            bytesRead = read.bytesRead;
+            stepsParsed = read.recognizedSteps;
+            const normalized = normalizeAntigravityBrainSteps({
+              sessionId,
+              steps: read.steps,
+              overlay,
+              cwd,
+              workspaceAgentSessionId,
+              threadStatus,
+              replayKit,
+              canonicalConversationDir,
+              includesStartOfFile: true,
+              includesEndOfFile: true,
+            });
+            if (!passesBrainCompletenessCheck({
+              recognizedSteps: read.recognizedSteps,
+              replay: normalized.replay,
+              overlay,
+              includesStartOfFile: true,
+              includesEndOfFile: true,
+            })) {
+              return undefined;
+            }
+            fullReplay = normalized.replay;
+            const turnByEntryId = new Map<string, AppServerThreadTurnMetadata | undefined>();
+            for (const entry of fullReplay.entries) {
+              if (normalized.entryOffsetById.has(entry.id)) {
+                turnByEntryId.set(entry.id, entry.turn);
+              }
+            }
+            for (const [entryId, anchor] of normalized.entryOffsetById) {
+              sessionCacheEntry.cursorToOffset.set(entryId, {
+                byteOffset: anchor.byteOffset,
+                firstCreatedAt: anchor.createdAt,
+                nextTurn: turnByEntryId.get(entryId),
+              });
+            }
+            if (stat.size <= MAX_CACHED_FULL_REPLAY_BYTES) {
+              sessionCacheEntry.fullReplay = fullReplay;
             }
           }
-          for (const [entryId, anchor] of normalized.entryOffsetById) {
-            sessionCacheEntry.cursorToOffset.set(entryId, {
-              byteOffset: anchor.byteOffset,
-              firstCreatedAt: anchor.createdAt,
-              nextTurn: turnByEntryId.get(entryId),
-            });
-          }
-          if (pagination.previousCursor) {
-            // Pin the page's exact lower bound (`scan.sliceStartOffset` and
-            // `firstProviderCreatedAt`) so the next page's upper bound forms a
-            // provably disjoint partition for both brain bytes and synthetics.
-            sessionCacheEntry.cursorToOffset.set(pagination.previousCursor, {
-              byteOffset: scan.sliceStartOffset,
-              firstCreatedAt: normalized.firstProviderCreatedAt,
-              nextTurn: turnByEntryId.get(pagination.previousCursor),
-            });
-          }
+
+          const followingTurn = before !== undefined
+            ? nextThreadReplayTurn(fullReplay, before)
+            : undefined;
+          const replay = normalizedLimit !== undefined || before !== undefined
+            ? pageThreadReplay(
+                fullReplay,
+                { limit: normalizedLimit, before },
+                { isCursorEntry: isAntigravityProviderCursorEntry },
+              )
+            : fullReplay;
 
           const result: AntigravityBrainPageResult = {
-            replay: pagedReplay,
-            ...(beforeAnchor?.nextTurn ? { followingTurn: beforeAnchor.nextTurn } : {}),
+            replay,
+            ...(followingTurn ? { followingTurn } : {}),
             stats: {
               fileSizeBytes,
-              bytesRead: scan.bytesScanned + read.bytesRead,
-              stepsParsed: read.recognizedSteps,
-              cacheHit: false,
-              sliced: !includesStartOfFile || !includesEndOfFile,
+              bytesRead,
+              stepsParsed,
+              cacheHit: bytesRead === 0,
+              sliced: false,
             },
           };
           this.storeCachedPage(sessionCacheEntry, pageKey, result);
           return result;
+        } finally {
+          await handle.close();
         }
-
-        // Full read or uncached/arbitrary `before` cursor: stream the whole file
-        // asynchronously in bounded chunks and apply standard paging.
-        let fullReplay = sessionCacheEntry.fullReplay;
-        let bytesRead = 0;
-        let stepsParsed = 0;
-        if (!fullReplay) {
-          const read = await readBrainStepsRange({
-            handle,
-            startOffset: 0,
-            endOffset: fileSizeBytes,
-            signal,
-          });
-          bytesRead = read.bytesRead;
-          stepsParsed = read.recognizedSteps;
-          const normalized = normalizeAntigravityBrainSteps({
-            sessionId,
-            steps: read.steps,
-            overlay,
-            cwd,
-            workspaceAgentSessionId,
-            threadStatus,
-            replayKit,
-            canonicalConversationDir,
-            includesStartOfFile: true,
-            includesEndOfFile: true,
-          });
-          if (!passesBrainCompletenessCheck({
-            recognizedSteps: read.recognizedSteps,
-            replay: normalized.replay,
-            overlay,
-            includesStartOfFile: true,
-            includesEndOfFile: true,
-          })) {
-            return undefined;
-          }
-          fullReplay = normalized.replay;
-          const turnByEntryId = new Map<string, AppServerThreadTurnMetadata | undefined>();
-          for (const entry of fullReplay.entries) {
-            if (normalized.entryOffsetById.has(entry.id)) {
-              turnByEntryId.set(entry.id, entry.turn);
-            }
-          }
-          for (const [entryId, anchor] of normalized.entryOffsetById) {
-            sessionCacheEntry.cursorToOffset.set(entryId, {
-              byteOffset: anchor.byteOffset,
-              firstCreatedAt: anchor.createdAt,
-              nextTurn: turnByEntryId.get(entryId),
-            });
-          }
-          if (stat.size <= MAX_CACHED_FULL_REPLAY_BYTES) {
-            sessionCacheEntry.fullReplay = fullReplay;
-          }
+      })();
+      // Prevent unhandled rejection when all callers detach before the flight settles.
+      const createdFlight: InFlightBrainPage = { controller, promise, readers: 0, settled: false };
+      flight = createdFlight;
+      this.inFlightPages.set(flightKey, createdFlight);
+      void promise.finally(() => {
+        createdFlight.settled = true;
+        if (this.inFlightPages.get(flightKey) === createdFlight) {
+          this.inFlightPages.delete(flightKey);
         }
+      }).catch(() => {});
+    }
 
-        const followingTurn = before !== undefined
-          ? nextThreadReplayTurn(fullReplay, before)
-          : undefined;
-        const replay = normalizedLimit !== undefined || before !== undefined
-          ? pageThreadReplay(
-              fullReplay,
-              { limit: normalizedLimit, before },
-              { isCursorEntry: isAntigravityProviderCursorEntry },
-            )
-          : fullReplay;
+    // Ref-count joined readers so one caller aborting does not fail concurrent
+    // non-aborted readers sharing the same underlying flight.
+    flight.readers += 1;
+    let released = false;
+    const releaseReader = (abortReason?: unknown): void => {
+      if (released) return;
+      released = true;
+      flight.readers -= 1;
+      if (flight.readers <= 0 && !flight.settled && !flight.controller.signal.aborted) {
+        if (this.inFlightPages.get(flightKey) === flight) {
+          this.inFlightPages.delete(flightKey);
+        }
+        flight.controller.abort(abortReason);
+      }
+    };
 
-        const result: AntigravityBrainPageResult = {
-          replay,
-          ...(followingTurn ? { followingTurn } : {}),
-          stats: {
-            fileSizeBytes,
-            bytesRead,
-            stepsParsed,
-            cacheHit: bytesRead === 0,
-            sliced: false,
-          },
-        };
-        this.storeCachedPage(sessionCacheEntry, pageKey, result);
-        return result;
+    if (!signal) {
+      try {
+        return await flight.promise;
       } finally {
-        await handle.close();
+        releaseReader();
       }
-    })();
+    }
 
-    this.inFlightPages.set(flightKey, work);
+    if (signal.aborted) {
+      releaseReader(signal.reason);
+      throw signal.reason;
+    }
+
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => {
+        releaseReader(signal.reason);
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
     try {
-      return await work;
+      return await Promise.race([flight.promise, abortPromise]);
     } finally {
-      if (this.inFlightPages.get(flightKey) === work) {
-        this.inFlightPages.delete(flightKey);
+      if (onAbort) {
+        signal.removeEventListener("abort", onAbort);
       }
+      releaseReader();
     }
   }
 
@@ -1990,8 +2240,11 @@ export class AntigravityBrainTranscriptReader {
         workspaceAgentSessionId,
       });
       const overlay = analyzeAntigravityRolloutRecords(rolloutRecords, workspaceAgentSessionId);
-      const pageToken = parseBrainTailPageToken(request.before?.page);
-      if (request.before?.page?.startsWith(BRAIN_TAIL_PAGE_PREFIX)) {
+      const hasPrevious = hasNonEmptyPreviousWorkspace(overlay);
+
+      let pageToken: { ino: bigint; endOffset: number; nextPageFirstCreatedAt?: number } | undefined;
+      if (request.before?.page !== undefined) {
+        pageToken = parseBrainTailPageToken(request.before.page);
         if (!pageToken || pageToken.ino !== stat.ino || pageToken.endOffset > fileSizeBytes) {
           return {
             result: { kind: "unavailable", reason: "changed" },
@@ -2001,11 +2254,40 @@ export class AntigravityBrainTranscriptReader {
       }
 
       const endOffset = pageToken ? pageToken.endOffset : fileSizeBytes;
-      const cachedTail = !request.at ? sessionCacheEntry.tailSlices.get(endOffset) : undefined;
-      if (cachedTail && (request.before?.index === undefined || request.before.index <= cachedTail.entries.length)) {
+      const nextPageFirstCreatedAt = pageToken?.nextPageFirstCreatedAt;
+
+      if (endOffset === 0) {
+        const previousEntries = hasPrevious
+          ? mergePreviousWorkspaceWithSynthetics({
+              sessionId,
+              cwd,
+              threadStatus,
+              previousWorkspace: overlay.previousWorkspace,
+              syntheticRecords: overlay.syntheticRecords,
+              nextPageFirstCreatedAt,
+            }).entries
+          : [];
+        return {
+          result: replayTail(request, previousEntries, undefined),
+          stats: { fileSizeBytes, bytesRead: 0, stepsParsed: 0, cacheHit: false, sliced: true },
+        };
+      }
+
+      const tailCacheKey = `${endOffset}:${threadStatus}:${nextPageFirstCreatedAt ?? "-"}`;
+      const cachedTail = !request.at ? sessionCacheEntry.tailSlices.get(tailCacheKey) : undefined;
+      const cachedTailMatchesCursor =
+        cachedTail !== undefined
+        && (request.before?.index === undefined
+          || (request.before.index <= cachedTail.entries.length
+            && (!request.before.boundary
+              || (cachedTail.entries[request.before.index] !== undefined
+                && brainTailEntryBoundary(cachedTail.entries[request.before.index]!) === request.before.boundary))));
+      if (cachedTail && cachedTailMatchesCursor) {
         const older = cachedTail.hasEarlierBytes
-          ? `${BRAIN_TAIL_PAGE_PREFIX}${stat.ino}:${cachedTail.startOffset}`
-          : undefined;
+          ? formatBrainTailPageToken(stat.ino, cachedTail.startOffset, cachedTail.firstProviderCreatedAt)
+          : cachedTail.hasPreviousWorkspacePage
+            ? formatBrainTailPageToken(stat.ino, 0, cachedTail.firstProviderCreatedAt)
+            : undefined;
         return {
           result: replayTail(request, cachedTail.entries, older),
           stats: {
@@ -2058,6 +2340,8 @@ export class AntigravityBrainTranscriptReader {
           canonicalConversationDir,
           includesStartOfFile,
           includesEndOfFile,
+          includePreviousWorkspace: Boolean(request.at),
+          nextPageFirstCreatedAt,
         });
         if (!passesBrainCompletenessCheck({
           recognizedSteps: read.recognizedSteps,
@@ -2068,18 +2352,46 @@ export class AntigravityBrainTranscriptReader {
         })) {
           return undefined;
         }
-        const enoughForRequest = request.before?.index !== undefined
-          ? normalized.replay.entries.length > request.before.index
-          : normalized.replay.entries.length >= request.items;
+
+        // On cache miss with a within-slice `before.boundary`, realign the
+        // index against the exact boundary entry so differing window sizes
+        // never reject a valid cursor as `"changed"`.
+        let effectiveRequest = request;
+        let matchedBoundaryIndex = -1;
+        if (request.before?.boundary) {
+          matchedBoundaryIndex = normalized.replay.entries.findIndex(
+            (entry) => brainTailEntryBoundary(entry) === request.before!.boundary,
+          );
+          if (matchedBoundaryIndex >= 0) {
+            effectiveRequest = {
+              ...request,
+              before: {
+                ...request.before,
+                index: matchedBoundaryIndex,
+              },
+            };
+          }
+        }
+
+        const enoughForRequest = request.before?.boundary
+          ? matchedBoundaryIndex >= 0
+          : request.before?.index !== undefined
+            ? normalized.replay.entries.length > request.before.index
+            : normalized.replay.entries.length >= request.items;
         if (includesStartOfFile || enoughForRequest) {
+          const hasPreviousWorkspacePage = includesStartOfFile && !request.at && hasPrevious;
           const older = scan.hasEarlierBytes
-            ? `${BRAIN_TAIL_PAGE_PREFIX}${stat.ino}:${scan.sliceStartOffset}`
-            : undefined;
-          sessionCacheEntry.tailSlices.set(endOffset, {
+            ? formatBrainTailPageToken(stat.ino, scan.sliceStartOffset, normalized.firstProviderCreatedAt)
+            : hasPreviousWorkspacePage
+              ? formatBrainTailPageToken(stat.ino, 0, normalized.firstProviderCreatedAt)
+              : undefined;
+          sessionCacheEntry.tailSlices.set(tailCacheKey, {
             startOffset: scan.sliceStartOffset,
             endOffset,
             entries: normalized.replay.entries,
             hasEarlierBytes: scan.hasEarlierBytes,
+            hasPreviousWorkspacePage,
+            firstProviderCreatedAt: normalized.firstProviderCreatedAt,
             fileSizeBytes,
           });
           while (sessionCacheEntry.tailSlices.size > MAX_CACHED_PAGES_PER_SESSION) {
@@ -2088,7 +2400,7 @@ export class AntigravityBrainTranscriptReader {
             sessionCacheEntry.tailSlices.delete(oldestKey);
           }
           return {
-            result: replayTail(request, normalized.replay.entries, older),
+            result: replayTail(effectiveRequest, normalized.replay.entries, older),
             stats: {
               fileSizeBytes,
               bytesRead: totalBytesRead,

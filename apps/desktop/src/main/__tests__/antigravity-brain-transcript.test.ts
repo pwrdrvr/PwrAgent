@@ -23,7 +23,11 @@ import {
   readAcpReplayPromptIdentity,
   type AcpReplayTurnOutcome,
 } from "../acp/acp-session-normalizer";
-import { ACP_WORKSPACE_HANDOFF_RECORD, ACP_WORKSPACE_HISTORY_URI } from "../acp/acp-workspace-history";
+import {
+  ACP_SYNTHETIC_ARCHIVE_POSITIONS,
+  ACP_WORKSPACE_HANDOFF_RECORD,
+  ACP_WORKSPACE_HISTORY_URI,
+} from "../acp/acp-workspace-history";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
 import {
@@ -591,9 +595,20 @@ describe("antigravity brain transcript hydration", () => {
     expect(brainReplay.entries.some((e) => e.type === "message" && e.id === "monitor-done-1")).toBe(true);
   });
 
-  it("handles .user_uploaded fallback media inside brain dir while rejecting outside paths", () => {
-    const convDir = "/tmp/brain/conv-media";
-    const insidePath = path.join(convDir, ".user_uploaded", "photo.png");
+  it("handles .user_uploaded fallback media inside brain dir while rejecting outside paths and symlinks", async () => {
+    const root = await makeTempDir("agy-media-");
+    const convDir = path.join(root, "brain", "conv-media");
+    const uploadedDir = path.join(convDir, ".user_uploaded");
+    await fs.mkdir(uploadedDir, { recursive: true });
+    const insidePath = path.join(uploadedDir, "photo.png");
+    const outsidePath = path.join(root, "secret.png");
+    const escapeLink = path.join(uploadedDir, "escape.png");
+    await fs.writeFile(insidePath, "png-bytes", "utf8");
+    await fs.writeFile(outsidePath, "secret-bytes", "utf8");
+    await fs.symlink(outsidePath, escapeLink);
+    const canonicalConvDir = await fs.realpath(convDir);
+    const canonicalInsidePath = await fs.realpath(insidePath);
+
     const step = parseAntigravityBrainStepLine(JSON.stringify({
       step_index: 0,
       type: "USER_INPUT",
@@ -601,7 +616,8 @@ describe("antigravity brain transcript hydration", () => {
       content: buildUserRequestEnvelope("See attached"),
       media: [
         { mime_type: "image/png", uri: insidePath },
-        { mime_type: "image/png", uri: "/etc/passwd" },
+        { mime_type: "image/png", uri: escapeLink },
+        { mime_type: "image/png", uri: outsidePath },
       ],
     }), 0);
     expect(step.recognized).toBe(true);
@@ -610,7 +626,7 @@ describe("antigravity brain transcript hydration", () => {
       steps: step.recognized ? [step.step] : [],
       overlay: analyzeAntigravityRolloutRecords([]),
       threadStatus: "idle",
-      canonicalConversationDir: convDir,
+      canonicalConversationDir: canonicalConvDir,
       includesStartOfFile: true,
       includesEndOfFile: true,
     });
@@ -620,7 +636,7 @@ describe("antigravity brain transcript hydration", () => {
       const images = (user.parts ?? []).filter((p) => p.type === "image");
       expect(images).toEqual([{
         type: "image",
-        url: `pwragent-image://file/${encodeURIComponent(pathToFileURL(path.resolve(insidePath)).href)}`,
+        url: `pwragent-image://file/${encodeURIComponent(pathToFileURL(canonicalInsidePath).href)}`,
       }]);
     }
   });
@@ -1192,5 +1208,493 @@ describe("antigravity brain transcript hydration", () => {
       "Turn 14 prompt",
       "Turn 15 prompt",
     ]);
+  });
+
+  it("walks multi-page readHistoryTail without duplicating synthetics/failed turns, survives cache eviction, and rejects invalid page tokens", async () => {
+    const root = await makeTempDir("agy-tail-walk-");
+    const homeDir = path.join(root, "home");
+    const sessionId = "88888888-8888-4888-8888-888888888881";
+    const baseAt = 1_798_400_000_000;
+    const rolloutRecords: AcpRolloutRecord[] = [];
+    const brainLines: Record<string, unknown>[] = [];
+    let stepIndex = 0;
+
+    for (let turn = 0; turn < 12; turn += 1) {
+      const at = baseAt + turn * 20_000;
+      const turnId = `turn-${turn}`;
+      const prompt = `Tail prompt ${turn}`;
+      rolloutRecords.push(
+        {
+          type: "update",
+          receivedAt: at,
+          update: {
+            kind: "pwragent_user_prompt",
+            turnId,
+            prompt,
+            pwragentAntigravityProviderHistory: true,
+          },
+        },
+        {
+          type: "update",
+          receivedAt: at + 3_000,
+          update: { kind: "turn_finished", turnId, pwragentHadAssistantOutput: true },
+        },
+      );
+      brainLines.push(
+        {
+          step_index: stepIndex++,
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(at).toISOString(),
+          content: buildUserRequestEnvelope(prompt),
+        },
+        {
+          step_index: stepIndex++,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: new Date(at + 1_000).toISOString(),
+          content: `Tail answer ${turn}`,
+        },
+      );
+      if (turn === 3 || turn === 9) {
+        // Local-only failed turn + timed synthetic overlay
+        rolloutRecords.push(
+          {
+            type: "update",
+            receivedAt: at + 6_000,
+            update: {
+              kind: "pwragent_user_prompt",
+              turnId: `failed-${turn}`,
+              prompt: `Failed prompt after ${turn}`,
+              pwragentAntigravityProviderHistory: true,
+            },
+          },
+          {
+            type: "update",
+            receivedAt: at + 7_000,
+            update: { kind: "pwragent_turn_failed", turnId: `failed-${turn}`, message: "provider error" },
+          },
+          {
+            type: "update",
+            receivedAt: at + 9_000,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: `syn-tail-${turn}`,
+              content: { type: "text", text: `Synthetic notice after ${turn}` },
+              _meta: { pwragentSynthetic: true, source: "task-monitor" },
+            },
+          },
+        );
+      }
+    }
+    await writeBrainTranscript(homeDir, sessionId, brainLines);
+
+    const reader = new AntigravityBrainTranscriptReader();
+    const full = await reader.readPage({
+      sessionId,
+      protocolSessionId: sessionId,
+      rolloutRecords,
+      overlayCut: "cut-tail",
+      threadStatus: "idle",
+      homeDir,
+    });
+    expect(full).toBeDefined();
+
+    // Reject arbitrary non-brain and stale-inode page tokens cleanly
+    for (const badPage of ["", "rollout:123", "brain:999999999:0:-", "brain:invalid"]) {
+      const rejected = await reader.readHistoryTail({
+        sessionId,
+        protocolSessionId: sessionId,
+        rolloutRecords,
+        overlayCut: "cut-tail",
+        threadStatus: "idle",
+        homeDir,
+        request: {
+          backend: "acp:antigravity",
+          threadId: sessionId,
+          items: 4,
+          bytes: 64 * 1024,
+          before: { page: badPage },
+          signal: new AbortController().signal,
+        },
+      });
+      expect(rejected?.result).toEqual({ kind: "unavailable", reason: "changed" });
+    }
+
+    // Walk every page using a fresh reader on every second page to force cache eviction
+    const collectedIds: string[] = [];
+    let before: { index?: number; page?: string; boundary?: string } | undefined;
+    let steps = 0;
+    while (steps < 30) {
+      steps += 1;
+      const activeReader = steps % 2 === 0 ? new AntigravityBrainTranscriptReader() : reader;
+      const page = await activeReader.readHistoryTail({
+        sessionId,
+        protocolSessionId: sessionId,
+        rolloutRecords,
+        overlayCut: "cut-tail",
+        threadStatus: "idle",
+        homeDir,
+        request: {
+          backend: "acp:antigravity",
+          threadId: sessionId,
+          items: 5,
+          bytes: 64 * 1024,
+          ...(before ? { before } : {}),
+          signal: new AbortController().signal,
+        },
+      });
+      expect(page?.result.kind).toBe("page");
+      if (!page || page.result.kind !== "page") break;
+      collectedIds.unshift(...page.result.entries.map((entry) => entry.id));
+      before = page.result.before;
+      if (!before) break;
+    }
+
+    expect(before).toBeUndefined();
+    // Exact 1-to-1 match with full replay — zero duplicated synthetics or failed turns!
+    expect(collectedIds).toEqual(full!.replay.entries.map((entry) => entry.id));
+  });
+
+  it("preserves timed and archive-anchored synthetics across bounded previousWorkspace pagination and ignores empty previousWorkspace", async () => {
+    const root = await makeTempDir("agy-handoff-page-");
+    const homeDir = path.join(root, "home");
+    const sessionId = "88888888-8888-4888-8888-888888888882";
+    const destAgentId = "88888888-8888-4888-8888-888888888883";
+    const baseAt = 1_798_450_000_000;
+
+    const rolloutRecords: AcpRolloutRecord[] = [
+      {
+        type: "update",
+        receivedAt: baseAt,
+        update: {
+          kind: ACP_WORKSPACE_HANDOFF_RECORD,
+          agentSessionId: destAgentId,
+          replay: {
+            entries: [
+              { type: "message", id: "prev-u1", role: "user", text: "Prior prompt 1", createdAt: baseAt },
+              { type: "message", id: "prev-a1", role: "assistant", text: "Prior answer 1", createdAt: baseAt + 1_000 },
+            ],
+            messages: [
+              { id: "prev-u1", role: "user", text: "Prior prompt 1", createdAt: baseAt },
+              { id: "prev-a1", role: "assistant", text: "Prior answer 1", createdAt: baseAt + 1_000 },
+            ],
+            pagination: { supportsPagination: false, hasPreviousPage: false },
+            threadStatus: "idle",
+          },
+        },
+      },
+      // Archive-anchored synthetic attached to prev-a1
+      {
+        type: "update",
+        receivedAt: baseAt + 2_000,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "syn-prev-anchored",
+          content: { type: "text", text: "Anchored to prior workspace" },
+          _meta: { pwragentSynthetic: true, source: "task-monitor" },
+        },
+      },
+      {
+        type: "update",
+        receivedAt: baseAt + 2_001,
+        update: {
+          kind: ACP_SYNTHETIC_ARCHIVE_POSITIONS,
+          positions: { "syn-prev-anchored": "message:prev-a1" },
+        },
+      },
+      // Timed synthetic before the handoff
+      {
+        type: "update",
+        receivedAt: baseAt + 3_000,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "syn-prev-timed",
+          content: { type: "text", text: "Timed before handoff" },
+          _meta: { pwragentSynthetic: true, source: "task-monitor" },
+        },
+      },
+      // Post-handoff turn 1
+      {
+        type: "update",
+        receivedAt: baseAt + 10_000,
+        update: {
+          kind: "pwragent_user_prompt",
+          turnId: "dest-1",
+          prompt: "Dest prompt 1",
+          pwragentAntigravityProviderHistory: true,
+        },
+      },
+      {
+        type: "update",
+        receivedAt: baseAt + 12_000,
+        update: { kind: "turn_finished", turnId: "dest-1", pwragentHadAssistantOutput: true },
+      },
+      // Timed synthetic after the handoff
+      {
+        type: "update",
+        receivedAt: baseAt + 15_000,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "syn-dest-timed",
+          content: { type: "text", text: "Timed after handoff" },
+          _meta: { pwragentSynthetic: true, source: "task-monitor" },
+        },
+      },
+    ];
+    await writeBrainTranscript(homeDir, destAgentId, [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(baseAt + 10_000).toISOString(),
+        content: buildUserRequestEnvelope("Dest prompt 1"),
+      },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date(baseAt + 11_000).toISOString(),
+        content: "Dest answer 1",
+      },
+    ]);
+
+    const reader = new AntigravityBrainTranscriptReader();
+    const full = await reader.readPage({
+      sessionId,
+      protocolSessionId: destAgentId,
+      rolloutRecords,
+      overlayCut: "cut-handoff",
+      workspaceAgentSessionId: destAgentId,
+      threadStatus: "idle",
+      homeDir,
+    });
+    expect(full).toBeDefined();
+
+    const pagedReader = new AntigravityBrainTranscriptReader();
+    const page1 = await pagedReader.readPage({
+      sessionId,
+      protocolSessionId: destAgentId,
+      rolloutRecords,
+      overlayCut: "cut-handoff",
+      workspaceAgentSessionId: destAgentId,
+      threadStatus: "idle",
+      homeDir,
+      limit: 1,
+    });
+    expect(page1?.replay.pagination.hasPreviousPage).toBe(true);
+    const page2 = await pagedReader.readPage({
+      sessionId,
+      protocolSessionId: destAgentId,
+      rolloutRecords,
+      overlayCut: "cut-handoff",
+      workspaceAgentSessionId: destAgentId,
+      threadStatus: "idle",
+      homeDir,
+      limit: 5,
+      before: page1!.replay.pagination.previousCursor,
+    });
+    expect(page2?.replay.pagination.hasPreviousPage).toBe(false);
+    expect([...page2!.replay.entries, ...page1!.replay.entries]).toEqual(full!.replay.entries);
+
+    // Empty previousWorkspace must NOT advertise hasPreviousPage: true
+    const emptyPrevRollout: AcpRolloutRecord[] = [
+      {
+        type: "update",
+        receivedAt: baseAt,
+        update: {
+          kind: ACP_WORKSPACE_HANDOFF_RECORD,
+          agentSessionId: destAgentId,
+          replay: {
+            entries: [],
+            messages: [],
+            pagination: { supportsPagination: false, hasPreviousPage: false },
+            threadStatus: "idle",
+          },
+        },
+      },
+      rolloutRecords[4]!,
+      rolloutRecords[5]!,
+    ];
+    const emptyPrevPage = await new AntigravityBrainTranscriptReader().readPage({
+      sessionId,
+      protocolSessionId: destAgentId,
+      rolloutRecords: emptyPrevRollout,
+      overlayCut: "cut-empty-prev",
+      workspaceAgentSessionId: destAgentId,
+      threadStatus: "idle",
+      homeDir,
+      limit: 2,
+    });
+    expect(emptyPrevPage?.replay.pagination.hasPreviousPage).toBe(false);
+  });
+
+  it("handles threadStatus transitions on cached fullReplay, limit 0 with cached before, client terminal snapshots, prompt alignment misses, missing turnOutcomes, concurrent reader abort isolation, and skipped USER_INPUT backfill", async () => {
+    const root = await makeTempDir("agy-review-fixes-");
+    const homeDir = path.join(root, "home");
+    const sessionId = "88888888-8888-4888-8888-888888888884";
+    const baseAt = 1_798_500_000_000;
+
+    // 1. threadStatus active -> idle transition on cached fullReplay settles dangling tools
+    const danglingRollout: AcpRolloutRecord[] = [
+      {
+        type: "update",
+        receivedAt: baseAt,
+        update: { kind: "pwragent_user_prompt", turnId: "t-1", prompt: "Run build", pwragentAntigravityProviderHistory: true },
+      },
+      // Client terminal snapshot with ACP runtime toolCallId that differs from synthesized brain ID
+      {
+        type: "update",
+        receivedAt: baseAt + 1_500,
+        clientTerminalSnapshot: true,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "acp-runtime-call-999",
+          kind: "execute",
+          command: "pnpm build",
+          cwd: "/repo/app",
+          output: "Build succeeded from client terminal",
+          exitCode: 0,
+          status: "completed",
+        },
+      },
+      // Local-only second prompt with NO turn_finished / pwragent_turn_failed outcome yet
+      {
+        type: "update",
+        receivedAt: baseAt + 5_000,
+        update: { kind: "pwragent_user_prompt", turnId: "t-2-local", prompt: "Interrupted local prompt", pwragentAntigravityProviderHistory: true },
+      },
+    ];
+    await writeBrainTranscript(homeDir, sessionId, [
+      // Skipped/empty USER_INPUT step before real prompt must not break backfill
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(baseAt - 1_000).toISOString(),
+        content: buildUserRequestEnvelope(""),
+      },
+      {
+        step_index: 1,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(baseAt).toISOString(),
+        content: buildUserRequestEnvelope("Run build"),
+      },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date(baseAt + 1_000).toISOString(),
+        tool_calls: [{ name: "run_command", args: { CommandLine: "pnpm build" } }],
+      },
+    ]);
+
+    const reader = new AntigravityBrainTranscriptReader();
+    const activeFull = await reader.readPage({
+      sessionId,
+      protocolSessionId: sessionId,
+      rolloutRecords: danglingRollout,
+      overlayCut: "cut-status",
+      threadStatus: "active",
+      homeDir,
+    });
+    expect(activeFull?.replay.threadStatus).toBe("active");
+    const activeTool = activeFull!.replay.entries.find((e) => e.type === "activity");
+    expect(activeTool?.type === "activity" && activeTool.status).toBe("in_progress");
+
+    // Transitioning to "idle" without changing file or overlayCut must recompute and settle the dangling tool!
+    const idleFull = await reader.readPage({
+      sessionId,
+      protocolSessionId: sessionId,
+      rolloutRecords: danglingRollout,
+      overlayCut: "cut-status",
+      threadStatus: "idle",
+      homeDir,
+    });
+    expect(idleFull?.replay.threadStatus).toBe("idle");
+    const idleTool = idleFull!.replay.entries.find((e) => e.type === "activity");
+    expect(idleTool?.type === "activity" && idleTool.status).toBe("completed");
+    // Client terminal snapshot matched the synthesized brain run_command activity!
+    expect(idleTool?.type === "activity" && idleTool.details[0]?.command?.output).toBe(
+      "Build succeeded from client terminal",
+    );
+    // Local-only prompt merged even with turnOutcomes.size === 0!
+    expect(idleFull!.replay.messages.some((m) => m.text === "Interrupted local prompt")).toBe(true);
+
+    // 2. limit: 0 with a cached before cursor must return an empty page (preserving followingTurn)
+    const zeroLimitPage = await reader.readPage({
+      sessionId,
+      protocolSessionId: sessionId,
+      rolloutRecords: danglingRollout,
+      overlayCut: "cut-status",
+      threadStatus: "idle",
+      homeDir,
+      limit: 0,
+      before: "user:t-1",
+    });
+    expect(zeroLimitPage?.replay.entries).toEqual([]);
+    expect(zeroLimitPage?.replay.pagination.hasPreviousPage).toBe(false);
+    expect(zeroLimitPage?.followingTurn?.id).toBe("t-1");
+
+    // 3. alignSliceStartPromptIndex miss on an external CLI turn must NOT leak Turn 0's failed turn into the slice
+    const externalSessionId = "88888888-8888-4888-8888-888888888885";
+    const externalRollout: AcpRolloutRecord[] = [
+      {
+        type: "update",
+        receivedAt: baseAt,
+        update: { kind: "pwragent_user_prompt", turnId: "old-fail", prompt: "Early failed prompt", pwragentAntigravityProviderHistory: true },
+      },
+      {
+        type: "update",
+        receivedAt: baseAt + 1_000,
+        update: { kind: "pwragent_turn_failed", turnId: "old-fail", message: "boom" },
+      },
+    ];
+    await writeBrainTranscript(homeDir, externalSessionId, [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: new Date(baseAt + 5_000).toISOString(), content: buildUserRequestEnvelope("CLI turn 1") },
+      { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(baseAt + 6_000).toISOString(), content: "CLI answer 1" },
+      { step_index: 2, type: "USER_INPUT", status: "DONE", created_at: new Date(baseAt + 500_000).toISOString(), content: buildUserRequestEnvelope("CLI turn 2") },
+      { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(baseAt + 501_000).toISOString(), content: "CLI answer 2" },
+    ]);
+    const slicedExternal = await new AntigravityBrainTranscriptReader().readPage({
+      sessionId: externalSessionId,
+      protocolSessionId: externalSessionId,
+      rolloutRecords: externalRollout,
+      overlayCut: "cut-ext",
+      threadStatus: "idle",
+      homeDir,
+      limit: 1,
+    });
+    expect(slicedExternal?.replay.messages.map((m) => m.text)).toEqual(["CLI turn 2", "CLI answer 2"]);
+
+    // 4. Shared inFlightPages: aborting the first caller must NOT abort a concurrent non-aborted caller
+    const sharedReader = new AntigravityBrainTranscriptReader();
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = sharedReader.readPage({
+      sessionId: externalSessionId,
+      protocolSessionId: externalSessionId,
+      rolloutRecords: externalRollout,
+      overlayCut: "cut-shared",
+      threadStatus: "idle",
+      homeDir,
+      limit: 2,
+      signal: ac1.signal,
+    });
+    const p2 = sharedReader.readPage({
+      sessionId: externalSessionId,
+      protocolSessionId: externalSessionId,
+      rolloutRecords: externalRollout,
+      overlayCut: "cut-shared",
+      threadStatus: "idle",
+      homeDir,
+      limit: 2,
+      signal: ac2.signal,
+    });
+    ac1.abort(new Error("caller-1-cancelled"));
+    await expect(p1).rejects.toThrow("caller-1-cancelled");
+    const res2 = await p2;
+    expect(res2?.replay.messages.map((m) => m.text)).toContain("CLI answer 2");
   });
 });
