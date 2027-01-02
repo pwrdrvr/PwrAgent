@@ -1922,7 +1922,10 @@ function decodeThreadGoal(value: unknown, threadId: string): ThreadGoalView {
     throw new Error("Codex returned an invalid thread goal.");
   }
   const { objective, status, tokenBudget, tokensUsed, timeUsedSeconds, updatedAt } = goal;
-  return { threadId, objective, status, tokenBudget, tokensUsed, timeUsedSeconds, updatedAt };
+  return {
+    threadId, objective, status, tokenBudget, tokensUsed, timeUsedSeconds,
+    ...(typeof goal.createdAt === "number" ? { createdAt: goal.createdAt } : {}), updatedAt,
+  };
 }
 
 function normalizeGoalNotification(
@@ -1934,7 +1937,9 @@ function normalizeGoalNotification(
   const { threadId } = record;
   if (method === "thread/goal/cleared") return { method, params: { threadId } };
   try {
-    return { method, params: { threadId, goal: decodeThreadGoal(record.goal, threadId) } };
+    return { method, params: {
+      threadId, ...(typeof record.turnId === "string" ? { turnId: record.turnId } : {}), goal: decodeThreadGoal(record.goal, threadId),
+    } };
   } catch {
     return null;
   }

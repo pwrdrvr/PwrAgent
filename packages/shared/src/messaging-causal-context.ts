@@ -32,6 +32,36 @@ export function sameCausalMessagingSource(
 }
 
 /**
+ * What work caused by a turn may carry of its contact. A contact whose
+ * request was not retained cannot be checked outside that turn, so the work
+ * is ambiguous rather than the local operator's.
+ */
+export function downstreamCausalMessagingContext(
+  origin: Pick<AppServerThreadMessageOrigin, "kind" | "messaging" | "causalMessagingSource" | "causalMessagingAmbiguous"> | undefined,
+  liveMessaging = false,
+): CausalMessagingContext {
+  if (origin?.causalMessagingAmbiguous) return { causalMessagingAmbiguous: true };
+  if (origin?.causalMessagingSource) return { causalMessagingSource: origin.causalMessagingSource };
+  return liveMessaging || origin?.kind === "messaging" || origin?.messaging ? { causalMessagingAmbiguous: true } : {};
+}
+
+const CAUSAL_SOURCE_FIELDS = {
+  instanceId: true, ownerId: true, requestId: true, connectionId: true, surfaceSelector: true,
+} as const satisfies Record<keyof MessagingCausalSourceRef, true>;
+
+/**
+ * Only the fields that name a contact, from a context another machine sent.
+ * Anything else it carries would otherwise reach the turn's origin.
+ */
+export function receivedCausalMessagingContext(context: CausalMessagingContext): CausalMessagingContext {
+  const source = context.causalMessagingSource;
+  if (!source || context.causalMessagingAmbiguous) return { causalMessagingAmbiguous: true };
+  const fields = (Object.keys(CAUSAL_SOURCE_FIELDS) as (keyof MessagingCausalSourceRef)[])
+    .flatMap((field) => source[field] === undefined ? [] : [[field, source[field]] as const]);
+  return { causalMessagingSource: Object.fromEntries(fields) as MessagingCausalSourceRef };
+}
+
+/**
  * The contact behind work that several requests caused. One contact keeps
  * its latest source; a mix of contacts, or of a contact and the local
  * operator, is ambiguous, which grants no contact's authority.

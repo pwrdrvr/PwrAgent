@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { AppServerBackendKind, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerBackendKind, AppServerThreadMessageOrigin, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import { receivedCausalMessagingContext, type CausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import type { ThreadLockContinuation } from "@pwragent/shared/contracts/navigation";
 import type {
   HandoffInstanceThreadRequest,
@@ -17,6 +18,7 @@ import type {
   ThreadHandoffSummaryMode,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 import { buildThreadHandoffContinuationPrompt, boundThreadHandoffSummary } from "@pwragent/shared/thread-handoff-continuation";
+import { authenticateMessageOrigin } from "./federation-message-origin";
 import { decodeContinuationHandoff, encodeContinuationHandoff, isContinuationHandoff } from "./thread-continuation-package";
 import type { createGitHandoffService, HandoffGitRunner } from "./git-instance-handoff";
 import type { FilePushResult, PushFederationFileOptions } from "./federation-file-push";
@@ -82,6 +84,8 @@ export type ContinuationHandoffBackend = {
     title?: string;
     historyDigest: string;
     backendLabel: string;
+    /** Whoever the thread's latest turn acted for. */
+    requestedBy?: CausalMessagingContext;
   }>;
   /** Writes the summary: steering, waiting for, or stopping a running turn first, per `runningPolicy`. */
   summarize(params: {
@@ -112,6 +116,7 @@ export type ContinuationHandoffBackend = {
     importedWorktree?: { repositoryPath: string; worktreePath: string };
     prompt: string;
     automatedInitiator?: boolean;
+    messageOrigin?: AppServerThreadMessageOrigin;
   }): Promise<{ threadId: string; warnings: string[] }>;
   /** Source: locks a moved thread with a link to its continuation, then settles it. */
   lockMovedThread(params: {
@@ -307,7 +312,7 @@ export class ThreadInstanceHandoffService {
     }
     if (this.imports.size >= IMPORT_CACHE_LIMIT) this.evictSettledImport();
     const entry: { fingerprint: string; result: Promise<HandoffInstanceThreadResult>; settled?: true } = {
-      fingerprint, result: this.importOne(request),
+      fingerprint, result: this.importOne(sourceInstanceId, request),
     };
     void entry.result.then(() => { entry.settled = true; }, () => { entry.settled = true; });
     this.imports.set(key, entry);
@@ -324,7 +329,7 @@ export class ThreadInstanceHandoffService {
     throw new Error(`Thread import limit reached: ${IMPORT_CACHE_LIMIT} imports are still in progress.`);
   }
 
-  private async importOne(request: ImportInstanceThreadRequest): Promise<HandoffInstanceThreadResult> {
+  private async importOne(sourceInstanceId: string, request: ImportInstanceThreadRequest): Promise<HandoffInstanceThreadResult> {
     const info = await stat(request.file.path);
     if (!info.isFile() || info.size !== request.file.sizeBytes || info.size > THREAD_HANDOFF_MAX_BYTES) throw new Error("Incoming handoff file has changed or exceeds 128 MiB.");
     const bytes = await readFile(request.file.path);
@@ -333,7 +338,7 @@ export class ThreadInstanceHandoffService {
     // are verified in memory, the file-push folder (Downloads by default) must
     // not keep a copy, whether or not the import succeeds.
     await rm(request.file.path, { force: true });
-    if (isContinuationHandoff(bytes)) return await this.importContinuation(request, bytes);
+    if (isContinuationHandoff(bytes)) return await this.importContinuation(sourceInstanceId, request, bytes);
     const pkg = await decodeThreadHandoff(bytes);
     if (pkg.handoffId !== request.handoffId) throw new Error("Incoming handoff ID did not match.");
     if (pkg.git && !request.targetRepositoryPath) throw new Error("A Git handoff requires an existing destination repository.");
@@ -510,6 +515,7 @@ export class ThreadInstanceHandoffService {
               ...(choice.reasoningEffort ? { reasoningEffort: choice.reasoningEffort } : {}),
               ...(choice.executionMode && !request.automatedInitiator ? { executionMode: choice.executionMode } : {}),
               summary, summarySource: summarized.source,
+              ...(source.requestedBy ? { requestedBy: source.requestedBy } : {}),
               prompt: buildThreadHandoffContinuationPrompt({
                 sourceMachine,
                 sourceBackendLabel: source.backendLabel,
@@ -593,7 +599,9 @@ export class ThreadInstanceHandoffService {
       });
   }
 
-  private async importContinuation(request: ImportInstanceThreadRequest, bytes: Buffer): Promise<HandoffInstanceThreadResult> {
+  private async importContinuation(
+    sourceInstanceId: string, request: ImportInstanceThreadRequest, bytes: Buffer,
+  ): Promise<HandoffInstanceThreadResult> {
     const continuation = this.options.continuation;
     if (!continuation) throw new Error("Update PwrAgent on the receiving machine to continue threads there.");
     const { manifest, bundle, archive } = decodeContinuationHandoff(bytes);
@@ -642,6 +650,11 @@ export class ThreadInstanceHandoffService {
         ...(manifest.title ? { title: manifest.title } : {}),
         ...(repository ? { importedWorktree: { repositoryPath: repository, worktreePath: workspace } } : {}),
         prompt: manifest.continuation.prompt,
+        ...(manifest.continuation.requestedBy ? {
+          messageOrigin: authenticateMessageOrigin({
+            messageOrigin: { kind: "pwragent", ...receivedCausalMessagingContext(manifest.continuation.requestedBy) }, sourceInstanceId,
+          }),
+        } : {}),
         ...(request.automatedInitiator ? { automatedInitiator: true } : {}),
       });
       warnings.push(...started.warnings);

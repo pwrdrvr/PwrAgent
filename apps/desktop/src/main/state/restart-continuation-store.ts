@@ -43,6 +43,8 @@ export type StoredRestartContinuation = {
   messageOrigin?: AppServerThreadMessageOrigin;
   input: AppServerTurnInputItem[];
   createdAt: number;
+  /** The turn the restart interrupts. Its contact is read when the continuation starts. */
+  continuesTurnId?: string;
   /** Absent: the thread's continuation. `queued`: a message from its queue. */
   kind?: "queued";
   /** This checkpoint owns a released scheduled turn or an explicit pause. */
@@ -67,6 +69,7 @@ function parseContinuation(row: Row): StoredRestartContinuation | undefined {
       || typeof value.threadId !== "string" || !value.threadId
       || !Array.isArray(value.input)
       || typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)
+      || (value.continuesTurnId !== undefined && typeof value.continuesTurnId !== "string")
       || (value.kind !== undefined && value.kind !== "queued")
       || (value.queued !== undefined && (typeof value.queued !== "object" || value.queued === null))
     ) {

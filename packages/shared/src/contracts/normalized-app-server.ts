@@ -3554,7 +3554,7 @@ export type AppServerNotification =
         configPath?: string;
       };
     }
-  | { method: "thread/goal/updated"; params: { threadId: string; goal: ThreadGoalView } }
+  | { method: "thread/goal/updated"; params: { threadId: string; turnId?: string; goal: ThreadGoalView } }
   | { method: "thread/goal/cleared"; params: { threadId: string } }
   | { method: "thread/goal/controlChanged"; params: { threadId: string; state: ThreadGoalState } }
   | {

@@ -131,7 +131,7 @@ describe("review Auto-fix handoff", () => {
     }
   });
 
-  it("checks concurrent requests and retries against the actor but currently runs the one repair as owner automation", async () => {
+  it("checks concurrent requests and retries against the actor, and runs the one repair with the actor's limits", async () => {
     const f = await messagingAccessHarness();
     db = f.db;
     const client = new MockBackendClient({
@@ -187,7 +187,8 @@ describe("review Auto-fix handoff", () => {
       });
       expect(client.startTurnCalls).toHaveLength(1);
       expect(client.startTurnCalls[0]).toMatchObject({ approvalPolicy: "on-request", sandbox: "workspace-write" });
-      expect(await registry.readCausalMessagingContext({ ...thread, turnId: "repair" })).toEqual({});
+      expect(await registry.readCausalMessagingContext({ ...thread, turnId: "repair" }))
+        .toEqual({ causalMessagingSource: f.source.ref });
       await client.emit(completed("repair"));
     } finally {
       resetThreadTodoServiceForTests();

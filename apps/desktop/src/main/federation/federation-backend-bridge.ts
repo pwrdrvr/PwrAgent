@@ -2302,7 +2302,8 @@ export function registerFederationBackendHandlers(params: {
     params.router.registerHandler(method, async (envelope) => {
       const request = envelope.params as StartReviewRequest;
       if (request.messagingSource !== undefined) throw new Error("Use the messaging Claude review route to preserve the contact's permissions.");
-      return await params.backend.startReview(request);
+      const { requestedBy: _ownerOnly, ...review } = request;
+      return await params.backend.startReview(review);
     });
   }
   params.router.registerHandler(
@@ -2311,6 +2312,7 @@ export function registerFederationBackendHandlers(params: {
       const request = envelope.params as StartReviewRequest;
       return await params.backend.startReview({
         ...request,
+        requestedBy: undefined,
         messagingSource: authenticateClaudeReviewSource(request.backend, request.runMode, request.messagingSource, envelope.sourceInstanceId),
       });
     },
@@ -2334,7 +2336,7 @@ export function registerFederationBackendHandlers(params: {
       const messagingSource = review.runMode === "claude-code-review" || review.messagingSource !== undefined
         ? authenticateClaudeReviewSource(request.backend, review.runMode, review.messagingSource, envelope.sourceInstanceId)
         : undefined;
-      return await params.backend.createScheduledThreadAction({ ...request, review: { ...review, messagingSource } });
+      return await params.backend.createScheduledThreadAction({ ...request, review: { ...review, requestedBy: undefined, messagingSource } });
     },
   );
   for (const method of [
@@ -2345,7 +2347,9 @@ export function registerFederationBackendHandlers(params: {
     params.router.registerHandler(
       method,
       async (envelope) => {
-        const request = envelope.params as CreateScheduledThreadActionRequest;
+        let request = envelope.params as CreateScheduledThreadActionRequest;
+        // Only this owner says who its reviews act for.
+        if (request.review?.requestedBy) request = { ...request, review: { ...request.review, requestedBy: undefined } };
         if (request.review?.messagingSource !== undefined || (request.origin === "messaging" && request.review?.todo)) {
           throw new Error("Use the messaging review to-do route to preserve admission and contact permissions.");
         }

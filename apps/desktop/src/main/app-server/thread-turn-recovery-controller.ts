@@ -60,6 +60,8 @@ export type ThreadTurnRecoveryHost = {
     ended?: boolean;
   }): Promise<TurnRecoveryContext> | TurnRecoveryContext;
   dispatchRecovery(params: {
+    /** The failed turn whose work the recovery carries on, when it was named. */
+    failedTurnId?: string;
     backend: AppServerBackendKind;
     threadId: string;
     promptText: string;
@@ -571,6 +573,7 @@ export class ThreadTurnRecoveryController {
         threadId: entry.threadId,
         promptText: command.promptText,
         manual: command.manual,
+        ...(entry.state.lastFailedTurnId ? { failedTurnId: entry.state.lastFailedTurnId } : {}),
       });
       if (this.disposed) return undefined;
       if (result.status === "started") {
@@ -698,6 +701,10 @@ export type TurnRecoveryRegistry = {
     origin?: "manual" | "automation";
     messageOrigin?: AppServerThreadMessageOrigin;
   }): Promise<{ status: string; turnId?: string }>;
+  continuationMessageOrigin(
+    notice: AppServerThreadMessageOrigin,
+    earlier: { backend: AppServerBackendKind; threadId: string; turnId?: string },
+  ): Promise<AppServerThreadMessageOrigin>;
   publishLocalEvent(event: AgentEvent): Promise<void>;
 };
 
@@ -717,7 +724,7 @@ export function createRegistryTurnRecoveryController(params: {
     resolveBackendRateLimits: (backend) => registry.getBackendRateLimits(backend),
     resolveThreadModel: (identity) => registry.resolveAutoCompactionModel(identity),
     resolveThreadContext: (identity) => registry.resolveTurnRecoveryContext(identity),
-    dispatchRecovery: async ({ backend, threadId, promptText, manual }) => {
+    dispatchRecovery: async ({ backend, threadId, promptText, manual, failedTurnId }) => {
       if (!manual) {
         assertDesktopProviderAutomationAllowed({
           provider: backend,
@@ -729,7 +736,12 @@ export function createRegistryTurnRecoveryController(params: {
         threadId,
         input: [{ type: "text", text: promptText }],
         origin: manual ? "manual" : "automation",
-        messageOrigin: manual ? TURN_RECOVERY_MANUAL_ORIGIN : TURN_RECOVERY_ORIGIN,
+        // An operator's retry approves running the failed request again, not
+        // new authority for it: the contact who made it still bounds it.
+        messageOrigin: await registry.continuationMessageOrigin(
+          manual ? TURN_RECOVERY_MANUAL_ORIGIN : TURN_RECOVERY_ORIGIN,
+          { backend, threadId, ...(failedTurnId ? { turnId: failedTurnId } : {}) },
+        ),
       });
       if (result.status === "started") {
         return { status: "started", ...(result.turnId ? { turnId: result.turnId } : {}) };

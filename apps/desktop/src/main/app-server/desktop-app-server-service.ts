@@ -724,6 +724,7 @@ import {
 } from "@pwragent/shared/contracts/thread-snooze";
 import { archiveLocalThreadUnlessBusy } from "./thread-archive-refusal";
 import { withIsolatedThreadsLifecycleMutations } from "./batch-thread-lifecycle-mutation";
+import { latestRequestedTurnId } from "./causal-messaging-context";
 import { afterLocalThreadParentChanged, setLocalThreadSettled, setLocalThreadsSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
 import { setLocalThreadSnooze } from "./thread-snooze-service";
 import { undoLocalThreadPlacement } from "./thread-placement-undo";
@@ -18191,7 +18192,7 @@ class DesktopAppServerService {
    * registry and the provider's own latest page of the thread.
    */
   private async readDependencyPrerequisiteActivity(target: { backend: AppServerBackendKind; threadId: string }):
-    Promise<(ThreadDependencyPrerequisiteActivity & { latestTurnId?: string; latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
+    Promise<(ThreadDependencyPrerequisiteActivity & { requestedTurnId?: string; latestTurnId?: string; latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
     const registry = getDesktopBackendRegistry();
     const response = await registry.readThread({
       ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
@@ -18204,8 +18205,10 @@ class DesktopAppServerService {
     const latest = [...turns.values()].at(-1);
     const working = Boolean(registry.getActiveTurnForThread(target)) || latest?.status === "in_progress";
     const ended = [...turns.values()].reverse().find((turn) => turn.status !== "in_progress" && turn.completedAt !== undefined);
+    const requestedTurnId = latestRequestedTurnId(response.replay.entries);
     return {
       working,
+      ...requestedTurnId ? { requestedTurnId } : {},
       ...ended?.completedAt !== undefined ? { lastTurnEndedAt: ended.completedAt } : {},
       ...latest?.status ? { latestTurnId: latest.id, latestStatus: latest.status } : {},
     };
@@ -18249,7 +18252,11 @@ class DesktopAppServerService {
       ...target,
       input: [{ type: "text" as const, text }],
       origin: "automation" as const,
-      messageOrigin: { kind: "pwragent" as const, systemReason: "dependency-notice" as const },
+      // The notice asks the thread about its own work, so it acts for whoever that work was for.
+      messageOrigin: await registry.continuationMessageOrigin(
+        { kind: "pwragent", systemReason: "dependency-notice" },
+        { ...target, turnId: activity?.requestedTurnId },
+      ),
     };
     const project = this.resolveThreadForgeProject(target);
     if (!project?.automation.paused) {

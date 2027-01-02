@@ -201,7 +201,12 @@ export type ClaudeBackendOptions = {
   /** The operator's Claude context window setting; Claude Code's default when absent. */
   readContextWindow?: () => ClaudeContextWindowPreference | undefined;
   emit: (event: AgentEvent) => Promise<void>;
-  onFollowUpTurnStarted?: (turn: { threadId: string; turnId: string }) => void;
+  /**
+   * Claude opened a turn by itself. `scheduledBy` names the turns that can
+   * have scheduled its work, when known. Claude can name them only after the
+   * turn opened, always before its model runs, so this can be called twice.
+   */
+  onFollowUpTurnStarted?: (turn: { threadId: string; turnId: string; scheduledBy?: string[] }) => void;
   /** Called on the owning host after Claude confirms a thread's own session no longer exists. */
   onOwnSessionGone?: (event: ClaudeOwnSessionGoneEvent) => Promise<void> | void;
   request: (request: AppServerPendingRequestNotification, signal: AbortSignal) => Promise<unknown>;
@@ -245,7 +250,7 @@ export type ClaudeBackendOptions = {
    * the prompt is held to send at unlock; Claude then drops its turn.
    * False lets the turn run.
    */
-  holdSelfStartedTurn?: (params: ClaudeSelfStartedTurn & { threadId: string }) => Promise<boolean>;
+  holdSelfStartedTurn?: (params: ClaudeSelfStartedTurn & { threadId: string; scheduledBy?: string[] }) => Promise<boolean>;
   readJobMonitorCreationPreference?: (threadId: string) => Promise<boolean>;
   /**
    * Saves the Sub-agents cards for Claude's own sub-agents (Agent tool
@@ -843,6 +848,10 @@ type LiveSession = {
   launchedToolUseIds: Set<string>;
   /** Web calls still loading after the CLI yielded to a user message. */
   detachedToolUseIds: Set<string>;
+  /** The turn that started each background task, by task and by tool call. */
+  taskTurnIds: Map<string, string>;
+  /** The turns behind a prompt Claude submitted on its own, until its turn opens. */
+  selfStartedBy?: string[];
   /** The Claude session this process resumed; a fork resumes its source's. */
   resumed?: { sdkSessionId: string; fork: boolean };
   /** Set at the first native init; a follow-up turn's init repeats it. */
@@ -2256,7 +2265,7 @@ export class ClaudeBackend {
       const current: LiveSession = live = {
         session, controller, input: new ClaudeInputStream(), inputWrites: Promise.resolve(),
         config: this.resolveTurnConfig(params, session), turn, lastTurnId: turn.turnId, onClosed: [],
-        tasks: new ClaudeTaskTracker(), publishedTasks: [], publishedTaskKey: "[]", recordedSubAgentKeys: new Map(), publishedActivities: new Map(), toolRows: new Map(), launchedToolUseIds: new Set(), detachedToolUseIds: new Set(),
+        tasks: new ClaudeTaskTracker(), publishedTasks: [], publishedTaskKey: "[]", recordedSubAgentKeys: new Map(), publishedActivities: new Map(), toolRows: new Map(), launchedToolUseIds: new Set(), detachedToolUseIds: new Set(), taskTurnIds: new Map(),
         sessionWakes: new ClaudeSessionWakeTracker(), publishedWakeKey: "[]",
         messageSeq: 0, lastResultSeq: 0, lastActivitySeq: 0, lastNotificationSeq: 0, heldSelfStarts: 0,
         wake: claudeWakeSignal(), stderr: "",
@@ -2445,11 +2454,11 @@ export class ClaudeBackend {
           }),
           claudeSessionWakeHooks({
             toolResult: (toolName, toolInput, response) => {
-              current.sessionWakes.applyToolResult(toolName, toolInput, response);
+              current.sessionWakes.applyToolResult(toolName, toolInput, response, current.turn?.turnId ?? current.lastTurnId);
               void this.publishSessionWakes(current).catch(() => {});
             },
             turnEnded: (crons) => {
-              current.sessionWakes.replace(crons);
+              current.sessionWakes.replace(crons, current.turn?.turnId ?? current.lastTurnId);
               void this.publishSessionWakes(current).catch(() => {});
             },
           }),
@@ -2603,6 +2612,7 @@ export class ClaudeBackend {
     }
     live.turn = turn;
     live.lastTurnId = turn.turnId;
+    live.selfStartedBy = undefined;
     // Claude runs prompts in order, so a dropped prompt's result comes before
     // this turn's own and lands in it. None is left to open no turn after it.
     live.heldSelfStarts = 0;
@@ -3364,15 +3374,21 @@ export class ClaudeBackend {
     const selfStarted = claudeSelfStartedTurn(input, Boolean(live.turn) && !openFollowUp);
     if (!selfStarted) return false;
     const threadId = live.session.thread.id;
+    const scheduledBy = this.turnsBehindSelfStart(live, selfStarted, input.source === undefined);
     let held = false;
     try {
-      held = await hold?.({ ...selfStarted, threadId }) ?? false;
+      held = await hold?.({ ...selfStarted, threadId, ...(scheduledBy ? { scheduledBy } : {}) }) ?? false;
     } catch (error) {
       claudeBackendLog.warn("Could not hold a turn Claude started while the thread is locked; it runs", {
         threadId, source: selfStarted.source, error: error instanceof Error ? error.message : String(error),
       });
     }
     if (!held) {
+      // The model has not run yet, so the turn is attributed before any tool call.
+      if (!live.turn) live.selfStartedBy = scheduledBy;
+      else if (openFollowUp && scheduledBy) {
+        this.options.onFollowUpTurnStarted?.({ threadId, turnId: live.turn.turnId, scheduledBy });
+      }
       // Native wakes bypass reconfigure(). This hook runs before Claude sends
       // the prompt, including when init has already opened its desktop turn.
       if (live.config.jobMonitorCreationEnabled !== undefined) {
@@ -3399,6 +3415,22 @@ export class ClaudeBackend {
     return true;
   }
 
+  /**
+   * The turns that scheduled a prompt Claude submitted on its own, or
+   * undefined when nothing names them. The notification's own id comes first;
+   * ids further in can be command output, so they only add turns.
+   */
+  private turnsBehindSelfStart(
+    live: LiveSession, { prompt, source }: ClaudeSelfStartedTurn, sourceUnreported: boolean,
+  ): string[] | undefined {
+    const turns = source === "task_notification"
+      ? [...prompt.matchAll(/<(?:task-id|tool-use-id)>([^<>\n]+)<\//g)].map(([, id]) => live.taskTurnIds.get(id!))
+      : live.sessionWakes.scheduledBy(prompt, source === "loop_wakeup");
+    // A CLI that names no source may be firing a wake.
+    const named = !turns.length && sourceUnreported ? live.sessionWakes.scheduledBy(prompt) : turns;
+    return named[0] ? [...new Set(named.filter((turnId) => turnId !== undefined))] : undefined;
+  }
+
   /** The CLI can deliver a detached result as a machine-injected task
    * notification instead of another tool_result. Only read the envelope on
    * that delivery path, and only for a call this process saw detach.
@@ -3422,7 +3454,11 @@ export class ClaudeBackend {
     live.lastTurnId = turn.turnId;
     if (live.followUpTimer) this.clearTimer(live.followUpTimer);
     live.followUpTimer = undefined;
-    this.options.onFollowUpTurnStarted?.({ threadId: live.session.thread.id, turnId: turn.turnId });
+    const scheduledBy = live.selfStartedBy;
+    live.selfStartedBy = undefined;
+    this.options.onFollowUpTurnStarted?.({
+      threadId: live.session.thread.id, turnId: turn.turnId, ...(scheduledBy ? { scheduledBy } : {}),
+    });
     await this.emit({ method: "turn/started", params: {
       threadId: live.session.thread.id, turn: { id: turn.turnId, status: "in_progress", startedAt: turn.startedAt },
     } });
@@ -3819,6 +3855,11 @@ export class ClaudeBackend {
   private async consumeTaskMessage(message: SDKMessage, live: LiveSession): Promise<void> {
     if (message.type !== "system") return;
     const before = live.tasks.active();
+    const startingTurnId = live.turn?.turnId ?? live.lastTurnId;
+    // A later run of the same task belongs to the turn that started that run.
+    if (message.subtype === "task_started" && startingTurnId) {
+      for (const id of [message.task_id, message.tool_use_id]) if (id) live.taskTurnIds.set(id, startingTurnId);
+    }
     const { settled } = live.tasks.apply(message);
     // The tracker follows the newest run. Keep the run identity with its
     // tool row so a late terminal receipt can finish that row on any turn.
@@ -4684,6 +4725,7 @@ export class ClaudeBackend {
         && (message.tool_use_result as { detachedToolCall?: unknown } | undefined)?.detachedToolCall === true) {
         // The invocation already shows as running. The placeholder has no output.
         live.detachedToolUseIds.add(block.tool_use_id);
+        if (turn) live.taskTurnIds.set(block.tool_use_id, turn.turnId);
         continue;
       }
       const turnId = detached && row ? row.turnId : turn?.turnId;

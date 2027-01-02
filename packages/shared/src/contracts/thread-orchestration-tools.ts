@@ -236,6 +236,7 @@ export const START_REVIEW_REQUEST_AGENT_TOOL_POLICY = {
   threadId: "context_owned",
   federationTarget: "context_owned",
   messagingSource: "context_owned",
+  requestedBy: "context_owned",
   delivery: "server_fixed",
   target: "tool_arg",
   runMode: "tool_arg",

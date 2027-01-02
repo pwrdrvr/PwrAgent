@@ -31,7 +31,7 @@ const JEV_TARGET = { endpoint: "https://jev.test", model: "jev-latest", apiKey: 
 const PREDICATE = { instructions: "Is it a bar joke?", question: { type: "predicate", name: "bar" } };
 const JEV = { provider: "jev", ...PREDICATE };
 
-type Wake = { caller: { backend: string; threadId: string }; batchId: string; text: string };
+type Wake = { caller: { backend: string; threadId: string }; batchId: string; text: string; turnId?: string };
 
 let db: StateDb;
 let updates: DecisionBatchUpdate[];
@@ -345,7 +345,7 @@ describe("background batches", () => {
       await gate.promise;
       return json({ answers: { bar: { noul: jevIndex(init) / 1000 } } });
     });
-    const started = await service.invoke(CALLER, {
+    const started = await service.invoke({ ...CALLER, turnId: "turn-a" }, {
       definition: JEV,
       inputs: Array.from({ length: 200 }, (_, index) => `item-${index}`),
       background: true,
@@ -357,7 +357,7 @@ describe("background batches", () => {
 
     gate.resolve();
     await expect.poll(() => wakes.length).toBe(1);
-    expect(wakes[0]).toMatchObject({ caller: CALLER, batchId: started.batchId });
+    expect(wakes[0]).toMatchObject({ caller: CALLER, batchId: started.batchId, turnId: "turn-a" });
     expect(wakes[0]!.text).toContain(`decisions_batch_results { "batchId": "${started.batchId}" }`);
     expect(wakes[0]!.text).toContain("200 of 200 items answered");
 

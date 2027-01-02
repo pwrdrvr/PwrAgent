@@ -30,6 +30,7 @@ import { isSameMessagingSurface } from "./messaging-callback-helpers.js";
 import { buildConfirmationIntent, buildErrorIntent, buildReviewStartConfirmationIntent, messagingReviewStartTarget } from "./messaging-renderer.js";
 import { isMessagingThreadContext, type MessagingNavigationContext } from "./messaging-thread-state.js";
 import { resolveExecutionModeForThread, turnSettingsForThread } from "./messaging-inbound-helpers";
+import { downstreamCausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import type { MessagingReviewContext, MessagingReviewSubmission } from "./messaging-review-context";
 
 export class MessagingReviewWorkflow {
@@ -1442,9 +1443,12 @@ export class MessagingReviewWorkflow {
       }
       const settings = turnSettingsForBinding(params.binding, navigation);
       const claudeCodeReview = runMode === "claude-code-review";
-      const messagingSource = claudeCodeReview
+      // The Auto-fix turn after the review keeps this contact's limits.
+      const followedBy = afterReview === "auto-fix";
+      const contact = claudeCodeReview || followedBy
         ? this.context.host().rememberHumanMessagingSource(params.binding, params.event)?.ref
         : undefined;
+      const messagingSource = claudeCodeReview ? contact : undefined;
       if (claudeCodeReview && !messagingSource) {
         throw new Error("Claude Code review needs a messaging connection that can preserve the requesting contact's permissions.");
       }
@@ -1479,6 +1483,7 @@ export class MessagingReviewWorkflow {
         threadId: params.binding.threadId,
         ...(federationTarget ? { federationTarget } : {}),
         ...(messagingSource ? { messagingSource } : {}),
+        ...(followedBy ? { requestedBy: downstreamCausalMessagingContext({ kind: "messaging", causalMessagingSource: contact }) } : {}),
         target,
         delivery: "inline",
         ...(runMode ? { runMode } : {}),

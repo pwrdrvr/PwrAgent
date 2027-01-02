@@ -54,6 +54,7 @@ describe("ThreadWorkspaceService handoff_task continueAfter integration", () => 
       stageAgentFiles: vi.fn(async () => ({ manifest: "manifest", files: [], discard })),
       isLiveDynamicToolCall: () => true,
       readCausalMessagingContext: async () => ({}),
+      registeredWorkContext: async () => ({}),
       resolveModelSettings: async (_backend: AppServerBackendKind, settings: Record<string, unknown>) => settings,
       admitNewThreadModelSettings: async (_backend: AppServerBackendKind, settings: Record<string, unknown>) => settings,
       resolveAgentCallerExecutionMode: async () => "full-access" as const,

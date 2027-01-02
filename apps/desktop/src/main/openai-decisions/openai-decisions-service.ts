@@ -243,7 +243,7 @@ export type OpenAIDecisionsServiceOptions = {
   /** Tells the calling thread's windows a batch moved. Nothing is written. */
   announceBatch?: (update: DecisionBatchUpdate) => Promise<void>;
   /** Starts or queues a turn on the thread whose background batch ended. */
-  wakeThread?: (caller: DecisionBatchCaller, wake: { batchId: string; text: string }) => Promise<void>;
+  wakeThread?: (caller: DecisionBatchCaller, wake: { batchId: string; text: string; turnId?: string }) => Promise<void>;
   /**
    * The thread's directory for batch result files. Each batch is appended
    * there as JSONL; without it, batches live in memory only.
@@ -1428,6 +1428,7 @@ export class OpenAIDecisionsService {
     return {
       batchId: `batch_${(this.options.newBatchId ?? randomUUID)()}`,
       caller: { backend: caller.backend, threadId: caller.threadId },
+      turnId: caller.turnId,
       decisionId: record.decisionId,
       name: record.name,
       version: record.version,
@@ -1864,7 +1865,7 @@ export class OpenAIDecisionsService {
     }
     let woken = false;
     try {
-      await this.options.wakeThread(batch.caller, { batchId: batch.batchId, text: batchWakeupText(batch) });
+      await this.options.wakeThread(batch.caller, { batchId: batch.batchId, text: batchWakeupText(batch), turnId: batch.turnId });
       woken = true;
     } catch (error) {
       this.options.log?.warn("decision batch wake-up not delivered", {

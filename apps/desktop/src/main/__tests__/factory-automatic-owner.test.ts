@@ -125,7 +125,7 @@ async function linkedOwner(root: string) {
     getActiveTurnForThread: () => state.active ? "implement" : undefined, reviewsInProgress: () => [],
     stackThreadActive: () => state.active, threadSettleBusy: () => undefined, resolvePausedThreadProject: () => undefined,
     resolveThreadWorkspaceCwd: async () => linked, isThreadLocked: async () => false,
-    readThread: async () => ({ replay: { entries: [{ turn: { id: state.latestTurnId, status: state.status } }] } }),
+    readThread: async () => ({ replay: { entries: [{ id: "entry", turn: { id: state.latestTurnId, status: state.status } }] } }),
   };
   vi.spyOn(registry, "getDesktopBackendRegistry").mockReturnValue(backend as never);
   vi.spyOn(leases, "getExistingRuntimeLeaseManager").mockReturnValue({ snapshot: () => ({ leaseHeld: state.granted }) } as never);

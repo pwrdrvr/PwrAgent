@@ -166,6 +166,8 @@ import {
   hasExplicitModelSettings,
   resolveModelSettingsFromOptions,
 } from "./thread-model-options";
+import { mergeCausalMessagingContext } from "./causal-messaging-context";
+import type { CausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import { assistantOutputForTurn, reviewEntryReviewer } from "./thread-transcript-helpers";
 import {
   buildReviewSubAgentKey,
@@ -253,7 +255,7 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   "assertNotBootstrap" | "assertThreadNotLocked" | "assertThreadOwnership" | "getActiveTurnForThread" | "getBackendLaunchpadOptions" | "getClient"
   | "invalidateThreadListCache" | "isLiveDynamicToolCall" | "isReviewFixTurn" | "readCodexDefaultModelsOnce"
   | "readDelegatedTurnAncestry" | "readThread" | "resolveCodexThreadExecutionModeForActiveTurn"
-  | "readTurnCausalMessagingOrigin"
+  | "readTurnCausalMessagingOrigin" | "registeredWorkContext"
   | "resolveModelSettings" | "resolveThreadEnvironmentCwd" | "startAcpSession"
   | "startAcpTurn" | "startTurn" | "submitTurn" | "threadHasActiveTurn"
   | "withArchiveWorkspaceWrite" | "withCodexThreadClient"
@@ -1240,6 +1242,7 @@ export class ManagedReviewService {
       // repair loop in the generic in-memory dispatcher for the same review.
       launch || params.messagingSource || params.runMode === "claude-code-review" ? "wait" : params.afterReview,
       params.continuation?.trim() || undefined,
+      params.requestedBy,
     );
     try {
       const response = params.runMode === "claude-code-review"
@@ -2651,6 +2654,7 @@ export class ManagedReviewService {
     this.activeReviewStartThreads.set(threadKey, guardOwner);
     const resumeQueueDispatch = this.host().threadTurnQueue?.suspendDispatch?.(thread);
     const failures: Array<{ error: string; target: AppServerReviewTarget }> = [];
+    const failedRequesters: CausalMessagingContext[] = [];
     let deferredForBusy = false;
     try {
       try {
@@ -2708,6 +2712,7 @@ export class ManagedReviewService {
             // retry prompt would run outside the contact's turn.
             if (!candidate.request.messagingSource && !candidate.agentRequestKey?.startsWith("workflow:")) {
               failures.push({ error: message, target: candidate.request.target });
+              failedRequesters.push(candidate.request.requestedBy ?? {});
             }
             continue;
           } finally {
@@ -2769,6 +2774,7 @@ export class ManagedReviewService {
           backend: thread.backend,
           threadId: thread.threadId,
           failures,
+          requestedBy: mergeCausalMessagingContext(failedRequesters),
         });
       } else {
         // The thread moved on without retrying, so a later failure is news.
@@ -2793,6 +2799,7 @@ export class ManagedReviewService {
     backend: AppServerBackendKind;
     threadId: string;
     failures: Array<{ error: string; target: AppServerReviewTarget }>;
+    requestedBy: CausalMessagingContext;
   }): Promise<void> {
     const noticeKey = buildThreadIdentityKey(params.backend, params.threadId);
     const fingerprint = reviewStartFailureFingerprint(params.failures);
@@ -2814,7 +2821,7 @@ export class ManagedReviewService {
           text: buildReviewStartFailurePrompt(params.failures),
         }],
         origin: "automation",
-        messageOrigin: { kind: "pwragent" },
+        messageOrigin: { kind: "pwragent", ...params.requestedBy },
       });
       // Only a delivered notice suppresses the next one.
       this.reviewStartFailureNotices.set(noticeKey, fingerprint);
@@ -4236,6 +4243,7 @@ export class ManagedReviewService {
       if (origin?.causalMessagingAmbiguous || ((origin?.kind === "messaging" || origin?.messaging) && !origin.causalMessagingSource)) {
         return threadOrchestrationFailure("forbidden", "Claude Code review could not preserve the requesting contact's permissions.");
       }
+      const requestedBy = await this.host().registeredWorkContext(request.context);
       // Stamp reviewBackend whenever the agent explicitly picked a reviewer or
       // model settings so startReviewWithTerminalEvidence does not persist
       // one-off review overrides onto the parent thread's overlay store.
@@ -4258,6 +4266,7 @@ export class ManagedReviewService {
           ...(continuation ? { continuation } : {}),
           delivery: "inline",
           ...(origin?.causalMessagingSource ? { messagingSource: origin.causalMessagingSource } : {}),
+          ...(Object.keys(requestedBy).length ? { requestedBy } : {}),
           ...(includeReviewBackend ? { reviewBackend } : {}),
           ...(validatedModel.value.model ? { model: validatedModel.value.model } : {}),
           ...(validatedModel.value.reasoningEffort ? { reasoningEffort: validatedModel.value.reasoningEffort } : {}),

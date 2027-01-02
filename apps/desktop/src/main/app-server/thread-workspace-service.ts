@@ -227,7 +227,7 @@ type CheckoutOccupantRequest = {
 export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   "assertThreadNotLocked" | "findThreadForWorkspaceHandoff" | "getCachedThreadSummary"
   | "getClient" | "getPendingRequestForThread" | "invalidateThreadListCache" | "isLiveDynamicToolCall"
-  | "publishLocalEvent" | "readCausalMessagingContext" | "readDelegatedTurnAncestry"
+  | "publishLocalEvent" | "continuationMessageOrigin" | "registeredWorkContext" | "readDelegatedTurnAncestry"
   | "readProjectPathRedirects" | "renameThread" | "resolveAgentCallerExecutionMode"
   | "resolveCodexThreadExecutionModeForActiveTurn" | "resolveModelSettings" | "resolveThreadEnvironmentCwd"
   | "threadHasActiveTurn" | "withCodexThreadClient"
@@ -2713,7 +2713,9 @@ export class ThreadWorkspaceService {
       backend: move.backend,
       threadId: move.threadId,
       input: [{ type: "text", text: prompt }],
-      messageOrigin: { kind: "pwragent" },
+      messageOrigin: await this.host().continuationMessageOrigin({ kind: "pwragent" }, {
+        backend: move.sourceBackend, threadId: move.sourceThreadId, turnId: move.sourceTurnId,
+      }),
     });
     this.updatePendingThreadWorkspaceMove(params.moveId, {
       status: params.kind === "success" ? "completed" : "failed",
@@ -2899,7 +2901,7 @@ export class ThreadWorkspaceService {
     const sourceBackend = request.context.backend;
     const sourceThreadId = request.context.threadId;
     const sourceTurnId = request.context.turnId?.trim();
-    const causalContext = await this.host().readCausalMessagingContext(request.context);
+    const causalContext = await this.host().registeredWorkContext(request.context);
     if (
       !sourceTurnId ||
       !this.host().isLiveDynamicToolCall(sourceBackend, {

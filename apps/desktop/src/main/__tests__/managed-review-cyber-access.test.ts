@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import type { ReviewRunMode } from "@pwragent/shared/contracts/agent";
 import type { ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
+import { mainBoundaryTripwire } from "@pwragent/shared/boundary-tripwire";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { scheduledRow } from "../app-server/pwf3-owner-projections";
@@ -113,7 +114,10 @@ describe("review Cyber access", () => {
       status: "scheduled", scheduledFor: 1, displayText: "Review", createdAt: 1, updatedAt: 1,
       review: { target: { type: "commit", sha: "abc", title: null }, reviewBackend: "codex", model: "blue" },
     };
-    expect(scheduledRow({ ...action, review: { ...action.review!, cyberAccessProgram: "daybreakBlue", continuation: "Make a PR" } }))
-      .toEqual(scheduledRow(action));
+    const drift = mainBoundaryTripwire.snapshot().total;
+    expect(scheduledRow({ ...action, review: {
+      ...action.review!, cyberAccessProgram: "daybreakBlue", continuation: "Make a PR", requestedBy: { causalMessagingAmbiguous: true },
+    } })).toEqual(scheduledRow(action));
+    expect(mainBoundaryTripwire.snapshot().total).toBe(drift);
   });
 });
