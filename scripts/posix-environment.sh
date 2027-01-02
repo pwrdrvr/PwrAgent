@@ -63,8 +63,18 @@ _pwragent_ensure_pnpm() {
 _pwragent_source_nvm() {
   # Pass --no-use via local positional parameters so POSIX sh/dash and
   # bash/zsh all skip `nvm use default` before our explicit nvm command.
+  # Suspend errexit while sourcing: dash exits on `return <nonzero>` inside
+  # a dot script under `set -e` even when guarded by `|| true`.
+  case "$-" in
+    *e*) _pwragent_had_errexit=1; set +e ;;
+    *) _pwragent_had_errexit=0 ;;
+  esac
   set -- --no-use
-  . "$_pwragent_nvm_dir/nvm.sh" || true
+  . "$_pwragent_nvm_dir/nvm.sh"
+  if [ "$_pwragent_had_errexit" = "1" ]; then
+    set -e
+  fi
+  return 0
 }
 
 _pwragent_posix_env_main() {
@@ -123,6 +133,8 @@ _pwragent_posix_env_main() {
   if ! command -v nvm >/dev/null 2>&1; then
     _pwragent_nvm_dir="${NVM_DIR:-${HOME:-}/.nvm}"
     if [ -s "$_pwragent_nvm_dir/nvm.sh" ]; then
+      NVM_DIR="$_pwragent_nvm_dir"
+      export NVM_DIR
       _pwragent_source_nvm
     fi
   fi
@@ -144,7 +156,7 @@ _pwragent_posix_env_main() {
 _pwragent_posix_env_status=0
 _pwragent_posix_env_main "${1:-}" || _pwragent_posix_env_status=$?
 unset -f _pwragent_posix_env_main _pwragent_ensure_pnpm _pwragent_source_nvm 2>/dev/null || true
-unset _pwragent_install_node _pwragent_mise_cmd _pwragent_mise_idiomatic _pwragent_mise_node _pwragent_mise_env _pwragent_mise_node_bin_dir _pwragent_node_path _pwragent_node_bin_dir _pwragent_corepack_rc _pwragent_nvm_dir
+unset _pwragent_install_node _pwragent_mise_cmd _pwragent_mise_idiomatic _pwragent_mise_node _pwragent_mise_env _pwragent_mise_node_bin_dir _pwragent_node_path _pwragent_node_bin_dir _pwragent_corepack_rc _pwragent_nvm_dir _pwragent_had_errexit
 case "$_pwragent_posix_env_status" in
   0) unset _pwragent_posix_env_status ;;
   *) eval "unset _pwragent_posix_env_status; return $_pwragent_posix_env_status 2>/dev/null || exit $_pwragent_posix_env_status" ;;

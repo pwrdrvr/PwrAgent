@@ -79,7 +79,7 @@ it("uses the shared POSIX helper for setup and every darwin/linux action", () =>
 });
 
 describe.skipIf(process.platform === "win32")("POSIX environment bootstrap", () => {
-  const availableShells = ["/bin/sh", "/bin/bash", "/bin/zsh"].filter((shell) => existsSync(shell));
+  const availableShells = ["/bin/sh", "/bin/dash", "/bin/bash", "/bin/zsh"].filter((shell) => existsSync(shell));
   const defaultShell = availableShells[0] ?? "/bin/sh";
 
   function createFixture({
@@ -434,12 +434,12 @@ ${nvmSourceFails ? "return 3" : "return 0"}
     ]);
   });
 
-  it("handles nvm.sh returning non-zero during sourcing under set -e and propagates nvm command failures", () => {
-    const setupOk = createFixture({ mode: "nvm", nvmSourceFails: true }).runScript(extractPosixSetup());
-    expect(setupOk.status).toBe(0);
+  it.each(availableShells)("handles nvm.sh returning non-zero during sourcing under set -e and propagates nvm command failures in %s", (shell) => {
+    const setupOk = createFixture({ mode: "nvm", nvmSourceFails: true, shell }).runScript(extractPosixSetup());
+    expect(setupOk.status, setupOk.stderr).toBe(0);
     expect(setupOk.trace).toContain("nvm-pnpm PREFIX=<unset> PROFILE=<unset> INSTALL_FLAG=<unset> install");
 
-    const setupFail = createFixture({ mode: "nvm", nvmActionFail: true }).runScript(extractPosixSetup());
+    const setupFail = createFixture({ mode: "nvm", nvmActionFail: true, shell }).runScript(extractPosixSetup());
     expect(setupFail.status).toBe(17);
     expect(setupFail.trace).not.toContain("nvm-pnpm");
   });
