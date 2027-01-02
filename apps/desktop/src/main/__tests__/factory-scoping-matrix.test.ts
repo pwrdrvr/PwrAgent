@@ -25,6 +25,7 @@ import {
   FACTORY_MERGE_PR_CHANNEL,
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
+  FACTORY_PUBLICATION_HANDBACK_CHANNEL,
   FACTORY_READ_STAGE_HISTORY_CHANNEL,
   FACTORY_OPEN_SETTINGS_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
@@ -598,6 +599,7 @@ describe("Factory IPC 30-channel x 9-sender authorization matrix", () => {
     advanceFactoryLocalStep: vi.fn(async () => ({ ok: "advance" })),
     approveFactoryLaunch: vi.fn(async () => ({ ok: true, action: "opened_pr", prNumber: 88, prUrl: "https://example.com/pull/88" })),
     runFactoryLaunchUxAction: vi.fn(async () => ({ ok: true, action: "restarted_baseline" })),
+    factoryPublicationHandback: vi.fn(async () => ({ ok: true, action: "preview" })),
     openFactoryLocalPullRequest: vi.fn(async () => ({ ok: "openPr" })),
     controlFactoryThreadContinuation: vi.fn(async () => ({ ok: "continuation" })),
     listFactoryProjectSkills: vi.fn(async () => ({ skills: [] })),
@@ -667,6 +669,7 @@ describe("Factory IPC 30-channel x 9-sender authorization matrix", () => {
     { channel: FACTORY_READ_LOCAL_ITEMS_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.readFactoryLocalItems },
     { channel: FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.advanceFactoryLocalStep },
     { channel: FACTORY_LAUNCH_UX_ACTION_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.runFactoryLaunchUxAction },
+    { channel: FACTORY_PUBLICATION_HANDBACK_CHANNEL, policy: "local_factory_only", payload: {}, spy: () => ownerMocks.factoryPublicationHandback },
     { channel: FACTORY_OPEN_LOCAL_PR_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.openFactoryLocalPullRequest },
     { channel: FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.controlFactoryThreadContinuation },
     { channel: FACTORY_LIST_PROJECT_SKILLS_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.listFactoryProjectSkills },
@@ -721,6 +724,11 @@ describe("Factory IPC 30-channel x 9-sender authorization matrix", () => {
     const uxHandler = ipcMocks.handlers.get(FACTORY_LAUNCH_UX_ACTION_CHANNEL)!;
     expect(() => uxHandler(senders.remoteFactoryRegistry, {})).toThrow("local operator");
     expect(() => uxHandler(senders.localFactory, { instanceId: "peer" })).toThrow("owning machine");
+
+    const handbackHandler = ipcMocks.handlers.get(FACTORY_PUBLICATION_HANDBACK_CHANNEL)!;
+    expect(() => handbackHandler(senders.localMain, {})).toThrow("Factory window");
+    expect(() => handbackHandler(senders.remoteFactoryRegistry, {})).toThrow("Factory window");
+    expect(() => handbackHandler(senders.localFactory, { instanceId: "peer" })).toThrow("owning machine");
   });
 
   it("covers every registered Factory IPC handler with exact allow/deny enforcement across all 9 sender roles", async () => {
