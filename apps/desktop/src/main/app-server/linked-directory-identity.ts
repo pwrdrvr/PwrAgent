@@ -38,7 +38,8 @@ export function resolveThreadWorkspaceCwd(
     return overlayHandoffDirectory.worktreePath ?? overlayHandoffDirectory.path;
   }
 
-  const providerDirectories = thread.linkedDirectories.filter(
+  const linkedDirectories = thread.linkedDirectories ?? [];
+  const providerDirectories = linkedDirectories.filter(
     (directory) =>
       !overlayDirectories.some((overlayDirectory) =>
         linkedDirectoriesHaveSameWorkspaceIdentity(directory, overlayDirectory),
@@ -47,7 +48,7 @@ export function resolveThreadWorkspaceCwd(
 
   return (
     resolveLinkedDirectoryWorkspaceCwd(providerDirectories) ??
-    resolveLinkedDirectoryWorkspaceCwd(thread.linkedDirectories) ??
+    resolveLinkedDirectoryWorkspaceCwd(linkedDirectories) ??
     resolveLinkedDirectoryWorkspaceCwd(overlayDirectories) ??
     thread.projectKey
   );
