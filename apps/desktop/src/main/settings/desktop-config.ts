@@ -6115,7 +6115,9 @@ function normalizeProviderModelDefaults(
           },
         ),
       );
-      const executionMode = readThreadExecutionMode(defaults.executionMode);
+      const executionMode = defaults.executionMode !== undefined
+        ? (readThreadExecutionMode(defaults.executionMode) ?? "default")
+        : undefined;
       if (
         !model
         && Object.keys(reasoningEffortsByModel).length === 0
@@ -6135,7 +6137,10 @@ function normalizeProviderModelDefaults(
   ));
 }
 
-/** Unknown or misspelled values read as unset, so the built-in default applies. */
+/**
+ * Present but unknown/misspelled values fail closed to `"default"` so a typo
+ * in `config.toml` never widens access to the built-in Full Access default.
+ */
 function readThreadExecutionMode(
   value: unknown,
 ): ThreadExecutionMode | undefined {
@@ -6175,7 +6180,9 @@ function readProviderModelDefaults(
         reasoningEffortsByModel = {};
       }
     }
-    const executionMode = readThreadExecutionMode(item.execution_mode);
+    const executionMode = item.execution_mode !== undefined
+      ? (readThreadExecutionMode(item.execution_mode) ?? "default")
+      : undefined;
     if (
       model
       || Object.keys(reasoningEffortsByModel).length > 0

@@ -43,6 +43,7 @@ import type {
 } from "@pwragent/shared/helper-models";
 import type { DesktopDecisionModelSettings } from "@pwragent/shared/decision-models";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import { highestExecutionModeAtOrBelow } from "@pwragent/shared/thread-execution-mode";
 import { Select, type SelectOption } from "../../components/Select";
 import { ModelSettingsPicker } from "../composer/ModelSettingsPicker";
 import { splitEffortChoices } from "../composer/model-settings-picker-model";
@@ -1831,8 +1832,28 @@ export function describeProviderDefaultsStrip(params: {
         : "Catalog default model",
     );
   }
-  if (backend && supportsProviderExecutionModeDefault(backend.kind)) {
-    const access = resolveDefaultLaunchpadExecutionMode(backend.kind, defaults);
+  const executionModes = backend?.executionModes ?? [];
+  if (
+    backend
+    && supportsProviderExecutionModeDefault(backend.kind)
+    && (
+      backend.kind === "codex"
+      || backend.kind === "claude"
+      || executionModes.some((mode) => mode.mode === "full-access")
+    )
+  ) {
+    const preferred = resolveDefaultLaunchpadExecutionMode(backend.kind, defaults);
+    const offered = executionModes
+      .filter((mode) => mode.available)
+      .map((mode) => mode.mode);
+    const access: ThreadExecutionMode = (executionModes.length === 0
+      ? preferred
+      : offered.length > 0
+        ? highestExecutionModeAtOrBelow(offered, preferred)
+        : highestExecutionModeAtOrBelow(
+            executionModes.map((mode) => mode.mode),
+            preferred,
+          )) ?? preferred;
     // "Default Access" and "Full Access" already name themselves.
     items.push(access === "auto" ? "Auto access" : formatExecutionModeLabel(access));
   }
@@ -2598,7 +2619,12 @@ function ProviderModelDefaultField(props: {
               </button>
             </div>
           ) : null}
-          {supportsProviderExecutionModeDefault(props.backend.kind) ? (
+          {supportsProviderExecutionModeDefault(props.backend.kind)
+            && (
+              props.backend.kind === "codex"
+              || props.backend.kind === "claude"
+              || (props.backend.executionModes ?? []).some((mode) => mode.mode === "full-access")
+            ) ? (
             <ProviderAccessDefault
               backend={props.backend}
               defaults={props.defaults}
@@ -2690,9 +2716,10 @@ const ACCESS_DEFAULT_MODES: readonly ThreadExecutionMode[] = [
 ];
 
 /**
- * Access for new threads on this provider. Auto is the built-in default, so
- * choosing it stores nothing; Full Access asks first, since it reaches every
- * launchpad that uses the provider.
+ * Access for new threads on this provider. Full Access is the built-in
+ * default; every explicit selection is stored in `config.toml` so downgrade
+ * behavior and explicit overrides stay clear. Choosing Full Access asks first
+ * because saving overwrites the access saved for existing local projects.
  */
 function ProviderAccessDefault(props: {
   backend: BackendSummary;
@@ -2705,17 +2732,32 @@ function ProviderAccessDefault(props: {
     props.backend.kind,
     props.defaults ? { [props.backend.kind]: props.defaults } : undefined,
   );
-  // A Codex too old for Auto starts threads on Default Access. Show that
-  // instead of an Auto that new threads will not get.
+  const backendExecutionModes = props.backend.executionModes ?? [];
+  const advertisedModes = ACCESS_DEFAULT_MODES.filter((mode) =>
+    backendExecutionModes.some((candidate) => candidate.mode === mode),
+  );
+  const visibleModes = advertisedModes.length > 0 ? advertisedModes : ACCESS_DEFAULT_MODES;
+  const availableVisibleModes = visibleModes.filter((mode) => {
+    const advertised = backendExecutionModes.find((candidate) => candidate.mode === mode);
+    return advertised ? advertised.available : true;
+  });
   const unavailableAuto = preferred === "auto"
-    ? props.backend.executionModes.find(
+    ? backendExecutionModes.find(
       (mode) => mode.mode === "auto" && !mode.available,
     )
     : undefined;
-  const selected: ThreadExecutionMode = unavailableAuto ? "default" : preferred;
-  const options: SelectOption<ThreadExecutionMode>[] = ACCESS_DEFAULT_MODES.map(
+  // Clamp to the highest available advertised mode at or below preferred so
+  // policies omitting Full Access, Antigravity (no Auto), or older Codex CLI
+  // builds never render an unadvertised or unavailable Select value.
+  const selected: ThreadExecutionMode =
+    (availableVisibleModes.length > 0
+      ? highestExecutionModeAtOrBelow(availableVisibleModes, preferred)
+      : highestExecutionModeAtOrBelow(visibleModes, preferred))
+    ?? visibleModes[0]
+    ?? "default";
+  const options: SelectOption<ThreadExecutionMode>[] = visibleModes.map(
     (mode) => {
-      const advertised = props.backend.executionModes.find(
+      const advertised = backendExecutionModes.find(
         (candidate) => candidate.mode === mode,
       );
       const unavailable = advertised ? !advertised.available : false;
@@ -2733,13 +2775,8 @@ function ProviderAccessDefault(props: {
     const { executionMode: _previous, ...rest } = props.defaults ?? {
       reasoningEffortsByModel: {},
     };
-    const next: DesktopProviderModelDefaults = mode === "auto"
-      ? rest
-      : { ...rest, executionMode: mode };
-    const empty = !next.model
-      && Object.keys(next.reasoningEffortsByModel).length === 0
-      && !next.executionMode;
-    props.onChange(empty ? undefined : next);
+    const next: DesktopProviderModelDefaults = { ...rest, executionMode: mode };
+    props.onChange(next);
   };
   return (
     <div className="settings-provider-defaults__fast">
@@ -2756,7 +2793,7 @@ function ProviderAccessDefault(props: {
           applying={props.disabled}
           confirmLabel="Use Full Access"
           label={`Start new ${props.backend.label} threads with Full Access?`}
-          sub={`${props.backend.label} will run without permission prompts in every launchpad that uses it. Existing threads keep their access.`}
+          sub={`${props.backend.label} will run without permission prompts in every launchpad that uses it. This also replaces the access saved for your projects. Existing threads keep their access.`}
           onCancel={() => setConfirmingFullAccess(false)}
           onConfirm={() => {
             setConfirmingFullAccess(false);

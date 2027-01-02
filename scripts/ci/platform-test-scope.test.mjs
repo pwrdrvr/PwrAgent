@@ -222,9 +222,26 @@ it("covers every Darwin-branching product source file in DARWIN_IMPACTING_PATH",
     + `|\\[[^\\]]*["']darwin["'][^\\]]*\\]\\.includes\\(\\s*${platformExpr}\\s*\\)`
     + "|\\bapp\\.dock\\b|\\bactool\\b|\\bosascript\\b|\\bcodesign\\b",
   );
+  // Pure portable string classifiers that mention macOS command names (such as
+  // `"osascript"`) without executing them or branching on `process.platform`.
+  const portableCommandClassifiers = new Set([
+    "packages/shared/src/approval-risk.ts",
+  ]);
+  const strictNonToolDarwinPattern = new RegExp(
+    `${platformExpr}\\s*[!=]==?\\s*["']darwin["']`
+    + `|["']darwin["']\\s*[!=]==?\\s*${platformExpr}`
+    + `|\\[[^\\]]*["']darwin["'][^\\]]*\\]\\.includes\\(\\s*${platformExpr}\\s*\\)`
+    + "|\\bapp\\.dock\\b|\\bactool\\b|\\bcodesign\\b|child_process",
+  );
   const missedSources = [];
   for (const file of productSources) {
     const code = stripComments(readFileSync(resolve(root, file), "utf8"));
+    if (portableCommandClassifiers.has(file)) {
+      if (strictNonToolDarwinPattern.test(code)) {
+        missedSources.push(file);
+      }
+      continue;
+    }
     if (darwinRuntimePattern.test(code) && !DARWIN_IMPACTING_PATH.test(file)) {
       missedSources.push(file);
     }

@@ -40,6 +40,28 @@ export function lowerThreadExecutionMode(
   return threadExecutionModeRank(a) <= threadExecutionModeRank(b) ? a : b;
 }
 
+/**
+ * The highest mode in `available` whose access does not exceed `preferred`,
+ * or `undefined` when every available mode exceeds `preferred` (or `available`
+ * is empty).
+ */
+export function highestExecutionModeAtOrBelow(
+  available: readonly ThreadExecutionMode[],
+  preferred: ThreadExecutionMode,
+): ThreadExecutionMode | undefined {
+  const targetRank = threadExecutionModeRank(preferred);
+  let best: ThreadExecutionMode | undefined;
+  let bestRank = -1;
+  for (const mode of available) {
+    const rank = threadExecutionModeRank(mode);
+    if (rank <= targetRank && rank > bestRank) {
+      best = mode;
+      bestRank = rank;
+    }
+  }
+  return best;
+}
+
 const DEFAULT_ACCESS_APPROVAL_POLICIES: readonly string[] = ["untrusted", "on-request"];
 const DEFAULT_ACCESS_SANDBOXES: readonly string[] = ["read-only", "workspace-write"];
 

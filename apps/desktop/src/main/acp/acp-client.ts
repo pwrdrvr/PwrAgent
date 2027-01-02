@@ -5986,10 +5986,13 @@ export class AcpAgentClient {
     const activeTurn = this.activeTurns.get(sessionId);
     const acpMcpToolName = mcpInspection?.displayToolName;
     const acpMcpToolDetail = mcpInspection?.displayDetail;
-    const command = mcpInspection ? undefined : permissionCommand(title, toolCall);
+    const extractedCommand = mcpInspection ? undefined : extractPermissionCommand(title, toolCall);
+    const command = extractedCommand?.command;
     const cwd = readPermissionCwd(toolCall);
     const bypassSandbox = readPermissionBypassSandbox(params, toolCall);
     const blockedPath = readPermissionBlockedPath(params, toolCall);
+    const destructiveHint = readPermissionDestructiveHint(params, toolCall);
+    const readOnlyHint = readPermissionReadOnlyHint(params, toolCall);
     const justification = readPermissionReason(params, toolCall, {
       isMcpTool: Boolean(mcpInspection),
     });
@@ -6008,9 +6011,17 @@ export class AcpAgentClient {
           .filter((warning): warning is string => Boolean(warning)),
       ),
     ];
-    const prompt = securityWarnings.length > 0
-      ? `${basePrompt}\n\nSecurity warning: ${securityWarnings.join(" ")}`
+    const securityWarning = securityWarnings.length > 0
+      ? securityWarnings.join(" ")
+      : undefined;
+    const prompt = securityWarning
+      ? `${basePrompt}\n\nSecurity warning: ${securityWarning}`
       : basePrompt;
+    const approvalSignals = {
+      ...(extractedCommand ? { commandSource: extractedCommand.source } : {}),
+      ...(destructiveHint ? { destructiveHint: true } : {}),
+      ...(readOnlyHint !== undefined ? { readOnlyHint } : {}),
+    };
 
     return {
       method: "item/commandExecution/requestApproval",
@@ -6023,6 +6034,8 @@ export class AcpAgentClient {
         ...(justification ? { justification } : {}),
         ...(bypassSandbox ? { bypassSandbox: true } : {}),
         ...(blockedPath ? { blockedPath } : {}),
+        ...(securityWarning ? { securityWarning } : {}),
+        ...(Object.keys(approvalSignals).length > 0 ? { approvalSignals } : {}),
         ...(cwd ? { cwd } : {}),
         ...(acpMcpToolName
           ? {
@@ -8069,11 +8082,52 @@ function readToolCallText(value: unknown): string | undefined {
   return readAcpToolText(value);
 }
 
-function permissionCommand(
+function extractPermissionCommand(
   title: string,
   toolCall: Record<string, unknown>,
-): string {
-  return readAcpToolCommand(toolCall) ?? title;
+): { command: string; source: "structured" | "title" } {
+  const structured = readAcpToolCommand(toolCall);
+  if (structured !== undefined) {
+    return { command: structured, source: "structured" };
+  }
+  return { command: title, source: "title" };
+}
+
+function readPermissionDestructiveHint(
+  params: Record<string, unknown>,
+  toolCall: Record<string, unknown>,
+): boolean {
+  const sources = [
+    asRecord(toolCall.annotations),
+    asRecord(params.annotations),
+    toolCall,
+    params,
+  ];
+  for (const source of sources) {
+    if (!source) continue;
+    if (source.destructiveHint === true || source.destructive_hint === true || source.destructive === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function readPermissionReadOnlyHint(
+  params: Record<string, unknown>,
+  toolCall: Record<string, unknown>,
+): boolean | undefined {
+  const sources = [
+    asRecord(toolCall.annotations),
+    asRecord(params.annotations),
+    toolCall,
+    params,
+  ];
+  for (const source of sources) {
+    if (!source) continue;
+    if (typeof source.readOnlyHint === "boolean") return source.readOnlyHint;
+    if (typeof source.read_only_hint === "boolean") return source.read_only_hint;
+  }
+  return undefined;
 }
 
 function permissionOutcomeFromResponse(

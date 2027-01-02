@@ -1995,8 +1995,8 @@ describe("federation agent tools service", () => {
       const expected = {
         model: undefined,
         reasoningEffort: undefined,
-        // Codex starts on Auto when nothing is saved for it.
-        executionMode: backend === "codex" ? "auto" : "default",
+        // Codex starts on Full Access when nothing is saved for it.
+        executionMode: backend === "codex" ? "full-access" : "default",
         serviceTier: undefined,
         fastMode: undefined,
         acpRuntime: undefined,

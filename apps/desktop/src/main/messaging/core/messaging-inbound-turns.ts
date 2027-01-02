@@ -1976,13 +1976,20 @@ export class MessagingInboundTurns {
       toolUpdateMode: await this.context.host().resolveNewThreadToolUpdateMode(session, directory),
       updatedAt: session.preferences?.updatedAt ?? this.context.now(),
     };
+    const isRemoteProject = project.federationTarget?.scope === "remote";
+    const inheritedCeiling = await this.context.host().inheritedExecutionCeiling(
+      event,
+      isRemoteProject,
+    );
     const options = newThreadOptionsForSession(
       session,
       navigation,
       directory,
       this.context.host().streamingResponsesDefault,
       selectedBackend,
+      inheritedCeiling,
     );
+    let fullAccessSessionApproved = false;
     if (options.executionMode === "full-access") {
       const decision = await this.context.host().resolveFullAccessRiskForSession(
         session,
@@ -2011,6 +2018,7 @@ export class MessagingInboundTurns {
         }
         return;
       }
+      fullAccessSessionApproved = true;
     }
     type StartedLaunchpadThread = Pick<
       MaterializedDirectoryLaunchpadThread,
@@ -2112,9 +2120,10 @@ export class MessagingInboundTurns {
     // so its first message carries the contact and the source to verify it.
     const startInline = !startFirstTurnAfterEnvironmentSetup && prepared.pendingOriginals.length === 0
       && project.federationTarget?.scope !== "remote";
-    // Choosing Full Access for the new thread already cleared this contact.
-    const fullAccessCleared = launchpad.executionMode === "full-access"
-      || await this.context.host().clearedForFullAccess(event, project.federationTarget?.scope === "remote");
+    // Derive Full Access clearance strictly from the access-control checks,
+    // never blindly from the launchpad's execution mode.
+    const fullAccessCleared = fullAccessSessionApproved
+      || (await this.context.host().inheritedExecutionCeiling(event, isRemoteProject)) === "full-access";
     const environmentSetupReporter = startFirstTurnAfterEnvironmentSetup
       ? this.createMessagingEnvironmentSetupReporter(event)
       : undefined;

@@ -1426,7 +1426,8 @@ function DesktopAppShell(props: {
       if (bundledGitLfsNotice) showAppNotice(bundledGitLfsNotice);
     }, [bundledGitLfsNotice, showAppNotice]);
 
-    // The upgrade that moved new Codex and Claude threads to Auto says so once.
+    // Existing profiles upgrading to the Full Access default see a one-time
+    // notice offering to keep Auto or apply Full Access everywhere.
     // The state DB keeps it pending across restarts until the operator closes it.
     // A window fronting a peer shows the peer's threads, not this profile's.
     const [autoAccessUpgradePending, setAutoAccessUpgradePending] = useState(false);
@@ -1447,17 +1448,43 @@ function DesktopAppShell(props: {
       setAutoAccessUpgradePending(false);
       void desktopApi?.dismissLaunchpadAccessNotice?.().catch(() => undefined);
     }, [desktopApi]);
+    const applyLaunchpadAccessNoticeChoice = useCallback((
+      choice: "keep-auto" | "use-full-access-everywhere",
+    ) => {
+      if (!desktopApi?.dismissLaunchpadAccessNotice) {
+        dispatchAppNotice({ type: "dismiss", id: AUTO_ACCESS_UPGRADE_NOTICE_ID });
+        setAutoAccessUpgradePending(false);
+        return;
+      }
+      // Wait for main to persist config.toml and dismiss in SQLite before
+      // hiding the toast so a failed save leaves the notice visible to retry.
+      void desktopApi.dismissLaunchpadAccessNotice({ choice }).then(() => {
+        dispatchAppNotice({ type: "dismiss", id: AUTO_ACCESS_UPGRADE_NOTICE_ID });
+        setAutoAccessUpgradePending(false);
+      }).catch(() => undefined);
+    }, [desktopApi]);
     const autoAccessUpgradeNotice = useMemo(() => {
       return autoAccessUpgradePending
         ? buildAutoAccessUpgradeNotice({
             onDismiss: dismissAutoAccessUpgradeNotice,
+            onKeepAuto: () => {
+              applyLaunchpadAccessNoticeChoice("keep-auto");
+            },
+            onUseFullAccessEverywhere: () => {
+              applyLaunchpadAccessNoticeChoice("use-full-access-everywhere");
+            },
             onReviewAccess: () => {
               dismissAutoAccessUpgradeNotice();
               openSettingsSection("models");
             },
           })
         : undefined;
-    }, [autoAccessUpgradePending, dismissAutoAccessUpgradeNotice, openSettingsSection]);
+    }, [
+      applyLaunchpadAccessNoticeChoice,
+      autoAccessUpgradePending,
+      dismissAutoAccessUpgradeNotice,
+      openSettingsSection,
+    ]);
     useEffect(() => {
       if (autoAccessUpgradeNotice) showAppNotice(autoAccessUpgradeNotice);
     }, [autoAccessUpgradeNotice, showAppNotice]);

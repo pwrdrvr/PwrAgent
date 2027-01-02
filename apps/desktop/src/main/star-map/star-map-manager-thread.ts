@@ -12,6 +12,15 @@ import {
   STAR_MAP_MANAGER_AGENT_NAME,
   STAR_MAP_MANAGER_THREAD_TITLE,
 } from "@pwragent/shared/contracts/star-map";
+import {
+  highestExecutionModeAtOrBelow,
+  lowerThreadExecutionMode,
+} from "@pwragent/shared/thread-execution-mode";
+import {
+  navigationLaunchpadProviderKey,
+  projectNavigationLaunchpadProviderSettings,
+} from "@pwragent/shared/contracts/navigation";
+import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { getMainLogger } from "../log";
 import { resolveActiveProfilePath } from "../profile";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
@@ -58,7 +67,10 @@ export type StarMapManagerDeps = {
   registry?: Pick<
     ReturnType<typeof getDesktopBackendRegistry>,
     "startThread" | "renameThread" | "listThreads"
-  >;
+  > & Partial<Pick<
+    ReturnType<typeof getDesktopBackendRegistry>,
+    "listBackends"
+  >>;
   overlayStore?: Pick<
     ReturnType<typeof getDesktopOverlayStore>,
     "getStarMapManagerThread" | "setStarMapManagerThread" | "getLaunchpadDefaults"
@@ -109,12 +121,45 @@ export async function openStarMapManagerThread(
     const registry = deps.registry ?? getDesktopBackendRegistry();
     const workspace = await ensureManagerWorkspace(deps.workspaceDir);
     const defaults = await overlayStore.getLaunchpadDefaults();
+    let providerDefaults: Record<string, { executionMode?: import("@pwragent/shared/contracts/normalized-app-server").ThreadExecutionMode }> | undefined;
+    try {
+      providerDefaults = getDesktopSettingsService().readModelsConfig().providerDefaults;
+    } catch {
+      providerDefaults = undefined;
+    }
+    const projectedDefaults = projectNavigationLaunchpadProviderSettings(defaults, providerDefaults);
+    const preferredKey = navigationLaunchpadProviderKey(projectedDefaults);
+    const preferredMode =
+      projectedDefaults.providerSettings?.[preferredKey]?.executionMode
+      ?? projectedDefaults.executionMode;
+    // An agent's own access is its ceiling for starting threads; never widen
+    // the Star Map manager to Full Access from the new-thread default, and
+    // never ask an ACP provider (e.g. Antigravity) for Auto when it only
+    // advertises Default and Full Access.
+    const cappedMode = lowerThreadExecutionMode(preferredMode, "auto");
+    let managerExecutionMode = cappedMode;
+    try {
+      const listed = await registry.listBackends?.({ includeUnavailable: true });
+      const summary = listed?.backends.find((candidate) => candidate.kind === projectedDefaults.backend);
+      const offered = summary?.executionModes
+        .filter((entry) => entry.available)
+        .map((entry) => entry.mode) ?? [];
+      if (offered.length > 0) {
+        managerExecutionMode = highestExecutionModeAtOrBelow(offered, cappedMode) ?? "default";
+      } else if (projectedDefaults.backend === "acp:antigravity") {
+        managerExecutionMode = "default";
+      }
+    } catch {
+      if (projectedDefaults.backend === "acp:antigravity") {
+        managerExecutionMode = "default";
+      }
+    }
     const started = await registry.startThread({
-      backend: defaults.backend,
-      executionMode: defaults.executionMode,
-      model: defaults.model,
-      reasoningEffort: defaults.reasoningEffort,
-      serviceTier: defaults.serviceTier,
+      backend: projectedDefaults.backend,
+      executionMode: managerExecutionMode,
+      model: projectedDefaults.model,
+      reasoningEffort: projectedDefaults.reasoningEffort,
+      serviceTier: projectedDefaults.serviceTier,
       cwd: workspace,
       agent: {
         name: STAR_MAP_MANAGER_AGENT_NAME,

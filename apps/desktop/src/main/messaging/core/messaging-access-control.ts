@@ -9,6 +9,7 @@ import {
 } from "@pwragent/shared/contracts/rbac";
 import type {
   AppServerBackendKind,
+  ThreadExecutionMode,
   ThreadIdentifier,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -215,13 +216,56 @@ export class MessagingAccessControl {
     return (await this.resolveFullAccessControls()).allowThreadResume;
   }
 
+  /**
+   * Non-auditing ceiling for an inherited new-thread execution mode (from a
+   * project launchpad or profile default). Returns `"full-access"` only when
+   * the contact has permission (including remote control for a peer), Full
+   * Access escalation is enabled in Settings, and no warning is required.
+   * Otherwise returns `"auto"` so an inherited Full Access default quietly
+   * lowers instead of escalating an uncleared contact or blocking `/new`.
+   */
+  async inheritedExecutionCeiling(
+    event: MessagingInboundEvent,
+    remote: boolean,
+  ): Promise<ThreadExecutionMode> {
+    if (!this.actorHasPermission(event, "thread.execution.full_access")) {
+      return "auto";
+    }
+    if (remote && !this.actorHasPermission(event, "federation.remote_control")) {
+      return "auto";
+    }
+    const controls = await this.resolveFullAccessControls();
+    if (!controls.allowEscalation) {
+      return "auto";
+    }
+    const warning = await this.resolveFullAccessWarning(controls, event);
+    return warning.shouldWarn ? "auto" : "full-access";
+  }
+
   async resolveFullAccessRiskForSession(
     session: MessagingBrowseSessionRecord,
     event: MessagingInboundEvent,
-    options: NewThreadOptionsSummary,
+    _options: NewThreadOptionsSummary,
   ): Promise<"accepted" | "blocked" | "warning"> {
-    if (session.fullAccessRiskAcceptedAt) {
-      return "accepted";
+    if (
+      !(await this.requirePermission(
+        event,
+        "thread.execution.full_access",
+        "execution:full-access",
+      ))
+    ) {
+      return "blocked";
+    }
+    const remote = session.selectedProject?.federationTarget?.scope === "remote";
+    if (
+      remote
+      && !(await this.requirePermission(
+        event,
+        "federation.remote_control",
+        "execution:full-access",
+      ))
+    ) {
+      return "blocked";
     }
     const controls = await this.resolveFullAccessControls();
     if (!controls.allowEscalation) {
@@ -236,13 +280,10 @@ export class MessagingAccessControl {
       );
       return "blocked";
     }
-    const warning = await this.resolveFullAccessWarning(controls, event);
-    if (
-      warning.policy === "dismissable" &&
-      options.executionModeSource !== "session"
-    ) {
+    if (session.fullAccessRiskAcceptedAt) {
       return "accepted";
     }
+    const warning = await this.resolveFullAccessWarning(controls, event);
     return warning.shouldWarn ? "warning" : "accepted";
   }
 

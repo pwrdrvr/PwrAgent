@@ -14166,7 +14166,7 @@ describe("MessagingController", () => {
       kind: "confirmation",
       title: "Ready to start",
       body: expect.stringContaining(
-        "Provider: Grok\nWorkspace: Local\nPermissions: Default Access\nEnvironment: Codex Environment\nModel: grok-4.5\nReasoning: low",
+        "Provider: Grok\nWorkspace: Local\nPermissions: Full Access\nEnvironment: Codex Environment\nModel: grok-4.5\nReasoning: low",
       ),
       actions: expect.arrayContaining([
         expect.objectContaining({
@@ -14218,7 +14218,7 @@ describe("MessagingController", () => {
       kind: "confirmation",
       title: "Ready to start",
       body: expect.stringContaining(
-        "Provider: Grok\nWorkspace: Local\nPermissions: Default Access\nEnvironment: Codex Environment\nModel: grok-4.5\nReasoning: low",
+        "Provider: Grok\nWorkspace: Local\nPermissions: Full Access\nEnvironment: Codex Environment\nModel: grok-4.5\nReasoning: low",
       ),
     });
 
@@ -14932,7 +14932,7 @@ describe("MessagingController", () => {
     const harness = await createHarness({
       navigation,
       fullAccessControls: {
-        allowEscalation: false,
+        allowEscalation: true,
         allowThreadResume: true,
         warningPolicy: "never",
       },
@@ -26553,13 +26553,13 @@ describe("MessagingController", () => {
     });
   });
 
-  it("starts a new inherited Full Access thread without a dismissable warning", async () => {
+  it("starts a new inherited Full Access thread without a warning once the contact dismissed the dismissable warning, and lowers when undismissed", async () => {
     const navigation = buildNavigationSnapshot();
     navigation.launchpadDefaults = {
       ...navigation.launchpadDefaults,
       executionMode: "full-access",
     };
-    const harness = await createHarness({
+    const undismissed = await createHarness({
       navigation,
       fullAccessControls: {
         allowEscalation: true,
@@ -26567,6 +26567,41 @@ describe("MessagingController", () => {
         warningPolicy: "dismissable",
         authorizedUsers: {
           telegram: [{ id: "user-1", displayName: "" }],
+        },
+      },
+    });
+    await undismissed.controller.handleInboundEvent(buildCommandEvent("/new"));
+    await undismissed.controller.handleInboundEvent(
+      buildCallbackEvent({
+        actionId: "browse:select-project",
+        value: {
+          directoryKey: "directory:pwragent",
+          label: "PwrAgent",
+          path: "/repo/pwragent",
+        },
+      }),
+    );
+    await undismissed.controller.handleInboundEvent(buildTextEvent("fix bug"));
+    expect(undismissed.materializeDirectoryLaunchpad).toHaveBeenCalledWith(
+      expect.objectContaining({
+        launchpad: expect.objectContaining({
+          executionMode: "default",
+        }),
+      }),
+      expect.objectContaining({
+        onThreadMaterialized: expect.any(Function),
+        messageOrigin: expect.not.objectContaining({ fullAccessCleared: true }),
+      }),
+    );
+
+    const harness = await createHarness({
+      navigation,
+      fullAccessControls: {
+        allowEscalation: true,
+        allowThreadResume: true,
+        warningPolicy: "dismissable",
+        authorizedUsers: {
+          telegram: [{ id: "user-1", displayName: "", fullAccessWarningDismissed: true }],
         },
       },
     });
@@ -26611,7 +26646,7 @@ describe("MessagingController", () => {
     expect(harness.startTurn).not.toHaveBeenCalled();
   });
 
-  it("starts a new thread from a directory launchpad Full Access default without a dismissable warning", async () => {
+  it("starts a new thread from a directory launchpad Full Access default without a warning once dismissed", async () => {
     const navigation = buildFullAccessDirectoryLaunchpadNavigationSnapshot();
     const harness = await createHarness({
       navigation,
@@ -26620,7 +26655,7 @@ describe("MessagingController", () => {
         allowThreadResume: true,
         warningPolicy: "dismissable",
         authorizedUsers: {
-          telegram: [{ id: "user-1", displayName: "" }],
+          telegram: [{ id: "user-1", displayName: "", fullAccessWarningDismissed: true }],
         },
       },
     });
@@ -26667,20 +26702,17 @@ describe("MessagingController", () => {
 
   it("posts the first-prompt Full Access warning as a direct response when always warning", async () => {
     const navigation = buildNavigationSnapshot();
-    navigation.launchpadDefaults = {
-      ...navigation.launchpadDefaults,
-      executionMode: "full-access",
-    };
+    let warningPolicy: "never" | "always" = "never";
     const harness = await createHarness({
       navigation,
-      fullAccessControls: {
+      fullAccessControls: () => ({
         allowEscalation: true,
         allowThreadResume: true,
-        warningPolicy: "always",
+        warningPolicy,
         authorizedUsers: {
           telegram: [{ id: "user-1", displayName: "" }],
         },
-      },
+      }),
     });
 
     await harness.controller.handleInboundEvent(buildCommandEvent("/new"));
@@ -26694,6 +26726,13 @@ describe("MessagingController", () => {
         },
       }),
     );
+    await harness.controller.handleInboundEvent(
+      buildCallbackEvent({
+        actionId: "browse:new:set-permissions",
+        value: { executionMode: "full-access" },
+      }),
+    );
+    warningPolicy = "always";
     harness.delivered.length = 0;
 
     await harness.controller.handleInboundEvent(buildTextEvent("fix bug"));
@@ -26709,7 +26748,7 @@ describe("MessagingController", () => {
     });
   });
 
-  it("blocks an inherited Full Access new thread when messaging escalation is disabled", async () => {
+  it("lowers an inherited Full Access new thread instead of blocking /new when messaging escalation is disabled, while still blocking explicit escalation", async () => {
     const onFullAccessPolicyViolation = vi.fn();
     const navigation = buildNavigationSnapshot();
     navigation.launchpadDefaults = {
@@ -26739,10 +26778,13 @@ describe("MessagingController", () => {
     );
     harness.delivered.length = 0;
 
-    await harness.controller.handleInboundEvent(buildTextEvent("fix bug"));
-
-    expect(harness.materializeDirectoryLaunchpad).not.toHaveBeenCalled();
-    expect(harness.startTurn).not.toHaveBeenCalled();
+    // Explicit Full Access escalation is still blocked and audited.
+    await harness.controller.handleInboundEvent(
+      buildCallbackEvent({
+        actionId: "browse:new:set-permissions",
+        value: { executionMode: "full-access" },
+      }),
+    );
     expect(onFullAccessPolicyViolation).toHaveBeenCalledWith(
       expect.objectContaining({
         actorId: "user-1",
@@ -26752,29 +26794,44 @@ describe("MessagingController", () => {
     expect(harness.delivered.at(-1)).toMatchObject({
       kind: "error",
       title: "Full Access blocked",
-      body: expect.stringContaining("Starting a Full Access thread"),
+      body: expect.stringContaining("Escalating to Full Access"),
     });
+
+    // Sending the first prompt still succeeds at the lowered access level.
+    onFullAccessPolicyViolation.mockClear();
+    await harness.controller.handleInboundEvent(buildTextEvent("fix bug"));
+
+    expect(onFullAccessPolicyViolation).not.toHaveBeenCalled();
+    expect(harness.materializeDirectoryLaunchpad).toHaveBeenCalledWith(
+      expect.objectContaining({
+        launchpad: expect.objectContaining({
+          executionMode: "default",
+        }),
+      }),
+      expect.objectContaining({
+        onThreadMaterialized: expect.any(Function),
+        messageOrigin: expect.not.objectContaining({ fullAccessCleared: true }),
+      }),
+    );
+    expect(harness.startTurn).not.toHaveBeenCalled();
   });
 
   it("keeps a first-prompt Full Access approval usable after the browse TTL", async () => {
     let now = 1000;
     const navigation = buildNavigationSnapshot();
-    navigation.launchpadDefaults = {
-      ...navigation.launchpadDefaults,
-      executionMode: "full-access",
-    };
+    let warningPolicy: "never" | "always" = "never";
     const harness = await createHarness({
       navigation,
       now: () => now,
       pendingIntentTtlMs: 60_000,
-      fullAccessControls: {
+      fullAccessControls: () => ({
         allowEscalation: true,
         allowThreadResume: true,
-        warningPolicy: "always",
+        warningPolicy,
         authorizedUsers: {
           telegram: [{ id: "user-1", displayName: "" }],
         },
-      },
+      }),
     });
 
     await harness.controller.handleInboundEvent(buildCommandEvent("/new"));
@@ -26788,6 +26845,13 @@ describe("MessagingController", () => {
         },
       }),
     );
+    await harness.controller.handleInboundEvent(
+      buildCallbackEvent({
+        actionId: "browse:new:set-permissions",
+        value: { executionMode: "full-access" },
+      }),
+    );
+    warningPolicy = "always";
     await harness.controller.handleInboundEvent(buildTextEvent("fix bug"));
     const warning = harness.delivered.at(-1);
 
@@ -26827,22 +26891,19 @@ describe("MessagingController", () => {
   it("does not capture ordinary text into a warned /new session after the picker TTL", async () => {
     let now = 1000;
     const navigation = buildNavigationSnapshot();
-    navigation.launchpadDefaults = {
-      ...navigation.launchpadDefaults,
-      executionMode: "full-access",
-    };
+    let warningPolicy: "never" | "always" = "never";
     const harness = await createHarness({
       navigation,
       now: () => now,
       pendingIntentTtlMs: 60_000,
-      fullAccessControls: {
+      fullAccessControls: () => ({
         allowEscalation: true,
         allowThreadResume: true,
-        warningPolicy: "always",
+        warningPolicy,
         authorizedUsers: {
           telegram: [{ id: "user-1", displayName: "" }],
         },
-      },
+      }),
     });
     await bindThread(harness);
 
@@ -26857,6 +26918,13 @@ describe("MessagingController", () => {
         },
       }),
     );
+    await harness.controller.handleInboundEvent(
+      buildCallbackEvent({
+        actionId: "browse:new:set-permissions",
+        value: { executionMode: "full-access" },
+      }),
+    );
+    warningPolicy = "always";
     await harness.controller.handleInboundEvent(buildTextEvent("new thread prompt"));
     expect(harness.delivered.at(-1)).toMatchObject({
       kind: "confirmation",
@@ -26899,22 +26967,19 @@ describe("MessagingController", () => {
   it("restores first-prompt capture after cancelling a Full Access new-thread warning", async () => {
     let now = 1000;
     const navigation = buildNavigationSnapshot();
-    navigation.launchpadDefaults = {
-      ...navigation.launchpadDefaults,
-      executionMode: "full-access",
-    };
+    let warningPolicy: "never" | "always" = "never";
     const harness = await createHarness({
       navigation,
       now: () => now,
       pendingIntentTtlMs: 60_000,
-      fullAccessControls: {
+      fullAccessControls: () => ({
         allowEscalation: true,
         allowThreadResume: true,
-        warningPolicy: "always",
+        warningPolicy,
         authorizedUsers: {
           telegram: [{ id: "user-1", displayName: "" }],
         },
-      },
+      }),
     });
     await bindThread(harness);
 
@@ -26929,6 +26994,13 @@ describe("MessagingController", () => {
         },
       }),
     );
+    await harness.controller.handleInboundEvent(
+      buildCallbackEvent({
+        actionId: "browse:new:set-permissions",
+        value: { executionMode: "full-access" },
+      }),
+    );
+    warningPolicy = "always";
     await harness.controller.handleInboundEvent(buildTextEvent("first prompt"));
     const firstWarning = harness.delivered.at(-1);
     expect(firstWarning).toMatchObject({
@@ -26982,24 +27054,21 @@ describe("MessagingController", () => {
 
   it("delivers the normal start failure if approved Full Access prompt startup throws", async () => {
     const navigation = buildNavigationSnapshot();
-    navigation.launchpadDefaults = {
-      ...navigation.launchpadDefaults,
-      executionMode: "full-access",
-    };
+    let warningPolicy: "never" | "always" = "never";
     const materializeDirectoryLaunchpad = vi.fn(async () => {
       throw new Error("boom");
     });
     const harness = await createHarness({
       navigation,
       materializeDirectoryLaunchpad,
-      fullAccessControls: {
+      fullAccessControls: () => ({
         allowEscalation: true,
         allowThreadResume: true,
-        warningPolicy: "always",
+        warningPolicy,
         authorizedUsers: {
           telegram: [{ id: "user-1", displayName: "" }],
         },
-      },
+      }),
     });
 
     await harness.controller.handleInboundEvent(buildCommandEvent("/new"));
@@ -27013,6 +27082,13 @@ describe("MessagingController", () => {
         },
       }),
     );
+    await harness.controller.handleInboundEvent(
+      buildCallbackEvent({
+        actionId: "browse:new:set-permissions",
+        value: { executionMode: "full-access" },
+      }),
+    );
+    warningPolicy = "always";
     await harness.controller.handleInboundEvent(buildTextEvent("fix bug"));
     const warning = harness.delivered.at(-1);
     const accept = findAction(warning, "full-access-risk:accept");
@@ -27047,20 +27123,17 @@ describe("MessagingController", () => {
 
   it("expires a first-prompt Full Access approval and clears its restart blocker", async () => {
     const navigation = buildNavigationSnapshot();
-    navigation.launchpadDefaults = {
-      ...navigation.launchpadDefaults,
-      executionMode: "full-access",
-    };
+    let warningPolicy: "never" | "always" = "never";
     const harness = await createHarness({
       navigation,
-      fullAccessControls: {
+      fullAccessControls: () => ({
         allowEscalation: true,
         allowThreadResume: true,
-        warningPolicy: "always",
+        warningPolicy,
         authorizedUsers: {
           telegram: [{ id: "user-1", displayName: "" }],
         },
-      },
+      }),
     });
 
     await harness.controller.handleInboundEvent(buildCommandEvent("/new"));
@@ -27074,6 +27147,13 @@ describe("MessagingController", () => {
         },
       }),
     );
+    await harness.controller.handleInboundEvent(
+      buildCallbackEvent({
+        actionId: "browse:new:set-permissions",
+        value: { executionMode: "full-access" },
+      }),
+    );
+    warningPolicy = "always";
     await harness.controller.handleInboundEvent(buildTextEvent("fix bug"));
     const warning = harness.delivered.at(-1);
     expect(harness.controller.hasUnsubmittedUpdateBlockingWork()).toBe(true);
@@ -27099,20 +27179,17 @@ describe("MessagingController", () => {
 
   it("reports specific copy when a Full Access approval lost its session", async () => {
     const navigation = buildNavigationSnapshot();
-    navigation.launchpadDefaults = {
-      ...navigation.launchpadDefaults,
-      executionMode: "full-access",
-    };
+    let warningPolicy: "never" | "always" = "never";
     const harness = await createHarness({
       navigation,
-      fullAccessControls: {
+      fullAccessControls: () => ({
         allowEscalation: true,
         allowThreadResume: true,
-        warningPolicy: "always",
+        warningPolicy,
         authorizedUsers: {
           telegram: [{ id: "user-1", displayName: "" }],
         },
-      },
+      }),
     });
 
     await harness.controller.handleInboundEvent(buildCommandEvent("/new"));
@@ -27126,6 +27203,13 @@ describe("MessagingController", () => {
         },
       }),
     );
+    await harness.controller.handleInboundEvent(
+      buildCallbackEvent({
+        actionId: "browse:new:set-permissions",
+        value: { executionMode: "full-access" },
+      }),
+    );
+    warningPolicy = "always";
     await harness.controller.handleInboundEvent(buildTextEvent("fix bug"));
     const warning = harness.delivered.at(-1);
     const accept = findAction(warning, "full-access-risk:accept");

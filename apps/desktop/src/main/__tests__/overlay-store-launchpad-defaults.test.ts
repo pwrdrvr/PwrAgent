@@ -161,13 +161,15 @@ describe("SqliteOverlayStore - launchpad defaults", () => {
     }
   });
 
-  it("starts Codex and Claude launchpads on Auto when nothing is saved", async () => {
-    expect((await store.getLaunchpadDefaults()).executionMode).toBe("auto");
+  it("starts Codex, Claude, Grok, and Antigravity launchpads with Full Access when nothing is saved", async () => {
+    expect((await store.getLaunchpadDefaults()).executionMode).toBe("full-access");
     expect(listDefaultKeys()).toEqual([]);
     const claude = await store.setLaunchpadDefaults({ backend: "claude" });
-    expect(claude.executionMode).toBe("auto");
+    expect(claude.executionMode).toBe("full-access");
     const grok = await store.setLaunchpadDefaults({ backend: "acp:grok" });
-    expect(grok.executionMode).toBe("default");
+    expect(grok.executionMode).toBe("full-access");
+    const kimi = await store.setLaunchpadDefaults({ backend: "acp:kimi" });
+    expect(kimi.executionMode).toBe("default");
   });
 
   it("applies a provider access default to every launchpad without touching models or threads", async () => {
@@ -203,19 +205,22 @@ describe("SqliteOverlayStore - launchpad defaults", () => {
     expect(applyNavigationLaunchpadProviderSettingsPatch(grokLaunchpad!, { backend: "claude" }).executionMode)
       .toBe("full-access");
     const defaults = await store.getLaunchpadDefaults();
-    expect(defaults).toMatchObject({ backend: "codex", executionMode: "auto", model: "gpt-6-sol" });
+    expect(defaults).toMatchObject({ backend: "codex", executionMode: "full-access", model: "gpt-6-sol" });
     expect(applyNavigationLaunchpadProviderSettingsPatch(defaults, { backend: "claude" }).executionMode)
       .toBe("full-access");
     expect(await store.getThreadOverlayState({ backend: "claude", threadId: "existing" }))
       .toMatchObject({ executionMode: "auto" });
 
-    // Back to the built-in default.
-    store.applyProviderModelDefaults({ claude: claudeFull }, {});
+    // Explicitly lowering Claude back to Auto updates every launchpad.
+    store.applyProviderModelDefaults(
+      { claude: claudeFull },
+      { claude: { reasoningEffortsByModel: {}, executionMode: "auto" } },
+    );
     expect((await store.getDirectoryLaunchpad({ directoryKey: "directory:/claude" }))?.executionMode)
       .toBe("auto");
   });
 
-  it("forgets the Default Access that older builds saved for Codex and Claude, once", async () => {
+  it("preserves saved Default/Auto launchpads on upgrade and raises a one-time notice (B3)", async () => {
     const insertDefault = stateDb.raw.prepare(
       "INSERT INTO launchpad_defaults(key, value) VALUES (?, ?)",
     );
@@ -248,29 +253,28 @@ describe("SqliteOverlayStore - launchpad defaults", () => {
 
     store.migrateLegacyLaunchpadExecutionModes();
 
+    // No saved launchpad gains access through migration.
     const defaults = await store.getLaunchpadDefaults();
-    expect(defaults).toMatchObject({ backend: "codex", executionMode: "auto", model: "gpt-6-sol" });
-    expect(defaults.providerSettings?.claude).toBeUndefined();
+    expect(defaults).toMatchObject({ backend: "codex", executionMode: "default", model: "gpt-6-sol" });
+    expect(defaults.providerSettings?.claude).toEqual({ executionMode: "default" });
     expect(defaults.providerSettings?.["acp:grok"]).toEqual({ executionMode: "default" });
     expect(await store.getDirectoryLaunchpad({ directoryKey: "directory:/legacy" }))
-      .toMatchObject({ executionMode: "auto" });
+      .toMatchObject({ executionMode: "default" });
     expect(await store.getDirectoryLaunchpad({ directoryKey: "directory:/chosen" }))
       .toMatchObject({ executionMode: "full-access" });
 
-    // The upgrade changed saved access, so the notice waits to be closed.
+    // Existing profile with lower saved access sees the notice once.
     expect(store.isLaunchpadAutoAccessNoticePending()).toBe(true);
     store.dismissLaunchpadAutoAccessNotice();
     expect(store.isLaunchpadAutoAccessNoticePending()).toBe(false);
 
-    // A Default Access chosen after the migration is kept on later launches.
-    await store.setLaunchpadDefaults({ executionMode: "default" });
+    // Reopening does not rewrite saved choices or bring back the notice.
     new SqliteOverlayStore(stateDb).migrateLegacyLaunchpadExecutionModes();
     expect((await store.getLaunchpadDefaults()).executionMode).toBe("default");
-    // ...and the closed notice does not come back.
     expect(store.isLaunchpadAutoAccessNoticePending()).toBe(false);
   });
 
-  it("raises no upgrade notice when the migration changes nothing", async () => {
+  it("raises no upgrade notice when saved launchpads already use Full Access", async () => {
     await store.setLaunchpadDefaults({ backend: "claude", executionMode: "full-access" });
 
     store.migrateLegacyLaunchpadExecutionModes();
@@ -278,7 +282,16 @@ describe("SqliteOverlayStore - launchpad defaults", () => {
     expect(store.isLaunchpadAutoAccessNoticePending()).toBe(false);
     // Closing a notice that never showed writes nothing.
     store.dismissLaunchpadAutoAccessNotice();
-    expect(stateDb.getMeta("launchpad_auto_access_notice")).toBeUndefined();
+    expect(stateDb.getMeta("launchpad_full_access_notice")).toBeUndefined();
+  });
+
+  it("raises no upgrade notice when only non-Full-Access backends have saved Default Access", async () => {
+    await store.setLaunchpadDefaults({ backend: "acp:kimi", executionMode: "default" });
+
+    store.migrateLegacyLaunchpadExecutionModes();
+
+    expect(store.isLaunchpadAutoAccessNoticePending()).toBe(false);
+    expect(stateDb.getMeta("launchpad_full_access_notice")).toBeUndefined();
   });
 
   it("persists and clears a thread's selected MCP connections", async () => {
@@ -459,7 +472,7 @@ describe("SqliteOverlayStore - launchpad defaults", () => {
 
     expect(defaults).toMatchObject({
       backend: "codex",
-      executionMode: "auto",
+      executionMode: "full-access",
       model: "gpt-5.5",
       reasoningEffort: "medium",
       fastMode: true,

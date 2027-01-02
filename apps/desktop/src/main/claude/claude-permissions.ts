@@ -393,6 +393,10 @@ export function createClaudePermissionHandler(options: {
             arguments: redactedArguments,
             ...(bypassSandbox ? { bypassSandbox: true } : {}),
             ...(blockedPath ? { blockedPath } : {}),
+            approvalSignals: {
+              ...(toolName === "Bash" ? { commandSource: "structured" as const } : {}),
+              ...(context.matchedAskRule ? { matchedAskRule: true } : {}),
+            },
             ...(mcpApproval
               ? {
                   acpMcpToolName: mcpApproval.acpMcpToolName,
