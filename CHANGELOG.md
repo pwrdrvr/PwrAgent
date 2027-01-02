@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.6.51 - 2027-01-02
+- Agent Handoffs - Match access settings when handing work to another provider, within the receiving provider's supported limits.
+- Factory - Show what's blocking PR Late while a turn runs, let operators hand publication back to the working thread, and verify which local branch belongs to work that has yet to open a PR.
+- Composer - Restore focus without interrupting the next action.
+- Codex and ACP - Keep Git helpers matched to the Git executable selected by the shell, and refresh expired login-shell settings in the background.
+
 ## v1.6.50 - 2027-01-02
 - Local Thread Access - New local threads default to Full Access for Codex, Claude, Antigravity, and Grok when you have no provider access default set. Eligible routine prompts can be approved automatically during a turn.
 - iPhone - Pair over a private Tailscale network with explicit device approval. Change model and access on existing threads, and browse or type while a GPT Live call stays connected.
