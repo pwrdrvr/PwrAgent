@@ -105,9 +105,7 @@ export function gitRuntimeEnvironment(
 ): NodeJS.ProcessEnv {
   if (preference) {
     if (preference !== bundledGitExecutable()) return customGitEnvironment(source, preference);
-    // An explicit path still opts out of automatic worktree tuning, but
-    // pointing at our executable must not detach it from its own helpers.
-    const env = bundledGitEnvironment(source);
+    const env = bundledGitEnvironment(source, { explicitPath: true });
     if (source[GIT_COMMAND_ENV]) env[GIT_COMMAND_ENV] = source[GIT_COMMAND_ENV];
     return env;
   }

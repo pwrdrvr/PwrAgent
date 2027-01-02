@@ -90,6 +90,19 @@ describe("explicit Git runtime selection", () => {
     expect(gitShellEnvironment({ GIT_EXEC_PATH: host.GIT_EXEC_PATH })).toEqual({});
   });
 
+  it.skipIf(process.platform === "win32")("keeps native system config discovery when the explicit Git path names the bundle", () => {
+    const selected = { PWRAGENT_GIT_PATH: bundledGitExecutable() };
+    const operator = path.join(os.tmpdir(), "operator.gitconfig");
+    const native = gitRuntimeEnvironment(selected);
+    const configured = gitRuntimeEnvironment({ ...selected, GIT_CONFIG_SYSTEM: operator });
+    expect(native.GIT_CONFIG_SYSTEM).toBeUndefined();
+    expect(configured.GIT_CONFIG_SYSTEM).toBe(operator);
+    for (const env of [native, configured]) {
+      expect(env.GIT_EXEC_PATH).toBe(path.join(bundledGitDirectory(), "libexec", "git-core"));
+      expect(env.GIT_TEMPLATE_DIR).toBe(path.join(bundledGitDirectory(), "share", "git-core", "templates"));
+    }
+  });
+
   it.skipIf(process.platform === "win32")("replaces a captured Git release in place, including its launcher", () => {
     const release = (version: string) => bundledGitEnvironment({ PATH: "/usr/bin:/bin" }, {
       root: path.join(managedGitRoot(), "versions", version, "payload"),
